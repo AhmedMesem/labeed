@@ -763,16 +763,21 @@ mod tests {
     /// The training path, run the way the shell runs it, because the backward lives in this file
     /// and a test that recomputed the gradient would test the test.
     ///
-    /// The mark, measured on both trees at three hundred steps on the synthetic corpus:
-    /// the head's backward indexing the cells the forward read gives 3.2815 held out; the
-    /// backward indexing by column, which is the fault this was written for, gives 3.6751.
-    /// The line is 3.5, between them and clear of both.
+    /// The mark, measured on both trees at three hundred steps on the corpus this test writes:
+    /// the head's backward indexing the cells the forward read gives **0.4990** held out; the
+    /// backward indexing by column, which is the fault this was written for, gives **0.5614**.
+    /// The line is 0.53, between them. It was 3.5 while the test read the Arabic text, and on
+    /// this corpus 3.5 passed on the broken tree as well - a line that every tree clears is not
+    /// a guard, which is why the fault was run again before the number was written down.
     #[test]
     fn a_hundred_steps_take_the_held_out_figure_down() {
         let out = std::env::temp_dir().join("rutrix-train-test.txt");
         unsafe {
             std::env::set_var("STEPS", "300");
             std::env::set_var("BLOCKS", "1");
+            // the corpus is written by the test: a held-out figure measured on a file that is
+            // not in this repository is a figure no runner can reproduce
+            std::env::set_var("SYNTH", "1");
             std::env::set_var("SEED", "424242");
             std::env::set_var("PAIR", "1");
             std::env::set_var("PAIRADAM", "1");
@@ -782,6 +787,6 @@ mod tests {
         crate::main();
         let text = std::fs::read_to_string(&out).expect("the eval wrote nothing");
         let test_bits: f64 = text.split_whitespace().nth(1).expect("two figures").parse().expect("a number");
-        assert!(test_bits < 3.5, "the held out figure is {test_bits}, which is not learning");
+        assert!(test_bits < 0.53, "the held out figure is {test_bits}, which is not learning");
     }
 }
