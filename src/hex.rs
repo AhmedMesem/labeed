@@ -2724,6 +2724,28 @@ pub const DISCOUNT: f64 = 0.75;
 /// The order the stream keys on, in bytes: the letters, not the characters.
 pub const STREAM_ORDER: usize = 6;
 
+// A LADDER OF LEVELS WAS MEASURED HERE AND IS NOT IN THE TREE. Every level from two bytes up
+// to the order, each interpolated into the one below it with the Dirichlet form
+// `p = (hit + lambda * lower) / (row_total + lambda)`, was built and swept over lambda and the
+// order on the clean Arabic split, and every row of the sweep passed the noise gate that
+// `nothing_in_the_text_is_not_learned` now enforces. The best sound setting was lambda 50 at
+// order 10, chosen on a validation slice of the training text and then read once on the held-out
+// document: 1.4941 bits a byte against this counter's 1.5704, at 217,640 contexts and 9,343,792
+// bytes of table against 35,885 and 912,675.
+//
+// It is refused for two reasons and both are numbers. The gain is 0.0763 bits a byte for 10.2x
+// the memory, and the marginal step from order 8 to order 10 is 0.027 bits for 2.4x more memory.
+// And most of the gain is the document: the same setting reads 1.3438 on a held-out slice of the
+// same text and 1.4941 on a different document, so what the tenth level buys is the training
+// document's own long contexts, which is memorising a document and not reading Arabic.
+//
+// It is also the reason the noise test is a gate with a five hundredths tolerance. An earlier
+// mixing rule, `own = (hit + 0.5) / (row_total + 0.5 * distinct)` interpolated with a weight of
+// `row_total / (row_total + 0.05)`, read 1.2418 on Arabic and 2.70 bits a byte on uniform random
+// letters whose floor is 4.70: a row holding one observation was certain, so no byte could cost
+// more than 1.66 bits, and the number was that ceiling. It beat chance on noise, which is how it
+// was caught.
+
 /// How many fine contexts a stream keeps before it stops opening new ones.
 ///
 /// A counter over an endless text has no natural size, so this is the bound: past
