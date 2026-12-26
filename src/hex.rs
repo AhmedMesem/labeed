@@ -7343,3 +7343,486 @@ pub fn bit_run() {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// The online counter: the counter `char_cell_run` measures, read one byte at a
+// time off a connection, with no text kept anywhere and no pass over a corpus
+// before the first number.
+//
+// What is different from `char_cell_run` is only where the text comes from and
+// when the tables are built. There the training text is read into a vector, the
+// fine table is counted over it, and the measurement runs afterwards on a second
+// vector. Here a byte arrives, the model says what it cost before seeing it, and
+// then it counts it: one pass, in arrival order, and the same tables.
+//
+// The cell is not in this key, and the reason is measured rather than argued.
+// `char_cell_run` builds the window's state, finds the nearest of C_CELLS
+// centres, and uses that as part of the fine key; its own comment records what
+// that is worth: with the shape set to zero in both the training and the
+// measurement the run reads 2.1757, which is exactly what the shape reads. A
+// key that needs a codebook counted over the whole training text before it can
+// be computed cannot be built one byte at a time, and it would add nothing to
+// the number, so the key here is the letters and the backoff behind them.
+// ---------------------------------------------------------------------------
+
+/// The discount the fine row gives up, handed to the coarse row: the textbook
+/// three quarters, the same value `char_cell_run` measures with.
+pub const DISCOUNT: f64 = 0.75;
+
+/// The order the stream keys on, in bytes: the letters, not the characters.
+pub const STREAM_ORDER: usize = 6;
+
+/// How many fine contexts a stream keeps before it stops opening new ones.
+///
+/// A counter over an endless text has no natural size, so this is the bound: past
+/// it a context that is already held still counts, and a context the table has
+/// never seen is answered by the coarse row alone. What that costs in bits is
+/// what the run reports, so the cap is a measured trade and not a guess.
+pub const STREAM_CAP: usize = 4 << 20;
+
+/// A row: the symbols that followed a key, and how many times each did.
+type Row = Vec<(u8, u32)>;
+
+/// What one byte cost under each level, in bits.
+///
+/// Three prices for the same byte, from the same tables: the unigram (no context),
+/// the coarse row (the last two bytes), and the fine row with the coarse one behind
+/// it. A run that prints only the last one has no scale to put it on.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Costs {
+    pub unigram: f64,
+    pub coarse: f64,
+    pub fine: f64,
+}
+
+/// The counter, counting as the bytes arrive.
+pub struct Counter {
+    order: usize,
+    cap: usize,
+    /// The last `order` bytes, in arrival order starting at `at`.
+    ring: Vec<u8>,
+    at: usize,
+    fine: HashMap<u64, Row, BuildHasherDefault<Multiply>>,
+    coarse: HashMap<u32, Row, BuildHasherDefault<Multiply>>,
+    unigram: Vec<u64>,
+    total: u64,
+    /// Contexts refused because the table was at its cap, so a run can say how
+    /// much of the text met a table that had stopped growing.
+    refused: u64,
+}
+
+impl Counter {
+    pub fn new(order: usize, cap: usize) -> Counter {
+        Counter {
+            order,
+            cap,
+            ring: vec![0u8; order],
+            at: 0,
+            fine: HashMap::default(),
+            coarse: HashMap::default(),
+            unigram: vec![0u64; 256],
+            total: 0,
+            refused: 0,
+        }
+    }
+
+    pub fn order(&self) -> usize {
+        self.order
+    }
+
+    /// How many fine contexts the table holds.
+    pub fn contexts(&self) -> usize {
+        self.fine.len()
+    }
+
+    /// How many bytes met a context the table had no room to open.
+    pub fn refused(&self) -> u64 {
+        self.refused
+    }
+
+    pub fn total(&self) -> u64 {
+        self.total
+    }
+
+    /// A rough count of what the tables hold, for a run that has to say where its
+    /// memory went: the keys and the rows, not the hasher's slack.
+    pub fn held(&self) -> usize {
+        let rows: usize = self.fine.values().map(Row::len).sum::<usize>() * (1 + 4);
+        let coarse: usize = self.coarse.values().map(Row::len).sum::<usize>() * (1 + 4);
+        self.fine.len() * 16 + rows + self.coarse.len() * 8 + coarse
+    }
+
+    /// The key of the last `order` bytes, folded the way the rest of the tree folds
+    /// a window: the polynomial `poly_key` uses, over the ring in arrival order.
+    fn key(&self) -> u64 {
+        let mut key = 0u64;
+        for back in 0..self.order {
+            let at = (self.at + back) % self.order.max(1);
+            key = key.wrapping_mul(POLY).wrapping_add(u64::from(self.ring[at]));
+        }
+        key
+    }
+
+    /// The key of the last two bytes, which is the backoff level.
+    fn coarse_key(&self) -> u32 {
+        if self.order == 0 {
+            return 0;
+        }
+        let last = (self.at + self.order - 1) % self.order.max(1);
+        let first = if self.order >= 2 {
+            let before = (self.at + self.order - 2) % self.order.max(1);
+            self.ring[before]
+        } else {
+            0
+        };
+        (u32::from(first) << 8) | u32::from(self.ring[last])
+    }
+
+    fn hit(row: Option<&Row>, target: u8) -> (f64, f64, f64) {
+        let Some(row) = row else {
+            return (0.0, 0.0, 0.0);
+        };
+        let mut count = 0f64;
+        let mut total = 0f64;
+        for (symbol, seen) in row.iter() {
+            total += f64::from(*seen);
+            if *symbol == target {
+                count = f64::from(*seen);
+            }
+        }
+        (count, total, row.len() as f64)
+    }
+
+    /// What the byte after the current context costs, before it is counted.
+    pub fn cost(&self, target: u8) -> Costs {
+        // Three levels, each interpolated into the one below it, and the bottom one
+        // smoothed over the alphabet. The chain is the point: a row that discounts
+        // has to hand what it gives up to a distribution that already knows the
+        // language, not to a flat one over 256 symbols, because a flat one is the
+        // same as no model and a row that has never seen this symbol would then
+        // cost more than the unigram it was supposed to improve on.
+        let unigram = ((self.unigram[usize::from(target)] as f64 + 0.5) / (self.total as f64 + 0.5 * 256.0)).max(1e-12);
+        let coarse = if self.order >= 2 {
+            let (hit, total, distinct) = Self::hit(self.coarse.get(&self.coarse_key()), target);
+            if total > 0.0 {
+                (((hit - DISCOUNT).max(0.0) + DISCOUNT * distinct * unigram) / total).max(1e-12)
+            } else {
+                unigram
+            }
+        } else {
+            unigram
+        };
+        let fine = if self.order >= 3 {
+            let (hit, total, distinct) = Self::hit(self.fine.get(&self.key()), target);
+            if total > 0.0 {
+                (((hit - DISCOUNT).max(0.0) + DISCOUNT * distinct * coarse) / total).max(1e-12)
+            } else {
+                coarse
+            }
+        } else {
+            coarse
+        };
+        Costs { unigram: -unigram.log2(), coarse: -coarse.log2(), fine: -fine.log2() }
+    }
+
+    /// Move the window onto the byte without counting it: the read side of a
+    /// measurement, where the text is scored and must not change the tables.
+    fn advance(&mut self, byte: u8) {
+        if self.order > 0 {
+            self.ring[self.at] = byte;
+            self.at = (self.at + 1) % self.order;
+        }
+    }
+
+    /// Count the byte, then move the window onto it.
+    pub fn learn(&mut self, byte: u8) {
+        if self.order >= 3 {
+            let key = self.key();
+            match self.fine.get_mut(&key) {
+                Some(row) => bump(row, byte),
+                None => {
+                    if self.fine.len() < self.cap {
+                        self.fine.insert(key, vec![(byte, 1)]);
+                    } else {
+                        self.refused += 1;
+                    }
+                }
+            }
+        }
+        if self.order > 0 {
+            let key = self.coarse_key();
+            match self.coarse.get_mut(&key) {
+                Some(row) => bump(row, byte),
+                None => {
+                    self.coarse.insert(key, vec![(byte, 1)]);
+                }
+            }
+        }
+        self.unigram[usize::from(byte)] += 1;
+        self.total += 1;
+        self.advance(byte);
+    }
+
+    /// The price of the byte, and then the byte is counted: the training side.
+    pub fn observe(&mut self, byte: u8) -> Costs {
+        let costs = self.cost(byte);
+        self.learn(byte);
+        costs
+    }
+
+    /// The price of the byte, and then the window moves onto it without counting
+    /// it: the measurement side, where the text has never been trained on and
+    /// must not be.
+    pub fn read(&mut self, byte: u8) -> Costs {
+        let costs = self.cost(byte);
+        self.advance(byte);
+        costs
+    }
+
+    /// The tables, written where a stopped run can find them again.
+    ///
+    /// Nothing here is text: a row is a symbol and a count. The file is written
+    /// beside its name and renamed onto it, so a run stopped while writing leaves
+    /// the last whole checkpoint in place rather than half of a new one.
+    pub fn save(&self, path: &str) -> std::io::Result<()> {
+        use std::io::Write;
+        let temp = format!("{path}.writing");
+        let mut out = std::io::BufWriter::new(std::fs::File::create(&temp)?);
+        out.write_all(b"RUTRIXON")?;
+        out.write_all(&1u32.to_le_bytes())?;
+        out.write_all(&(self.order as u32).to_le_bytes())?;
+        out.write_all(&self.total.to_le_bytes())?;
+        out.write_all(&self.refused.to_le_bytes())?;
+        // The window is part of the state: the next byte's key is built from it, so a
+        // checkpoint that brought the tables back without it would answer a different
+        // price for the first byte after the restart.
+        out.write_all(&(self.at as u32).to_le_bytes())?;
+        for byte in self.ring.iter() {
+            out.write_all(&[*byte])?;
+        }
+        for count in self.unigram.iter() {
+            out.write_all(&count.to_le_bytes())?;
+        }
+        out.write_all(&(self.coarse.len() as u64).to_le_bytes())?;
+        for (key, row) in self.coarse.iter() {
+            out.write_all(&key.to_le_bytes())?;
+            write_row(&mut out, row)?;
+        }
+        out.write_all(&(self.fine.len() as u64).to_le_bytes())?;
+        for (key, row) in self.fine.iter() {
+            out.write_all(&key.to_le_bytes())?;
+            write_row(&mut out, row)?;
+        }
+        out.flush()?;
+        drop(out);
+        std::fs::rename(&temp, path)
+    }
+
+    /// The tables back, and the same prices they gave before the stop.
+    pub fn load(path: &str) -> std::io::Result<Counter> {
+        use std::io::Read;
+        let mut bytes = Vec::new();
+        std::fs::File::open(path)?.read_to_end(&mut bytes)?;
+        {
+            let total = bytes.len();
+            let mut word = |n: usize, at: &mut usize| -> std::io::Result<u64> {
+                let end = at.checked_add(n).ok_or_else(|| bad("a length that overflows"))?;
+                if end > total {
+                    return Err(bad("the file ends before it should"));
+                }
+                let mut value = 0u64;
+                for (shift, byte) in bytes.get(*at..end).unwrap_or(&[]).iter().enumerate() {
+                    value |= u64::from(*byte) << (8 * shift);
+                }
+                *at = end;
+                Ok(value)
+            };
+            let head = bytes.get(..8).unwrap_or(&[]);
+            if head != b"RUTRIXON".as_slice() {
+                return Err(bad("not a counter checkpoint"));
+            }
+            let mut at = 8usize;
+            let version = word(4, &mut at)?;
+            if version != 1 {
+                return Err(bad("a checkpoint from another version"));
+            }
+            let order = word(4, &mut at)? as usize;
+            let counted = word(8, &mut at)?;
+            let refused = word(8, &mut at)?;
+            let mut counter = Counter::new(order, usize::MAX);
+            counter.total = counted;
+            counter.refused = refused;
+            let at_byte = word(4, &mut at)? as usize;
+            counter.at = at_byte % counter.order.max(1);
+            for slot in 0..order {
+                let byte = word(1, &mut at)? as u8;
+                counter.ring[slot] = byte;
+            }
+            for slot in 0..256 {
+                counter.unigram[slot] = word(8, &mut at)?;
+            }
+            let coarse = word(8, &mut at)?;
+            for _ in 0..coarse {
+                let key = word(4, &mut at)? as u32;
+                counter.coarse.insert(key, read_row(&mut word, &mut at)?);
+            }
+            let fine = word(8, &mut at)?;
+            for _ in 0..fine {
+                let key = word(8, &mut at)?;
+                counter.fine.insert(key, read_row(&mut word, &mut at)?);
+            }
+            counter.cap = counter.fine.len().max(STREAM_CAP);
+            return Ok(counter);
+        }
+    }
+}
+
+fn bad(why: &str) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidData, format!("counter checkpoint: {why}"))
+}
+
+fn bump(row: &mut Row, symbol: u8) {
+    for (seen, count) in row.iter_mut() {
+        if *seen == symbol {
+            *count = count.saturating_add(1);
+            return;
+        }
+    }
+    row.push((symbol, 1));
+}
+
+fn write_row(out: &mut impl std::io::Write, row: &Row) -> std::io::Result<()> {
+    out.write_all(&(row.len() as u32).to_le_bytes())?;
+    for (symbol, count) in row.iter() {
+        out.write_all(&[*symbol])?;
+        out.write_all(&count.to_le_bytes())?;
+    }
+    Ok(())
+}
+
+fn read_row(
+    word: &mut impl FnMut(usize, &mut usize) -> std::io::Result<u64>,
+    at: &mut usize,
+) -> std::io::Result<Row> {
+    let len = word(4, at)? as usize;
+    let mut row = Vec::with_capacity(len.min(64));
+    for _ in 0..len {
+        let symbol = word(1, at)? as u8;
+        let count = word(4, at)? as u32;
+        row.push((symbol, count));
+    }
+    Ok(row)
+}
+
+#[cfg(test)]
+mod tests_stream {
+    use crate::hex::{Counter, STREAM_ORDER};
+
+    /// The rule the counter is built on: a context that always ended the same way
+    /// costs almost nothing after it has been seen, and the same byte under the
+    /// unigram costs what its frequency says.
+    #[test]
+    fn a_repeating_text_costs_less_than_the_unigram() {
+        let mut counter = Counter::new(STREAM_ORDER, 1 << 12);
+        for byte in b"abcabcabcabcabcabcabcabcabcabc".iter() {
+            counter.learn(*byte);
+        }
+        let costs = counter.cost(b'a');
+        assert!(costs.fine < 0.2, "after five times, the row knows: {}", costs.fine);
+        assert!(costs.unigram > 1.0, "the unigram does not: {}", costs.unigram);
+        assert!(costs.coarse > costs.fine, "the backoff is behind the row: {}", costs.coarse);
+    }
+
+    /// A counter fed a language reads it cheaper than the unigram does, on text it
+    /// has never seen. The corpus is the crate's own: two seeds of the same words.
+    #[test]
+    fn a_language_is_read_below_the_unigram() {
+        let train = crate::train::prose(11, 40_000);
+        let test = crate::train::prose(29, 20_000);
+        // Four bytes and not six: this corpus is fifty words, so a six byte context
+        // is mostly seen once and the test would be a statement about its own sparsity
+        // rather than about the counter. The run on a real text is where the order is
+        // chosen; here the rule is only that a context is worth something.
+        let mut counter = Counter::new(4, 1 << 16);
+        for byte in train.iter() {
+            counter.learn(*byte);
+        }
+        let mut fine = 0f64;
+        let mut unigram = 0f64;
+        for byte in test.iter() {
+            let costs = counter.read(*byte);
+            fine += costs.fine;
+            unigram += costs.unigram;
+        }
+        let positions = test.len() as f64;
+        assert!(
+            fine / positions + 0.3 < unigram / positions,
+            "the context has to be worth something: {:.4} against {:.4}",
+            fine / positions,
+            unigram / positions
+        );
+    }
+
+    /// The bytes of a corpus that has nothing in it are not learned: the counter
+    /// cannot read a generator below its unigram, because there is no context that
+    /// says what comes next. This is the control the language test needs.
+    #[test]
+    fn nothing_in_the_text_is_not_learned() {
+        let train = crate::train::generated(7, 40_000);
+        let test = crate::train::generated(13, 20_000);
+        let mut counter = Counter::new(STREAM_ORDER, 1 << 16);
+        for byte in train.iter() {
+            counter.learn(*byte);
+        }
+        let mut fine = 0f64;
+        let mut unigram = 0f64;
+        for byte in test.iter() {
+            let costs = counter.read(*byte);
+            fine += costs.fine;
+            unigram += costs.unigram;
+        }
+        let positions = test.len() as f64;
+        assert!(
+            fine / positions > unigram / positions - 0.5,
+            "a generator must not be read as a language: {:.4} against {:.4}",
+            fine / positions,
+            unigram / positions
+        );
+    }
+
+    /// A stopped run is the run that continues: the tables come back and the same
+    /// byte costs the same.
+    #[test]
+    fn a_checkpoint_round_trips() {
+        let mut counter = Counter::new(STREAM_ORDER, 1 << 12);
+        for byte in b"the quick brown fox jumps over the lazy dog, the quick brown fox".iter() {
+            counter.learn(*byte);
+        }
+        let before = counter.cost(b' ');
+        let path = std::env::temp_dir().join("rutrix-counter-round-trip.bin");
+        let name = path.to_string_lossy().to_string();
+        counter.save(&name).expect("the checkpoint is written");
+        let mut back = Counter::load(&name).expect("the checkpoint is read");
+        let after = back.cost(b' ');
+        assert_eq!(before, after, "the same tables answer the same price");
+        assert_eq!(back.order(), counter.order());
+        assert_eq!(back.contexts(), counter.contexts());
+        assert_eq!(back.total(), counter.total());
+        // And it goes on counting from there.
+        back.learn(b'x');
+        assert_eq!(back.total(), counter.total() + 1);
+        let _ = std::fs::remove_file(&name);
+    }
+
+    /// The cap is a bound, not a suggestion: past it the table stops opening
+    /// contexts and says how often it refused.
+    #[test]
+    fn the_cap_stops_new_contexts() {
+        let mut counter = Counter::new(4, 3);
+        for byte in b"abcdefghijklmnopqrstuvwxyz".iter() {
+            counter.learn(*byte);
+        }
+        assert!(counter.contexts() <= 3, "{} contexts past a cap of 3", counter.contexts());
+        assert!(counter.refused() > 0, "a refusal has to be counted");
+    }
+}

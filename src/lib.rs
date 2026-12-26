@@ -13,6 +13,10 @@ pub mod hex;
 /// The corpus the measurements run on, and nothing else.
 pub mod train;
 
+/// Training on the internet: an article's characters go into the counter as they
+/// arrive off the connection, and nothing is written down but the counts.
+pub mod wiki;
+
 // the paths the arms already use, kept as names on one model file
 #[allow(hidden_glob_reexports)]
 pub mod store {
