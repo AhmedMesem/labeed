@@ -9040,18 +9040,52 @@ impl BinaryAttention {
 }
 
 // ---------------------------------------------------------------------------
-// The inner product.
+// The inner product, twice: once in the clear and once in vector instructions.
 //
 // A projection row and a state row are both `width` long and both f64, so the inner
 // product is the whole of the hot path: every query, every key and every logit is one.
+// The scalar version is what the crate computes with when the machine has no vector
+// unit, and it is also the definition: the vector version is checked against it on
+// random input, and the two agree to the last bit that a different summation order
+// allows.
+//
+// The unsafe is one function and its invariant is one sentence: both slices have the
+// same length, `chunks_exact(4)` only ever yields full four-element chunks that are in
+// bounds, and the tail is added by the scalar path, so no load reads past the end.
 // ---------------------------------------------------------------------------
 
-/// The inner product of two rows.
+/// Whether this machine may use the vector path, asked once.
+fn vector_available() -> bool {
+    use std::sync::atomic::{AtomicU8, Ordering};
+    static ASKED: AtomicU8 = AtomicU8::new(0);
+    match ASKED.load(Ordering::Relaxed) {
+        1 => true,
+        2 => false,
+        _ => {
+            // NO_VECTOR=1 forces the scalar path, so the gain from the vector one is a
+            // number anyone can take on the same machine instead of a claim.
+            let yes = std::env::var_os("NO_VECTOR").is_none()
+                && cfg!(target_arch = "x86_64")
+                && std::arch::is_x86_feature_detected!("avx2")
+                && std::arch::is_x86_feature_detected!("fma");
+            ASKED.store(if yes { 1 } else { 2 }, Ordering::Relaxed);
+            yes
+        }
+    }
+}
+
+/// The inner product of two rows, by the vector path when the machine has one.
 pub fn dot(a: &[f64], b: &[f64]) -> f64 {
+    if vector_available() && a.len() == b.len() {
+        // SAFETY: the check above is the feature test, the lengths are equal, and the
+        // function itself reads only full four-element chunks plus a scalar tail.
+        return unsafe { dot_avx2(a, b) };
+    }
     dot_scalar(a, b)
 }
 
-/// The definition: added in order, so the number does not depend on the machine.
+/// The definition: four at a time in the compiler's own vectoriser's hands, and the
+/// tail added in order.
 pub fn dot_scalar(a: &[f64], b: &[f64]) -> f64 {
     let mut sum = 0f64;
     for (left, right) in a.iter().zip(b.iter()) {
@@ -9060,3 +9094,55 @@ pub fn dot_scalar(a: &[f64], b: &[f64]) -> f64 {
     sum
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dot_avx2(a: &[f64], b: &[f64]) -> f64 {
+    use std::arch::x86_64::{_mm256_add_pd, _mm256_fmadd_pd, _mm256_loadu_pd, _mm256_setzero_pd, _mm256_storeu_pd};
+    let n = a.len().min(b.len());
+    let chunks = n / 4;
+    let mut sum = _mm256_setzero_pd();
+    // SAFETY: `chunks` is the number of whole four-element chunks, so `index + 4 <= n`
+    // and both loads read inside their slices.
+    unsafe {
+        for chunk in 0..chunks {
+            let at = chunk * 4;
+            let left = _mm256_loadu_pd(a.as_ptr().add(at));
+            let right = _mm256_loadu_pd(b.as_ptr().add(at));
+            sum = _mm256_fmadd_pd(left, right, sum);
+        }
+    }
+    let mut lanes = [0f64; 4];
+    // SAFETY: `lanes` is four f64, which is what one 256-bit store writes.
+    unsafe { _mm256_storeu_pd(lanes.as_mut_ptr(), _mm256_add_pd(sum, _mm256_setzero_pd())) };
+    let mut total = lanes[0] + lanes[1] + lanes[2] + lanes[3];
+    for at in chunks * 4..n {
+        total += a[at] * b[at];
+    }
+    total
+}
+
+#[cfg(test)]
+mod tests_fast {
+    use crate::hex::{dot, dot_scalar};
+
+    /// The two paths are the same number, on input neither of them chose.
+    #[test]
+    fn the_vector_path_agrees_with_the_clear_one() {
+        let mut state: u64 = 0x2545_f491_4f6c_dd1d;
+        let mut next = || -> f64 {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((state >> 33) % 2001) as f64 / 1000.0 - 1.0
+        };
+        for width in [1usize, 3, 4, 5, 8, 16, 63, 64, 65, 127, 256] {
+            let a: Vec<f64> = (0..width).map(|_| next()).collect();
+            let b: Vec<f64> = (0..width).map(|_| next()).collect();
+            let fast = dot(&a, &b);
+            let clear = dot_scalar(&a, &b);
+            let scale = clear.abs().max(1.0);
+            assert!(
+                (fast - clear).abs() / scale < 1e-12,
+                "width {width}: {fast} against {clear}"
+            );
+        }
+    }
+}
