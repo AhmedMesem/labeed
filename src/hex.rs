@@ -10,6 +10,7 @@
 pub const BUCKETS: usize = 32;
 
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 
@@ -1101,117 +1102,6 @@ mod tests_cell_contract {
             assert_eq!(run(MUL8, input), run(MUL8, input));
         }
     }
-}
-
-
-// ------------------------------------------------ folded from gates.rs
-// The arithmetic as a circuit of gates, sixty-four lanes at a time.
-//
-// A wire is sixty-four bits, one a lane, so one gate is one operation on sixty-four windows.
-// Every gate is AND, XOR or NOT, and the count is kept as the circuit is built, because a
-// circuit that is not counted is not measured.
-//
-// The modulus is sixty-one, and `64 = 61 + 3`, so a product folds back into the box by taking
-// its high part, multiplying by three and adding, which is gates and not a division.
-
-use std::cell::Cell;
-use std::ops::Not;
-
-/// A wire: one bit a lane, sixty-four lanes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Wire(pub u64);
-
-thread_local! {
-    static GATES: Cell<usize> = const { Cell::new(0) };
-}
-
-/// How many gates the circuit has taken since the count was last cleared.
-pub fn gates() -> usize {
-    GATES.with(Cell::get)
-}
-
-
-fn counted(gates: usize) -> usize {
-    GATES.with(|g| {
-        g.set(g.get() + gates);
-        gates
-    })
-}
-
-impl Wire {
-    /// Nothing on any lane.
-    pub const ZERO: Wire = Wire(0);
-    /// Everything on every lane.
-    pub const ONE: Wire = Wire(u64::MAX);
-
-    /// And: one gate.
-    pub fn and(self, other: Wire) -> Wire {
-        counted(1);
-        Wire(self.0 & other.0)
-    }
-
-    /// Exclusive or: one gate.
-    pub fn xor(self, other: Wire) -> Wire {
-        counted(1);
-        Wire(self.0 ^ other.0)
-    }
-
-
-    /// Whether every lane is set: no gates, a comparison of the word.
-    pub fn all(self) -> bool {
-        self.0 == u64::MAX
-    }
-
-    /// A constant on every lane.
-    pub fn constant(value: u64) -> Wire {
-        Wire(if value == 1 { u64::MAX } else { 0 })
-    }
-}
-
-impl std::ops::Not for Wire {
-    type Output = Wire;
-
-    /// Not: one gate.
-    fn not(self) -> Wire {
-        counted(1);
-        Wire(!self.0)
-    }
-}
-
-/// A six-bit number, least significant wire first.
-pub type Bits = [Wire; 6];
-
-
-/// Whether `a >= b`, as a wire.
-fn at_least(a: [Wire; 7], b: [Wire; 7]) -> Wire {
-    let mut borrow = Wire::ZERO;
-    for slot in 0..7 {
-        let borrow_out = a[slot].not().and(b[slot]).xor(a[slot].not().and(borrow)).xor(b[slot].and(borrow));
-        borrow = borrow_out;
-    }
-    borrow.not()
-}
-
-
-/// Whether the boxed number is at least `k`, as a wire.
-pub fn over(a: Bits, k: u64) -> Wire {
-    let mut wide = [Wire::ZERO; 7];
-    wide[..6].copy_from_slice(&a);
-    let mut target = [Wire::ZERO; 7];
-    for (slot, wire) in target.iter_mut().enumerate() {
-        *wire = Wire::constant((k >> slot) & 1);
-    }
-    at_least(wide, target)
-}
-
-
-/// A constant as six wires.
-pub fn constant(value: u64) -> Bits {
-    let mut out = [Wire::ZERO; 6];
-    for (slot, wire) in out.iter_mut().enumerate() {
-        *wire = Wire::constant((value >> slot) & 1);
-    }
-    out
 }
 
 
