@@ -15,7 +15,9 @@ name = "rutrix"
 path = "src/lib.rs"
 
 [dependencies]
-# The cell row: one definition, in the crate every table already has.
-sigha-base = { path = "../sigha-base" }
+# The cell row: one definition, in the crate every table already has. Both of these are git
+# dependencies on the Sigha repository at one revision and not copies: the definition stays in
+# one place, and a change to it is a change of that revision, not a silent second version here.
+sigha-base = { git = "https://github.com/sigha-app/Sigha", rev = "40bd27fe776e872c16cd6e22eeffa26548a265d0" }
 # The fingerprint a printed number is keyed by: one definition, with the digests.
-sigha-hash = { path = "../sigha-hash" }
+sigha-hash = { git = "https://github.com/sigha-app/Sigha", rev = "40bd27fe776e872c16cd6e22eeffa26548a265d0" }
