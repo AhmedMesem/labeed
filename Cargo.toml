@@ -21,3 +21,6 @@ path = "src/lib.rs"
 sigha-base = { git = "https://github.com/sigha-app/Sigha", rev = "40bd27fe776e872c16cd6e22eeffa26548a265d0" }
 # The fingerprint a printed number is keyed by: one definition, with the digests.
 sigha-hash = { git = "https://github.com/sigha-app/Sigha", rev = "40bd27fe776e872c16cd6e22eeffa26548a265d0" }
+# The transport a training run reads from: the client, the socket, the request and the
+# secure layer, written in the Sigha tree. The stream the model trains on is a reply.
+sigha-net = { git = "https://github.com/sigha-app/Sigha", rev = "ea4140d9123b55fe68d3b8b56f3c8dc95565ebe9" }
