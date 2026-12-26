@@ -7007,7 +7007,11 @@ pub fn learned_cell_run() {
         println!("LEARNED|{name}|{counted} positions|{bits:.4} bits a character|measured");
         bits
     };
-    measure(&test, "arabic test");
+    // The memorisation measurement, and the reason it is here: a loss that will not come
+    // down on the very positions the run trained on is a gradient that is not learning, and
+    // the held-out number alone cannot tell that apart from a model that generalises badly.
+    measure(&train, "the text it trained on");
+    measure(&test, "the held-out text");
     if let Some(path) = other_path {
         let other_chars = characters(&std::fs::read(&path).expect("other"));
         let other: Vec<usize> = other_chars
@@ -7211,7 +7215,11 @@ pub fn wired_cell_run() {
         println!("WIRED|layers {layers}|{name}|{counted} positions|{bits:.4} bits a character|measured");
         bits
     };
-    measure(&test, "arabic test");
+    // The memorisation measurement, and the reason it is here: a loss that will not come
+    // down on the very positions the run trained on is a gradient that is not learning, and
+    // the held-out number alone cannot tell that apart from a model that generalises badly.
+    measure(&train, "the text it trained on");
+    measure(&test, "the held-out text");
     if let Some(path) = other_path {
         let other_chars = characters(&std::fs::read(&path).expect("other"));
         measure(&encode(&other_chars), "the other corpus, same wiring");
@@ -7842,8 +7850,28 @@ pub fn attention_run() {
     let span: usize = std::env::var("CWINDOW").ok().and_then(|v| v.parse().ok()).unwrap_or(8);
     let hidden: usize = std::env::var("HIDDEN").ok().and_then(|v| v.parse().ok()).unwrap_or(16);
 
-    let train_chars = characters(&std::fs::read(&train_path).expect("train"));
-    let test_chars = characters(&std::fs::read(&test_path).expect("test"));
+    let positions: usize = std::env::var("POSITIONS").ok().and_then(|v| v.parse().ok()).unwrap_or(20_000);
+    // The corpus: the file when there is one, and the crate's own generator when there is
+    // not. The generator is in this crate on purpose (`train::prose`), so a run that answers a
+    // number can be repeated on a machine with no downloads directory; a path that was named
+    // on purpose is still an error when it is missing, because that is a run that meant
+    // something else.
+    let corpus = |path: &str, seed: u64, named: bool| -> Vec<u32> {
+        match std::fs::read(path) {
+            Ok(bytes) => characters(&bytes),
+            Err(e) if named => panic!("{path}: {e}"),
+            Err(_) => {
+                let text = crate::train::prose(seed, positions);
+                eprintln!(
+                    "CORPUS|{path} is not here|{} characters from the crate's own generator",
+                    text.len()
+                );
+                text.iter().map(|byte| u32::from(*byte)).collect()
+            }
+        }
+    };
+    let train_chars = corpus(&train_path, 7, std::env::var("TRAIN").is_ok());
+    let test_chars = corpus(&test_path, 29, std::env::var("TEST").is_ok());
     let mut alphabet: Vec<u32> = Vec::new();
     for character in train_chars.iter() {
         if !alphabet.contains(character) {
@@ -8185,7 +8213,11 @@ pub fn attention_run() {
         );
         bits
     };
-    measure(&test, "arabic test");
+    // The memorisation measurement, and the reason it is here: a loss that will not come
+    // down on the very positions the run trained on is a gradient that is not learning, and
+    // the held-out number alone cannot tell that apart from a model that generalises badly.
+    measure(&train, "the text it trained on");
+    measure(&test, "the held-out text");
     if let Some(path) = other_path {
         let other_chars = characters(&std::fs::read(&path).expect("other"));
         measure(&encode(&other_chars), "the other corpus, same weights");
