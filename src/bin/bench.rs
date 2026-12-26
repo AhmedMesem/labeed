@@ -24,6 +24,9 @@ fn main() {
     if which == "all" || which == "page" {
         page(size / 4);
     }
+    if which == "held" {
+        held();
+    }
     if which == "all" || which == "transformer" {
         transformer(size.min(20_000));
     }
@@ -47,6 +50,40 @@ fn counter(size: usize) {
         bits / size as f64,
         elapsed.as_millis(),
         size as f64 / elapsed.as_secs_f64() / 1e6
+    );
+}
+
+/// The counter on a held-out document: trained on one text, priced on another it never
+/// counted, which is the only number that says anything about a text the counter has not seen.
+///
+/// ```text
+/// TRAIN=... TEST=... ORDER=6 cargo run --release --bin bench -- held
+/// ```
+fn held() {
+    let path = |name: &str, fallback: &str| -> String {
+        std::env::var(name).unwrap_or_else(|_| fallback.to_string())
+    };
+    let train_path = path("TRAIN", "/downloads/arabic_train_clean.txt");
+    let test_path = path("TEST", "/downloads/arabic_test_clean.txt");
+    let order: usize =
+        std::env::var("ORDER").ok().and_then(|v| v.parse().ok()).unwrap_or(rutrix::hex::STREAM_ORDER);
+    let train = std::fs::read(&train_path).expect("the training bytes");
+    let test = std::fs::read(&test_path).expect("the test bytes");
+    let mut counter = Counter::new(order, 4 << 20);
+    for byte in train.iter() {
+        counter.observe(*byte);
+    }
+    let contexts = counter.contexts();
+    let held_bytes = counter.held();
+    let mut bits = 0f64;
+    for byte in test.iter() {
+        bits += counter.read(*byte).fine;
+    }
+    println!(
+        "BENCH|held out|{} bytes trained|{} bytes priced|order {order}|{contexts} contexts|{held_bytes} bytes held|{:.4} bits a byte|measured",
+        train.len(),
+        test.len(),
+        bits / test.len() as f64
     );
 }
 
