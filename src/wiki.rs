@@ -311,6 +311,11 @@ pub struct Trainer {
 }
 
 impl Trainer {
+    /// A trainer that starts from a checkpoint's tables and counts from there.
+    pub fn from(counter: Counter, order: usize, cap: usize) -> Trainer {
+        Trainer { counter, ..Trainer::new(order, cap) }
+    }
+
     pub fn new(order: usize, cap: usize) -> Trainer {
         Trainer {
             counter: Counter::new(order, cap),
@@ -329,6 +334,28 @@ impl Trainer {
     /// Whether the article being read is one the model may learn from.
     pub fn hold_out(&mut self, held: bool) {
         self.held_out = held;
+    }
+
+    /// The four totals a report is made of, so a second reader - the crawler - can
+    /// report the same numbers from the same trainer instead of its own copy of them.
+    pub fn trained_chars(&self) -> u64 {
+        self.trained_chars
+    }
+
+    pub fn held_chars(&self) -> u64 {
+        self.held_chars
+    }
+
+    pub fn held_bits(&self) -> f64 {
+        self.held_bits
+    }
+
+    pub fn held_unigram(&self) -> f64 {
+        self.held_unigram
+    }
+
+    pub fn held_coarse(&self) -> f64 {
+        self.held_coarse
     }
 
     /// One byte of an article, priced and then either counted or not.
@@ -487,10 +514,7 @@ pub fn run(plan: &Plan) -> Result<Report, String> {
                 plan.checkpoint,
                 counter.contexts()
             );
-            Trainer {
-                counter,
-                ..Trainer::new(plan.order, plan.cap)
-            }
+            Trainer::from(counter, plan.order, plan.cap)
         }
         Err(_) => Trainer::new(plan.order, plan.cap),
     };
@@ -602,7 +626,7 @@ pub fn run(plan: &Plan) -> Result<Report, String> {
 
 /// The high-water mark of this process's memory, which is what a run costs at its
 /// worst and not what it costs at the end.
-fn peak_kb() -> u64 {
+pub fn peak_kb() -> u64 {
     let Ok(status) = std::fs::read_to_string("/proc/self/status") else {
         return 0;
     };
