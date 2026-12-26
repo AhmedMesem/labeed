@@ -274,20 +274,23 @@ impl Reader {
     /// An attribute's value, once its quote closed.
     fn attribute_done(&mut self) {
         let name = self.attribute.as_slice();
-        if name == b"href" && self.name.as_slice() == b"a" && !self.closing {
-            if let Ok(text) = std::str::from_utf8(&self.value) {
-                // An address carries its own escapes: `&amp;` in a query is a `&`, and a
-                // crawler that keeps it asks the server for a page that does not exist.
-                let text = decode_entities(text).trim().to_string();
-                if !text.is_empty() && self.page.links.len() < 2000 {
-                    self.page.links.push(text);
-                }
+        if name == b"href"
+            && self.name.as_slice() == b"a"
+            && !self.closing
+            && let Ok(text) = std::str::from_utf8(&self.value)
+        {
+            // An address carries its own escapes: `&amp;` in a query is a `&`, and a
+            // crawler that keeps it asks the server for a page that does not exist.
+            let text = decode_entities(text).trim().to_string();
+            if !text.is_empty() && self.page.links.len() < 2000 {
+                self.page.links.push(text);
             }
         }
-        if name == b"charset" && self.page.charset.is_none() {
-            if let Ok(text) = std::str::from_utf8(&self.value) {
-                self.page.charset = Some(text.trim().to_ascii_lowercase());
-            }
+        if name == b"charset"
+            && self.page.charset.is_none()
+            && let Ok(text) = std::str::from_utf8(&self.value)
+        {
+            self.page.charset = Some(text.trim().to_ascii_lowercase());
         }
         self.attribute.clear();
         self.value.clear();
@@ -307,10 +310,8 @@ impl Reader {
         } else {
             byte
         };
-        if byte == b' ' {
-            if self.last == b' ' {
-                return;
-            }
+        if byte == b' ' && self.last == b' ' {
+            return;
         }
         self.last = byte;
         self.page.bytes += 1;
