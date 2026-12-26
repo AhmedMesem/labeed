@@ -13,10 +13,6 @@ pub mod hex;
 /// The corpus the measurements run on, and nothing else.
 pub mod train;
 
-/// Training on the internet: an article's characters go into the counter as they
-/// arrive off the connection, and nothing is written down but the counts.
-pub mod wiki;
-
 /// One request, with the reply's head kept and its body handed on: what a crawler
 /// needs and the transport's own `fetch` and `stream` each answer with half of.
 pub mod fetch;

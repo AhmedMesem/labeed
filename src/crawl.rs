@@ -26,7 +26,6 @@ use sigha_net::url::Url;
 use crate::fetch::{self, Options as FetchOptions};
 use crate::hex::Counter;
 use crate::html::Reader;
-use crate::wiki::{Trainer, peak_kb};
 
 /// What a crawl is told to do.
 #[derive(Clone, Debug)]
@@ -61,7 +60,7 @@ impl Default for Plan {
             held_out_every: 8,
             order: crate::hex::STREAM_ORDER,
             cap: crate::hex::STREAM_CAP,
-            checkpoint: crate::wiki::default_checkpoint("web"),
+            checkpoint: default_checkpoint("web"),
             save_every: 16,
             max_failures: 6,
             deadline: Duration::from_secs(30),
@@ -87,17 +86,17 @@ impl Rules {
         let path = if path.is_empty() { "/" } else { path };
         let mut best: Option<(usize, bool)> = None;
         for pattern in self.disallow.iter() {
-            if let Some(len) = matches(pattern, path) {
-                if best.map(|(longest, allow)| len > longest || (len == longest && allow)).unwrap_or(true) {
-                    best = Some((len, false));
-                }
+            if let Some(len) = matches(pattern, path)
+                && best.map(|(longest, allow)| len > longest || (len == longest && allow)).unwrap_or(true)
+            {
+                best = Some((len, false));
             }
         }
         for pattern in self.allow.iter() {
-            if let Some(len) = matches(pattern, path) {
-                if best.map(|(longest, allow)| len > longest || (len == longest && !allow)).unwrap_or(true) {
-                    best = Some((len, true));
-                }
+            if let Some(len) = matches(pattern, path)
+                && best.map(|(longest, allow)| len > longest || (len == longest && !allow)).unwrap_or(true)
+            {
+                best = Some((len, true));
             }
         }
         best.map(|(_, allow)| allow).unwrap_or(true)
@@ -137,7 +136,7 @@ fn matches(pattern: &str, path: &str) -> Option<usize> {
             at = part.len();
             first = false;
         } else {
-            let Some(found) = path.get(at..)?.find(part) else { return None };
+            let found = path.get(at..)?.find(part)?;
             at += found + part.len();
         }
     }
@@ -338,7 +337,7 @@ pub fn run(plan: &Plan) -> Result<Report, String> {
             }
         }
         entry.last = Some(Instant::now());
-        let held = plan.held_out_every > 0 && (report.pages + 1) % plan.held_out_every == 0;
+        let held = plan.held_out_every > 0 && (report.pages + 1).is_multiple_of(plan.held_out_every);
         trainer.hold_out(held);
         let mut reader = Reader::new();
         let outcome = fetch::get(&raw, &options, &mut |piece| {
@@ -411,7 +410,7 @@ pub fn run(plan: &Plan) -> Result<Report, String> {
                 far.push_back(entry);
             }
         }
-        if plan.save_every > 0 && report.pages % plan.save_every == 0 {
+        if plan.save_every > 0 && report.pages.is_multiple_of(plan.save_every) {
             trainer.counter.save(&plan.checkpoint).map_err(|e| format!("cannot save: {e}"))?;
         }
     }
@@ -504,6 +503,120 @@ pub fn parse_robots(text: &str, agent: &str) -> Rules {
 /// User-Agent, lowercased, which is the name robots.txt groups are written against.
 fn token_of(agent: &str) -> String {
     agent.split('/').next().unwrap_or(agent).split_whitespace().next().unwrap_or("").to_ascii_lowercase()
+}
+
+
+// ---------------------------------------------------------------------------
+// The trainer the reader hands its bytes to, and the two things a report needs
+// around it. These lived in the Wikipedia client's file; that client is gone and
+// the crawler is what reads now, so they live here. The checkpoint's shape did not
+// move with them: it is `Counter`'s, in `hex`.
+// ---------------------------------------------------------------------------
+
+/// Where a checkpoint goes when nothing says otherwise: the user's own directory,
+/// not the tree. A checkpoint is a run's state, and the repository holds code.
+pub fn default_checkpoint(language: &str) -> String {
+    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
+    format!("{home}/.local/share/rutrix/wiki-{language}.ckpt")
+}
+
+/// The counter and the four running totals a report needs.
+pub struct Trainer {
+    pub counter: Counter,
+    held_out: bool,
+    trained_bytes: u64,
+    trained_chars: u64,
+    trained_bits: f64,
+    held_bytes: u64,
+    held_chars: u64,
+    held_bits: f64,
+    held_unigram: f64,
+    held_coarse: f64,
+}
+
+impl Trainer {
+    /// A trainer that starts from a checkpoint's tables and counts from there.
+    pub fn from(counter: Counter, order: usize, cap: usize) -> Trainer {
+        Trainer { counter, ..Trainer::new(order, cap) }
+    }
+
+    pub fn new(order: usize, cap: usize) -> Trainer {
+        Trainer {
+            counter: Counter::new(order, cap),
+            held_out: false,
+            trained_bytes: 0,
+            trained_chars: 0,
+            trained_bits: 0.0,
+            held_bytes: 0,
+            held_chars: 0,
+            held_bits: 0.0,
+            held_unigram: 0.0,
+            held_coarse: 0.0,
+        }
+    }
+
+    /// Whether the article being read is one the model may learn from.
+    pub fn hold_out(&mut self, held: bool) {
+        self.held_out = held;
+    }
+
+    /// The four totals a report is made of, so a second reader - the crawler - can
+    /// report the same numbers from the same trainer instead of its own copy of them.
+    pub fn trained_chars(&self) -> u64 {
+        self.trained_chars
+    }
+
+    pub fn held_chars(&self) -> u64 {
+        self.held_chars
+    }
+
+    pub fn held_bits(&self) -> f64 {
+        self.held_bits
+    }
+
+    pub fn held_unigram(&self) -> f64 {
+        self.held_unigram
+    }
+
+    pub fn held_coarse(&self) -> f64 {
+        self.held_coarse
+    }
+
+    /// One byte of an article, priced and then either counted or not.
+    pub fn byte(&mut self, byte: u8) {
+        if self.held_out {
+            let costs = self.counter.read(byte);
+            self.held_bytes += 1;
+            self.held_bits += costs.fine;
+            self.held_unigram += costs.unigram;
+            self.held_coarse += costs.coarse;
+            if byte & 0b1100_0000 != 0b1000_0000 {
+                self.held_chars += 1;
+            }
+        } else {
+            let costs = self.counter.observe(byte);
+            self.trained_bytes += 1;
+            self.trained_bits += costs.fine;
+            if byte & 0b1100_0000 != 0b1000_0000 {
+                self.trained_chars += 1;
+            }
+        }
+    }
+}
+
+/// The high-water mark of this process's memory, which is what a run costs at its
+/// worst and not what it costs at the end.
+pub fn peak_kb() -> u64 {
+    let Ok(status) = std::fs::read_to_string("/proc/self/status") else {
+        return 0;
+    };
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("VmHWM:") {
+            let number: String = rest.chars().filter(|c| c.is_ascii_digit()).collect();
+            return number.parse().unwrap_or(0);
+        }
+    }
+    0
 }
 
 #[cfg(test)]
