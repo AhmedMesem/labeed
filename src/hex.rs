@@ -1,40 +1,11 @@
-// The hex stack: four floors of seven hexagonal cells, one column straight through them.
+// The model in one file: the counter that keys on a window of bytes and the transformer that
+// reads a window of symbols, the reference the numbers are quoted against, and the runs that
+// print them.
 //
-// The shape is the user's, not the arithmetic's: four floors, each a hex flower of seven cells -
-// one in the centre and six around it - and cell `i` in floor `k` sits directly above cell `i` in
-// floor `k-1`. No offset, no rotation, no coarsening. Inside a floor a cell is next to its six
-// neighbours, which in a flower of seven means every cell is next to every other cell, so the
-// softmax a cell takes over the floor beneath it is over all seven of them.
-//
-// It is here, beside `model.rs` and not inside it: this is a different topology and it has to be
-// measured against the same corpus, the same window and the same step budget before anything is
-// decided about it.
-
-pub use sigha_base::cell::{plan, CellRow, Segment};
-
-
-/// Seven cells a floor: one centre and six around it. A cell is the forty eight bit unit - three
-/// coordinates of sixteen bits - and a floor is the level that holds seven of them.
-pub const CELLS: usize = 7;
-/// How many symbols one cell holds, one a lane. A cell is a place in the flower and a lane is an
-/// offset inside it, and each offset has its own projection: the same symbol at the first position
-/// of a cell and at the last is not the same evidence.
-pub const LANES: usize = 9;
-
-
-/// The hexagonal distance between two cells of one flower: 0 to itself, 1 to a neighbour, 2 across
-/// the centre. A flower of seven has no distance above two.
-pub fn distance(a: usize, b: usize) -> usize {
-    if a == b {
-        0
-    } else if a == 0 || b == 0 {
-        1
-    } else {
-        let apart = a.abs_diff(b);
-        if apart == 3 { 2 } else { 1 }
-    }
-}
-
+// The hex flower that was described here is gone, measured and found to add nothing: the
+// distance and the floor are a function of the bytes the key already holds, so folding them in
+// relabels rows that were already distinct, and a row of their own costs 0.0226 bits a byte
+// instead of saving any. The numbers are in f43707a.
 
 pub const BUCKETS: usize = 32;
 
@@ -982,14 +953,6 @@ mod tests_eis {
 
 }
 
-
-// ------------------------------------------------ folded from cell_row.rs
-// The cell row, which now lives in `sigha-base` so that every table can see it.
-//
-// The row and the plan are one definition, in `sigha_base::cell`; this module is the name
-// `rutrix` knew them by, so that no caller of `rutrix::cell_row` has to change.
-
-pub use sigha_base::cell::*;
 
 
 // ------------------------------------------------ folded from cell.rs
@@ -2274,8 +2237,7 @@ mod tests_pattern {
 //
 // There is no crate for the mapping. The four calls it needs - `mmap`, `msync`, `munmap` and the
 // file's own descriptor - are declared here and called through the platform's C library, which the
-// standard library already links. A row is 64 bytes: the twelve of [`sigha_base::cell::CellRow`]
-// and fifty two of the cell's own value, on a cache line boundary.
+// standard library already links. A row is 64 bytes on a cache line boundary.
 
 #[cfg(unix)]
 mod memory {
