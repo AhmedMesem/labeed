@@ -3138,6 +3138,16 @@ mod tests_stream {
     /// says what comes next. This is the control the language test needs.
     #[test]
     fn nothing_in_the_text_is_not_learned() {
+        // The gate every change to the counter goes through: a text with nothing in it must
+        // cost what nothing costs. `generated` is uniform symbols with no relation between
+        // them, so the best any model can do is the unigram, and a counter that reads it
+        // better than that is not predicting - it is certain where it has no right to be.
+        //
+        // This is the test that stopped a five-level ladder with an interpolated mixing rule
+        // from landing. That model read 2.70 bits a byte here against a 4.70 floor: it beat
+        // chance on noise, and its 1.2418 on Arabic was a ceiling on the cost of a byte and
+        // not a measurement of Arabic. The tolerance is five hundredths of a bit, which is
+        // the width of the noise in the estimate and far below what a broken estimator shows.
         let train = crate::train::generated(7, 40_000);
         let test = crate::train::generated(13, 20_000);
         let mut counter = Counter::new(STREAM_ORDER, 1 << 16);
@@ -3153,8 +3163,8 @@ mod tests_stream {
         }
         let positions = test.len() as f64;
         assert!(
-            fine / positions > unigram / positions - 0.5,
-            "a generator must not be read as a language: {:.4} against {:.4}",
+            fine / positions > unigram / positions - 0.05,
+            "a text with nothing in it must cost what nothing costs: {:.4} against {:.4}",
             fine / positions,
             unigram / positions
         );
