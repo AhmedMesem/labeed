@@ -65,10 +65,6 @@ pub mod cell_contract {
     pub use crate::hex::*;
 }
 #[allow(hidden_glob_reexports)]
-pub mod gates {
-    pub use crate::hex::*;
-}
-#[allow(hidden_glob_reexports)]
 pub mod ratio {
     pub use crate::hex::*;
 }
