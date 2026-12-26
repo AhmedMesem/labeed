@@ -41,8 +41,9 @@ fn counter(size: usize) {
     }
     let elapsed = started.elapsed();
     println!(
-        "BENCH|counter|{size} bytes|{} contexts|{:.4} bits a byte|{} ms|{:.2} MB/s|measured",
+        "BENCH|counter|{size} bytes|{} contexts|{} bytes held|{:.4} bits a byte|{} ms|{:.2} MB/s|measured",
         counter.contexts(),
+        counter.held(),
         bits / size as f64,
         elapsed.as_millis(),
         size as f64 / elapsed.as_secs_f64() / 1e6

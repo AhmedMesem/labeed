@@ -21,9 +21,8 @@ pub const CELLS: usize = 7;
 /// of a cell and at the last is not the same evidence.
 pub const LANES: usize = 9;
 
-
-/// The hexagonal distance between two cells of one flower: 0 to itself, 1 to a neighbour, 2 across
-/// the centre. A flower of seven has no distance above two.
+/// The hexagonal distance between two cells of one flower: 0 to itself, 1 to a neighbour, 2
+/// across the centre. A flower of seven has no distance above two.
 pub fn distance(a: usize, b: usize) -> usize {
     if a == b {
         0
@@ -34,7 +33,6 @@ pub fn distance(a: usize, b: usize) -> usize {
         if apart == 3 { 2 } else { 1 }
     }
 }
-
 
 pub const BUCKETS: usize = 32;
 
@@ -982,14 +980,6 @@ mod tests_eis {
 
 }
 
-
-// ------------------------------------------------ folded from cell_row.rs
-// The cell row, which now lives in `sigha-base` so that every table can see it.
-//
-// The row and the plan are one definition, in `sigha_base::cell`; this module is the name
-// `rutrix` knew them by, so that no caller of `rutrix::cell_row` has to change.
-
-pub use sigha_base::cell::*;
 
 
 // ------------------------------------------------ folded from cell.rs
@@ -2904,6 +2894,11 @@ pub struct Counter {
     at: usize,
     fine: HashMap<u64, Row, BuildHasherDefault<Multiply>>,
     coarse: HashMap<u32, Row, BuildHasherDefault<Multiply>>,
+    /// Where the cell goes, when it is asked for: 0 nowhere, 1 into the fine key, 2 as
+    /// a row of its own between the coarse row and the fine one. Read from `CELL_MODE`
+    /// so the same binary is the baseline and the treatment.
+    cell: u8,
+    cell_rows: HashMap<u32, Row, BuildHasherDefault<Multiply>>,
     unigram: Vec<u64>,
     total: u64,
     /// Contexts refused because the table was at its cap, so a run can say how
@@ -2913,6 +2908,7 @@ pub struct Counter {
 
 impl Counter {
     pub fn new(order: usize, cap: usize) -> Counter {
+        let cell = std::env::var("CELL_MODE").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
         Counter {
             order,
             cap,
@@ -2920,6 +2916,8 @@ impl Counter {
             at: 0,
             fine: HashMap::default(),
             coarse: HashMap::default(),
+            cell,
+            cell_rows: HashMap::default(),
             unigram: vec![0u64; 256],
             total: 0,
             refused: 0,
@@ -2949,7 +2947,8 @@ impl Counter {
     pub fn held(&self) -> usize {
         let rows: usize = self.fine.values().map(Row::len).sum::<usize>() * (1 + 4);
         let coarse: usize = self.coarse.values().map(Row::len).sum::<usize>() * (1 + 4);
-        self.fine.len() * 16 + rows + self.coarse.len() * 8 + coarse
+        let shaped: usize = self.cell_rows.values().map(Row::len).sum::<usize>() * (1 + 4);
+        self.fine.len() * 16 + rows + self.coarse.len() * 8 + coarse + self.cell_rows.len() * 8 + shaped
     }
 
     /// The key of the last `order` bytes, folded the way the rest of the tree folds
@@ -2976,6 +2975,35 @@ impl Counter {
             0
         };
         (u32::from(first) << 8) | u32::from(self.ring[last])
+    }
+
+    /// The shape of the window on the flower: the hex distance between the cells of each
+    /// two symbols that arrive one after the other, two bits each, and the floor the last
+    /// symbol sits on above them. A cell is `symbol % 7` and a floor is `symbol / 7`: seven
+    /// cells a floor, and a flower of seven has no distance above two.
+    fn shape(&self) -> u32 {
+        if self.order < 2 {
+            return 0;
+        }
+        let mut packed = 0u32;
+        let mut before = usize::from(self.ring[self.at]) % CELLS;
+        for back in 1..self.order {
+            let at = (self.at + back) % self.order;
+            let cell = usize::from(self.ring[at]) % CELLS;
+            packed = (packed << 2) | distance(before, cell) as u32;
+            before = cell;
+        }
+        let last = self.ring[(self.at + self.order - 1) % self.order];
+        packed | (((usize::from(last) / CELLS) as u32) << 12)
+    }
+
+    /// The fine key with the shape folded into it, when the cell is asked for in the key.
+    fn keyed(&self, fine: u64) -> u64 {
+        if self.cell == 1 {
+            fine ^ u64::from(self.shape()).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        } else {
+            fine
+        }
     }
 
     fn hit(row: Option<&Row>, target: u8) -> (f64, f64, f64) {
@@ -3022,9 +3050,8 @@ impl Counter {
         } else {
             unigram
         };
-        let fine = if self.order >= 3 {
-            let row = fine_key.and_then(|key| self.fine.get(&key));
-            let (hit, total, distinct) = Self::hit(row, target);
+        let shaped = if self.cell == 2 {
+            let (hit, total, distinct) = Self::hit(self.cell_rows.get(&self.shape()), target);
             if total > 0.0 {
                 (((hit - DISCOUNT).max(0.0) + DISCOUNT * distinct * coarse) / total).max(1e-12)
             } else {
@@ -3032,6 +3059,17 @@ impl Counter {
             }
         } else {
             coarse
+        };
+        let fine = if self.order >= 3 {
+            let row = fine_key.map(|key| self.keyed(key)).and_then(|key| self.fine.get(&key));
+            let (hit, total, distinct) = Self::hit(row, target);
+            if total > 0.0 {
+                (((hit - DISCOUNT).max(0.0) + DISCOUNT * distinct * shaped) / total).max(1e-12)
+            } else {
+                shaped
+            }
+        } else {
+            shaped
         };
         Costs { unigram: -unigram.log2(), coarse: -coarse.log2(), fine: -fine.log2() }
     }
@@ -3053,8 +3091,17 @@ impl Counter {
 
     /// The same count, with the two keys the caller already computed.
     fn learn_at(&mut self, fine_key: Option<u64>, coarse_key: u32, byte: u8) {
+        if self.cell == 2 && self.order >= 2 {
+            let shape = self.shape();
+            match self.cell_rows.get_mut(&shape) {
+                Some(row) => bump(row, byte),
+                None => {
+                    self.cell_rows.insert(shape, vec![(byte, 1)]);
+                }
+            }
+        }
         if self.order >= 3 {
-            let key = fine_key.unwrap_or_else(|| self.key());
+            let key = self.keyed(fine_key.unwrap_or_else(|| self.key()));
             match self.fine.get_mut(&key) {
                 Some(row) => bump(row, byte),
                 None => {
