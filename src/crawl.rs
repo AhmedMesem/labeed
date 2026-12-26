@@ -299,13 +299,15 @@ pub fn run(plan: &Plan) -> Result<Report, String> {
         let entry = hosts.entry(host.clone()).or_insert(Host { rules: None, last: None });
         if entry.rules.is_none() {
             let rules_url = format!("{}://{}/robots.txt", scheme(&url), host);
-            match fetch::get(&rules_url, &options, &mut |_| Ok(())) {
+            // One request, and its body read as it arrives: the status and the rules
+            // come out of the same reply. Asking twice would be two requests to a host
+            // that has not been asked for anything yet.
+            let mut text = Vec::new();
+            match fetch::get(&rules_url, &options, &mut |piece| {
+                text.extend_from_slice(piece);
+                Ok(())
+            }) {
                 Ok(reply) if reply.status == 200 => {
-                    let mut text = Vec::new();
-                    let _ = fetch::get(&rules_url, &options, &mut |piece| {
-                        text.extend_from_slice(piece);
-                        Ok(())
-                    });
                     entry.rules = Some(parse_robots(&String::from_utf8_lossy(&text), &plan.agent));
                 }
                 // No robots.txt, or a host that will not answer for one: the crawl
@@ -319,6 +321,9 @@ pub fn run(plan: &Plan) -> Result<Report, String> {
                     entry.rules = Some(Rules::default());
                 }
             }
+            // The robots request is a request to this host, so it starts the host's
+            // clock: the first page waits the interval like every page after it.
+            entry.last = Some(Instant::now());
         }
         let rules = entry.rules.clone().unwrap_or_default();
         if !rules.allows(&url.path) {
