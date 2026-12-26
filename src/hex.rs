@@ -7941,6 +7941,11 @@ pub fn attention_run() {
     let mut k = vec![vec![0f64; width]; span];
     let mut v = vec![vec![0f64; width]; span];
     let mut scores = vec![0f64; span];
+    // The lengths q and k had before they were divided by them. The backward pass needs
+    // them: the division is part of the function the forward pass computes, and a gradient
+    // that leaves it out is the gradient of a different function.
+    let mut q_norm = 1.0f64;
+    let mut k_norm = vec![1.0f64; span];
     let mut attention = vec![0f64; span];
     let mut context = vec![0f64; width];
     let mut f = vec![0f64; hidden];
@@ -7960,6 +7965,7 @@ pub fn attention_run() {
 
     let forward = |codes: &Vec<usize>, at: usize, x: &mut Vec<Vec<f64>>, q: &mut Vec<f64>,
                        k: &mut Vec<Vec<f64>>, v: &mut Vec<Vec<f64>>, scores: &mut Vec<f64>,
+                       q_norm: &mut f64, k_norm: &mut Vec<f64>,
                        attention: &mut Vec<f64>, context: &mut Vec<f64>, f: &mut Vec<f64>,
                        o: &mut Vec<f64>, logits: &mut Vec<f64>, embed: &Vec<Vec<f64>>,
                        wq: &Vec<Vec<f64>>, wk: &Vec<Vec<f64>>, wv: &Vec<Vec<f64>>,
@@ -7991,11 +7997,13 @@ pub fn attention_run() {
             }
         }
         let q_size = (0..width).map(|slot| q[slot] * q[slot]).sum::<f64>().sqrt() + 1e-9;
+        *q_norm = q_size;
         for value in q.iter_mut() {
             *value /= q_size;
         }
         for position in 0..span {
             let size = (0..width).map(|slot| k[position][slot] * k[position][slot]).sum::<f64>().sqrt() + 1e-9;
+            k_norm[position] = size;
             for cell in &mut k[position][..width] {
                 *cell /= size;
             }
@@ -8040,7 +8048,7 @@ pub fn attention_run() {
     for step in 0..steps {
         let at = span + (next() as usize) % total_span;
         let target = train[at];
-        forward(&train, at, &mut x, &mut q, &mut k, &mut v, &mut scores, &mut attention, &mut context, &mut f, &mut o, &mut logits, &embed, &wq, &wk, &wv, &w1, &b1, &w2, &b2, &wr, &br, gain);
+        forward(&train, at, &mut x, &mut q, &mut k, &mut v, &mut scores, &mut q_norm, &mut k_norm, &mut attention, &mut context, &mut f, &mut o, &mut logits, &embed, &wq, &wk, &wv, &w1, &b1, &w2, &b2, &wr, &br, gain);
         let peak = logits.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
         let mut total = 0f64;
         for symbol in 0..symbols {
@@ -8096,8 +8104,12 @@ pub fn attention_run() {
             dgain += da * pair;
             for slot in 0..width {
                 dv[position][slot] = attention[position] * dc[slot];
-                dk[position][slot] = da * gain * q[slot];
-                dq[slot] += da * gain * k[position][slot];
+                // d/dk of (q/|q| . k/|k|) is (q/|q| - (q.k) k/|k|^2) / |k|, and with k already
+                // divided by its length that is (qn - pair * kn) / |k|. The same shape for q,
+                // with the roles of q and k swapped. Without these two lines the run follows the
+                // gradient of a model that never divides, which is not the model it trains.
+                dk[position][slot] = da * gain * (q[slot] - pair * k[position][slot]) / k_norm[position];
+                dq[slot] += da * gain * (k[position][slot] - pair * q[slot]) / q_norm;
             }
         }
         gain = (gain - rate * 0.01 * dgain).clamp(0.05, 50.0);
@@ -8193,7 +8205,7 @@ pub fn attention_run() {
         let mut sharpest = 0f64;
         let mut spread = 0f64;
         for at in span..codes.len() {
-            forward(codes, at, &mut x, &mut q, &mut k, &mut v, &mut scores, &mut attention, &mut context, &mut f, &mut o, &mut logits, &embed, &wq, &wk, &wv, &w1, &b1, &w2, &b2, &wr, &br, gain);
+            forward(codes, at, &mut x, &mut q, &mut k, &mut v, &mut scores, &mut q_norm, &mut k_norm, &mut attention, &mut context, &mut f, &mut o, &mut logits, &embed, &wq, &wk, &wv, &w1, &b1, &w2, &b2, &wr, &br, gain);
             let peak = logits.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
             let mut total = 0f64;
             for symbol in 0..symbols {
