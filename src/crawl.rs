@@ -1,0 +1,548 @@
+//! The reader on the open web: a seed, its links, and the text of what it finds.
+//!
+//! The loop is small and the rules around it are the work. A page is fetched once,
+//! its bytes are stripped to text as they arrive and handed to the counter, and the
+//! addresses it named are queued for later. Three things are never skipped:
+//!
+//! - `robots.txt`, read before the first request to a host and obeyed for every page
+//!   on it, with the `Crawl-delay` it asks for taken as the host's interval when it is
+//!   longer than ours.
+//! - the rate, one request at a time per host with a floor between them, because a
+//!   crawler that runs at the speed of the network is a crawler that gets a host
+//!   blocked and takes the next reader down with it.
+//! - the reason for a page that was not read. A 404, a page that is not HTML, a
+//!   charset this reader cannot decode, a depth past the limit, a path robots refused:
+//!   each is counted and printed. A crawler that drops pages silently reports a number
+//!   about its own bugs as if it were a number about the web.
+//!
+//! The text never lands anywhere. The checkpoint holds counts, as it does for the
+//! Wikipedia client, and the two share the counter, the trainer and the report.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::time::{Duration, Instant};
+
+use sigha_net::url::Url;
+
+use crate::fetch::{self, Options as FetchOptions};
+use crate::hex::Counter;
+use crate::html::Reader;
+use crate::wiki::{Trainer, peak_kb};
+
+/// What a crawl is told to do.
+#[derive(Clone, Debug)]
+pub struct Plan {
+    pub seeds: Vec<String>,
+    /// How many pages to read before stopping.
+    pub pages: usize,
+    /// How far from a seed a link may be followed.
+    pub depth: usize,
+    /// The least time between two requests to the same host.
+    pub interval: Duration,
+    /// Every n-th page is read and never trained on.
+    pub held_out_every: usize,
+    pub order: usize,
+    pub cap: usize,
+    pub checkpoint: String,
+    pub save_every: usize,
+    /// How many failed requests in a row end the crawl.
+    pub max_failures: usize,
+    pub deadline: Duration,
+    pub max_bytes: u64,
+    pub agent: String,
+}
+
+impl Default for Plan {
+    fn default() -> Plan {
+        Plan {
+            seeds: Vec::new(),
+            pages: 40,
+            depth: 1,
+            interval: Duration::from_millis(1000),
+            held_out_every: 8,
+            order: crate::hex::STREAM_ORDER,
+            cap: crate::hex::STREAM_CAP,
+            checkpoint: crate::wiki::default_checkpoint("web"),
+            save_every: 16,
+            max_failures: 6,
+            deadline: Duration::from_secs(30),
+            max_bytes: 8 << 20,
+            agent: "sigha-rutrix/0.1 (https://github.com/AhmedMesem/rutrix; a training crawler)".to_string(),
+        }
+    }
+}
+
+/// What a host's `robots.txt` said.
+#[derive(Clone, Debug, Default)]
+pub struct Rules {
+    pub disallow: Vec<String>,
+    pub allow: Vec<String>,
+    pub crawl_delay: Option<Duration>,
+}
+
+impl Rules {
+    /// Whether a path may be read. The longest pattern that matches wins, and a tie
+    /// goes to the `Allow`, which is the reading the standard asks for: a host that
+    /// lists both has said which it means by being more specific.
+    pub fn allows(&self, path: &str) -> bool {
+        let path = if path.is_empty() { "/" } else { path };
+        let mut best: Option<(usize, bool)> = None;
+        for pattern in self.disallow.iter() {
+            if let Some(len) = matches(pattern, path) {
+                if best.map(|(longest, allow)| len > longest || (len == longest && allow)).unwrap_or(true) {
+                    best = Some((len, false));
+                }
+            }
+        }
+        for pattern in self.allow.iter() {
+            if let Some(len) = matches(pattern, path) {
+                if best.map(|(longest, allow)| len > longest || (len == longest && !allow)).unwrap_or(true) {
+                    best = Some((len, true));
+                }
+            }
+        }
+        best.map(|(_, allow)| allow).unwrap_or(true)
+    }
+}
+
+/// The length of a robots pattern's match against a path, or `None`.
+///
+/// A pattern is a path with `*` in it, and `$` at its end. No other syntax is read:
+/// a pattern this reader does not understand would otherwise be obeyed as if it were
+/// a literal path, and a page would be skipped for a rule nobody wrote.
+fn matches(pattern: &str, path: &str) -> Option<usize> {
+    let pattern = pattern.trim();
+    if pattern.is_empty() {
+        return None;
+    }
+    let (body, anchored) = match pattern.strip_suffix('$') {
+        Some(body) => (body, true),
+        None => (pattern, false),
+    };
+    if !body.contains('*') {
+        if path.starts_with(body) && (!anchored || path.len() == body.len()) {
+            return Some(body.len());
+        }
+        return None;
+    }
+    let mut at = 0usize;
+    let mut first = true;
+    for part in body.split('*') {
+        if part.is_empty() {
+            continue;
+        }
+        if first {
+            if !path.starts_with(part) {
+                return None;
+            }
+            at = part.len();
+            first = false;
+        } else {
+            let Some(found) = path.get(at..)?.find(part) else { return None };
+            at += found + part.len();
+        }
+    }
+    if anchored && at != path.len() {
+        return None;
+    }
+    Some(at)
+}
+
+/// The rules one host gave, and when this crawl last asked it for a page.
+struct Host {
+    rules: Option<Rules>,
+    last: Option<Instant>,
+}
+
+/// One page the crawl did not read, and why.
+#[derive(Clone, Debug)]
+pub struct Skip {
+    pub url: String,
+    pub reason: String,
+}
+
+/// What a crawl did.
+#[derive(Clone, Debug)]
+pub struct Report {
+    pub pages: usize,
+    pub held: usize,
+    pub skipped: Vec<Skip>,
+    pub failures: usize,
+    pub trained_chars: u64,
+    pub held_chars: u64,
+    pub held_bits: f64,
+    pub held_unigram: f64,
+    pub held_coarse: f64,
+    pub contexts: usize,
+    pub checkpoint: String,
+    pub checkpoint_bytes: u64,
+    pub peak_kb: u64,
+    pub elapsed: Duration,
+}
+
+impl Report {
+    fn per_char(bits: f64, chars: u64) -> f64 {
+        if chars == 0 {
+            0.0
+        } else {
+            bits / chars as f64
+        }
+    }
+
+    /// The skips, counted by the reason they were skipped.
+    pub fn reasons(&self) -> Vec<(String, usize)> {
+        let mut counts: HashMap<&str, usize> = HashMap::new();
+        for skip in self.skipped.iter() {
+            *counts.entry(skip.reason.as_str()).or_insert(0) += 1;
+        }
+        let mut out: Vec<(String, usize)> = counts.into_iter().map(|(k, v)| (k.to_string(), v)).collect();
+        out.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        out
+    }
+
+    pub fn line(&self) -> String {
+        let reasons: Vec<String> = self.reasons().iter().map(|(why, count)| format!("{count} {why}")).collect();
+        format!(
+            "CRAWL|{} pages ({} held out, {} skipped: {})|{} characters trained|{} characters held out|{:.4} bits a character held out, against {:.4} unigram and {:.4} two-letter|{} contexts|{} failed requests|{} bytes of checkpoint at {}|peak {} kb|{} s|measured",
+            self.pages,
+            self.held,
+            self.skipped.len(),
+            if reasons.is_empty() { "nothing".to_string() } else { reasons.join(", ") },
+            self.trained_chars,
+            self.held_chars,
+            Self::per_char(self.held_bits, self.held_chars),
+            Self::per_char(self.held_unigram, self.held_chars),
+            Self::per_char(self.held_coarse, self.held_chars),
+            self.contexts,
+            self.failures,
+            self.checkpoint_bytes,
+            self.checkpoint,
+            self.peak_kb,
+            self.elapsed.as_secs(),
+        )
+    }
+}
+
+/// Crawl from the seeds, training on every page it reads.
+pub fn run(plan: &Plan) -> Result<Report, String> {
+    let started = Instant::now();
+    let mut trainer = match Counter::load(&plan.checkpoint) {
+        Ok(counter) => {
+            println!("RESUME|{}|{} bytes already counted", plan.checkpoint, counter.total());
+            Trainer::from(counter, plan.order, plan.cap)
+        }
+        Err(_) => Trainer::new(plan.order, plan.cap),
+    };
+    if let Some(parent) = std::path::Path::new(&plan.checkpoint).parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("cannot make {}: {e}", parent.display()))?;
+    }
+    let options = FetchOptions {
+        deadline: plan.deadline,
+        max_bytes: plan.max_bytes,
+        agent: plan.agent.clone(),
+        gzip: true,
+        // The body is read only when it is text this reader can strip. A PDF, an
+        // image or a zip is a page the crawl reports and does not read, and the head
+        // says so before the first byte of the body arrives.
+        want: |reply| {
+            let media = reply.media_type();
+            let text = media == "text/html" || media == "application/xhtml+xml" || media == "text/plain" || media.is_empty();
+            // The charset is in the head too, so a page in an encoding this reader
+            // cannot decode is refused before its bytes are read. Decoding is utf-8
+            // and its ascii subset; anything else is reported as skipped rather than
+            // trained on as mojibake.
+            text && charset_supported(reply.charset().as_deref())
+        },
+        ..FetchOptions::default()
+    };
+    let mut report = Report {
+        pages: 0,
+        held: 0,
+        skipped: Vec::new(),
+        failures: 0,
+        trained_chars: 0,
+        held_chars: 0,
+        held_bits: 0.0,
+        held_unigram: 0.0,
+        held_coarse: 0.0,
+        contexts: 0,
+        checkpoint: plan.checkpoint.clone(),
+        checkpoint_bytes: 0,
+        peak_kb: 0,
+        elapsed: Duration::ZERO,
+    };
+    let skip = |report: &mut Report, url: &str, why: String| {
+        println!("SKIP|{url}|{why}");
+        report.skipped.push(Skip { url: url.to_string(), reason: why });
+    };
+    let mut visited: HashSet<String> = HashSet::new();
+    let mut hosts: HashMap<String, Host> = HashMap::new();
+    let seed_host = plan.seeds.first().and_then(|seed| Url::parse(seed).ok()).map(|url| url.host_header());
+    let mut near: VecDeque<(String, usize)> = VecDeque::new();
+    let mut far: VecDeque<(String, usize)> = VecDeque::new();
+    for seed in plan.seeds.iter() {
+        match Url::parse(seed) {
+            Ok(url) => {
+                visited.insert(identify(&url));
+                near.push_back((seed.clone(), 0));
+            }
+            Err(e) => skip(&mut report, seed, format!("not a url: {e}")),
+        }
+    }
+    let mut consecutive = 0usize;
+    while report.pages < plan.pages {
+        let Some((raw, depth)) = near.pop_front().or_else(|| far.pop_front()) else { break };
+        let Ok(url) = Url::parse(&raw) else {
+            skip(&mut report, &raw, "not a url".to_string());
+            continue;
+        };
+        let host = url.host_header();
+        let entry = hosts.entry(host.clone()).or_insert(Host { rules: None, last: None });
+        if entry.rules.is_none() {
+            let rules_url = format!("{}://{}/robots.txt", scheme(&url), host);
+            match fetch::get(&rules_url, &options, &mut |_| Ok(())) {
+                Ok(reply) if reply.status == 200 => {
+                    let mut text = Vec::new();
+                    let _ = fetch::get(&rules_url, &options, &mut |piece| {
+                        text.extend_from_slice(piece);
+                        Ok(())
+                    });
+                    entry.rules = Some(parse_robots(&String::from_utf8_lossy(&text), &plan.agent));
+                }
+                // No robots.txt, or a host that will not answer for one: the crawl
+                // says so once and goes on, which is what the standard says to do.
+                Ok(reply) => {
+                    println!("ROBOTS|{host}|answered {}|nothing is refused", reply.status);
+                    entry.rules = Some(Rules::default());
+                }
+                Err(e) => {
+                    println!("ROBOTS|{host}|{e}|nothing is refused");
+                    entry.rules = Some(Rules::default());
+                }
+            }
+        }
+        let rules = entry.rules.clone().unwrap_or_default();
+        if !rules.allows(&url.path) {
+            skip(&mut report, &raw, "robots.txt".to_string());
+            continue;
+        }
+        let interval = rules.crawl_delay.map(|asked| asked.max(plan.interval)).unwrap_or(plan.interval);
+        if let Some(last) = entry.last {
+            let spent = last.elapsed();
+            if spent < interval {
+                std::thread::sleep(interval - spent);
+            }
+        }
+        entry.last = Some(Instant::now());
+        let held = plan.held_out_every > 0 && (report.pages + 1) % plan.held_out_every == 0;
+        trainer.hold_out(held);
+        let mut reader = Reader::new();
+        let outcome = fetch::get(&raw, &options, &mut |piece| {
+            reader.feed(piece, &mut |byte| trainer.byte(byte));
+            Ok(())
+        });
+        let reply = match outcome {
+            Ok(reply) => reply,
+            Err(e) => {
+                consecutive += 1;
+                report.failures += 1;
+                skip(&mut report, &raw, format!("request failed: {e}"));
+                if consecutive >= plan.max_failures {
+                    println!("STOP|{consecutive} requests failed in a row");
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(500 * consecutive as u64));
+                continue;
+            }
+        };
+        consecutive = 0;
+        let media = reply.media_type();
+        if reply.status != 200 {
+            skip(&mut report, &raw, format!("answered {}", reply.status));
+            continue;
+        }
+        if !(media == "text/html" || media == "application/xhtml+xml" || media == "text/plain" || media.is_empty()) {
+            skip(&mut report, &raw, format!("not html: {media}"));
+            continue;
+        }
+        if !charset_supported(reply.charset().as_deref()) {
+            skip(&mut report, &raw, format!("charset {}", reply.charset().unwrap_or_default()));
+            continue;
+        }
+        if reply.delivered == 0 {
+            skip(&mut report, &raw, "an empty body".to_string());
+            continue;
+        }
+        report.pages += 1;
+        if held {
+            report.held += 1;
+        }
+        let coding = reply.header("content-encoding").unwrap_or("identity");
+        println!(
+            "PAGE|{}|{}|{} characters|{} bytes {coding}|{} tags|{} links|{} ms",
+            report.pages,
+            if held { "held out" } else { "trained" },
+            reader.page().chars,
+            reply.bytes,
+            reader.page().tags,
+            reader.page().links.len(),
+            reply.elapsed.as_millis()
+        );
+        for link in reader.page().links.clone() {
+            let Ok(next) = Url::resolve(&url, &link) else { continue };
+            if !matches!(scheme(&next).as_str(), "http" | "https") {
+                continue;
+            }
+            if depth + 1 > plan.depth {
+                continue;
+            }
+            let key = identify(&next);
+            if !visited.insert(key) {
+                continue;
+            }
+            let entry = (next.to_string(), depth + 1);
+            if Some(next.host_header()) == seed_host {
+                near.push_back(entry);
+            } else {
+                far.push_back(entry);
+            }
+        }
+        if plan.save_every > 0 && report.pages % plan.save_every == 0 {
+            trainer.counter.save(&plan.checkpoint).map_err(|e| format!("cannot save: {e}"))?;
+        }
+    }
+    trainer.counter.save(&plan.checkpoint).map_err(|e| format!("cannot save: {e}"))?;
+    report.contexts = trainer.counter.contexts();
+    report.trained_chars = trainer.trained_chars();
+    report.held_chars = trainer.held_chars();
+    report.held_bits = trainer.held_bits();
+    report.held_unigram = trainer.held_unigram();
+    report.held_coarse = trainer.held_coarse();
+    report.checkpoint_bytes = std::fs::metadata(&plan.checkpoint).map(|m| m.len()).unwrap_or(0);
+    report.peak_kb = peak_kb();
+    report.elapsed = started.elapsed();
+    Ok(report)
+}
+
+/// Whether this reader decodes a charset. utf-8 and its ascii subset are what the
+/// walk emits; a page in another encoding is reported and not trained on, because
+/// bytes read as the wrong encoding are text nobody wrote.
+fn charset_supported(charset: Option<&str>) -> bool {
+    match charset {
+        None => true,
+        Some(name) => matches!(name, "utf-8" | "utf8" | "us-ascii" | "ascii"),
+    }
+}
+
+fn scheme(url: &Url) -> String {
+    format!("{:?}", url.scheme).to_ascii_lowercase()
+}
+
+/// The identity of a page for the visited set: the address without its fragment and
+/// without a trailing slash, because `/x` and `/x/` are the same page to a server
+/// often enough that following both is following one twice.
+fn identify(url: &Url) -> String {
+    let mut text = format!("{}://{}{}", scheme(url), url.host_header(), url.path);
+    while text.ends_with('/') && text.matches('/').count() > 3 {
+        text.pop();
+    }
+    text
+}
+
+/// The rules a host's `robots.txt` gives this client.
+///
+/// The group is the one that names this client's product token, and the `*` group
+/// behind it. Other groups are another client's business and are not read: a rule
+/// written for a crawler that is not this one is not a rule about this one.
+pub fn parse_robots(text: &str, agent: &str) -> Rules {
+    let token = token_of(agent);
+    // Whether the file names this client anywhere. A file that names us and then
+    // writes `*` has written two things, and the one about us is the one that applies.
+    let named = text.lines().any(|line| {
+        let line = line.split('#').next().unwrap_or("");
+        let Some((name, value)) = line.split_once(':') else { return false };
+        name.trim().eq_ignore_ascii_case("user-agent") && !token.is_empty() && value.to_ascii_lowercase().contains(&token)
+    });
+    let mut rules = Rules::default();
+    let mut applies = false;
+    for line in text.lines() {
+        let line = line.split('#').next().unwrap_or("").trim();
+        let Some((name, value)) = line.split_once(':') else { continue };
+        let name = name.trim().to_ascii_lowercase();
+        let value = value.trim();
+        match name.as_str() {
+            "user-agent" => {
+                let value = value.to_ascii_lowercase();
+                applies = if named { !token.is_empty() && value.contains(&token) } else { value == "*" };
+            }
+            "disallow" if applies => {
+                if !value.is_empty() {
+                    rules.disallow.push(value.to_string());
+                }
+            }
+            "allow" if applies => {
+                if !value.is_empty() {
+                    rules.allow.push(value.to_string());
+                }
+            }
+            "crawl-delay" if applies => {
+                if let Ok(seconds) = value.parse::<f64>() {
+                    rules.crawl_delay = Some(Duration::from_millis((seconds * 1000.0) as u64));
+                }
+            }
+            _ => {}
+        }
+    }
+    rules
+}
+
+/// The product token this client answers to: the word before the slash in its
+/// User-Agent, lowercased, which is the name robots.txt groups are written against.
+fn token_of(agent: &str) -> String {
+    agent.split('/').next().unwrap_or(agent).split_whitespace().next().unwrap_or("").to_ascii_lowercase()
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::crawl::{Rules, parse_robots};
+
+    /// A path a host refused is refused, and one it did not is read.
+    #[test]
+    fn robots_refuses_what_it_refuses() {
+        let text = "User-agent: *\nDisallow: /private\nAllow: /private/open\nDisallow: /tmp*\n";
+        let rules = parse_robots(text, "sigha-rutrix/0.1 (+https://example.org)");
+        assert!(!rules.allows("/private"));
+        assert!(!rules.allows("/private/deep"));
+        assert!(rules.allows("/private/open"));
+        assert!(rules.allows("/public"));
+        // `/tmp*` covers the path itself: a pattern is a prefix, and a star after it
+        // says the rest may be anything, including nothing.
+        assert!(!rules.allows("/tmp123"));
+        assert!(!rules.allows("/tmp"));
+        assert!(rules.allows("/tmo"));
+    }
+
+    /// A group that names another client is that client's business.
+    #[test]
+    fn another_clients_group_is_not_ours() {
+        let text = "User-agent: BadBot\nDisallow: /\n\nUser-agent: *\nDisallow: /no\n";
+        let rules = parse_robots(text, "sigha-rutrix/0.1");
+        assert!(rules.allows("/yes"), "BadBot's rules are not ours");
+        assert!(!rules.allows("/no"));
+    }
+
+    /// The delay a host asks for is read, because a host that asks for one has said
+    /// what its own limit is.
+    #[test]
+    fn a_crawl_delay_is_read() {
+        let rules = parse_robots("User-agent: *\nCrawl-delay: 2.5\n", "sigha-rutrix/0.1");
+        assert_eq!(rules.crawl_delay.map(|d| d.as_millis()), Some(2500));
+    }
+
+    /// Nothing said is nothing refused.
+    #[test]
+    fn an_empty_file_refuses_nothing() {
+        let rules = Rules::default();
+        assert!(rules.allows("/anything"));
+        assert_eq!(parse_robots("", "sigha-rutrix/0.1").disallow.len(), 0);
+    }
+}
