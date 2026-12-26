@@ -7503,6 +7503,16 @@ impl Counter {
 
     /// What the byte after the current context costs, before it is counted.
     pub fn cost(&self, target: u8) -> Costs {
+        let fine = if self.order >= 3 { Some(self.key()) } else { None };
+        self.cost_at(fine, self.coarse_key(), target)
+    }
+
+    /// The same price, with the two keys the caller already computed.
+    ///
+    /// A byte costs a lookup at each level and then a count at each level, and the keys
+    /// are the same for both: the first version folded the window four times for one
+    /// byte, twice to price it and twice to count it. This is that fold done once.
+    fn cost_at(&self, fine_key: Option<u64>, coarse_key: u32, target: u8) -> Costs {
         // Three levels, each interpolated into the one below it, and the bottom one
         // smoothed over the alphabet. The chain is the point: a row that discounts
         // has to hand what it gives up to a distribution that already knows the
@@ -7511,7 +7521,7 @@ impl Counter {
         // cost more than the unigram it was supposed to improve on.
         let unigram = ((self.unigram[usize::from(target)] as f64 + 0.5) / (self.total as f64 + 0.5 * 256.0)).max(1e-12);
         let coarse = if self.order >= 2 {
-            let (hit, total, distinct) = Self::hit(self.coarse.get(&self.coarse_key()), target);
+            let (hit, total, distinct) = Self::hit(self.coarse.get(&coarse_key), target);
             if total > 0.0 {
                 (((hit - DISCOUNT).max(0.0) + DISCOUNT * distinct * unigram) / total).max(1e-12)
             } else {
@@ -7521,7 +7531,8 @@ impl Counter {
             unigram
         };
         let fine = if self.order >= 3 {
-            let (hit, total, distinct) = Self::hit(self.fine.get(&self.key()), target);
+            let row = fine_key.and_then(|key| self.fine.get(&key));
+            let (hit, total, distinct) = Self::hit(row, target);
             if total > 0.0 {
                 (((hit - DISCOUNT).max(0.0) + DISCOUNT * distinct * coarse) / total).max(1e-12)
             } else {
@@ -7544,8 +7555,14 @@ impl Counter {
 
     /// Count the byte, then move the window onto it.
     pub fn learn(&mut self, byte: u8) {
+        let fine = if self.order >= 3 { Some(self.key()) } else { None };
+        self.learn_at(fine, self.coarse_key(), byte);
+    }
+
+    /// The same count, with the two keys the caller already computed.
+    fn learn_at(&mut self, fine_key: Option<u64>, coarse_key: u32, byte: u8) {
         if self.order >= 3 {
-            let key = self.key();
+            let key = fine_key.unwrap_or_else(|| self.key());
             match self.fine.get_mut(&key) {
                 Some(row) => bump(row, byte),
                 None => {
@@ -7558,11 +7575,10 @@ impl Counter {
             }
         }
         if self.order > 0 {
-            let key = self.coarse_key();
-            match self.coarse.get_mut(&key) {
+            match self.coarse.get_mut(&coarse_key) {
                 Some(row) => bump(row, byte),
                 None => {
-                    self.coarse.insert(key, vec![(byte, 1)]);
+                    self.coarse.insert(coarse_key, vec![(byte, 1)]);
                 }
             }
         }
@@ -7573,8 +7589,10 @@ impl Counter {
 
     /// The price of the byte, and then the byte is counted: the training side.
     pub fn observe(&mut self, byte: u8) -> Costs {
-        let costs = self.cost(byte);
-        self.learn(byte);
+        let fine = if self.order >= 3 { Some(self.key()) } else { None };
+        let coarse = self.coarse_key();
+        let costs = self.cost_at(fine, coarse, byte);
+        self.learn_at(fine, coarse, byte);
         costs
     }
 
@@ -7582,7 +7600,8 @@ impl Counter {
     /// it: the measurement side, where the text has never been trained on and
     /// must not be.
     pub fn read(&mut self, byte: u8) -> Costs {
-        let costs = self.cost(byte);
+        let fine = if self.order >= 3 { Some(self.key()) } else { None };
+        let costs = self.cost_at(fine, self.coarse_key(), byte);
         self.advance(byte);
         costs
     }
@@ -8284,5 +8303,760 @@ pub fn build_clean_split() {
         test.chars().count(),
         100.0 * unknown as f64 / held.max(1) as f64
     );
+}
+
+
+// ---------------------------------------------------------------------------
+// The binary transformer: the attention port that was measured at 3.3842.
+//
+// The shape is the one the deleted `model.rs` ran, written again here because the
+// file it lived in is gone: an int8-free embedding and head, and blocks whose
+// queries and keys are one bit a weight. A score is the popcount of an xnor of two
+// packed projections - `(2 * matches - D) * scale` - plus a learned bias a distance,
+// a real softmax over the keys behind the query, a mix of the window, and a real
+// gain on that mix. The bias is what makes the window an order and not a bag: the
+// popcount of two tokens is a function of the two tokens, so without it the model
+// can only be a bigram with a long window.
+//
+// Two things the old file did that are kept because they are the measurement: the
+// position attends to `0..at` and not to itself (a self-attention spends its weight
+// on the symbol its own residual already carries), and the scale is `1/sqrt(D)`,
+// which is what a binomial match count's spread asks for.
+//
+// The gradient moves the real weights under the bits; the bits themselves are read
+// through a sign, and the derivative of a sign is taken as one inside the pass. That
+// is the straight-through estimate the old file trained with, and it is checked here
+// against a finite difference before any number is believed.
+// ---------------------------------------------------------------------------
+
+/// The window and the width the binary attention is measured at.
+pub const BINARY_WINDOW: usize = 32;
+pub const BINARY_WIDTH: usize = 64;
+
+/// One block: the two projections, the bits they are read as, the scale, the gain and
+/// the bias a distance.
+#[derive(Clone)]
+pub struct BinaryBlock {
+    pub latent_q: Vec<f64>,
+    pub latent_k: Vec<f64>,
+    pub packed_q: Vec<u64>,
+    pub packed_k: Vec<u64>,
+    pub scale: f64,
+    pub gain: f64,
+    pub bias: Vec<f64>,
+}
+
+impl BinaryBlock {
+    pub fn new(width: usize, window: usize, seed: u64) -> BinaryBlock {
+        let mut state = seed | 1;
+        let mut noise = || -> f64 {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((state >> 33) % 2001) as f64 / 1000.0 - 1.0
+        };
+        let mut block = BinaryBlock {
+            latent_q: (0..width * width).map(|_| 0.02 * noise()).collect(),
+            latent_k: (0..width * width).map(|_| 0.02 * noise()).collect(),
+            packed_q: vec![0u64; width * width.div_ceil(64)],
+            packed_k: vec![0u64; width * width.div_ceil(64)],
+            scale: 1.0 / (width as f64).sqrt(),
+            gain: 0.1,
+            bias: vec![0.0; window],
+        };
+        block.repack(width);
+        block
+    }
+
+    /// The bits the projections are read as: one a weight, set when the weight is not
+    /// negative.
+    pub fn repack(&mut self, width: usize) {
+        let words = width.div_ceil(64);
+        for at in 0..self.packed_q.len() / words {
+            for word in 0..words {
+                let mut q = 0u64;
+                let mut k = 0u64;
+                for bit in 0..64 {
+                    let row = word * 64 + bit;
+                    if row >= width {
+                        break;
+                    }
+                    if self.latent_q[at * width + row] >= 0.0 {
+                        q |= 1u64 << bit;
+                    }
+                    if self.latent_k[at * width + row] >= 0.0 {
+                        k |= 1u64 << bit;
+                    }
+                }
+                self.packed_q[at * words + word] = q;
+                self.packed_k[at * words + word] = k;
+            }
+        }
+    }
+}
+
+/// The whole model: the embedding, the head, and the blocks.
+pub struct BinaryAttention {
+    pub width: usize,
+    pub window: usize,
+    pub symbols: usize,
+    pub embed: Vec<f64>,
+    pub head: Vec<f64>,
+    pub blocks: Vec<BinaryBlock>,
+}
+
+/// The gradients, shaped like the parameters they belong to.
+#[derive(Clone, Default)]
+pub struct BinaryGrads {
+    pub embed: Vec<f64>,
+    pub head: Vec<f64>,
+    pub blocks: Vec<BinaryBlockGrads>,
+}
+
+#[derive(Clone, Default)]
+pub struct BinaryBlockGrads {
+    pub latent_q: Vec<f64>,
+    pub latent_k: Vec<f64>,
+    pub gain: f64,
+    pub bias: Vec<f64>,
+}
+
+
+/// Everything a forward and a backward need to write in, allocated once and reused.
+///
+/// The first version of this pass allocated a vector per position per block, inside the
+/// loop, and recomputed the whole forward a second time to get the state the backward
+/// needed. That is what made a step cost a millisecond; the numbers here are the same
+/// numbers, and what changed is where they are kept.
+#[derive(Default)]
+pub struct Scratch {
+    /// Per block: the state the block read, its packed queries and keys, the attention
+    /// weights, and the mix it made.
+    snapshot: Vec<Vec<f64>>,
+    q: Vec<Vec<u64>>,
+    k: Vec<Vec<u64>>,
+    att: Vec<Vec<f64>>,
+    mixed: Vec<Vec<f64>>,
+    /// The running state, flat: position `at`, slot `col` is `at * width + col`.
+    h: Vec<f64>,
+    /// The gradient of the running state, and of one block's input.
+    dh: Vec<f64>,
+    dsnapshot: Vec<f64>,
+    dq: Vec<f64>,
+    dk: Vec<f64>,
+    probabilities: Vec<f64>,
+    scores: Vec<f64>,
+}
+
+impl Scratch {
+    fn prepare(&mut self, blocks: usize, n: usize, width: usize) {
+        let words = width.div_ceil(64);
+        while self.snapshot.len() < blocks {
+            self.snapshot.push(Vec::new());
+            self.q.push(Vec::new());
+            self.k.push(Vec::new());
+            self.att.push(Vec::new());
+            self.mixed.push(Vec::new());
+        }
+        for block in 0..blocks {
+            resize(&mut self.snapshot[block], n * width);
+            resize_bits(&mut self.q[block], n * words);
+            resize_bits(&mut self.k[block], n * words);
+            resize(&mut self.att[block], n * n);
+            resize(&mut self.mixed[block], n * width);
+        }
+        resize(&mut self.h, n * width);
+        resize(&mut self.dh, n * width);
+        resize(&mut self.dsnapshot, n * width);
+        resize(&mut self.dq, n * width);
+        resize(&mut self.dk, n * width);
+        resize(&mut self.probabilities, 256.max(1));
+        resize(&mut self.scores, n);
+    }
+}
+
+fn resize(buffer: &mut Vec<f64>, len: usize) {
+    buffer.clear();
+    buffer.resize(len, 0.0);
+}
+
+fn resize_bits(buffer: &mut Vec<u64>, len: usize) {
+    buffer.clear();
+    buffer.resize(len, 0);
+}
+
+impl BinaryAttention {
+    pub fn new(width: usize, window: usize, symbols: usize, blocks: usize, seed: u64) -> BinaryAttention {
+        let mut state = seed | 1;
+        let mut noise = || -> f64 {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((state >> 33) % 2001) as f64 / 1000.0 - 1.0
+        };
+        BinaryAttention {
+            width,
+            window,
+            symbols,
+            embed: (0..symbols * width).map(|_| 0.02 * noise()).collect(),
+            head: (0..symbols * width).map(|_| 0.02 * noise()).collect(),
+            blocks: (0..blocks)
+                .map(|block| BinaryBlock::new(width, window, seed.wrapping_add(block as u64 * 7919)))
+                .collect(),
+        }
+    }
+
+    /// The projections of one position, packed: one bit a row, set when the weight is not
+    /// negative. Written into `out`, which is the block's key or query buffer.
+    fn pack(&self, block: &BinaryBlock, state: &[f64], at: usize, width: usize, query: bool, out: &mut [u64]) {
+        let words = width.div_ceil(64);
+        let latent = if query { &block.latent_q } else { &block.latent_k };
+        for word in 0..words {
+            let mut bits = 0u64;
+            for bit in 0..64 {
+                let row = word * 64 + bit;
+                if row >= width {
+                    break;
+                }
+                let sum = dot(&latent[row * width..row * width + width], &state[at * width..at * width + width]);
+                if sum >= 0.0 {
+                    bits |= 1u64 << bit;
+                }
+            }
+            out[at * words + word] = bits;
+        }
+    }
+
+    /// The forward pass, written into the scratch: the state at every position, and for
+    /// each block the state it read, its bits, its attention and its mix.
+    fn forward_into(&self, tokens: &[usize], scratch: &mut Scratch) {
+        let width = self.width;
+        let words = width.div_ceil(64);
+        let n = tokens.len().min(self.window);
+        scratch.prepare(self.blocks.len(), n, width);
+        for at in 0..n {
+            let base = tokens[at] * width;
+            scratch.h[at * width..at * width + width].copy_from_slice(&self.embed[base..base + width]);
+        }
+        for (index, block) in self.blocks.iter().enumerate() {
+            scratch.snapshot[index].copy_from_slice(&scratch.h);
+            for at in 0..n {
+                let snapshot = &scratch.snapshot[index];
+                self.pack(block, snapshot, at, width, true, &mut scratch.q[index]);
+            }
+            for at in 0..n {
+                let snapshot = &scratch.snapshot[index];
+                self.pack(block, snapshot, at, width, false, &mut scratch.k[index]);
+            }
+            let q = &scratch.q[index];
+            let k = &scratch.k[index];
+            let att = &mut scratch.att[index];
+            for at in 1..n {
+                let mut best = f64::NEG_INFINITY;
+                for from in 0..at {
+                    let mut matches = 0u32;
+                    for word in 0..words {
+                        matches += (q[at * words + word] ^ k[from * words + word]).count_zeros();
+                    }
+                    let score = (2.0 * f64::from(matches) - width as f64) * block.scale + block.bias[at - from];
+                    att[at * n + from] = score;
+                    if score > best {
+                        best = score;
+                    }
+                }
+                let mut total = 0f64;
+                for from in 0..at {
+                    let weight = (att[at * n + from] - best).exp();
+                    att[at * n + from] = weight;
+                    total += weight;
+                }
+                let total = total.max(1e-12);
+                for from in 0..at {
+                    att[at * n + from] /= total;
+                }
+            }
+            let snapshot = &scratch.snapshot[index];
+            let mixed = &mut scratch.mixed[index];
+            for at in 1..n {
+                for col in 0..width {
+                    let mut sum = 0f64;
+                    for from in 0..at {
+                        sum += att[at * n + from] * snapshot[from * width + col];
+                    }
+                    mixed[at * width + col] = sum;
+                }
+            }
+            for at in 0..n * width {
+                scratch.h[at] += block.gain * scratch.mixed[index][at];
+            }
+        }
+    }
+
+    /// The hidden state at every position of a window, as the forward pass builds it.
+    pub fn hidden(&self, tokens: &[usize]) -> Vec<Vec<f64>> {
+        let mut scratch = Scratch::default();
+        self.forward_into(tokens, &mut scratch);
+        let n = tokens.len().min(self.window);
+        (0..n).map(|at| scratch.h[at * self.width..at * self.width + self.width].to_vec()).collect()
+    }
+
+    /// The logits of every position, from the hidden state at that position.
+    pub fn logits(&self, h: &[Vec<f64>]) -> Vec<Vec<f64>> {
+        let width = self.width;
+        h.iter()
+            .map(|row| {
+                (0..self.symbols)
+                    .map(|symbol| {
+                        let mut sum = 0f64;
+                        for col in 0..width {
+                            sum += self.head[symbol * width + col] * row[col];
+                        }
+                        sum
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// The cost of a window in bits a position, and the gradients of it.
+    ///
+    /// The loss is the mean of the negative log probability of each position's own
+    /// symbol, given the positions before it: the same target the old run trained. One
+    /// forward pass fills the scratch, and the backward reads it: the state each block
+    /// saw, its bits and its weights are computed once, not three times.
+    pub fn loss_and_grads(&self, tokens: &[usize], grads: &mut BinaryGrads, scratch: &mut Scratch) -> f64 {
+        let width = self.width;
+        let words = width.div_ceil(64);
+        let n = tokens.len().min(self.window);
+        self.forward_into(tokens, scratch);
+        let counted = n.saturating_sub(1).max(1) as f64;
+        let per_position = 1.0 / (counted * std::f64::consts::LN_2);
+        let mut cost = 0f64;
+        for value in scratch.dh.iter_mut() {
+            *value = 0.0;
+        }
+        for at in 1..n {
+            // the logits of this position, computed once and reused for the peak and the
+            // softmax: the first version walked the head twice for every position
+            let row = &scratch.h[at * width..at * width + width];
+            let mut peak = f64::NEG_INFINITY;
+            for symbol in 0..self.symbols {
+                let sum = dot(&self.head[symbol * width..symbol * width + width], row);
+                scratch.probabilities[symbol] = sum;
+                if sum > peak {
+                    peak = sum;
+                }
+            }
+            let mut total = 0f64;
+            for symbol in 0..self.symbols {
+                let probability = (scratch.probabilities[symbol] - peak).exp();
+                scratch.probabilities[symbol] = probability;
+                total += probability;
+            }
+            let total = total.max(1e-12);
+            for symbol in 0..self.symbols {
+                scratch.probabilities[symbol] /= total;
+            }
+            let target = tokens[at];
+            cost -= scratch.probabilities[target].max(1e-12).log2();
+            for symbol in 0..self.symbols {
+                let dlogit = (scratch.probabilities[symbol] - if symbol == target { 1.0 } else { 0.0 }) * per_position;
+                if dlogit == 0.0 {
+                    continue;
+                }
+                for col in 0..width {
+                    grads.head[symbol * width + col] += dlogit * scratch.h[at * width + col];
+                    scratch.dh[at * width + col] += dlogit * self.head[symbol * width + col];
+                }
+            }
+        }
+        // back through the blocks, last first
+        for (index, block) in self.blocks.iter().enumerate().rev() {
+            let block_grads = &mut grads.blocks[index];
+            // the residual passes straight through
+            scratch.dsnapshot.copy_from_slice(&scratch.dh);
+            for value in scratch.dq.iter_mut() {
+                *value = 0.0;
+            }
+            for value in scratch.dk.iter_mut() {
+                *value = 0.0;
+            }
+            let q = &scratch.q[index];
+            let k = &scratch.k[index];
+            let att = &scratch.att[index];
+            let snapshot = &scratch.snapshot[index];
+            for at in 1..n {
+                // d/d mixed, and the gain's share of it
+                let mut weighted = 0f64;
+                let mut datt = vec![0f64; at];
+                for from in 0..at {
+                    let mut sum = 0f64;
+                    for col in 0..width {
+                        sum += scratch.dh[at * width + col] * block.gain * snapshot[from * width + col];
+                    }
+                    datt[from] = sum;
+                    weighted += att[at * n + from] * sum;
+                }
+                for col in 0..width {
+                    let mut mixed = 0f64;
+                    for from in 0..at {
+                        mixed += att[at * n + from] * snapshot[from * width + col];
+                    }
+                    block_grads.gain += scratch.dh[at * width + col] * mixed;
+                }
+                for from in 0..at {
+                    for col in 0..width {
+                        scratch.dsnapshot[from * width + col] += att[at * n + from] * block.gain * scratch.dh[at * width + col];
+                    }
+                }
+                for from in 0..at {
+                    let dscore = att[at * n + from] * (datt[from] - weighted);
+                    block_grads.bias[at - from] += dscore;
+                    // the score is (2 * matches - D) * scale, and a match is a bit that
+                    // agrees: the derivative is +scale or -scale a bit.
+                    let scale = 2.0 * block.scale * dscore;
+                    if scale == 0.0 {
+                        continue;
+                    }
+                    for word in 0..words {
+                        let different = q[at * words + word] ^ k[from * words + word];
+                        for bit in 0..64 {
+                            let row = word * 64 + bit;
+                            if row >= width {
+                                break;
+                            }
+                            let sign = if (different >> bit) & 1 == 0 { 1.0 } else { -1.0 };
+                            scratch.dq[at * width + row] += scale * sign;
+                            scratch.dk[from * width + row] += scale * sign;
+                        }
+                    }
+                }
+            }
+            // the projections: d latent = d bit * input, and the input's gradient back
+            for at in 0..n {
+                for row in 0..width {
+                    let dq_row = scratch.dq[at * width + row];
+                    let dk_row = scratch.dk[at * width + row];
+                    if dq_row == 0.0 && dk_row == 0.0 {
+                        continue;
+                    }
+                    for col in 0..width {
+                        block_grads.latent_q[row * width + col] += dq_row * snapshot[at * width + col];
+                        block_grads.latent_k[row * width + col] += dk_row * snapshot[at * width + col];
+                        scratch.dsnapshot[at * width + col] += dq_row * block.latent_q[row * width + col];
+                        scratch.dsnapshot[at * width + col] += dk_row * block.latent_k[row * width + col];
+                    }
+                }
+            }
+            scratch.dh.copy_from_slice(&scratch.dsnapshot);
+        }
+        // the embedding
+        for at in 0..n {
+            let token = tokens[at];
+            for col in 0..width {
+                grads.embed[token * width + col] += scratch.dh[at * width + col];
+            }
+        }
+        cost / counted
+    }
+
+    /// Adam over one parameter, with its own two moments.
+    pub fn adam(param: &mut [f64], grad: &[f64], moments: &mut Adam, rate: f64, count: u32) {
+        if moments.m.len() != param.len() {
+            moments.m = vec![0f64; param.len()];
+            moments.v = vec![0f64; param.len()];
+        }
+        let (b1, b2, eps) = (0.9f64, 0.999f64, 1e-8f64);
+        let c1 = 1.0 - b1.powi(count as i32);
+        let c2 = 1.0 - b2.powi(count as i32);
+        for (index, value) in param.iter_mut().enumerate() {
+            let g = grad[index];
+            moments.m[index] = b1 * moments.m[index] + (1.0 - b1) * g;
+            moments.v[index] = b2 * moments.v[index] + (1.0 - b2) * g * g;
+            *value -= rate * (moments.m[index] / c1) / ((moments.v[index] / c2).sqrt() + eps);
+        }
+    }
+
+    /// The bits a step moves: Adam over every parameter, with the bits repacked after.
+    pub fn step(&mut self, grads: &BinaryGrads, rate: f64, moments: &mut BinaryMoments) {
+        moments.count += 1;
+        let count = moments.count;
+        Self::adam(&mut self.embed, &grads.embed, &mut moments.embed, rate, count);
+        Self::adam(&mut self.head, &grads.head, &mut moments.head, rate, count);
+        if moments.blocks.len() != self.blocks.len() {
+            moments.blocks = (0..self.blocks.len()).map(|_| BlockMoments::default()).collect();
+        }
+        for (index, block) in self.blocks.iter_mut().enumerate() {
+            let block_moments = &mut moments.blocks[index];
+            Self::adam(&mut block.latent_q, &grads.blocks[index].latent_q, &mut block_moments.latent_q, rate, count);
+            Self::adam(&mut block.latent_k, &grads.blocks[index].latent_k, &mut block_moments.latent_k, rate, count);
+            Self::adam(&mut block.bias, &grads.blocks[index].bias, &mut block_moments.bias, rate, count);
+            let gain_grad = [grads.blocks[index].gain];
+            let mut gain = [block.gain];
+            Self::adam(&mut gain, &gain_grad, &mut block_moments.gain, rate, count);
+            block.gain = gain[0];
+            block.repack(self.width);
+        }
+    }
+}
+
+/// The two moments of one parameter, and the step count they are corrected by.
+#[derive(Clone, Default)]
+pub struct Adam {
+    pub m: Vec<f64>,
+    pub v: Vec<f64>,
+}
+
+#[derive(Clone, Default)]
+pub struct BlockMoments {
+    pub latent_q: Adam,
+    pub latent_k: Adam,
+    pub bias: Adam,
+    pub gain: Adam,
+}
+
+#[derive(Clone, Default)]
+pub struct BinaryMoments {
+    pub embed: Adam,
+    pub head: Adam,
+    pub blocks: Vec<BlockMoments>,
+    pub count: u32,
+}
+
+/// The port, on a command line: the binary attention trained on a text and measured on
+/// the text it has not read.
+///
+/// ```text
+/// TRAIN=... TEST=... STEPS=20000 DIM=64 CWINDOW=32 BLOCKS=1 cargo run --release --bin binary_attention
+/// ```
+///
+/// The corpus is the clean split the earlier numbers were measured on, so a figure this
+/// run prints is comparable to 4.0518 and 3.3842 and not only to itself. `CHECK=1` runs
+/// the finite difference instead of training, and prints what the gradient said against
+/// what the cost actually does.
+pub fn binary_attention_run() {
+    let train_path =
+        std::env::var("TRAIN").unwrap_or_else(|_| "/downloads/arabic_train_clean.txt".to_string());
+    let test_path =
+        std::env::var("TEST").unwrap_or_else(|_| "/downloads/arabic_test_clean.txt".to_string());
+    let width: usize = std::env::var("DIM").ok().and_then(|v| v.parse().ok()).unwrap_or(BINARY_WIDTH);
+    let window: usize = std::env::var("CWINDOW").ok().and_then(|v| v.parse().ok()).unwrap_or(BINARY_WINDOW);
+    let blocks: usize = std::env::var("BLOCKS").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
+    let steps: usize = std::env::var("STEPS").ok().and_then(|v| v.parse().ok()).unwrap_or(20_000);
+    let rate: f64 = std::env::var("RATE").ok().and_then(|v| v.parse().ok()).unwrap_or(0.01);
+    let check = std::env::var("CHECK").is_ok();
+
+    let train_chars = characters(&std::fs::read(&train_path).expect("train"));
+    let test_chars = characters(&std::fs::read(&test_path).expect("test"));
+    let mut alphabet: Vec<u32> = Vec::new();
+    for character in train_chars.iter() {
+        if !alphabet.contains(character) {
+            alphabet.push(*character);
+        }
+    }
+    let index = |character: u32| -> usize { alphabet.iter().position(|item| *item == character).unwrap_or(0) };
+    let unknown = alphabet.len();
+    let symbols = alphabet.len() + 1;
+    let train: Vec<usize> = train_chars.iter().map(|c| index(*c)).collect();
+    let encode = |chars: &[u32]| -> Vec<usize> {
+        chars.iter().map(|c| alphabet.iter().position(|item| item == c).unwrap_or(unknown)).collect()
+    };
+    let test = encode(&test_chars);
+    let mut model = BinaryAttention::new(width, window, symbols, blocks, 20261226);
+    let mut grads = BinaryGrads {
+        embed: vec![0f64; symbols * width],
+        head: vec![0f64; symbols * width],
+        blocks: (0..blocks)
+            .map(|_| BinaryBlockGrads {
+                latent_q: vec![0f64; width * width],
+                latent_k: vec![0f64; width * width],
+                gain: 0.0,
+                bias: vec![0f64; window],
+            })
+            .collect(),
+    };
+    if check {
+        gradient_check(&model, &train, window);
+        return;
+    }
+    let mut moments = BinaryMoments::default();
+    let mut scratch = Scratch::default();
+    let mut state: u64 = 20261226;
+    let mut next = || -> u64 {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        state >> 11
+    };
+    let span = train.len().saturating_sub(window).max(1);
+    let mut running = 0f64;
+    for step in 1..=steps {
+        let at = (next() as usize) % span;
+        let tokens = &train[at..at + window];
+        for value in grads.embed.iter_mut() {
+            *value = 0.0;
+        }
+        for value in grads.head.iter_mut() {
+            *value = 0.0;
+        }
+        for block in grads.blocks.iter_mut() {
+            block.latent_q.iter_mut().for_each(|value| *value = 0.0);
+            block.latent_k.iter_mut().for_each(|value| *value = 0.0);
+            block.bias.iter_mut().for_each(|value| *value = 0.0);
+            block.gain = 0.0;
+        }
+        let cost = model.loss_and_grads(tokens, &mut grads, &mut scratch);
+        running = if step == 1 { cost } else { 0.99 * running + 0.01 * cost };
+        model.step(&grads, rate, &mut moments);
+        if step % 2000 == 0 {
+            eprintln!("BINARY|step {step}|running {running:.4} bits a position|measured");
+        }
+    }
+    let measure = |model: &BinaryAttention, codes: &[usize], name: &str| -> f64 {
+        let mut cost = 0f64;
+        let mut counted = 0usize;
+        let windows = 32usize;
+        for window_index in 0..windows {
+            let at = window_index * (codes.len().saturating_sub(window + 1)) / windows;
+            if at + window > codes.len() {
+                continue;
+            }
+            let tokens = &codes[at..at + window];
+            let h = model.hidden(tokens);
+            let logits = model.logits(&h);
+            for position in 1..window {
+                let row = &logits[position];
+                let peak = row.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+                let total: f64 = row.iter().map(|value| (value - peak).exp()).sum();
+                let p = (row[tokens[position]] - peak).exp() / total.max(1e-12);
+                cost -= p.max(1e-12).log2();
+                counted += 1;
+            }
+        }
+        let bits = cost / counted.max(1) as f64;
+        println!(
+            "BINARY|{name}|{counted} positions|{bits:.4} bits a character|width {width}|window {window}|blocks {blocks}|steps {steps}|rate {rate}|measured"
+        );
+        bits
+    };
+    measure(&model, &train, "the text it trained on");
+    measure(&model, &test, "the held-out text");
+}
+
+/// What the gradient says against what the cost does, for a handful of parameters.
+///
+/// A gradient that is wrong in sign or in size is invisible in a loss curve that still
+/// falls: the curve says the direction was roughly right, and nothing says it was the
+/// derivative of the function the forward pass computes. This is that check, on one
+/// parameter of every kind: an embedding weight, a head weight, a latent projection, a
+/// bias a distance, and a block's gain.
+fn gradient_check(model: &BinaryAttention, train: &[usize], window: usize) {
+    let mut grads = BinaryGrads {
+        embed: vec![0f64; model.embed.len()],
+        head: vec![0f64; model.head.len()],
+        blocks: (0..model.blocks.len())
+            .map(|_| BinaryBlockGrads {
+                latent_q: vec![0f64; model.width * model.width],
+                latent_k: vec![0f64; model.width * model.width],
+                gain: 0.0,
+                bias: vec![0f64; window],
+            })
+            .collect(),
+    };
+    let tokens = &train[..window];
+    let mut scratch = Scratch::default();
+    model.loss_and_grads(tokens, &mut grads, &mut scratch);
+    let epsilon = 1e-5;
+    let mut worst = 0f64;
+    let mut checked = 0usize;
+    let show = |name: &str, analytic: f64, numeric: f64, worst: &mut f64, checked: &mut usize| {
+        let scale = analytic.abs().max(numeric.abs()).max(1e-6);
+        let error = (analytic - numeric).abs() / scale;
+        if error > *worst {
+            *worst = error;
+        }
+        *checked += 1;
+        println!("GRAD|{name}|analytic {analytic:.8}|numeric {numeric:.8}|error {error:.6}|measured");
+    };
+    for (name, index) in [("embed", 3usize), ("head", 5)] {
+        let mut plus = model.clone_for_check();
+        let mut minus = model.clone_for_check();
+        if name == "embed" {
+            plus.embed[index] += epsilon;
+            minus.embed[index] -= epsilon;
+        } else {
+            plus.head[index] += epsilon;
+            minus.head[index] -= epsilon;
+        }
+        let up = plus.loss_and_grads(tokens, &mut BinaryGrads { ..grads.clone() }, &mut scratch);
+        let down = minus.loss_and_grads(tokens, &mut BinaryGrads { ..grads.clone() }, &mut scratch);
+        let numeric = (up - down) / (2.0 * epsilon);
+        let analytic = if name == "embed" { grads.embed[index] } else { grads.head[index] };
+        show(name, analytic, numeric, &mut worst, &mut checked);
+    }
+    for (name, index) in [("latent_q", 11usize), ("latent_k", 29)] {
+        let mut plus = model.clone_for_check();
+        let mut minus = model.clone_for_check();
+        if name == "latent_q" {
+            plus.blocks[0].latent_q[index] += epsilon;
+            minus.blocks[0].latent_q[index] -= epsilon;
+        } else {
+            plus.blocks[0].latent_k[index] += epsilon;
+            minus.blocks[0].latent_k[index] -= epsilon;
+        }
+        let up = plus.loss_and_grads(tokens, &mut BinaryGrads { ..grads.clone() }, &mut scratch);
+        let down = minus.loss_and_grads(tokens, &mut BinaryGrads { ..grads.clone() }, &mut scratch);
+        let numeric = (up - down) / (2.0 * epsilon);
+        let analytic =
+            if name == "latent_q" { grads.blocks[0].latent_q[index] } else { grads.blocks[0].latent_k[index] };
+        show(name, analytic, numeric, &mut worst, &mut checked);
+    }
+    for index in [1usize, 3] {
+        let mut plus = model.clone_for_check();
+        let mut minus = model.clone_for_check();
+        plus.blocks[0].bias[index] += epsilon;
+        minus.blocks[0].bias[index] -= epsilon;
+        let up = plus.loss_and_grads(tokens, &mut BinaryGrads { ..grads.clone() }, &mut scratch);
+        let down = minus.loss_and_grads(tokens, &mut BinaryGrads { ..grads.clone() }, &mut scratch);
+        let numeric = (up - down) / (2.0 * epsilon);
+        show(&format!("bias {index}"), grads.blocks[0].bias[index], numeric, &mut worst, &mut checked);
+    }
+    let mut plus = model.clone_for_check();
+    let mut minus = model.clone_for_check();
+    plus.blocks[0].gain += epsilon;
+    minus.blocks[0].gain -= epsilon;
+    let up = plus.loss_and_grads(tokens, &mut BinaryGrads { ..grads.clone() }, &mut scratch);
+    let down = minus.loss_and_grads(tokens, &mut BinaryGrads { ..grads.clone() }, &mut scratch);
+    show("gain", grads.blocks[0].gain, (up - down) / (2.0 * epsilon), &mut worst, &mut checked);
+    println!("GRAD|{checked} parameters|worst relative error {worst:.6}|measured");
+}
+
+impl BinaryAttention {
+    /// A copy for the finite difference, which has to move one weight at a time.
+    pub fn clone_for_check(&self) -> BinaryAttention {
+        BinaryAttention {
+            width: self.width,
+            window: self.window,
+            symbols: self.symbols,
+            embed: self.embed.clone(),
+            head: self.head.clone(),
+            blocks: self.blocks.clone(),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The inner product.
+//
+// A projection row and a state row are both `width` long and both f64, so the inner
+// product is the whole of the hot path: every query, every key and every logit is one.
+// ---------------------------------------------------------------------------
+
+/// The inner product of two rows.
+pub fn dot(a: &[f64], b: &[f64]) -> f64 {
+    dot_scalar(a, b)
+}
+
+/// The definition: added in order, so the number does not depend on the machine.
+pub fn dot_scalar(a: &[f64], b: &[f64]) -> f64 {
+    let mut sum = 0f64;
+    for (left, right) in a.iter().zip(b.iter()) {
+        sum += left * right;
+    }
+    sum
 }
 
