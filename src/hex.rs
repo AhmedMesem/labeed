@@ -4107,8 +4107,11 @@ impl BinaryAttention {
 
     /// The cost of a window in bits a position, and the gradients of it.
     ///
-    /// The loss is the mean of the negative log probability of each position's own
-    /// symbol, given the positions before it: the same target the old run trained. One
+    /// The loss is the mean of the negative log probability of the symbol after each
+    /// position, given that position and the ones before it. It used to be the position's
+    /// own symbol, which is not a prediction: the residual a row is built from carries that
+    /// symbol, so the head can learn to copy its input and read 0.0000 bits on any text,
+    /// held out or not. The target is one place to the right. One
     /// forward pass fills the scratch, and the backward reads it: the state each block
     /// saw, its bits and its weights are computed once, not three times.
     pub fn loss_and_grads(&self, tokens: &[usize], grads: &mut BinaryGrads, scratch: &mut Scratch) -> f64 {
@@ -4122,7 +4125,7 @@ impl BinaryAttention {
         for value in scratch.dh.iter_mut() {
             *value = 0.0;
         }
-        for at in 1..n {
+        for at in 0..n.saturating_sub(1) {
             // the logits of this position, computed once and reused for the peak and the
             // softmax: the first version walked the head twice for every position
             let row = &scratch.h[at * width..at * width + width];
@@ -4144,7 +4147,7 @@ impl BinaryAttention {
             for probability in scratch.probabilities.iter_mut().take(self.symbols) {
                 *probability /= total;
             }
-            let target = tokens[at];
+            let target = tokens[at + 1];
             cost -= scratch.probabilities[target].max(1e-12).log2();
             for symbol in 0..self.symbols {
                 let dlogit = (scratch.probabilities[symbol] - if symbol == target { 1.0 } else { 0.0 }) * per_position;
@@ -4397,23 +4400,26 @@ pub fn binary_attention_run() {
             eprintln!("BINARY|step {step}|running {running:.4} bits a position|measured");
         }
     }
+    // Every position of the text, once. A sample of thirty-two windows is not a
+    // measurement of anything a model has not seen: a trained model memorises the windows
+    // it is shown, the sample reads 0.0000, and the number says nothing about the text.
+    // The windows are laid end to end and do not overlap, so each position is priced once,
+    // by the row that saw the symbols before it and not itself - the objective the pass
+    // trains with. A window's first symbol has no context and is not priced.
     let measure = |model: &BinaryAttention, codes: &[usize], name: &str| -> f64 {
         let mut cost = 0f64;
         let mut counted = 0usize;
-        let windows = 32usize;
-        for window_index in 0..windows {
-            let at = window_index * (codes.len().saturating_sub(window + 1)) / windows;
-            if at + window > codes.len() {
-                continue;
-            }
+        let windows = codes.len() / window;
+        for index in 0..windows {
+            let at = index * window;
             let tokens = &codes[at..at + window];
             let h = model.hidden(tokens);
             let logits = model.logits(&h);
-            for position in 1..window {
+            for position in 0..window.saturating_sub(1) {
                 let row = &logits[position];
                 let peak = row.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
                 let total: f64 = row.iter().map(|value| (value - peak).exp()).sum();
-                let p = (row[tokens[position]] - peak).exp() / total.max(1e-12);
+                let p = (row[tokens[position + 1]] - peak).exp() / total.max(1e-12);
                 cost -= p.max(1e-12).log2();
                 counted += 1;
             }
