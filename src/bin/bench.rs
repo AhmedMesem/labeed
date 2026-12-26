@@ -76,11 +76,24 @@ fn held() {
     let contexts = counter.contexts();
     let held_bytes = counter.held();
     let mut bits = 0f64;
-    for byte in test.iter() {
+    // The sum-to-one figure, read beside the bits so the two are never apart: a chain that does
+    // not sum to one is not a model, and its bits are not bits. Every hundred and twenty-eighth
+    // position is enough to catch it and cheap enough to leave the timing alone.
+    let mut worst = 0f64;
+    let mut checked = 0usize;
+    for (index, byte) in test.iter().enumerate() {
+        if index % 128 == 0 {
+            let total: f64 = (0..256).map(|symbol| counter.probability(symbol as u8)).sum();
+            let off = (total - 1.0).abs();
+            if off > worst {
+                worst = off;
+            }
+            checked += 1;
+        }
         bits += counter.read(*byte).fine;
     }
     println!(
-        "BENCH|held out|{} bytes trained|{} bytes priced|order {order}|{contexts} contexts|{held_bytes} bytes held|{:.4} bits a byte|measured",
+        "BENCH|held out|{} bytes trained|{} bytes priced|order {order}|{contexts} contexts|{held_bytes} bytes held|{:.4} bits a byte|sums to 1 within {worst:.1e} on {checked} contexts|measured",
         train.len(),
         test.len(),
         bits / test.len() as f64
