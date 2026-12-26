@@ -17,6 +17,16 @@ pub mod train;
 /// arrive off the connection, and nothing is written down but the counts.
 pub mod wiki;
 
+/// One request, with the reply's head kept and its body handed on: what a crawler
+/// needs and the transport's own `fetch` and `stream` each answer with half of.
+pub mod fetch;
+
+/// A page read as text and as links in one pass, as its bytes arrive.
+pub mod html;
+
+/// The reader on the open web: a seed, its links, robots, the rate, and the text.
+pub mod crawl;
+
 // the paths the arms already use, kept as names on one model file
 #[allow(hidden_glob_reexports)]
 pub mod store {
