@@ -198,11 +198,14 @@ impl Reader {
             }
             State::Raw => {
                 // The closing tag is the only thing that ends it, and it can arrive a
-                // byte at a time: the last eight bytes are kept and compared.
+                // byte at a time: the last eight bytes are kept and compared. The comparison
+                // ignores ASCII case, because a page writes `</SCRIPT` as readily as `</script`
+                // and a close tag this reader does not recognise leaves it inside the element,
+                // where every word after the script is dropped as script text.
                 self.raw.push(byte);
                 let tail = self.raw.len().saturating_sub(9);
                 let end = self.raw.get(tail..).unwrap_or(&[]);
-                if end.ends_with(b"</script") || end.ends_with(b"</style") {
+                if ends_with_ascii_case(end, b"</script") || ends_with_ascii_case(end, b"</style") {
                     self.state = State::Skip;
                     self.block(out);
                 }
@@ -330,6 +333,11 @@ impl Reader {
 
 /// Every entity in a string decoded, which is what an address needs before it is
 /// asked for.
+/// Whether `haystack` ends with `needle`, ignoring ASCII case.
+fn ends_with_ascii_case(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack.len() >= needle.len() && haystack[haystack.len() - needle.len()..].eq_ignore_ascii_case(needle)
+}
+
 fn decode_entities(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len());
