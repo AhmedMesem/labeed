@@ -3130,10 +3130,16 @@ impl Counter {
         let temp = format!("{path}.writing");
         let mut out = std::io::BufWriter::new(std::fs::File::create(&temp)?);
         out.write_all(b"RUTRIXON")?;
-        out.write_all(&1u32.to_le_bytes())?;
+        out.write_all(&2u32.to_le_bytes())?;
         out.write_all(&(self.order as u32).to_le_bytes())?;
         out.write_all(&self.total.to_le_bytes())?;
         out.write_all(&self.refused.to_le_bytes())?;
+        // The cap and whether the base is held are part of the state, and neither was in the first
+        // version of this file: a resumed run then grew a table the stopped run had closed, and
+        // counted a base the stopped run was holding. Both change what the next byte costs, so a
+        // checkpoint that dropped them gave a different run the same name.
+        out.write_all(&(self.cap as u64).to_le_bytes())?;
+        out.write_all(&[u8::from(self.freeze_base)])?;
         // The window is part of the state: the next byte's key is built from it, so a
         // checkpoint that brought the tables back without it would answer a different
         // price for the first byte after the restart.
@@ -3159,7 +3165,9 @@ impl Counter {
         std::fs::rename(&temp, path)
     }
 
-    /// The tables back, and the same prices they gave before the stop.
+    /// The tables back, and the same prices they gave before the stop: a run that stops and
+    /// resumes prices every byte exactly as the run that never stopped, cap and held base
+    /// included.
     pub fn load(path: &str) -> std::io::Result<Counter> {
         use std::io::Read;
         let mut bytes = Vec::new();
@@ -3184,15 +3192,25 @@ impl Counter {
             }
             let mut at = 8usize;
             let version = word(4, &mut at)?;
-            if version != 1 {
+            if version != 1 && version != 2 {
                 return Err(bad("a checkpoint from another version"));
             }
             let order = word(4, &mut at)? as usize;
             let counted = word(8, &mut at)?;
             let refused = word(8, &mut at)?;
+            // Version 1 has neither of these, and its files are still read: the cap falls back to
+            // the rule this function used to apply to every file, and the base is not held. A
+            // version 1 file written under a cap of its own cannot give that cap back - it was
+            // never written down - and that is the one thing this fix does not repair.
+            let (cap, frozen) = if version >= 2 {
+                (word(8, &mut at)? as usize, word(1, &mut at)? != 0)
+            } else {
+                (usize::MAX, false)
+            };
             let mut counter = Counter::new(order, usize::MAX);
             counter.total = counted;
             counter.refused = refused;
+            counter.freeze_base = frozen;
             let at_byte = word(4, &mut at)? as usize;
             counter.at = at_byte % counter.order.max(1);
             for slot in counter.ring.iter_mut().take(order) {
@@ -3211,7 +3229,7 @@ impl Counter {
                 let key = word(8, &mut at)?;
                 counter.fine.insert(key, read_row(&mut word, &mut at)?);
             }
-            counter.cap = counter.fine.len().max(STREAM_CAP);
+            counter.cap = if version >= 2 { cap } else { counter.fine.len().max(STREAM_CAP) };
             Ok(counter)
         }
     }
