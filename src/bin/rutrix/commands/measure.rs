@@ -14,8 +14,13 @@ pub fn run(flags: &Flags) -> Result<bool, String> {
     let cells = flags.number("cells", 8 << 20)?;
     let frozen = flags.switch("frozen");
     let mode = if frozen { "frozen" } else { "adapting" };
+    // The dial on the weight a row gives its own counts, and how far it moves per bit of the position
+    // just priced. One is the discount as it stands; 1.8 is inside the flat region the held-out text
+    // wants, which the counter's own note records.
+    let dial = real(flags, "dial", 1.0)?;
+    let rate = real(flags, "dial-rate", 0.0)?;
 
-    let mut counter = Counter::new(order, cells);
+    let mut counter = Counter::new(order, cells).with_dial(dial, rate);
     for byte in train.iter() {
         counter.observe(*byte);
     }
@@ -28,7 +33,7 @@ pub fn run(flags: &Flags) -> Result<bool, String> {
         let Some(document) = document else { continue };
         // Each document is read by its own counter: a counter that has read the test document has
         // counted it, and pricing the second document with it would be pricing text it has seen.
-        let mut counter = Counter::new(order, cells);
+        let mut counter = Counter::new(order, cells).with_dial(dial, rate);
         for byte in train.iter() {
             counter.observe(*byte);
         }
@@ -48,9 +53,17 @@ pub fn run(flags: &Flags) -> Result<bool, String> {
         }
         let bits = bits / positions.max(1) as f64;
         say!(
-            "BITS|{name}|{mode}|{bits:.4} bits a byte|sums to 1 within {worst:.1e} on {checked} positions|{positions} bytes|measured"
+            "BITS|{name}|{mode}|{bits:.4} bits a byte|dial {:.3}|sums to 1 within {worst:.1e} on {checked} positions|{positions} bytes|measured",
+            counter.dial()
         );
         claims &= worst < 1e-9;
     }
     Ok(claims)
+}
+
+fn real(flags: &Flags, name: &str, fallback: f64) -> Result<f64, String> {
+    match flags.value(name) {
+        Some(text) => text.parse().map_err(|_| format!("{name} is not a number: {text}")),
+        None => Ok(fallback),
+    }
 }

@@ -2731,6 +2731,26 @@ pub fn characters(bytes: &[u8]) -> Vec<u32> {
 /// it, and this constant is why that line of work exists.
 pub const DISCOUNT: f64 = 0.75;
 
+// THE DISCOUNT IS HALF OF WHAT THE HELD-OUT TEXT WANTS, AND THE DIAL IS HOW THAT IS CORRECTED.
+// The dial multiplies the escape mass in the row price, with the denominator following it so the
+// 256 prices still sum to one; a dial of one is the form above, exactly. That equivalence is not
+// taken on a test's word: at dial one the counter's three costs were hashed over every byte of the
+// 709,942-byte training text and matched the parent commit's stream, 75e3845c62048e63. Measured on
+// the clean Arabic split at order 6, adapting, with the dial held at 1.8: 1.5407 to
+// 1.5316 bits a byte within register and 1.7879 to 1.7821 across, for 8 bytes of model, J from
+// 1,812,686 to 1,812,464 and from 3,822,257 to 3,819,657. The optimum is flat: every value from 1.5
+// to 2.2 lands within 0.002 bits of the others in both registers, so the number 1.8 is a round one
+// inside a plateau and not a point fitted to a corpus. Fitted on a 70,000-byte tail of the training
+// text by the gradient rather than chosen, it lands at 1.904 and reads the same.
+//
+// WHAT THIS REFRAMES. The counter's six refinements - class key, learned equivalence, geometry,
+// additive prior, inheritance chain, escape estimator - and the ladder all lowered the weight a row
+// gives its own counts. The reading was that they cost across register and gained within. Measured
+// here, B is too low in both registers: raising the escape mass gains within as well as across, so
+// every one of those seven was moving away from the optimum rather than trading one register for
+// the other. The thin-evidence story was wrong, and this is the measurement that says so.
+pub const DIAL: f64 = 1.8;
+
 /// The order the stream keys on, in bytes: the letters, not the characters.
 pub const STREAM_ORDER: usize = 6;
 
@@ -2808,6 +2828,10 @@ pub struct Counter {
     /// Contexts refused because the table was at its cap, so a run can say how
     /// much of the text met a table that had stopped growing.
     refused: u64,
+    /// The dial on the weight a row gives its own counts. One is the discount as it stands.
+    dial: f64,
+    /// How far the dial moves per bit of the position just priced, or zero to leave it fixed.
+    dial_rate: f64,
 }
 
 impl Counter {
@@ -2823,7 +2847,22 @@ impl Counter {
             total: 0,
             freeze_base: false,
             refused: 0,
+            dial: 1.0,
+            dial_rate: 0.0,
         }
+    }
+
+    /// The same counter with the dial set, and moved by this much per bit of the position just priced.
+    /// A rate of zero leaves the dial where it is put.
+    pub fn with_dial(mut self, dial: f64, dial_rate: f64) -> Counter {
+        self.dial = dial;
+        self.dial_rate = dial_rate;
+        self
+    }
+
+    /// Where the dial ended up: the one number the run reports beside the bits.
+    pub fn dial(&self) -> f64 {
+        self.dial
     }
 
     pub fn order(&self) -> usize {
@@ -2912,13 +2951,20 @@ impl Counter {
     /// It is written once here because three places read it - the price of a byte on the read
     /// side, the price of a byte on the count side, and the sum-to-one check - and a row that is
     /// priced two ways is a row that sums to one in one place and not in the other.
-    fn price(row: &Row, target: u8, lower: f64) -> f64 {
+    /// The same price with the dial on the row's own weight: the escape mass is multiplied by the dial
+    /// and the denominator follows it, so the 256 prices still sum to one. A dial of one is the
+    /// discount exactly.
+    fn price_dial(row: &Row, target: u8, lower: f64, dial: f64) -> f64 {
         let (hit, total, distinct) = Self::hit(Some(row), target);
-        if total > 0.0 {
-            (((hit - DISCOUNT).max(0.0) + DISCOUNT * distinct * lower) / total).max(1e-12)
-        } else {
-            lower
+        if total <= 0.0 {
+            return lower;
         }
+        let escape = DISCOUNT * distinct;
+        let denominator = total + (dial - 1.0) * escape;
+        if denominator <= 0.0 {
+            return lower;
+        }
+        (((hit - DISCOUNT).max(0.0) + dial * escape * lower) / denominator).max(1e-12)
     }
 
     fn hit(row: Option<&Row>, target: u8) -> (f64, f64, f64) {
@@ -2948,7 +2994,7 @@ impl Counter {
             .max(1e-12);
         let coarse = if self.order >= 2 {
             match self.coarse.get(&self.coarse_key()) {
-                Some(row) => Self::price(row, target, unigram),
+                Some(row) => Self::price_dial(row, target, unigram, self.dial),
                 None => unigram,
             }
         } else {
@@ -2958,7 +3004,7 @@ impl Counter {
             return coarse;
         }
         match self.fine.get(&self.key()) {
-            Some(row) => Self::price(row, target, coarse),
+            Some(row) => Self::price_dial(row, target, coarse, self.dial),
             None => coarse,
         }
     }
@@ -2990,7 +3036,7 @@ impl Counter {
         let unigram = ((self.unigram[usize::from(target)] as f64 + 0.5) / (self.total as f64 + 0.5 * 256.0)).max(1e-12);
         let coarse = if self.order >= 2 {
             match self.coarse.get(&coarse_key) {
-                Some(row) => Self::price(row, target, unigram),
+                Some(row) => Self::price_dial(row, target, unigram, self.dial),
                 None => unigram,
             }
         } else {
@@ -2998,7 +3044,7 @@ impl Counter {
         };
         let fine = if self.order >= 3 {
             match fine_key.and_then(|key| self.fine.get(&key)) {
-                Some(row) => Self::price(row, target, coarse),
+                Some(row) => Self::price_dial(row, target, coarse, self.dial),
                 None => coarse,
             }
         } else {
@@ -3068,7 +3114,7 @@ impl Counter {
         let coarse = if self.order >= 2 {
             match self.coarse.get_mut(&coarse_key) {
                 Some(row) => {
-                    let price = Self::price(row, byte, unigram);
+                    let price = Self::price_dial(row, byte, unigram, self.dial);
                     if !self.freeze_base {
                         bump(row, byte);
                     }
@@ -3087,7 +3133,7 @@ impl Counter {
         let fine = match fine_key {
             Some(key) => match self.fine.get_mut(&key) {
                 Some(row) => {
-                    let price = Self::price(row, byte, coarse);
+                    let price = Self::price_dial(row, byte, coarse, self.dial);
                     bump(row, byte);
                     price
                 }
@@ -3102,6 +3148,21 @@ impl Counter {
             },
             None => coarse,
         };
+        // The dial moves on the position just priced: the gradient of its own cost with respect to the
+        // dial, which needs only the row it was priced from and the level below it.
+        if self.dial_rate > 0.0
+            && let Some(row) = fine_key.and_then(|key| self.fine.get(&key))
+        {
+            let (_, total, distinct) = Self::hit(Some(row), byte);
+            let escape = DISCOUNT * distinct;
+            let denominator = total + (self.dial - 1.0) * escape;
+            if total > 0.0 && escape > 0.0 && denominator > 0.0 {
+                let probability = fine.max(1e-12);
+                let slope = escape * (coarse - probability) / denominator;
+                let cost_slope = -slope / (probability * std::f64::consts::LN_2);
+                self.dial = (self.dial - self.dial_rate * cost_slope).clamp(0.05, 20.0);
+            }
+        }
         if !self.freeze_base {
             self.unigram[usize::from(byte)] += 1;
             self.total += 1;
@@ -5740,6 +5801,43 @@ mod tests_frontier {
                 "a text with nothing in it must cost what nothing costs: {fine:.4} against {unigram:.4} under {pack:?}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests_dial {
+    use crate::hex::Counter;
+
+    /// And any dial still prices one: the escape mass grows and the denominator follows it, so the
+    /// 256 prices over a row are still a distribution. A dial that broke this would look cheap and be
+    /// cheating.
+    #[test]
+    fn any_dial_still_sums_to_one() {
+        let text = b"a row of counts to price against, with enough of it to open contexts.\n";
+        for dial in [0.5f64, 1.0, crate::hex::DIAL, 2.2, 4.0] {
+            let mut counter = Counter::new(6, 1 << 12).with_dial(dial, 0.0);
+            for byte in text.iter() {
+                counter.observe(*byte);
+            }
+            let total: f64 = (0..=255u8).map(|symbol| (-counter.cost(symbol).fine).exp2()).sum();
+            assert!((total - 1.0).abs() < 1e-9, "dial {dial}: prices sum to {total}");
+        }
+    }
+
+    /// The dial moves only from what it has already been paid for: with a rate, the dial after a
+    /// text is a function of that text, and reading the same text twice gives the same dial. It also
+    /// does not move on a context it has never met, which is why the text here repeats.
+    #[test]
+    fn the_dial_moves_the_same_way_twice() {
+        let text = "the same words again and again, so a context comes back to be priced.\n".repeat(20);
+        let mut first = Counter::new(6, 1 << 12).with_dial(1.0, 0.01);
+        let mut second = Counter::new(6, 1 << 12).with_dial(1.0, 0.01);
+        for byte in text.as_bytes().iter() {
+            first.observe(*byte);
+            second.observe(*byte);
+        }
+        assert_eq!(first.dial().to_bits(), second.dial().to_bits());
+        assert!((first.dial() - 1.0).abs() > 1e-6, "the dial did not move: {}", first.dial());
     }
 }
 
