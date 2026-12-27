@@ -288,8 +288,15 @@ pub fn run(plan: &Plan) -> Result<Report, String> {
     for seed in plan.seeds.iter() {
         match Url::parse(seed) {
             Ok(url) => {
-                visited.insert(identify(&url));
-                near.push_back((seed.clone(), 0));
+                // The same page named twice is one page: the seed's identity is put in the visited
+                // set before it is queued, and a seed already in it is reported rather than fetched
+                // a second time. The result of the insert was thrown away, so `--seed X --seed X`
+                // read X twice and the summary line said nothing had been skipped.
+                if visited.insert(identify(&url)) {
+                    near.push_back((seed.clone(), 0));
+                } else {
+                    skip(&mut report, seed, "already queued: the same page as an earlier seed".to_string());
+                }
             }
             Err(e) => skip(&mut report, seed, format!("not a url: {e}")),
         }
