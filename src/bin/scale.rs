@@ -387,7 +387,10 @@ fn main() -> Result<(), String> {
 
     // The vocabulary: the corpus's own characters and one unknown, or all 256 bytes.
     let byte_mode = mode == "byte";
-    let (train, encode, symbols, scored_start): (Vec<usize>, Box<dyn Fn(&[u8]) -> Vec<usize>>, usize, usize) = if byte_mode {
+    // The training symbols, the encoder for a held-out slice, the alphabet size and where scoring
+    // starts: four things a run needs and no struct worth making for one line.
+    type Encoded = (Vec<usize>, Box<dyn Fn(&[u8]) -> Vec<usize>>, usize, usize);
+    let (train, encode, symbols, scored_start): Encoded = if byte_mode {
         (corpus.iter().map(|byte| usize::from(*byte)).collect(), Box::new(|bytes: &[u8]| bytes.iter().map(|byte| usize::from(*byte)).collect()), 256, window)
     } else {
         let chars = characters(&corpus);

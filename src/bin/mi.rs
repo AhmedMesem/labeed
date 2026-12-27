@@ -45,14 +45,14 @@ pub fn counted(text: &[u8], order: usize) -> Counts {
             key = key.wrapping_mul(POLY).wrapping_add(u64::from(*byte));
         }
         row(&mut joint, key, symbol);
-        for level in 0..order {
+        for (level, leaving_out) in omit.iter_mut().enumerate().take(order) {
             let mut key = 0u64;
             for (at, byte) in context.iter().enumerate() {
                 if at != level {
                     key = key.wrapping_mul(POLY).wrapping_add(u64::from(*byte));
                 }
             }
-            row(&mut omit[level], key, symbol);
+            row(leaving_out, key, symbol);
         }
         let mut key = 0u64;
         row(&mut prefix[0], 0, symbol);

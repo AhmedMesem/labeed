@@ -113,7 +113,12 @@ impl Net {
     }
 
     /// The logits of the last position of a window of `SPAN` symbols.
-    fn logits_last(&self, tokens: &[usize], x: &mut Vec<Vec<f64>>, q: &mut Vec<f64>, k: &mut Vec<Vec<f64>>, v: &mut Vec<Vec<f64>>, scores: &mut Vec<f64>, q_norm: &mut f64, k_norm: &mut Vec<f64>, attention: &mut Vec<f64>, context: &mut Vec<f64>, f: &mut Vec<f64>, o: &mut Vec<f64>, logits: &mut Vec<f64>) {
+    ///
+    /// Thirteen buffers, one per stage, so the harness allocates them once and passes the same ones
+    /// every position; splitting them into a struct would be a change to the harness, and the
+    /// harness exists to reproduce a number.
+    #[allow(clippy::too_many_arguments)]
+    fn logits_last(&self, tokens: &[usize], x: &mut [Vec<f64>], q: &mut [f64], k: &mut [Vec<f64>], v: &mut [Vec<f64>], scores: &mut [f64], q_norm: &mut f64, k_norm: &mut [f64], attention: &mut [f64], context: &mut [f64], f: &mut [f64], o: &mut [f64], logits: &mut [f64]) {
         for (position, slot) in x.iter_mut().enumerate() {
             slot.copy_from_slice(&self.embed[tokens[position]]);
         }
