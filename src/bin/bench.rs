@@ -12,7 +12,7 @@
 
 use std::time::Instant;
 
-use rutrix::hex::{BinaryAttention, BinaryGrads, BinaryMoments, Counter, Scratch};
+use rutrix::hex::{BinaryAttention, BinaryGrads, BinaryMoments, Counter, Pack, Packed, Scratch};
 
 fn main() {
     let mut args = std::env::args().skip(1);
@@ -75,6 +75,9 @@ fn held() {
     }
     let contexts = counter.contexts();
     let held_bytes = counter.held();
+    // The table's stored form, built before the measurement walks the window: the packed table is
+    // what a run keeps, and its bytes and its bits are reported together or not at all.
+    let mut packed = Packed::build(&counter, Pack::safe());
     let mut bits = 0f64;
     // The sum-to-one figure, read beside the bits so the two are never apart: a chain that does
     // not sum to one is not a model, and its bits are not bits. Every hundred and twenty-eighth
@@ -97,6 +100,16 @@ fn held() {
         train.len(),
         test.len(),
         bits / test.len() as f64
+    );
+    let (packed_bits, packed_worst, packed_checked) = packed.held_out(&test);
+    println!(
+        "BENCH|held out, packed|{} contexts|{} entries|{} bytes|{:.4} bits a byte|sums to 1 within {:.1e} on {} contexts|measured",
+        packed.contexts(),
+        packed.entries(),
+        packed.size(),
+        packed_bits,
+        packed_worst,
+        packed_checked
     );
 }
 
