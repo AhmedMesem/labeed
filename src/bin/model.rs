@@ -5,7 +5,7 @@
 //! mode stays as the reference the representation is measured against.
 //!
 //! Usage:
-//!   CORPUS=... EVAL=... MODE=id|prime SEED=11 ./target/release/wordmodel
+//!   CORPUS=... EVAL=... MODE=id|prime SEED=11 ./target/release/model
 
 use rutrix::hex::characters;
 use std::collections::HashMap;
