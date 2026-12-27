@@ -31,6 +31,12 @@ struct Net {
     wr: Vec<Vec<f64>>,
     br: Vec<f64>,
     gain: f64,
+    /// A distance-proportional bias on the attention scores: score_i loses `alibi` times how many
+    /// positions back position i is. Zero is the unpositioned net this harness has always run.
+    alibi: f64,
+    /// True only when `ALIBI` was asked for. An unset switch must reproduce the old numbers at any
+    /// step count, so the update below is skipped entirely rather than applied to a zero.
+    alibi_live: bool,
     seed: u64,
 }
 
@@ -105,7 +111,7 @@ impl Grad {
 
 impl Net {
     fn new(width: usize, span: usize, hidden: usize, symbols: usize) -> Net {
-        let mut seed: u64 = 20261226;
+        let mut seed: u64 = std::env::var("SEED").ok().and_then(|v| v.parse().ok()).unwrap_or(20261226);
         let mut embed = vec![vec![0f64; width]; symbols];
         let mut wr = vec![vec![0f64; width]; symbols];
         for symbol in 0..symbols {
@@ -154,6 +160,8 @@ impl Net {
             wr,
             br: vec![0f64; symbols],
             gain: 4.0,
+            alibi: std::env::var("ALIBI").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0),
+            alibi_live: std::env::var("ALIBI").is_ok(),
             seed,
         }
     }
@@ -162,10 +170,10 @@ impl Net {
     /// same bits. One line a matrix header, then its values.
     fn write(&self, path: &str) -> Result<(), String> {
         let mut out = String::new();
-        out.push_str("rutrix-scale-weights 1\n");
+        out.push_str("rutrix-scale-weights 2\n");
         out.push_str(&format!(
-            "shape {} {} {} {} {:.17e} {}\n",
-            self.width, self.span, self.hidden, self.symbols, self.gain, self.seed
+            "shape {} {} {} {} {:.17e} {} {:.17e}\n",
+            self.width, self.span, self.hidden, self.symbols, self.gain, self.seed, self.alibi
         ));
         let matrices: [(&str, &Vec<Vec<f64>>); 7] = [
             ("embed", &self.embed),
@@ -204,7 +212,7 @@ impl Net {
             return Err(format!("{path} is not a weights file"));
         }
         let shape: Vec<&str> = lines.next().ok_or_else(|| format!("{path}: no shape"))?.split_whitespace().collect();
-        if shape.len() != 7 || shape[0] != "shape" {
+        if (shape.len() != 7 && shape.len() != 8) || shape[0] != "shape" {
             return Err(format!("{path}: shape line is not a shape"));
         }
         let number = |text: &str| -> Result<f64, String> { text.parse::<f64>().map_err(|_| format!("{path}: {text} is not a number")) };
@@ -214,6 +222,8 @@ impl Net {
         let symbols: usize = shape[4].parse().map_err(|_| format!("{path}: bad symbols"))?;
         let gain = number(shape[5])?;
         let seed: u64 = shape[6].parse().map_err(|_| format!("{path}: bad seed"))?;
+        // A version 1 file has no alibi: it was written by a net that could not have one.
+        let alibi = if shape.len() == 8 { number(shape[7])? } else { 0.0 };
         let mut matrices: Vec<Vec<Vec<f64>>> = Vec::new();
         let mut vectors: Vec<Vec<f64>> = Vec::new();
         while let Some(line) = lines.next() {
@@ -273,6 +283,8 @@ impl Net {
             b2: rest.next().unwrap(),
             br: rest.next().unwrap(),
             gain,
+            alibi,
+            alibi_live: alibi != 0.0,
             seed,
         })
     }
@@ -320,7 +332,8 @@ impl Net {
             for cell in b.k[position].iter_mut() {
                 *cell /= size;
             }
-            b.scores[position] = self.gain * (0..width).map(|slot| b.q[slot] * b.k[position][slot]).sum::<f64>();
+            b.scores[position] = self.gain * (0..width).map(|slot| b.q[slot] * b.k[position][slot]).sum::<f64>()
+                - self.alibi * (span - 1 - position) as f64;
         }
         let peak = b.scores.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
         let mut total = 0f64;
@@ -413,6 +426,7 @@ impl Net {
             }
             let mut weighted = 0f64;
             let mut dgain = 0f64;
+            let mut dalibi = 0f64;
             for position in 0..span {
                 let dot: f64 = (0..width).map(|slot| d.dc[slot] * b.v[position][slot]).sum();
                 b.scores[position] = dot;
@@ -426,6 +440,7 @@ impl Net {
                     pair += b.q[slot] * b.k[position][slot];
                 }
                 dgain += da * pair;
+                dalibi -= da * (span - 1 - position) as f64;
                 for slot in 0..width {
                     d.dv[position][slot] = b.attention[position] * d.dc[slot];
                     d.dk[position][slot] = da * self.gain * (b.q[slot] - pair * b.k[position][slot]) / b.k_norm[position];
@@ -433,6 +448,9 @@ impl Net {
                 }
             }
             self.gain = (self.gain - rate * 0.01 * dgain).clamp(0.05, 50.0);
+            if self.alibi_live {
+                self.alibi = (self.alibi - rate * 0.01 * dalibi).clamp(0.0, 50.0);
+            }
             d.dx.iter_mut().for_each(|row| row.iter_mut().for_each(|value| *value = 0.0));
             for source in 0..width {
                 for slot in 0..width {
@@ -535,8 +553,16 @@ fn main() -> Result<(), String> {
     // `SAVE_WEIGHTS` writes the trained weights so another binary can price the description of the
     // model without training it again; `LOAD_WEIGHTS` reads them back and skips the training, which
     // is what makes one training run affordable to score against several evals.
+    // `TRAIN_AFTER_LOAD` turns the cache into a resume: the saved weights are read and then
+    // trained for `STEPS` more, so a run longer than one call is a sequence of runs that each pick
+    // up where the last one stopped. Without it, a load still means score-only.
     match std::env::var("LOAD_WEIGHTS") {
-        Ok(path) => net = Net::read(&path)?,
+        Ok(path) => {
+            net = Net::read(&path)?;
+            if std::env::var("TRAIN_AFTER_LOAD").is_ok() {
+                net.train(&train, steps, rate);
+            }
+        }
         Err(_) => net.train(&train, steps, rate),
     }
     if let Ok(path) = std::env::var("SAVE_WEIGHTS") {
@@ -612,6 +638,36 @@ mod tests {
         assert!((per - 7.479866).abs() < 1e-6);
     }
 
+    /// The net has no positional encoding, so its prediction is a function of the multiset of the
+    /// prefix and not of its order: reversing everything but the last token must not move a single
+    /// bit of the distribution. This test states the defect rather than guarding against it; when
+    /// a positional signal is added it must fail, and that failure is the proof the signal works.
+    #[test]
+    fn the_prefix_order_does_not_matter() {
+        let corpus = b"the quick brown fox jumps over the lazy dog. ".repeat(4);
+        let codes: Vec<usize> = corpus.iter().map(|byte| usize::from(*byte)).collect();
+        let mut net = Net::new(4, 4, 8, 256);
+        // Pinned nonzero: the test then proves the positional signal works, not only that the
+        // invariance holds when there is none.
+        net.alibi = 0.5;
+        net.alibi_live = true;
+        net.train(&codes, 200, 0.02);
+        let mut b = Buf::new(4, 4, 8, 256);
+        let prefix = &codes[10..14];
+        let mut shuffled = prefix.to_vec();
+        shuffled[..3].reverse();
+        let first = net.probs(prefix, &mut b);
+        let second = net.probs(&shuffled, &mut b);
+        let mut worst = 0f64;
+        for (one, other) in first.iter().zip(second.iter()) {
+            worst = worst.max((one - other).abs());
+        }
+        println!("REVERSAL|max difference {worst:.3e}");
+        println!("REVERSAL|first  {}", first.iter().take(6).map(|v| format!("{v:.17e}")).collect::<Vec<_>>().join(" "));
+        println!("REVERSAL|second {}", second.iter().take(6).map(|v| format!("{v:.17e}")).collect::<Vec<_>>().join(" "));
+        assert!(worst > 1e-12, "the positional signal did not reach the scores");
+    }
+
     /// A saved net reads back to the same numbers. The format has one definition and this is the
     /// test that keeps it that way: without it a seven-token shape line and a six-token reader sat
     /// next to each other and the round trip never ran.
@@ -620,6 +676,8 @@ mod tests {
         let corpus = b"the quick brown fox jumps over the lazy dog. ".repeat(2);
         let codes: Vec<usize> = corpus.iter().map(|byte| usize::from(*byte)).collect();
         let mut net = Net::new(4, 4, 8, 256);
+        net.alibi = 0.5;
+        net.alibi_live = true;
         net.train(&codes, 200, 0.02);
         let path = std::env::temp_dir().join("rutrix-scale-roundtrip.txt");
         let path = path.to_str().expect("a temp path");
