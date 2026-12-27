@@ -46,6 +46,9 @@ rutrix - the model, as one program
   rutrix modulus [--test FILE]
       The unit with a modulus: the residue computed, and the control that does not reduce it.
 
+  rutrix mix --train FILE --test FILE [--wiki FILE] [--dim N] [--window N] [--steps N] [--rate F]
+      The counter and the transformer on the same positions, blended at a fitted weight.
+
   rutrix unit --corpus add|mul|both [--test FILE]
       The unit and its gate on arithmetic: exactness per operator, where the gate opens, and what
       the composition costs beside the counter alone.
@@ -73,6 +76,7 @@ fn main() -> ExitCode {
         "predict" => commands::predict::run(&flags),
         "unit" => commands::unit::run(&flags),
         "modulus" => commands::modulus::run(&flags),
+        "mix" => commands::mix::run(&flags),
         other => Err(format!("there is no command called {other}")),
     };
     match outcome {

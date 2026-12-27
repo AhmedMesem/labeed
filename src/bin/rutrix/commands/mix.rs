@@ -1,32 +1,26 @@
-//! Does a mix of the counter and the transformer beat the counter alone.
-//!
-//! ```text
-//! TRAIN=... TEST=... WIKI=... cargo run --release --bin mix
-//! ```
-//!
-//! Both models emit a distribution over the next character at the same position, and a mixer weights
-//! them with a weight learned online from the coding cost of the position just priced. Three numbers
-//! and two tables: the counter alone, the transformer alone, the mix, the weight over the document, and
-//! where the two disagree - because if they are never wrong in different places there is nothing for a
-//! mixer to find and the result is settled whatever the weight does.
-//!
-//! The weight is one number, updated by gradient on the cost of the position just read, which is the
-//! standard mixture-of-experts form. It starts at a half and is clipped to [0, 1], so a weight that
-//! sits at an end is the honest answer that the mix is not a mix.
+//! The mixer, as a command: the counter and the transformer priced on the same positions and blended
+//! at a weight fitted on the first half of the stream. This is the harness that measured the mix binary,
+//! kept line for line so `rutrix mix` prints what that binary printed.
 
 use std::time::Instant;
 
 use rutrix::hex::{characters, BinaryAttention, BinaryBlockGrads, BinaryGrads, BinaryMoments, Counter, Scratch, STREAM_ORDER};
 
-fn main() {
-    let path = |name: &str, fallback: &str| std::env::var(name).unwrap_or_else(|_| fallback.to_string());
-    let train_bytes = std::fs::read(path("TRAIN", "/downloads/arabic_train_clean.txt")).expect("train");
-    let test_bytes = std::fs::read(path("TEST", "/downloads/arabic_test_clean.txt")).expect("test");
-    let wiki_bytes = std::fs::read(path("WIKI", "/workspace/wiki_ar.txt")).expect("wiki");
-    let width: usize = std::env::var("DIM").ok().and_then(|value| value.parse().ok()).unwrap_or(64);
-    let window: usize = std::env::var("CWINDOW").ok().and_then(|value| value.parse().ok()).unwrap_or(32);
-    let steps: usize = std::env::var("STEPS").ok().and_then(|value| value.parse().ok()).unwrap_or(20_000);
-    let rate: f64 = std::env::var("RATE").ok().and_then(|value| value.parse().ok()).unwrap_or(0.01);
+use crate::flags::Flags;
+use crate::say;
+use crate::util::read;
+
+pub fn run(flags: &Flags) -> Result<bool, String> {
+    let train_bytes = read(flags.need("train")?)?;
+    let test_bytes = read(flags.need("test")?)?;
+    let wiki_bytes = read(flags.value("wiki").unwrap_or("/workspace/wiki_ar.txt"))?;
+    let width = flags.number("dim", 64)?;
+    let window = flags.number("window", 32)?;
+    let steps = flags.number("steps", 20_000)?;
+    let rate = match flags.value("rate") {
+        None => 0.01,
+        Some(text) => text.parse::<f64>().map_err(|_| format!("--rate {text} is not a number"))?,
+    };
     let order: usize = STREAM_ORDER;
 
     let train_chars = characters(&train_bytes);
@@ -42,7 +36,7 @@ fn main() {
         .iter()
         .map(|character| alphabet.iter().position(|item| item == character).unwrap_or(unknown))
         .collect();
-    println!(
+    say!(
         "ALPHABET|{} characters|{symbols} symbols with the unknown|width {width}|window {window}|steps {steps}|measured",
         alphabet.len()
     );
@@ -90,7 +84,7 @@ fn main() {
         model.step(&grads, rate, &mut moments);
     }
     let trained = started.elapsed();
-    println!(
+    say!(
         "TRANSFORMER|{} parameters|{steps} steps|{:.0} ms|running {running:.4} bits a position|measured",
         model.parameters(),
         trained.as_millis() as f64
@@ -165,7 +159,7 @@ fn main() {
             }
         }
         let elapsed = started.elapsed();
-        println!(
+        say!(
             "MIX|{name}|{} characters|{counted} positions priced|the counter {:.4} bits a character|the transformer {:.4}|the mix {:.4}|weight ends at {weight:.4}|{windows_seen} windows|{:.0} ns a position|measured",
             chars.len(),
             counter_bits / counted.max(1) as f64,
@@ -173,13 +167,14 @@ fn main() {
             mixed_bits / counted.max(1) as f64,
             elapsed.as_nanos() as f64 / counted.max(1) as f64
         );
-        println!(
+        say!(
             "WEIGHT|{name}|{}|measured",
             curve.iter().map(|(at, weight)| format!("{at}:{weight:.3}")).collect::<Vec<String>>().join(" ")
         );
-        println!(
+        say!(
             "DISAGREE|{name}|the counter priced the observed character lower on {counter_lower} of {counted} positions|the transformer lower on {transformer_lower}|the counter is {:.4} bits a position cheaper on average|measured",
             gap / counted.max(1) as f64
         );
     }
+    Ok(true)
 }
