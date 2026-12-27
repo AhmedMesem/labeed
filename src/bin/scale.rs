@@ -34,6 +34,11 @@ struct Net {
     /// A distance-proportional bias on the attention scores: score_i loses `alibi` times how many
     /// positions back position i is. Zero is the unpositioned net this harness has always run.
     alibi: f64,
+    /// A learned bias per relative offset, one parameter for each position in the window, added to
+    /// the attention score before the softmax. Zeros by default, and adding zero is exact, so the
+    /// switch off reproduces the old net bit for bit.
+    offset_bias: Vec<f64>,
+    offset_live: bool,
     /// A constant added to every attention score at every step. The softmax over positions cannot
     /// see it, so the output distribution must not move. Zero by default, and adding zero is exact.
     score_shift: f64,
@@ -164,6 +169,8 @@ impl Net {
             br: vec![0f64; symbols],
             gain: 4.0,
             alibi: std::env::var("ALIBI").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0),
+            offset_bias: vec![0.0; span],
+            offset_live: std::env::var("POSITION_BIAS").is_ok(),
             score_shift: 0.0,
             alibi_live: std::env::var("ALIBI").is_ok(),
             seed,
@@ -174,7 +181,7 @@ impl Net {
     /// same bits. One line a matrix header, then its values.
     fn write(&self, path: &str) -> Result<(), String> {
         let mut out = String::new();
-        out.push_str("rutrix-scale-weights 2\n");
+        out.push_str("rutrix-scale-weights 3\n");
         out.push_str(&format!(
             "shape {} {} {} {} {:.17e} {} {:.17e}\n",
             self.width, self.span, self.hidden, self.symbols, self.gain, self.seed, self.alibi
@@ -197,7 +204,7 @@ impl Net {
                 out.push('\n');
             }
         }
-        let vectors: [(&str, &Vec<f64>); 3] = [("b1", &self.b1), ("b2", &self.b2), ("br", &self.br)];
+        let vectors: [(&str, &Vec<f64>); 4] = [("b1", &self.b1), ("b2", &self.b2), ("br", &self.br), ("offset_bias", &self.offset_bias)];
         for (name, vector) in vectors {
             out.push_str(&format!("vector {name} {}\n", vector.len()));
             for value in vector.iter() {
@@ -212,11 +219,18 @@ impl Net {
         let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
         let mut lines = text.lines();
         let first = lines.next().ok_or_else(|| format!("{path} is empty"))?;
-        if !first.starts_with("rutrix-scale-weights") {
+        let header: Vec<&str> = first.split_whitespace().collect();
+        if header.len() != 2 || header[0] != "rutrix-scale-weights" {
             return Err(format!("{path} is not a weights file"));
         }
+        // The version is checked rather than tolerated: a file written before a field existed cannot
+        // be read as if that field were zero, because a parameter silently dropped on load is a run
+        // that silently stops being the run it claims to be.
+        if header[1] != "3" {
+            return Err(format!("{path}: weights file version {} is not 3", header[1]));
+        }
         let shape: Vec<&str> = lines.next().ok_or_else(|| format!("{path}: no shape"))?.split_whitespace().collect();
-        if (shape.len() != 7 && shape.len() != 8) || shape[0] != "shape" {
+        if shape.len() != 8 || shape[0] != "shape" {
             return Err(format!("{path}: shape line is not a shape"));
         }
         let number = |text: &str| -> Result<f64, String> { text.parse::<f64>().map_err(|_| format!("{path}: {text} is not a number")) };
@@ -266,11 +280,13 @@ impl Net {
                 other => return Err(format!("{path}: {other} is not a section")),
             }
         }
-        if matrices.len() != 7 || vectors.len() != 3 {
-            return Err(format!("{path}: {} matrices and {} vectors, not 7 and 3", matrices.len(), vectors.len()));
+        if matrices.len() != 7 || vectors.len() != 4 {
+            return Err(format!("{path}: {} matrices and {} vectors, not 7 and 4", matrices.len(), vectors.len()));
         }
         let mut it = matrices.into_iter();
         let mut rest = vectors.into_iter();
+        let (b1, b2, br) = (rest.next().unwrap(), rest.next().unwrap(), rest.next().unwrap());
+        let offset_bias = rest.next().unwrap();
         Ok(Net {
             width,
             span,
@@ -283,11 +299,13 @@ impl Net {
             w1: it.next().unwrap(),
             w2: it.next().unwrap(),
             wr: it.next().unwrap(),
-            b1: rest.next().unwrap(),
-            b2: rest.next().unwrap(),
-            br: rest.next().unwrap(),
+            b1,
+            b2,
+            br,
             gain,
             alibi,
+            offset_live: offset_bias.iter().any(|value| *value != 0.0),
+            offset_bias,
             score_shift: 0.0,
             alibi_live: alibi != 0.0,
             seed,
@@ -295,7 +313,8 @@ impl Net {
     }
 
     fn parameters(&self) -> usize {
-        self.symbols * self.width * 2 + self.symbols + 3 * self.width * self.width
+        let offsets = if self.offset_live { self.span } else { 0 };
+        offsets + self.symbols * self.width * 2 + self.symbols + 3 * self.width * self.width
             + self.hidden * self.width + self.hidden + self.width * self.hidden + self.width + 1
     }
 
@@ -339,7 +358,8 @@ impl Net {
             }
             b.scores[position] = self.gain * (0..width).map(|slot| b.q[slot] * b.k[position][slot]).sum::<f64>()
                 - self.alibi * (span - 1 - position) as f64
-                + self.score_shift;
+                + self.score_shift
+                + self.offset_bias[position];
         }
         let peak = b.scores.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
         let mut total = 0f64;
@@ -433,6 +453,7 @@ impl Net {
             let mut weighted = 0f64;
             let mut dgain = 0f64;
             let mut dalibi = 0f64;
+            let mut doffset = vec![0f64; span];
             for position in 0..span {
                 let dot: f64 = (0..width).map(|slot| d.dc[slot] * b.v[position][slot]).sum();
                 b.scores[position] = dot;
@@ -447,6 +468,7 @@ impl Net {
                 }
                 dgain += da * pair;
                 dalibi -= da * (span - 1 - position) as f64;
+                doffset[position] += da;
                 for slot in 0..width {
                     d.dv[position][slot] = b.attention[position] * d.dc[slot];
                     d.dk[position][slot] = da * self.gain * (b.q[slot] - pair * b.k[position][slot]) / b.k_norm[position];
@@ -456,6 +478,11 @@ impl Net {
             self.gain = (self.gain - rate * 0.01 * dgain).clamp(0.05, 50.0);
             if self.alibi_live {
                 self.alibi = (self.alibi - rate * 0.01 * dalibi).clamp(0.0, 50.0);
+            }
+            if self.offset_live {
+                for position in 0..span {
+                    self.offset_bias[position] -= rate * doffset[position];
+                }
             }
             d.dx.iter_mut().for_each(|row| row.iter_mut().for_each(|value| *value = 0.0));
             for source in 0..width {
@@ -941,6 +968,34 @@ mod tests {
         assert!(after > before, "the solved head read {after:.4} against {before:.4} from descent: the closed form is supposed to lose here");
     }
 
+    /// The position bias is a shipped parameter, so this guards the two things a change could break:
+    /// that it is learned at all, and that the forward pass applies it. It does not claim the gain -
+    /// the gain is a property of the corpus, and the verdict lives in the note's sheet.
+    #[test]
+    fn the_position_bias_is_learned_and_applied() {
+        let mut generator = 12345u64;
+        let mut corpus = Vec::new();
+        for _ in 0..20_000usize {
+            generator = generator.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            corpus.push((((generator >> 33) % 32) as u8) + 1);
+        }
+        let codes: Vec<usize> = corpus.iter().map(|byte| usize::from(*byte)).collect();
+        let (width, span, hidden, symbols) = (4usize, 4usize, 8usize, 33usize);
+        let mut net = Net::new(width, span, hidden, symbols);
+        net.offset_live = true;
+        net.train(&codes, 300, 0.02);
+        assert!(net.offset_bias.iter().any(|value| *value != 0.0), "the position bias never moved from zero in 300 steps");
+        let mut b = Buf::new(width, span, hidden, symbols);
+        let prefix = &codes[20..20 + span];
+        let with = net.probs(prefix, &mut b).to_vec();
+        let saved = net.offset_bias.clone();
+        net.offset_bias.iter_mut().for_each(|value| *value = 0.0);
+        let without = net.probs(prefix, &mut b).to_vec();
+        net.offset_bias.copy_from_slice(&saved);
+        let moved = with.iter().zip(without.iter()).map(|(one, other)| (one - other).abs()).fold(0f64, f64::max);
+        assert!(moved > 0.0, "zeroing the position bias changed nothing, so the forward pass does not apply it");
+    }
+
     /// A saved net reads back to the same numbers. The format has one definition and this is the
     /// test that keeps it that way: without it a seven-token shape line and a six-token reader sat
     /// next to each other and the round trip never ran.
@@ -952,10 +1007,21 @@ mod tests {
         net.alibi = 0.5;
         net.alibi_live = true;
         net.train(&codes, 200, 0.02);
+        // Every parameter the forward pass reads has to be in the file. The ones that default to
+        // zero are set here, so a field that is added and not written fails this test instead of
+        // loading back as zero: that is how the position bias was lost on every load.
+        net.alibi = 0.5;
+        net.alibi_live = true;
+        for (position, value) in net.offset_bias.iter_mut().enumerate() {
+            *value = 0.25 * position as f64;
+        }
+        net.offset_live = true;
         let path = std::env::temp_dir().join("rutrix-scale-roundtrip.txt");
         let path = path.to_str().expect("a temp path");
         net.write(path).expect("the weights write");
         let loaded = Net::read(path).expect("the weights read back");
+        assert_eq!(loaded.offset_bias, net.offset_bias, "the position bias did not survive the file");
+        assert_eq!(loaded.alibi.to_bits(), net.alibi.to_bits(), "the alibi did not survive the file");
         let mut before = Buf::new(4, 4, 8, 256);
         let mut after = Buf::new(4, 4, 8, 256);
         for at in 4..codes.len() {
