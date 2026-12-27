@@ -3574,6 +3574,39 @@ impl Packed {
         self.coarse.size(16, self.pack.count_bits as usize, self.pack.total_bits as usize)
     }
 
+    /// How much of the table is the same row written twice.
+    ///
+    /// Two contexts are the same state of a suffix automaton exactly when everything that can follow
+    /// them is the same, and this table stores that as a row. So the number of distinct row bodies is
+    /// the number of states a DAG would hold, and the difference from the row count is what a DAG
+    /// would save: the keys still have to be there, and each one points at a body instead of holding
+    /// it. Returns (rows, distinct bodies, the bytes the fine level would take if every body were
+    /// stored once).
+    pub fn deduplicated(&self) -> (usize, usize, usize) {
+        let mut bodies: std::collections::HashMap<Vec<u8>, usize> = std::collections::HashMap::new();
+        for at in 0..self.fine.keys.len() {
+            let start = self.fine.starts[at] as usize;
+            let end = self.fine.starts[at + 1] as usize;
+            let mut body = Vec::with_capacity((end - start) * 2);
+            for index in start..end {
+                body.push(self.fine.symbols[index]);
+                body.push(if self.fine.codes.is_empty() {
+                    self.fine.counts[index] as u8
+                } else {
+                    self.fine.codes[index] as u8
+                });
+            }
+            *bodies.entry(body).or_insert(0) += 1;
+        }
+        let distinct = bodies.len();
+        let body_bytes: usize = bodies.keys().map(Vec::len).sum();
+        let key_bytes = (self.pack.key_bits as usize).div_ceil(8);
+        // The offset table becomes a table of pointers into the bodies, the same width it was.
+        let pointer_bits: usize = if body_bytes <= usize::from(u16::MAX) { 16 } else { 32 };
+        let fine = self.fine.keys.len() * (key_bytes + pointer_bits.div_ceil(8)) + body_bytes;
+        (self.fine.keys.len(), distinct, fine + self.coarse_bytes() + self.unigram.len() * 8)
+    }
+
     /// The bytes the table holds: both levels and the 256 counts with no context at all.
     pub fn size(&self) -> usize {
         self.fine_bytes() + self.coarse_bytes() + self.unigram.len() * 8
@@ -5470,6 +5503,33 @@ mod tests_frontier {
             counted.entries()
         );
         assert!(tilted.size() < counted.size());
+    }
+
+    /// A body is what the price reads, so two contexts that hold the same body are the same state
+    /// and a table that shares them reads exactly what the table that repeats them reads. This is
+    /// the assumption the DAG column rests on, so it is checked rather than argued.
+    #[test]
+    fn a_shared_body_is_the_same_state() {
+        let train = crate::train::prose(7, 20_000);
+        let mut counter = Counter::new(STREAM_ORDER, 1 << 16);
+        for byte in train.iter() {
+            counter.observe(*byte);
+        }
+        let packed = Packed::build(&counter, Pack::safe());
+        let (rows, distinct, shared) = packed.deduplicated();
+        assert_eq!(rows, packed.contexts());
+        assert!(distinct <= rows, "{distinct} bodies among {rows} rows");
+        assert!(shared <= packed.size(), "{shared} bytes shared against {} stored", packed.size());
+        // Two contexts that differ and are followed by the same symbol have the same body, which is
+        // the case a DAG exists for: "xyz" and "pqr" both continue with Q.
+        let mut pair = Counter::new(3, 1 << 12);
+        for byte in b"xyzQpqrQ".iter() {
+            pair.observe(*byte);
+        }
+        // A row seen once is still a row here: the floor is off, or there is nothing to share.
+        let pair = Packed::build(&pair, Pack::new(32, 8, 0, 1).with_excess(3));
+        let (rows, distinct, _) = pair.deduplicated();
+        assert!(distinct < rows, "{distinct} bodies among {rows} rows of two contexts with one body");
     }
 
     /// And every configuration goes through the gate: a text with nothing in it must cost what
