@@ -1,22 +1,19 @@
-//! The counter's size frontier: what the table holds, and what it reads when it holds less.
-//!
-//! ```text
-//! TRAIN=... TEST=... cargo run --release --bin frontier
-//! TRAIN=... TEST=... PACKS=64:8:0:1,32:8:4:2 cargo run --release --bin frontier
-//! ```
-//!
-//! Every line is a pair: the bytes the encoded table holds and the bits a byte it reads on a
-//! document it never counted. A bits figure without the bytes beside it is not a result.
+//! The counter's size frontier, as a command: what the table holds, and what it reads when it holds
+//! less. This is the harness that measured the frontier binary, kept line for line.
 
 use rutrix::hex::{noise_gate, Counter, Pack, Packed, STREAM_ORDER};
 
-fn main() {
-    let path = |name: &str, fallback: &str| -> String {
-        std::env::var(name).unwrap_or_else(|_| fallback.to_string())
-    };
-    let train = std::fs::read(path("TRAIN", "/downloads/arabic_train_clean.txt")).expect("train");
-    let test = std::fs::read(path("TEST", "/downloads/arabic_test_clean.txt")).expect("test");
-    let order: usize = std::env::var("ORDER").ok().and_then(|v| v.parse().ok()).unwrap_or(STREAM_ORDER);
+use crate::flags::Flags;
+use crate::say;
+use crate::util::read;
+
+pub fn run(flags: &Flags) -> Result<bool, String> {
+    let train = read(flags.need("train")?)?;
+    let test = read(flags.need("test")?)?;
+    let order = flags.number("order", STREAM_ORDER)?;
+    let packs_flag = flags.value("packs").map(|value| value.to_string());
+    let dag = flags.switch("dag");
+    let miss = flags.switch("miss");
     let mut counter = Counter::new(order, 4 << 20);
     for byte in train.iter() {
         counter.observe(*byte);
@@ -47,7 +44,7 @@ fn main() {
     }
     let coarse_rows = counter.coarse_rows().count();
     let coarse_entries: usize = counter.coarse_rows().map(|(_, row)| row.len()).sum();
-    println!(
+    say!(
         "STATS|{} bytes trained|{} bytes priced|order {order}|{} contexts|{entries} entries|{} coarse rows|{coarse_entries} coarse entries|{} bytes held (hashed)|measured",
         train.len(),
         test.len(),
@@ -55,17 +52,18 @@ fn main() {
         coarse_rows,
         counter.held()
     );
-    println!(
+    say!(
         "STATS|rows by total|1: {}|2: {}|3-4: {}|5-8: {}|9-16: {}|17+: {}|measured",
         by_total[0], by_total[1], by_total[2], by_total[3], by_total[4], by_total[5]
     );
-    println!(
+    say!(
         "STATS|rows by symbols|1: {}|2: {}|3-4: {}|5-8: {}|9+: {}|measured",
         symbols_by_row[0], symbols_by_row[1], symbols_by_row[2], symbols_by_row[3], symbols_by_row[4]
     );
 
-    let packs: Vec<Pack> = match std::env::var("PACKS") {
-        Ok(list) => list
+    let packs: Vec<Pack> = match packs_flag.clone() {
+        // The flag is the list the binary read out of PACKS; absent means the default pack.
+        Some(list) => list
             .split(',')
             .filter_map(|item| {
                 let parts: Vec<u32> = item.split(':').filter_map(|v| v.parse().ok()).collect();
@@ -81,13 +79,13 @@ fn main() {
                 })
             })
             .collect(),
-        Err(_) => vec![Pack::default()],
+        None => vec![Pack::default()],
     };
     for pack in packs {
         let mut packed = Packed::build(&counter, pack);
-        if std::env::var("DAG").is_ok() {
+        if dag {
             let (rows, distinct, bytes) = packed.deduplicated();
-            println!(
+            say!(
                 "DAG|key {}|count {}|tail {}|min {}|total {}|excess {}|{rows} rows|{distinct} distinct bodies|{bytes} bytes if shared|{} bytes as stored|measured",
                 pack.key_bits,
                 pack.count_bits,
@@ -98,9 +96,9 @@ fn main() {
                 packed.size()
             );
         }
-        if std::env::var("MISS").is_ok() {
+        if miss {
             let (held, held_count, missing, missing_count) = packed.held_out_split(&test);
-            println!(
+            say!(
                 "MISS|key {}|count {}|tail {}|min {}|total {}|held rows: {held_count} positions, {held:.4} bits|missing rows: {missing_count} positions, {missing:.4} bits|{:.4} bits a position held|{:.4} bits a position missing|measured",
                 pack.key_bits,
                 pack.count_bits,
@@ -113,7 +111,7 @@ fn main() {
         }
         let (bits, worst, checked) = packed.held_out(&test);
         let (gate, unigram) = noise_gate(pack);
-        println!(
+        say!(
             "FRONTIER|key {}|count {}|tail {}|min {}|total {}|excess {}|{} contexts|{} entries|{} coarse rows|{} coarse entries|{} bytes|{:.4} bits a byte|sums to 1 within {:.1e} on {checked}|gate {gate:.4} against {unigram:.4}|measured",
             pack.key_bits,
             pack.count_bits,
@@ -130,4 +128,5 @@ fn main() {
             worst
         );
     }
+    Ok(true)
 }

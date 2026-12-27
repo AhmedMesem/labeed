@@ -1,5 +1,6 @@
 //! One file per command, next to the binary each one replaces.
 
+pub mod frontier;
 pub mod measure;
 pub mod memory;
 pub mod mix;

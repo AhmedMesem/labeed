@@ -55,6 +55,9 @@ rutrix - the model, as one program
   rutrix memory --train FILE --test FILE [--wiki FILE] [--order N]
       The training text in doubling slices and repeated: rows, bytes, bits and time at every point.
 
+  rutrix frontier --train FILE --test FILE [--order N] [--packs LIST] [--dag] [--miss]
+      The table's size frontier: bytes held against bits a byte, pack by pack.
+
   rutrix unit --corpus add|mul|both [--test FILE]
       The unit and its gate on arithmetic: exactness per operator, where the gate opens, and what
       the composition costs beside the counter alone.
@@ -85,6 +88,8 @@ fn main() -> ExitCode {
         "mix" => commands::mix::run(&flags),
         "rank" => commands::rank::run(&flags),
         "memory" => commands::memory::run(&flags),
+
+        "frontier" => commands::frontier::run(&flags),
         other => Err(format!("there is no command called {other}")),
     };
     match outcome {
