@@ -91,11 +91,17 @@ fn is_prime(z: E) -> bool {
 /// The same prime up to a unit: of the six associates, the smallest pair.
 fn canonical(z: E) -> E {
     let mut best = z;
+    let inside = |value: E| value.a > 0 && value.b >= 0 && value.b < value.a;
     for turns in 0..3u32 {
         let turned = turn(z, turns);
         for sign in [1i128, -1] {
             let candidate = E { a: sign * turned.a, b: sign * turned.b };
-            if (candidate.a, candidate.b) < (best.a, best.b) {
+            let better = match (inside(candidate), inside(best)) {
+                (true, false) => true,
+                (false, true) => false,
+                _ => (candidate.a, candidate.b) < (best.a, best.b),
+            };
+            if better {
                 best = candidate;
             }
         }
@@ -167,109 +173,58 @@ fn take_one(number: &mut E, prime: E) -> usize {
     taken
 }
 
-const DIM: usize = 10;
-const BLADES: usize = 1 << DIM;
-
-/// e_a e_b = sign e_(a xor b), the sign being the parity of the swaps needed to bring b past a.
-fn blade_product(a: usize, b: usize) -> (i128, usize) {
-    let mut swaps = 0u32;
-    for i in 0..DIM {
-        if (b >> i) & 1 == 1 {
-            swaps += (a >> (i + 1)).count_ones();
-        }
-    }
-    let sign = if swaps % 2 == 0 { 1 } else { -1 };
-    (sign, a ^ b)
-}
-
-/// The character's vector: its own basis blade plus one shared direction. The shared direction is what
-/// stops the product collapsing to a single blade — a product of two basis blades is one blade and a
-/// sign, so 255 blades would give only 255 by 2 states and the words would collide far worse.
-fn vector_of(code_point: u32, shared: i128) -> Vec<(usize, i128)> {
-    // the blade comes from the character's own code point and not from its place in the alphabet, so it
-    // does not change with the corpus. Blade zero is the scalar, so one is added to keep every character
-    // on a proper blade.
-    let own = (code_point as usize % (BLADES - 1)) + 1;
-    vec![(own, 1i128), (1usize, shared)]
-}
-
-/// One step of the geometric product: a multivector times a vector.
-fn multiply(mv: &[i128; BLADES], vector: &[(usize, i128)], out: &mut [i128; BLADES]) -> bool {
-    for value in out.iter_mut() {
-        *value = 0;
-    }
-    for (blade, value) in mv.iter().enumerate() {
-        if *value == 0 {
-            continue;
-        }
-        for (basis, coefficient) in vector.iter() {
-            let (sign, target) = blade_product(blade, *basis);
-            let term = match value.checked_mul(*coefficient) {
-                Some(term) => term,
-                None => return false,
-            };
-            match out[target].checked_add(sign * term) {
-                Some(sum) => out[target] = sum,
-                None => return false,
-            }
-        }
-    }
-    true
-}
-
-fn word_multivector(codes: &[usize], points: &[u32], shared: i128) -> ([i128; BLADES], usize) {
-    let mut current = [0i128; BLADES];
-    current[0] = 1;
-    let mut next = [0i128; BLADES];
-    let mut used = 0usize;
-    for code in codes.iter() {
-        if !multiply(&current, &vector_of(points[*code], shared), &mut next) {
-            break;
-        }
-        current = next;
-        used += 1;
-    }
-    (current, used)
-}
-
-
-fn blade_set(word: &[u32]) -> Vec<usize> {
-    let codes: Vec<usize> = (0..word.len()).collect();
-    let number = word_multivector(&codes, word, 1).0;
-    let mut out: Vec<usize> = Vec::new();
-    for (blade, value) in number.iter().enumerate() {
-        if *value != 0 {
-            out.push(blade);
-        }
-    }
-    out
-}
-
-fn show(set: &[usize]) -> String {
+fn show(primes: &[E]) -> String {
     let mut line = String::from("{");
-    for (index, value) in set.iter().enumerate() {
+    for (index, prime) in primes.iter().enumerate() {
         if index > 0 {
             line.push(',');
         }
-        line.push_str(&value.to_string());
+        line.push_str(&format!("({},{})", prime.a, prime.b));
     }
     line.push('}');
     line
 }
 
-fn share(a: &[usize], b: &[usize]) -> f64 {
+fn share(a: &[E], b: &[E]) -> f64 {
+    let (mut i, mut j) = (0usize, 0usize);
     let mut both = 0usize;
-    for value in a.iter() {
-        if b.contains(value) {
+    let mut either = 0usize;
+    while i < a.len() && j < b.len() {
+        if a[i] == b[j] {
             both += 1;
+            either += 1;
+            i += 1;
+            j += 1;
+        } else if a[i] < b[j] {
+            either += 1;
+            i += 1;
+        } else {
+            either += 1;
+            j += 1;
         }
     }
-    let either = a.len() + b.len() - both;
+    either += (a.len() - i) + (b.len() - j);
     if either == 0 {
         0.0
     } else {
         both as f64 / either as f64
     }
+}
+
+fn factor(word: &[u32], list: &[E]) -> Option<Vec<E>> {
+    let mut rest = word_number(word)?;
+    let mut out: Vec<E> = Vec::new();
+    for prime in list.iter() {
+        let taken = take_one(&mut rest, *prime);
+        for _ in 0..taken {
+            out.push(*prime);
+        }
+    }
+    if norm(rest) != 1 {
+        return None;
+    }
+    out.sort();
+    Some(out)
 }
 
 fn main() -> Result<(), String> {
@@ -293,78 +248,55 @@ fn main() -> Result<(), String> {
     let limit: usize = std::env::var("LIMIT").ok().and_then(|v| v.parse().ok()).unwrap_or(30_000);
     words.truncate(limit);
     let list = primes();
-    let at: HashMap<E, usize> = list.iter().enumerate().map(|(index, prime)| (*prime, index)).collect();
-    let mut prime_sets: Vec<Vec<usize>> = Vec::with_capacity(words.len());
-    let mut blade_sets: Vec<Vec<usize>> = Vec::with_capacity(words.len());
+    let mut multisets: Vec<Vec<E>> = Vec::with_capacity(words.len());
     for word in words.iter() {
-        let mut rest = word_number(word).ok_or("a word overflowed the integers")?;
-        let mut set: Vec<usize> = Vec::new();
-        for prime in list.iter() {
-            if take_one(&mut rest, *prime) > 0 {
-                set.push(at[prime]);
-            }
-        }
-        prime_sets.push(set);
-        blade_sets.push(blade_set(word));
+        multisets.push(factor(word, &list).ok_or("a word overflowed")?);
     }
-    let mut distinct_prime: std::collections::HashSet<Vec<usize>> = std::collections::HashSet::new();
-    let mut distinct_blade: std::collections::HashSet<Vec<usize>> = std::collections::HashSet::new();
-    for set in prime_sets.iter() {
-        distinct_prime.insert(set.clone());
+    let mut distinct: std::collections::HashSet<Vec<E>> = std::collections::HashSet::new();
+    for set in multisets.iter() {
+        distinct.insert(set.clone());
     }
-    for set in blade_sets.iter() {
-        distinct_blade.insert(set.clone());
-    }
-    let mean = |sets: &Vec<Vec<usize>>| sets.iter().map(|set| set.len() as f64).sum::<f64>() / sets.len() as f64;
+    let size = multisets.iter().map(|set| set.len() as f64).sum::<f64>() / multisets.len() as f64;
     println!(
-        "SET|{} words|{} primes|prime sets {} distinct|blade sets {} distinct|{:.2} primes a set|{:.2} blades a set|measured",
+        "PRIMEFORM|{} words|{} primes|{} distinct multisets|{:.2} primes a word|measured",
         words.len(),
         list.len(),
-        distinct_prime.len(),
-        distinct_blade.len(),
-        mean(&prime_sets),
-        mean(&blade_sets)
+        distinct.len(),
+        size
     );
-    for word in ["كتب", "كتاب", "علم", "عالم", "قال", "الله", "عليه", "محمد"].iter() {
+    for word in ["كتب", "بتك", "كتاب", "علم", "عالم", "قال", "الله", "محمد"].iter() {
         let codes = characters(word.as_bytes());
         if let Some(index) = words.iter().position(|candidate| *candidate == codes) {
-            println!(
-                "EXAMPLE|{word} = {}|blades {}|measured",
-                show(&prime_sets[index]),
-                show(&blade_sets[index])
-            );
+            println!("EXAMPLE|{word} = {}|measured", show(&multisets[index]));
         }
     }
-    let probe = ["كتب", "بتك", "تكب", "كتاب", "باتك"];
-    let mut built: Vec<(Vec<usize>, Vec<usize>)> = Vec::new();
-    for word in probe.iter() {
-        let points = characters(word.as_bytes());
-        let mut rest = word_number(&points).unwrap_or(E { a: 0, b: 0 });
-        let mut set: Vec<usize> = Vec::new();
-        for prime in list.iter() {
-            if take_one(&mut rest, *prime) > 0 {
-                set.push(at[prime]);
-            }
+    let mut checked = 0usize;
+    let mut line = String::new();
+    for prime in list.iter().take(6) {
+        let size = norm(*prime);
+        if is_rational_prime(size) {
+            checked += 1;
         }
-        built.push((set, blade_set(&points)));
+        line.push_str(&format!("({},{}) N {size} | ", prime.a, prime.b));
+    }
+    println!("PRIMALITY|{line}{checked} of 6 have a rational prime norm|measured");
+    let probe = ["كتب", "بتك", "تكب", "كتاب", "باتك"];
+    let mut built: Vec<Vec<E>> = Vec::new();
+    for word in probe.iter() {
+        built.push(factor(&characters(word.as_bytes()), &list).unwrap_or_default());
     }
     let mut line = String::new();
-    let mut same_prime = 0;
-    let mut same_blade = 0;
+    let mut identical = 0;
     for i in 0..built.len() {
         for j in i + 1..built.len() {
-            let p = share(&built[i].0, &built[j].0);
-            let b = share(&built[i].1, &built[j].1);
-            if p == 1.0 {
-                same_prime += 1;
+            let value = share(&built[i], &built[j]);
+            if value == 1.0 {
+                identical += 1;
             }
-            if b == 1.0 {
-                same_blade += 1;
-            }
-            line.push_str(&format!("{} {} primes {p:.3} blades {b:.3} | ", probe[i], probe[j]));
+            line.push_str(&format!("{} {} {value:.3} | ", probe[i], probe[j]));
         }
     }
-    println!("PERM|{line}{same_prime} of 10 prime pairs identical|{same_blade} of 10 blade pairs identical|measured");
+    println!("PERM|{line}{identical} of 10 pairs identical|measured");
     // the roots against random words of the same lengths
     let groups: Vec<Vec<&str>> = vec![
         vec!["كتب", "كاتب", "مكتوب", "كتابة"],
@@ -382,10 +314,8 @@ fn main() -> Result<(), String> {
         if found.len() < 2 {
             continue;
         }
-        let mut inside_prime = 0f64;
-        let mut inside_blade = 0f64;
-        let mut outside_prime = 0f64;
-        let mut outside_blade = 0f64;
+        let mut inside = 0f64;
+        let mut outside = 0f64;
         let mut count = 0f64;
         let mut pairs = 0f64;
         for i in 0..found.len() {
@@ -393,8 +323,7 @@ fn main() -> Result<(), String> {
                 if i >= j {
                     continue;
                 }
-                inside_prime += share(&prime_sets[found[i]], &prime_sets[found[j]]);
-                inside_blade += share(&blade_sets[found[i]], &blade_sets[found[j]]);
+                inside += share(&multisets[found[i]], &multisets[found[j]]);
                 count += 1.0;
                 let (left, right) = (words[found[i]].len(), words[found[j]].len());
                 let pool_left: Vec<usize> = (0..words.len()).filter(|index| words[*index].len() == left).collect();
@@ -402,20 +331,49 @@ fn main() -> Result<(), String> {
                 for _ in 0..200 {
                     let a = pool_left[draw() % pool_left.len()];
                     let b = pool_right[draw() % pool_right.len()];
-                    outside_prime += share(&prime_sets[a], &prime_sets[b]);
-                    outside_blade += share(&blade_sets[a], &blade_sets[b]);
+                    outside += share(&multisets[a], &multisets[b]);
                     pairs += 1.0;
                 }
             }
         }
         println!(
-            "ROOT|{}|primes within {:.3} against {:.3}|blades within {:.3} against {:.3}|measured",
+            "ROOT|{}|within {:.3} over {} pairs|same lengths {:.3} over {} pairs|measured",
             group.join("/"),
-            inside_prime / count,
-            outside_prime / pairs,
-            inside_blade / count,
-            outside_blade / pairs
+            inside / count,
+            count as usize,
+            outside / pairs,
+            pairs as usize
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_prime_prints_in_the_positive_real_part_form() {
+        for prime in primes() {
+            let shown = canonical(prime);
+            assert!(shown.a > 0, "{prime:?} printed as {shown:?}");
+            assert!(shown.b >= 0 && shown.b < shown.a, "{prime:?} printed as {shown:?}");
+            assert_eq!(norm(shown), norm(prime));
+            assert_eq!(canonical(shown), shown, "canonical is not idempotent on {prime:?}");
+        }
+    }
+
+    #[test]
+    fn a_repeated_prime_is_counted_twice() {
+        let list = primes();
+        let first = canonical(list[0]);
+        let second = canonical(list[1]);
+        let twice = vec![first, first];
+        let once = vec![first];
+        let mixed = vec![first, second];
+        assert_eq!(share(&twice, &twice), 1.0);
+        assert!(share(&twice, &once) < 1.0, "a multiset must not read as a set");
+        assert!(share(&twice, &once) > 0.0);
+        assert!(share(&twice, &mixed) < share(&twice, &once));
+    }
 }
