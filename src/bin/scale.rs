@@ -1,0 +1,483 @@
+//! One network, one corpus, four registers, at whatever width, window and step count the
+//! environment asks for. This is the harness for the byte-versus-character question: the same
+//! network `attention_run` trains, with the dimensions lifted out of the constants so the two
+//! vocabularies can be priced on the same text and the same positions.
+//!
+//! It is `combine.rs`'s network with the table taken out. The two controls are the same ones: the
+//! character configuration at 8/8/16 and 300,000 steps has to print the numbers the `attention`
+//! binary prints (2.3248 / 2.4768 / 2.4329 / 2.0466 bits a byte on the four slices), and the table
+//! arms are gone, so nothing else can hide a difference.
+//!
+//! Usage:
+//!   MODE=byte WINDOW=8 DIM=8 HIDDEN=16 STEPS=300000 CORPUS=/tmp/mixture.txt \
+//!     ./target/release/scale quran:/tmp/eval_quran.txt wiki:/tmp/eval_wiki.txt \
+//!     classical:/tmp/eval_classical.txt hadith:/tmp/eval_hadith.txt
+
+use rutrix::hex::characters;
+
+struct Net {
+    width: usize,
+    span: usize,
+    hidden: usize,
+    symbols: usize,
+    embed: Vec<Vec<f64>>,
+    wq: Vec<Vec<f64>>,
+    wk: Vec<Vec<f64>>,
+    wv: Vec<Vec<f64>>,
+    w1: Vec<Vec<f64>>,
+    b1: Vec<f64>,
+    w2: Vec<Vec<f64>>,
+    b2: Vec<f64>,
+    wr: Vec<Vec<f64>>,
+    br: Vec<f64>,
+    gain: f64,
+    seed: u64,
+}
+
+fn next_of(seed: &mut u64) -> u64 {
+    *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+    *seed >> 11
+}
+
+fn noise_of(seed: &mut u64) -> f64 {
+    ((next_of(seed) % 2001) as f64 / 1000.0 - 1.0) * 0.1
+}
+
+struct Buf {
+    x: Vec<Vec<f64>>,
+    q: Vec<f64>,
+    k: Vec<Vec<f64>>,
+    v: Vec<Vec<f64>>,
+    scores: Vec<f64>,
+    q_norm: f64,
+    k_norm: Vec<f64>,
+    attention: Vec<f64>,
+    context: Vec<f64>,
+    f: Vec<f64>,
+    o: Vec<f64>,
+    logits: Vec<f64>,
+}
+
+impl Buf {
+    fn new(width: usize, span: usize, hidden: usize, symbols: usize) -> Buf {
+        Buf {
+            x: vec![vec![0f64; width]; span],
+            q: vec![0f64; width],
+            k: vec![vec![0f64; width]; span],
+            v: vec![vec![0f64; width]; span],
+            scores: vec![0f64; span],
+            q_norm: 1.0,
+            k_norm: vec![1f64; span],
+            attention: vec![0f64; span],
+            context: vec![0f64; width],
+            f: vec![0f64; hidden],
+            o: vec![0f64; width],
+            logits: vec![0f64; symbols],
+        }
+    }
+}
+
+struct Grad {
+    dx: Vec<Vec<f64>>,
+    dq: Vec<f64>,
+    dk: Vec<Vec<f64>>,
+    dv: Vec<Vec<f64>>,
+    dc: Vec<f64>,
+    df: Vec<f64>,
+    dout: Vec<f64>,
+    dlogits: Vec<f64>,
+}
+
+impl Grad {
+    fn new(width: usize, span: usize, hidden: usize, symbols: usize) -> Grad {
+        Grad {
+            dx: vec![vec![0f64; width]; span],
+            dq: vec![0f64; width],
+            dk: vec![vec![0f64; width]; span],
+            dv: vec![vec![0f64; width]; span],
+            dc: vec![0f64; width],
+            df: vec![0f64; hidden],
+            dout: vec![0f64; width],
+            dlogits: vec![0f64; symbols],
+        }
+    }
+}
+
+impl Net {
+    fn new(width: usize, span: usize, hidden: usize, symbols: usize) -> Net {
+        let mut seed: u64 = 20261226;
+        let mut embed = vec![vec![0f64; width]; symbols];
+        let mut wr = vec![vec![0f64; width]; symbols];
+        for symbol in 0..symbols {
+            for value in embed[symbol].iter_mut() {
+                *value = noise_of(&mut seed);
+            }
+            for value in wr[symbol].iter_mut() {
+                *value = noise_of(&mut seed);
+            }
+        }
+        let mut wq = vec![vec![0f64; width]; width];
+        let mut wk = vec![vec![0f64; width]; width];
+        let mut wv = vec![vec![0f64; width]; width];
+        for row in [&mut wq, &mut wk, &mut wv] {
+            for vector in row.iter_mut() {
+                for value in vector.iter_mut() {
+                    *value = 3.0 * noise_of(&mut seed);
+                }
+            }
+        }
+        let mut w1 = vec![vec![0f64; width]; hidden];
+        for vector in w1.iter_mut() {
+            for value in vector.iter_mut() {
+                *value = noise_of(&mut seed);
+            }
+        }
+        let mut w2 = vec![vec![0f64; hidden]; width];
+        for vector in w2.iter_mut() {
+            for value in vector.iter_mut() {
+                *value = noise_of(&mut seed);
+            }
+        }
+        Net {
+            width,
+            span,
+            hidden,
+            symbols,
+            embed,
+            wq,
+            wk,
+            wv,
+            w1,
+            b1: vec![0f64; hidden],
+            w2,
+            b2: vec![0f64; width],
+            wr,
+            br: vec![0f64; symbols],
+            gain: 4.0,
+            seed,
+        }
+    }
+
+    fn parameters(&self) -> usize {
+        self.symbols * self.width * 2 + self.symbols + 3 * self.width * self.width
+            + self.hidden * self.width + self.hidden + self.width * self.hidden + self.width + 1
+    }
+
+    fn logits_last(&self, tokens: &[usize], b: &mut Buf) {
+        let (width, span) = (self.width, self.span);
+        for (position, slot) in b.x.iter_mut().enumerate() {
+            slot.copy_from_slice(&self.embed[tokens[position]]);
+        }
+        for value in b.q.iter_mut() {
+            *value = 0.0;
+        }
+        for slot in 0..width {
+            let mut sum = 0f64;
+            for (source, value) in b.x[span - 1].iter().enumerate() {
+                sum += value * self.wq[slot][source];
+            }
+            b.q[slot] = sum;
+        }
+        for position in 0..span {
+            for slot in 0..width {
+                let mut sum_k = 0f64;
+                let mut sum_v = 0f64;
+                for (source, value) in b.x[position].iter().enumerate() {
+                    sum_k += value * self.wk[slot][source];
+                    sum_v += value * self.wv[slot][source];
+                }
+                b.k[position][slot] = sum_k;
+                b.v[position][slot] = sum_v;
+            }
+        }
+        let q_size = (0..width).map(|slot| b.q[slot] * b.q[slot]).sum::<f64>().sqrt() + 1e-9;
+        b.q_norm = q_size;
+        for value in b.q.iter_mut() {
+            *value /= q_size;
+        }
+        for position in 0..span {
+            let size = (0..width).map(|slot| b.k[position][slot] * b.k[position][slot]).sum::<f64>().sqrt() + 1e-9;
+            b.k_norm[position] = size;
+            for cell in b.k[position].iter_mut() {
+                *cell /= size;
+            }
+            b.scores[position] = self.gain * (0..width).map(|slot| b.q[slot] * b.k[position][slot]).sum::<f64>();
+        }
+        let peak = b.scores.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+        let mut total = 0f64;
+        for position in 0..span {
+            b.attention[position] = (b.scores[position] - peak).exp();
+            total += b.attention[position];
+        }
+        for value in b.attention.iter_mut() {
+            *value /= total.max(1e-12);
+        }
+        for slot in 0..width {
+            b.context[slot] = (0..span).map(|position| b.attention[position] * b.v[position][slot]).sum();
+        }
+        for unit in 0..self.hidden {
+            let mut sum = self.b1[unit];
+            for (slot, value) in b.context.iter().enumerate() {
+                sum += value * self.w1[unit][slot];
+            }
+            b.f[unit] = sum.max(0.0);
+        }
+        for slot in 0..width {
+            let mut sum = self.b2[slot];
+            for (unit, value) in b.f.iter().enumerate() {
+                sum += value * self.w2[slot][unit];
+            }
+            b.o[slot] = sum;
+        }
+        for symbol in 0..self.symbols {
+            let mut sum = self.br[symbol];
+            for (slot, value) in b.o.iter().enumerate() {
+                sum += self.wr[symbol][slot] * value;
+            }
+            b.logits[symbol] = sum;
+        }
+    }
+
+    fn probs(&self, tokens: &[usize], b: &mut Buf) -> Vec<f64> {
+        self.logits_last(tokens, b);
+        let peak = b.logits.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+        let total: f64 = b.logits.iter().map(|value| (value - peak).exp()).sum();
+        b.logits.iter().map(|value| (value - peak).exp() / total.max(1e-12)).collect()
+    }
+
+    fn train(&mut self, train: &[usize], steps: usize, rate: f64) {
+        let (width, span, hidden) = (self.width, self.span, self.hidden);
+        let mut b = Buf::new(width, span, hidden, self.symbols);
+        let mut d = Grad::new(width, span, hidden, self.symbols);
+        let mut probabilities = vec![0f64; self.symbols];
+        let total_span = train.len().saturating_sub(span).max(1);
+        for _ in 0..steps {
+            let at = span + (next_of(&mut self.seed) as usize) % total_span;
+            let target = train[at];
+            self.logits_last(&train[at - span..at], &mut b);
+            let peak = b.logits.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+            let mut total = 0f64;
+            for symbol in 0..self.symbols {
+                probabilities[symbol] = (b.logits[symbol] - peak).exp();
+                total += probabilities[symbol];
+            }
+            for value in probabilities.iter_mut() {
+                *value /= total.max(1e-12);
+            }
+            for symbol in 0..self.symbols {
+                d.dlogits[symbol] = probabilities[symbol] - if symbol == target { 1.0 } else { 0.0 };
+            }
+            d.dout.iter_mut().for_each(|value| *value = 0.0);
+            for symbol in 0..self.symbols {
+                self.br[symbol] -= rate * d.dlogits[symbol];
+                for slot in 0..width {
+                    d.dout[slot] += d.dlogits[symbol] * self.wr[symbol][slot];
+                    self.wr[symbol][slot] -= rate * d.dlogits[symbol] * b.o[slot];
+                }
+            }
+            d.df.iter_mut().for_each(|value| *value = 0.0);
+            for slot in 0..width {
+                self.b2[slot] -= rate * d.dout[slot];
+                for unit in 0..hidden {
+                    d.df[unit] += d.dout[slot] * self.w2[slot][unit];
+                    self.w2[slot][unit] -= rate * d.dout[slot] * b.f[unit];
+                }
+            }
+            d.dc.iter_mut().for_each(|value| *value = 0.0);
+            for unit in 0..hidden {
+                let live = if b.f[unit] > 0.0 { d.df[unit] } else { 0.0 };
+                self.b1[unit] -= rate * live;
+                for slot in 0..width {
+                    d.dc[slot] += live * self.w1[unit][slot];
+                    self.w1[unit][slot] -= rate * live * b.context[slot];
+                }
+            }
+            let mut weighted = 0f64;
+            let mut dgain = 0f64;
+            for position in 0..span {
+                let dot: f64 = (0..width).map(|slot| d.dc[slot] * b.v[position][slot]).sum();
+                b.scores[position] = dot;
+                weighted += b.attention[position] * dot;
+            }
+            d.dq.iter_mut().for_each(|value| *value = 0.0);
+            for position in 0..span {
+                let da = b.attention[position] * (b.scores[position] - weighted);
+                let mut pair = 0f64;
+                for slot in 0..width {
+                    pair += b.q[slot] * b.k[position][slot];
+                }
+                dgain += da * pair;
+                for slot in 0..width {
+                    d.dv[position][slot] = b.attention[position] * d.dc[slot];
+                    d.dk[position][slot] = da * self.gain * (b.q[slot] - pair * b.k[position][slot]) / b.k_norm[position];
+                    d.dq[slot] += da * self.gain * (b.k[position][slot] - pair * b.q[slot]) / b.q_norm;
+                }
+            }
+            self.gain = (self.gain - rate * 0.01 * dgain).clamp(0.05, 50.0);
+            d.dx.iter_mut().for_each(|row| row.iter_mut().for_each(|value| *value = 0.0));
+            for source in 0..width {
+                for slot in 0..width {
+                    self.wq[slot][source] -= rate * d.dq[slot] * b.x[span - 1][source];
+                }
+            }
+            for slot in 0..width {
+                d.dx[span - 1][slot] += (0..width).map(|source| d.dq[source] * self.wq[source][slot]).sum::<f64>();
+            }
+            for position in 0..span {
+                for source in 0..width {
+                    for slot in 0..width {
+                        self.wk[slot][source] -= rate * d.dk[position][slot] * b.x[position][source];
+                        self.wv[slot][source] -= rate * d.dv[position][slot] * b.x[position][source];
+                    }
+                }
+                for slot in 0..width {
+                    d.dx[position][slot] += (0..width).map(|source| d.dk[position][source] * self.wk[source][slot]).sum::<f64>();
+                    d.dx[position][slot] += (0..width).map(|source| d.dv[position][source] * self.wv[source][slot]).sum::<f64>();
+                }
+            }
+            for position in 0..span {
+                let letter = train[at - span + position];
+                for slot in 0..width {
+                    self.embed[letter][slot] -= rate * d.dx[position][slot];
+                }
+            }
+        }
+    }
+}
+
+/// Where each character's bytes are, walked the way `characters` walks them.
+fn spans(bytes: &[u8]) -> Vec<(usize, usize)> {
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    let mut at = 0usize;
+    while at < bytes.len() {
+        let byte = bytes[at];
+        let width = if byte < 0x80 {
+            1
+        } else if byte >> 5 == 0b110 {
+            2
+        } else if byte >> 4 == 0b1110 {
+            3
+        } else if byte >> 3 == 0b11110 {
+            4
+        } else {
+            1
+        };
+        let end = (at + width).min(bytes.len());
+        out.push((at, end));
+        at = end;
+    }
+    out
+}
+
+fn main() -> Result<(), String> {
+    let corpus_path = std::env::var("CORPUS").map_err(|_| "CORPUS is the training text".to_string())?;
+    let mode = std::env::var("MODE").unwrap_or_else(|_| "char".to_string());
+    let window: usize = std::env::var("WINDOW").ok().and_then(|v| v.parse().ok()).unwrap_or(8);
+    let width: usize = std::env::var("DIM").ok().and_then(|v| v.parse().ok()).unwrap_or(8);
+    let hidden: usize = std::env::var("HIDDEN").ok().and_then(|v| v.parse().ok()).unwrap_or(16);
+    let steps: usize = std::env::var("STEPS").ok().and_then(|v| v.parse().ok()).unwrap_or(300_000);
+    let rate: f64 = std::env::var("RATE").ok().and_then(|v| v.parse().ok()).unwrap_or(0.02);
+    let mut slices: Vec<(String, String)> = Vec::new();
+    for argument in std::env::args().skip(1) {
+        let (name, path) = argument.split_once(':').ok_or_else(|| format!("{argument} is not name:path"))?;
+        slices.push((name.to_string(), path.to_string()));
+    }
+
+    let corpus = std::fs::read(&corpus_path).map_err(|e| format!("{corpus_path}: {e}"))?;
+
+    // The vocabulary: the corpus's own characters and one unknown, or all 256 bytes.
+    let byte_mode = mode == "byte";
+    let (train, encode, symbols, scored_start): (Vec<usize>, Box<dyn Fn(&[u8]) -> Vec<usize>>, usize, usize) = if byte_mode {
+        (corpus.iter().map(|byte| usize::from(*byte)).collect(), Box::new(|bytes: &[u8]| bytes.iter().map(|byte| usize::from(*byte)).collect()), 256, window)
+    } else {
+        let chars = characters(&corpus);
+        let mut alphabet: Vec<u32> = Vec::new();
+        for character in chars.iter() {
+            if !alphabet.contains(character) {
+                alphabet.push(*character);
+            }
+        }
+        let unknown = alphabet.len();
+        let encode = {
+            let alphabet = alphabet.clone();
+            move |bytes: &[u8]| -> Vec<usize> {
+                characters(bytes).iter().map(|c| alphabet.iter().position(|item| item == c).unwrap_or(unknown)).collect()
+            }
+        };
+        (chars.iter().map(|c| alphabet.iter().position(|item| item == c).unwrap_or(unknown)).collect(), Box::new(encode), alphabet.len() + 1, 0)
+    };
+    let _ = scored_start;
+
+    let started = std::time::Instant::now();
+    let mut net = Net::new(width, window, hidden, symbols);
+    net.train(&train, steps, rate);
+    let trained = started.elapsed();
+    println!(
+        "SCALE|{mode}|window {window}|dim {width}|hidden {hidden}|{steps} steps|{symbols} symbols|{} parameters|{} bytes|{} ms|measured",
+        net.parameters(),
+        net.parameters() * 8,
+        trained.as_millis()
+    );
+
+    let mut b = Buf::new(width, window, hidden, symbols);
+    for (name, path) in slices.iter() {
+        let bytes = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+        let codes = encode(&bytes);
+        let spans = spans(&bytes);
+        let start = if byte_mode { window } else { spans[window].0 };
+        let (mut bits, mut lead, mut cont) = (0f64, 0f64, 0f64);
+        let (mut lead_n, mut cont_n) = (0usize, 0usize);
+        let mut positions = 0usize;
+        for at in window..codes.len() {
+            let probabilities = net.probs(&codes[at - window..at], &mut b);
+            let cost = -probabilities[codes[at]].max(1e-12).log2();
+            bits += cost;
+            if byte_mode {
+                let byte = bytes[at];
+                if (0x80..=0xBF).contains(&byte) {
+                    cont += cost;
+                    cont_n += 1;
+                } else {
+                    lead += cost;
+                    lead_n += 1;
+                }
+            }
+            positions += 1;
+        }
+        let scored = bytes.len() - start;
+        println!(
+            "SLICE|{name}|{:.4} bits a byte|{:.4} bits a character|{:.3} bits on a lead byte|{:.3} on a continuation|{positions} positions|{scored} bytes|measured",
+            bits / scored as f64,
+            bits / positions as f64,
+            if lead_n > 0 { lead / lead_n as f64 } else { 0.0 },
+            if cont_n > 0 { cont / cont_n as f64 } else { 0.0 }
+        );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Buf, Net};
+
+    /// A tiny model on a tiny corpus, trained on the binary's own loop with the binary's own seed:
+    /// the loss it reaches is a number this tree owns, and a change that moves it breaks here
+    /// before it reaches the note.
+    #[test]
+    fn a_tiny_corpus_trains_to_a_stable_loss() {
+        let corpus = b"the quick brown fox jumps over the lazy dog. ".repeat(4);
+        let codes: Vec<usize> = corpus.iter().map(|byte| usize::from(*byte)).collect();
+        let mut net = Net::new(4, 4, 8, 256);
+        net.train(&codes, 300, 0.02);
+        let mut b = Buf::new(4, 4, 8, 256);
+        let (mut bits, mut n) = (0f64, 0usize);
+        for at in 4..codes.len() {
+            let probabilities = net.probs(&codes[at - 4..at], &mut b);
+            bits -= probabilities[codes[at]].max(1e-12).log2();
+            n += 1;
+        }
+        let per = bits / n as f64;
+        println!("TESTSCALE|{per:.6}");
+        assert!((per - 7.479866).abs() < 1e-6);
+    }
+}
