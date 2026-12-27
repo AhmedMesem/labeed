@@ -70,8 +70,14 @@ fn main() {
             .filter_map(|item| {
                 let parts: Vec<u32> = item.split(':').filter_map(|v| v.parse().ok()).collect();
                 (parts.len() >= 4).then(|| {
-                    let pack = Pack::new(parts[0], parts[1], parts[2] as usize, parts[3]);
-                    if parts.len() >= 5 { pack.with_total(parts[4]) } else { pack }
+                    let mut pack = Pack::new(parts[0], parts[1], parts[2] as usize, parts[3]);
+                    if parts.len() >= 5 {
+                        pack = pack.with_total(parts[4]);
+                    }
+                    if parts.len() >= 6 {
+                        pack = pack.with_excess(parts[5]);
+                    }
+                    pack
                 })
             })
             .collect(),
@@ -95,12 +101,13 @@ fn main() {
         let (bits, worst, checked) = packed.held_out(&test);
         let (gate, unigram) = noise_gate(pack);
         println!(
-            "FRONTIER|key {}|count {}|tail {}|min {}|total {}|{} contexts|{} entries|{} coarse rows|{} coarse entries|{} bytes|{:.4} bits a byte|sums to 1 within {:.1e} on {checked}|gate {gate:.4} against {unigram:.4}|measured",
+            "FRONTIER|key {}|count {}|tail {}|min {}|total {}|excess {}|{} contexts|{} entries|{} coarse rows|{} coarse entries|{} bytes|{:.4} bits a byte|sums to 1 within {:.1e} on {checked}|gate {gate:.4} against {unigram:.4}|measured",
             pack.key_bits,
             pack.count_bits,
             pack.tail,
             pack.min_total,
             pack.total_bits,
+            pack.excess_bits,
             packed.contexts(),
             packed.entries(),
             packed.coarse_rows(),
