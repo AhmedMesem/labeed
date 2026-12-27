@@ -201,10 +201,14 @@ pub fn omega(power: i64) -> (i64, i64) {
 /// norm is under the norm of `y`. This is the Euclidean division of `Z[w]`, and it is the only
 /// division the model needs: the normalisation at the output is one of these per position.
 ///
-/// The nearest point of the hexagonal lattice is not the rounded one: rounding each coordinate
-/// separately can land a half step too far, so the nine points around it are compared and the one
-/// with the smallest remainder wins. The covering radius of the lattice is `1/sqrt(3)`, under one,
-/// so a remainder smaller than the divisor always exists.
+/// The identity is cited, not argued. It is the entry `eisenstein_divmod` in
+/// `crates/burhan/library.proofs` of sigha-app/Sigha, line 2379 at `c9549c08` (2026-12-26): for a
+/// divisor beta whose norm is `S(Dp)` and any dividend alpha there are a quotient and a remainder
+/// with `alpha = beta*q + r` and `3*N(r) <= N(beta)`, and `3*N(r) <= N(beta)` is `N(r) < N(beta)`
+/// for every divisor of norm at least one. That is the pair this function computes: the quotient
+/// is the nearest lattice point, and the nine points around the rounded one are compared because
+/// rounding each coordinate separately can land half a step away, so the nearest of them is the
+/// one whose remainder is smallest.
 pub fn divide(x: (i64, i64), y: (i64, i64)) -> ((i64, i64), (i64, i64)) {
     let n = norm(y);
     if n == 0 {
