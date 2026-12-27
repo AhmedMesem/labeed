@@ -97,6 +97,20 @@ fn transition(current: Matrix, next: Matrix, denominator: i128) -> Option<([i128
     ))
 }
 
+fn rank(transitions: HashMap<([i128; 4], i128), u32>) -> Vec<(([i128; 4], i128), u32)> {
+    let mut ranked: Vec<(([i128; 4], i128), u32)> = transitions.into_iter().collect();
+    ranked.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    ranked
+}
+
+fn top_line(ranked: &[(([i128; 4], i128), u32)]) -> String {
+    let mut line = String::new();
+    for (key, count) in ranked.iter().take(10) {
+        line.push_str(&format!("[{} {} {} {}] over {} x{} | ", key.0[0], key.0[1], key.0[2], key.0[3], key.1, count));
+    }
+    line
+}
+
 fn main() -> Result<(), String> {
     let path = std::env::var("CORPUS").map_err(|_| "CORPUS is the text".to_string())?;
     let bytes = std::fs::read(&path).map_err(|e| format!("{path}: {e}"))?;
@@ -205,19 +219,14 @@ fn main() -> Result<(), String> {
             None => skipped += 1,
         }
     }
-    let mut ranked: Vec<(([i128; 4], i128), u32)> = transitions.into_iter().collect();
-    ranked.sort_by_key(|row| std::cmp::Reverse(row.1));
+    let ranked = rank(transitions);
     println!(
         "TRANSITION|{} distinct transitions over {} pairs|{skipped} pairs skipped|the commonest appears {} times|measured",
         ranked.len(),
         ids.len() - 1 - skipped,
         ranked.first().map(|row| row.1).unwrap_or(0)
     );
-    let mut line = String::new();
-    for (key, count) in ranked.iter().take(10) {
-        line.push_str(&format!("[{} {} {} {}] over {} x{} | ", key.0[0], key.0[1], key.0[2], key.0[3], key.1, count));
-    }
-    println!("TOP10|{line}|measured");
+    println!("TOP10|{}|measured", top_line(&ranked));
 
     // the prediction with the commonest transition, over a sample
     let events: usize = std::env::var("EVENTS").ok().and_then(|v| v.parse().ok()).unwrap_or(20_000);
@@ -366,5 +375,51 @@ mod tests {
         let ratio = determinant(matrix).unwrap() as f64 / (denominator * denominator) as f64;
         let expected = determinant(next).unwrap() as f64 / determinant(current).unwrap() as f64;
         assert!((ratio - expected).abs() < 1e-9, "the transition lost the ratio");
+    }
+}
+
+#[cfg(test)]
+mod ordering {
+    use super::*;
+
+    fn build(counts: &[(([i128; 4], i128), u32)]) -> HashMap<([i128; 4], i128), u32> {
+        let mut map: HashMap<([i128; 4], i128), u32> = HashMap::new();
+        for (key, count) in counts.iter() {
+            *map.entry(*key).or_insert(0) += *count;
+        }
+        map
+    }
+
+    fn counts() -> Vec<(([i128; 4], i128), u32)> {
+        let mut out: Vec<(([i128; 4], i128), u32)> = Vec::new();
+        for index in 0..40i128 {
+            out.push((([index, -index, index + 1, 7], 34398), 1 + (index % 4) as u32));
+        }
+        out
+    }
+
+    /// Two maps built from the same counts in a different insertion order must print the same ten, whatever
+    /// order their own hash seeds give. Before the tiebreak the tenth place was decided by that order.
+    #[test]
+    fn the_top_ten_line_is_the_same_every_run() {
+        let counts = counts();
+        let mut reversed = counts.clone();
+        reversed.reverse();
+        let first = top_line(&rank(build(&counts)));
+        let second = top_line(&rank(build(&reversed)));
+        assert_eq!(first, second, "the top ten moved between two runs on the same counts");
+    }
+
+    /// The order stated as a property: count descending, and the key ascending inside a count.
+    #[test]
+    fn the_ranking_is_by_count_then_by_key() {
+        let ranked = rank(build(&counts()));
+        for window in ranked.windows(2) {
+            let (left, right) = (&window[0], &window[1]);
+            assert!(
+                left.1 > right.1 || (left.1 == right.1 && left.0 < right.0),
+                "the ranking is not count descending then key ascending"
+            );
+        }
     }
 }
