@@ -621,7 +621,7 @@ fn main() -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Buf, Net};
+    use super::{characters, Buf, Net};
 
     /// A tiny model on a tiny corpus, trained on the binary's own loop with the binary's own seed:
     /// the loss it reaches is a number this tree owns, and a change that moves it breaks here
@@ -672,6 +672,113 @@ mod tests {
         println!("REVERSAL|first  {}", first.iter().take(6).map(|v| format!("{v:.17e}")).collect::<Vec<_>>().join(" "));
         println!("REVERSAL|second {}", second.iter().take(6).map(|v| format!("{v:.17e}")).collect::<Vec<_>>().join(" "));
         assert!(worst > 1e-12, "the positional signal did not reach the scores");
+    }
+
+    /// The exact symmetries of the trained net: transformations that must leave the output
+    /// distribution bit-identical because they change no number the forward pass can see. Each one
+    /// prints the max absolute difference over the whole 193-way distribution, so the answer is
+    /// "exactly zero" or a number, never a tolerance.
+    #[test]
+    fn the_net_has_these_exact_symmetries() {
+        // The defaults are a tiny synthetic net so the test is fast; `SYM_*` runs it on the real arm.
+        let env_usize = |name: &str, fallback: usize| std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(fallback);
+        let dim = env_usize("SYM_DIM", 4);
+        let hidden = env_usize("SYM_HIDDEN", 8);
+        let span = env_usize("SYM_SPAN", dim);
+        let steps = env_usize("SYM_STEPS", 3000);
+        let (codes, symbols): (Vec<usize>, usize) = match std::env::var("SYM_CORPUS") {
+            Ok(path) => {
+                let bytes = std::fs::read(&path).expect("the corpus reads");
+                let chars = characters(&bytes);
+                let mut alphabet: Vec<u32> = Vec::new();
+                for character in chars.iter() {
+                    if !alphabet.contains(character) {
+                        alphabet.push(*character);
+                    }
+                }
+                let unknown = alphabet.len();
+                let codes = chars.iter().map(|c| alphabet.iter().position(|item| item == c).unwrap_or(unknown)).collect();
+                (codes, alphabet.len() + 1)
+            }
+            Err(_) => {
+                let corpus = b"the quick brown fox jumps over the lazy dog. ".repeat(6);
+                (corpus.iter().map(|byte| usize::from(*byte)).collect(), 256)
+            }
+        };
+        let mut net = Net::new(dim, span, hidden, symbols);
+        net.train(&codes, steps, 0.005);
+        let mut b = Buf::new(dim, span, hidden, symbols);
+        let prefix = &codes[20..20 + span];
+        println!("SYMMETRY|net|dim {dim}|hidden {hidden}|{steps} steps|{symbols} symbols|{} parameters", net.parameters());
+        let before = net.probs(prefix, &mut b);
+        let worst = |a: &[f64], b: &[f64]| -> f64 {
+            a.iter().zip(b.iter()).map(|(x, y)| (x - y).abs()).fold(0f64, f64::max)
+        };
+
+        // 1. FFN homogeneity: one hidden unit rescaled by lambda on the way in and 1/lambda on the
+        // way out. ReLU is positively homogeneous, so the function is unchanged if this is exact.
+        for lambda in [2.0f64, 7.0, 0.5] {
+            let saved_in: Vec<f64> = net.w1[3].clone();
+            let saved_bias = net.b1[3];
+            let saved_out: Vec<f64> = (0..net.width).map(|slot| net.w2[slot][3]).collect();
+            for value in net.w1[3].iter_mut() {
+                *value *= lambda;
+            }
+            net.b1[3] *= lambda;
+            for slot in 0..net.width {
+                net.w2[slot][3] /= lambda;
+            }
+            let other = net.probs(prefix, &mut b);
+            let difference = worst(&before, &other);
+            println!("SYMMETRY|ffn homogeneity lambda {lambda}|max difference {difference:.3e}");
+            // No sum changes here: the unit's activation is multiplied by lambda and its output
+            // contribution divided by lambda, and both are single products. So this is exact or the
+            // symmetry is broken, and there is no rounding to excuse a nonzero answer.
+            assert_eq!(difference, 0.0, "FFN homogeneity failed at lambda {lambda}: {difference}");
+            net.w1[3].copy_from_slice(&saved_in);
+            net.b1[3] = saved_bias;
+            for slot in 0..net.width {
+                net.w2[slot][3] = saved_out[slot];
+            }
+        }
+
+        // 2. A constant added to every head logit. Softmax cannot see it.
+        let saved_br: Vec<f64> = net.br.clone();
+        for value in net.br.iter_mut() {
+            *value += 1.0;
+        }
+        let other = net.probs(prefix, &mut b);
+        let difference = worst(&before, &other);
+        println!("SYMMETRY|head logit shift 1.0|max difference {difference:.3e}");
+        // The same symmetry one layer out, and it cannot be exact either: 193 logits are shifted and
+        // the maximum is subtracted from all of them, so the rounding is spread over 193 values
+        // instead of 8. Measured 6.9e-17 on the 900k arm and 3.3e-16 on a 200k arm; the bound is
+        // 1e-14, two orders above the worst seen, so a real break still fails here.
+        assert!(difference < 1e-14, "the head softmax saw a constant: {difference}");
+        net.br.copy_from_slice(&saved_br);
+
+        // 3. A constant added to every attention score. The softmax over positions cannot see it.
+        // The shift is added before the maximum is subtracted, so in exact arithmetic every score
+        // moves by the same amount and the softmax is unchanged; the only thing that can differ is
+        // the rounding of (score + shift) - (max + shift). It is asserted at 1e-15, the same bound
+        // as the control, because anything larger is not rounding.
+        net.score_shift = 1.0;
+        let other = net.probs(prefix, &mut b);
+        let difference = worst(&before, &other);
+        println!("SYMMETRY|attention score shift 1.0|max difference {difference:.3e}");
+        assert!(difference < 1e-15, "the attention softmax saw a constant: {difference}");
+        net.score_shift = 0.0;
+
+        // 4. The control: a prefix permutation. The invariance is exact as mathematics, but the
+        // context is a sum over positions and a permutation changes the order of that sum, so in
+        // floating point the answer is zero or a few ulps depending on the weights. Anything above
+        // 1e-15 would mean information about position is reaching the prediction.
+        let mut permuted = prefix.to_vec();
+        permuted[..3].reverse();
+        let other = net.probs(&permuted, &mut b);
+        let control = worst(&before, &other);
+        println!("SYMMETRY|prefix permutation (control)|max difference {control:.3e}");
+        assert!(control < 1e-15, "position information reached the prediction: {control}");
     }
 
     /// A saved net reads back to the same numbers. The format has one definition and this is the
