@@ -489,15 +489,19 @@ impl Net {
         let span = self.span;
         let mut probabilities = vec![0f64; self.symbols];
         let total_span = stream.len().saturating_sub(span).max(1);
-        for _ in 0..steps {
-            let shadow = if eisen() {
+        let every: usize = std::env::var("QEVERY").ok().and_then(|value| value.parse().ok()).unwrap_or(1);
+        for step in 0..steps {
+            // zero means the weights are quantised once, before the eval, and the training sees the
+            // full precision ones: the cheap version of the same measurement
+            let quantise_now = eisen() && every > 0 && step % every == 0;
+            let shadow = if quantise_now {
                 let held = gather(self);
                 each_tensor_mut(self, |row| quantise_row(row));
                 held
             } else {
                 Vec::new()
             };
-            let quantised = if eisen() { gather(self) } else { Vec::new() };
+            let quantised = if quantise_now { gather(self) } else { Vec::new() };
             let at = span + (next_of(&mut rng) as usize) % total_span;
             let target = stream[at];
             let window = &stream[at - span..at];
@@ -613,7 +617,7 @@ impl Net {
             }
             // the step moved the quantised weights; the same move lands on the full precision shadow,
             // which is the straight through estimator
-            if eisen() {
+            if quantise_now {
                 let moved = gather(self);
                 let mut next = shadow;
                 for slot in 0..moved.len() {
