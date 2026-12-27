@@ -2790,6 +2790,11 @@ pub struct Counter {
     coarse: HashMap<u32, Row, BuildHasherDefault<Multiply>>,
     unigram: Vec<u64>,
     total: u64,
+    /// Whether the level below the rows - the coarse rows and the counts with no context - stops
+    /// counting. A counter that reads a new document with its base held learns the new document's
+    /// contexts without moving the distribution it falls back to, which is the language it already
+    /// had.
+    freeze_base: bool,
     /// Contexts refused because the table was at its cap, so a run can say how
     /// much of the text met a table that had stopped growing.
     refused: u64,
@@ -2806,6 +2811,7 @@ impl Counter {
             coarse: HashMap::default(),
             unigram: vec![0u64; 256],
             total: 0,
+            freeze_base: false,
             refused: 0,
         }
     }
@@ -2836,6 +2842,12 @@ impl Counter {
     /// The coarse rows, keyed by the last two bytes.
     pub fn coarse_rows(&self) -> impl Iterator<Item = (u32, &[(u8, u32)])> {
         self.coarse.iter().map(|(key, row)| (*key, row.as_slice()))
+    }
+
+    /// Hold the base: the rows keep counting and the coarse level and the counts with no context do
+    /// not. Nothing else about the chain changes.
+    pub fn freeze_base(&mut self, freeze: bool) {
+        self.freeze_base = freeze;
     }
 
     /// The window the counter is holding, oldest first: the last `order` bytes it saw. A reader
@@ -3006,7 +3018,7 @@ impl Counter {
                 }
             }
         }
-        if self.order > 0 {
+        if self.order > 0 && !self.freeze_base {
             match self.coarse.get_mut(&coarse_key) {
                 Some(row) => bump(row, byte),
                 None => {
@@ -3014,8 +3026,10 @@ impl Counter {
                 }
             }
         }
-        self.unigram[usize::from(byte)] += 1;
-        self.total += 1;
+        if !self.freeze_base {
+            self.unigram[usize::from(byte)] += 1;
+            self.total += 1;
+        }
         self.advance(byte);
     }
 
@@ -4412,7 +4426,7 @@ pub fn build_clean_split() {
 
 /// The window and the width the binary attention is measured at.
 pub const BINARY_WINDOW: usize = 32;
-pub const BINARY_WIDTH: usize = 64;
+pub const BINARY_WIDTH: usize = 16;
 
 /// One block: the two projections, the bits they are read as, the scale, the gain and
 /// the bias a distance.
@@ -4609,6 +4623,13 @@ impl BinaryAttention {
     /// The same truncation for the head, which turns a hidden state into a price for every symbol.
     /// A rank-one head is one direction in the hidden space read out through one vector over the
     /// symbols: `symbols + width` numbers instead of `symbols * width`.
+    ///
+    /// THE HEAD CANNOT BE CUT THIS WAY, and the number that says so is 10.4 against 5.3. With a
+    /// rank-one head the logits are `sigma * u[symbol] * (v . hidden)`, so every symbol's logit is a
+    /// fixed number times one scalar: the distribution over the next symbol stops depending on the
+    /// input at all, and the cost goes to 10.4249 bits a character at width 32, worse than the 5.3 a
+    /// flat model over the alphabet costs |measured. The projections are rank one and the tables are
+    /// not: the head and the embedding are where the discrimination lives.
     pub fn rank_one_head(&mut self) {
         self.head = rank_one_matrix(&self.head, self.symbols, self.width);
         self.head_rank = 1;
@@ -4977,6 +4998,12 @@ pub struct BinaryMoments {
 /// run prints is comparable to 4.0518 and 3.3842 and not only to itself. `CHECK=1` runs
 /// the finite difference instead of training, and prints what the gradient said against
 /// what the cost actually does.
+///
+/// EVERY CUT THIS RUN REPORTS IS A TRUNCATION OF A TRAINED MATRIX. The rank-one projections are the
+/// singular triple of a matrix that was trained at full rank, not a model that was trained at rank
+/// one, so the figure says what those parameters were worth and not what a smaller model would have
+/// learned. 1,329 is not a trained result and must not be quoted as one; training at rank one is a
+/// different experiment and has not been run.
 pub fn binary_attention_run() {
     let train_path =
         std::env::var("TRAIN").unwrap_or_else(|_| "/downloads/arabic_train_clean.txt".to_string());
@@ -5062,7 +5089,9 @@ pub fn binary_attention_run() {
     // The parameter question, asked after training and not before: the projections the run learned
     // are replaced by their best rank-one approximation, so what comes out is what those 2,048
     // numbers were worth, measured on the number they were part of.
-    if std::env::var("RANK1").is_ok() {
+    // The stored model is rank one, which is what the 1,329-parameter figure was measured as: the
+    // projections are trained at full rank and truncated afterwards. `RANK=0` keeps them full.
+    if std::env::var("RANK").map(|value| value != "0").unwrap_or(true) {
         model.rank_one();
     }
     if std::env::var("HEAD1").is_ok() {

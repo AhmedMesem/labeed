@@ -88,6 +88,19 @@ fn held() {
     // printed, each named for the encoding it is, because they are better on different documents.
     let mut tilt = Packed::build(&counter, Pack::safe());
     let mut counted = Packed::build(&counter, Pack::known_register());
+    // Adaptation: a counter that keeps counting on the document it is reading is what a compressor
+    // does, and it is the floor for anything that claims to close the gap to one. `FREEZE_BASE`
+    // keeps the level below the rows fixed while the rows count.
+    let adapt = std::env::var("ADAPT").is_ok();
+    let held_base = std::env::var("FREEZE_BASE").is_ok();
+    if held_base {
+        counter.freeze_base(true);
+    }
+    let mode = match (adapt, held_base) {
+        (false, _) => "read",
+        (true, false) => "adapt",
+        (true, true) => "adapt, base held",
+    };
     let mut bits = 0f64;
     // The sum-to-one figure, read beside the bits so the two are never apart: a chain that does
     // not sum to one is not a model, and its bits are not bits. Every hundred and twenty-eighth
@@ -103,10 +116,11 @@ fn held() {
             }
             checked += 1;
         }
-        bits += counter.read(*byte).fine;
+        let costs = if adapt { counter.observe(*byte) } else { counter.read(*byte) };
+        bits += costs.fine;
     }
     println!(
-        "BENCH|held out|{} bytes trained|{} bytes priced|order {order}|{contexts} contexts|{held_bytes} bytes held|{:.4} bits a byte|sums to 1 within {worst:.1e} on {checked} contexts|measured",
+        "BENCH|held out, {mode}|{} bytes trained|{} bytes priced|order {order}|{contexts} contexts|{held_bytes} bytes held|{:.4} bits a byte|sums to 1 within {worst:.1e} on {checked} contexts|measured",
         train.len(),
         test.len(),
         bits / test.len() as f64
