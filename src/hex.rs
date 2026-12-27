@@ -3150,6 +3150,14 @@ impl Counter {
 
 /// What a packed table keeps and what it throws away. Every field is a budget decision, and every
 /// combination of them is measured the same way, so the frontier is a set of pairs and not a claim.
+///
+/// THE CHEAP NUMBER IS THE FIRST SIGN OF A BROKEN CHAIN. The first version of `total_bits` stored a
+/// row's total clipped to the field, which let a row's counts sum to more than its total. That table
+/// read 1.4000 bits a byte on the held-out document, better than the counter it came from, and it
+/// read that because its 256 probabilities summed to eleven: a distribution that sums to eleven can
+/// price a byte below what the truth costs, and every cheap number after it is arithmetic on a lie.
+/// The sum-to-one check caught it, and the next person to add a field here should assume it is the
+/// check that will catch them too.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Pack {
     /// How many low bits of a context key survive. Fewer bits means keys collide and share a row:
@@ -3195,6 +3203,22 @@ impl Pack {
 
     fn count_cap(&self) -> u32 {
         if self.count_bits >= 32 { u32::MAX } else { (1u32 << self.count_bits) - 1 }
+    }
+}
+
+impl Pack {
+    /// The configuration that lands: thirty-two key bits, eight-bit counts, the row's total stored
+    /// in eight bits beside them, and a row seen once not stored at all.
+    ///
+    /// It is the point on the frontier with no selection in it. Rows seen once are 27.6% of the
+    /// table on the clean Arabic split and dropping them moves the held-out number by nothing:
+    /// 299,747 bytes at 1.5704 against 912,675 bytes at 1.5704 on
+    /// /downloads/arabic_test_clean-1e7336f0.txt |measured. On a different Arabic document, 245,945
+    /// characters of Wikipedia articles the training text never held, the same table reads 3.6198
+    /// against the hashed table's 3.8162 |measured: a row with one observation is not evidence, and
+    /// on a register the counter has not seen it is worse than no row at all.
+    pub const fn safe() -> Pack {
+        Pack { key_bits: 32, count_bits: 8, tail: 0, min_total: 2, total_bits: 8 }
     }
 }
 
@@ -5030,6 +5054,7 @@ mod tests_frontier {
         }
         let packs = [
             Pack::default(),
+            Pack::safe(),
             Pack::new(32, 8, 0, 1).with_total(8),
             Pack::new(32, 8, 0, 2).with_total(8),
             Pack::new(24, 8, 4, 3).with_total(8),
@@ -5048,6 +5073,26 @@ mod tests_frontier {
         }
     }
 
+    /// The safe pack drops exactly the rows the table saw once, and keeps every other row and every
+    /// symbol: the memory it saves is the rows with one observation and nothing else.
+    #[test]
+    fn the_safe_pack_drops_only_the_rows_seen_once() {
+        let train = crate::train::prose(7, 40_000);
+        let mut counter = Counter::new(STREAM_ORDER, 1 << 16);
+        for byte in train.iter() {
+            counter.observe(*byte);
+        }
+        let once = counter
+            .fine_rows()
+            .filter(|(_, row)| row.iter().map(|(_, seen)| seen).sum::<u32>() == 1)
+            .count();
+        let entries: usize = counter.fine_rows().map(|(_, row)| row.len()).sum();
+        let packed = Packed::build(&counter, Pack::safe());
+        assert_eq!(packed.contexts(), counter.contexts() - once);
+        assert_eq!(packed.entries(), entries - once, "a dropped row is one symbol and nothing else");
+        assert!(packed.size() < counter.held(), "the packed table is smaller than the hashed one");
+    }
+
     /// And every configuration goes through the gate: a text with nothing in it must cost what
     /// nothing costs. Pruning is where a counter learns to be certain, so this is the test that
     /// catches a frontier point that is cheap because it is cheating.
@@ -5055,6 +5100,7 @@ mod tests_frontier {
     fn every_packed_configuration_passes_the_gate() {
         let packs = [
             Pack::default(),
+            Pack::safe(),
             Pack::new(32, 8, 0, 1).with_total(8),
             Pack::new(32, 8, 0, 2).with_total(8),
             Pack::new(24, 8, 8, 3).with_total(8),
