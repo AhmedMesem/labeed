@@ -59,6 +59,14 @@ fn counter(size: usize) {
 /// ```text
 /// TRAIN=... TEST=... ORDER=6 cargo run --release --bin bench -- held
 /// ```
+///
+/// THIS IS A WITHIN-REGISTER FIGURE AND IT HAS TO BE QUOTED AS ONE. 1.5704 bits a byte is what the
+/// counter reads on /downloads/arabic_test_clean-1e7336f0.txt, a document from the same source and
+/// the same register as the training text. On 245,945 characters of Arabic Wikipedia the training
+/// text never held - a different register, different articles, the same language - the same counter
+/// reads 3.8162, and with the safe pack 3.6198 |measured. Both are honest and they are not the same
+/// claim: any comparison against published work has to say which one it is quoting, because the
+/// second says the counter reads Arabic it has met and the first says it reads Arabic at all.
 fn held() {
     let path = |name: &str, fallback: &str| -> String {
         std::env::var(name).unwrap_or_else(|_| fallback.to_string())

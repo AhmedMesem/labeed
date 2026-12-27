@@ -79,6 +79,19 @@ fn main() {
     };
     for pack in packs {
         let mut packed = Packed::build(&counter, pack);
+        if std::env::var("MISS").is_ok() {
+            let (held, held_count, missing, missing_count) = packed.held_out_split(&test);
+            println!(
+                "MISS|key {}|count {}|tail {}|min {}|total {}|held rows: {held_count} positions, {held:.4} bits|missing rows: {missing_count} positions, {missing:.4} bits|{:.4} bits a position held|{:.4} bits a position missing|measured",
+                pack.key_bits,
+                pack.count_bits,
+                pack.tail,
+                pack.min_total,
+                pack.total_bits,
+                held / held_count.max(1) as f64,
+                missing / missing_count.max(1) as f64
+            );
+        }
         let (bits, worst, checked) = packed.held_out(&test);
         let (gate, unigram) = noise_gate(pack);
         println!(
