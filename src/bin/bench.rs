@@ -89,15 +89,18 @@ fn held() {
     let mut tilt = Packed::build(&counter, Pack::safe());
     let mut counted = Packed::build(&counter, Pack::known_register());
     // Adaptation: a counter that keeps counting on the document it is reading is what a compressor
-    // does, and it is the floor for anything that claims to close the gap to one. `FREEZE_BASE`
-    // keeps the level below the rows fixed while the rows count.
-    let adapt = std::env::var("ADAPT").is_ok();
+    // does, and it is the floor for anything that claims to close the gap to one. It is what this
+    // bench does with nothing set, because the frozen reading is the one that has to be asked for:
+    // on the document from another register it is 3.8162 against 1.7879 |measured.
+    // `FROZEN` reads without counting, and `FREEZE_BASE` keeps the level below the rows fixed while
+    // the rows count.
+    let adapt = std::env::var("FROZEN").is_err();
     let held_base = std::env::var("FREEZE_BASE").is_ok();
     if held_base {
         counter.freeze_base(true);
     }
     let mode = match (adapt, held_base) {
-        (false, _) => "read",
+        (false, _) => "frozen",
         (true, false) => "adapt",
         (true, true) => "adapt, base held",
     };
