@@ -2955,6 +2955,12 @@ impl Counter {
         }
     }
 
+    /// Whether the fine table holds the context the reader is standing in. A run that asks this is
+    /// asking how much of what it is reading it has already counted.
+    pub fn holds(&self) -> bool {
+        self.order >= 3 && self.fine.contains_key(&self.key())
+    }
+
     /// What the byte after the current context costs, before it is counted.
     pub fn cost(&self, target: u8) -> Costs {
         let fine = if self.order >= 3 { Some(self.key()) } else { None };
