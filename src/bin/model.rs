@@ -2111,6 +2111,35 @@ fn decoder_check() -> Result<(), String> {
     Ok(())
 }
 
+fn save_checkpoint(path: &str, net: &Net, steps: usize) -> std::io::Result<()> {
+    use std::io::Write;
+    let flat = gather(net);
+    let mut file = std::fs::File::create(path)?;
+    file.write_all(b"RUTRIX1\0")?;
+    file.write_all(&(steps as u64).to_le_bytes())?;
+    file.write_all(&(flat.len() as u64).to_le_bytes())?;
+    for value in flat.iter() { file.write_all(&value.to_le_bytes())?; }
+    file.flush()
+}
+
+fn load_checkpoint(path: &str, net: &mut Net) -> std::io::Result<usize> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)?.read_to_end(&mut bytes)?;
+    if bytes.len() < 24 || &bytes[0..8] != b"RUTRIX1\0" { return Ok(0); }
+    let steps = u64::from_le_bytes(bytes[8..16].try_into().unwrap_or([0; 8])) as usize;
+    let count = u64::from_le_bytes(bytes[16..24].try_into().unwrap_or([0; 8])) as usize;
+    if bytes.len() < 24 + count * 8 { return Ok(0); }
+    let mut flat = Vec::with_capacity(count);
+    for at in 0..count {
+        let start = 24 + at * 8;
+        flat.push(f64::from_le_bytes(bytes[start..start + 8].try_into().unwrap_or([0; 8])));
+    }
+    if flat.len() != gather(net).len() { return Ok(0); }
+    scatter(net, &flat);
+    Ok(steps)
+}
+
 fn main() -> Result<(), String> {
     if std::env::var("MODE").map(|value| value == "link").unwrap_or(false) {
         return link();
@@ -2256,7 +2285,25 @@ fn main() -> Result<(), String> {
 
     let mut net = Net::new(width, span, hidden, unknown + 1, rows, seed);
     let started = std::time::Instant::now();
-    net.train(&train, &phi, &seq, prime_mode, steps, rate, seed.wrapping_add(1));
+    let checkpoint = std::env::var("CKPT").ok();
+    let chunk: usize = std::env::var("CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(usize::MAX);
+    let mut done: usize = 0;
+    if let Some(path) = &checkpoint
+        && std::env::var("RESUME").map(|value| value == "1").unwrap_or(false)
+    {
+        done = load_checkpoint(path, &mut net).unwrap_or(0);
+    }
+    while done < steps {
+        let take = chunk.min(steps - done);
+        net.train(&train, &phi, &seq, prime_mode, take, rate, seed.wrapping_add(1).wrapping_add(done as u64));
+        done += take;
+        if let Some(path) = &checkpoint
+            && let Err(error) = save_checkpoint(path, &net, done)
+        {
+            return Err(format!("checkpoint {path}: {error}"));
+        }
+        eprintln!("STEP|{done} of {steps}");
+    }
     // the deployed model carries the lattice weights, so the eval reads the quantised ones
     if eisen() {
         each_tensor_mut(&mut net, |row| quantise_row(row));
