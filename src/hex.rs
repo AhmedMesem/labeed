@@ -4917,8 +4917,8 @@ pub fn build_clean_split() {
 // ---------------------------------------------------------------------------
 // The binary transformer: the attention port that was measured at 3.3842.
 //
-// The shape is the one the deleted `model.rs` ran, written again here because the
-// file it lived in is gone: an int8-free embedding and head, and blocks whose
+// The shape is the one an earlier model ran, written again here because the file
+// it lived in is gone: an int8-free embedding and head, and blocks whose
 // queries and keys are one bit a weight. A score is the popcount of an xnor of two
 // packed projections - `(2 * matches - D) * scale` - plus a learned bias a distance,
 // a real softmax over the keys behind the query, a mix of the window, and a real
