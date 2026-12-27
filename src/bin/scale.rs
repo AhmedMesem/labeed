@@ -158,6 +158,125 @@ impl Net {
         }
     }
 
+    /// The weights as text, seventeen significant digits a value, so the file reads back to the
+    /// same bits. One line a matrix header, then its values.
+    fn write(&self, path: &str) -> Result<(), String> {
+        let mut out = String::new();
+        out.push_str("rutrix-scale-weights 1\n");
+        out.push_str(&format!(
+            "shape {} {} {} {} {:.17e} {}\n",
+            self.width, self.span, self.hidden, self.symbols, self.gain, self.seed
+        ));
+        let matrices: [(&str, &Vec<Vec<f64>>); 7] = [
+            ("embed", &self.embed),
+            ("wq", &self.wq),
+            ("wk", &self.wk),
+            ("wv", &self.wv),
+            ("w1", &self.w1),
+            ("w2", &self.w2),
+            ("wr", &self.wr),
+        ];
+        for (name, matrix) in matrices {
+            out.push_str(&format!("matrix {name} {} {}\n", matrix.len(), matrix[0].len()));
+            for row in matrix.iter() {
+                for value in row.iter() {
+                    out.push_str(&format!("{value:.17e} "));
+                }
+                out.push('\n');
+            }
+        }
+        let vectors: [(&str, &Vec<f64>); 3] = [("b1", &self.b1), ("b2", &self.b2), ("br", &self.br)];
+        for (name, vector) in vectors {
+            out.push_str(&format!("vector {name} {}\n", vector.len()));
+            for value in vector.iter() {
+                out.push_str(&format!("{value:.17e} "));
+            }
+            out.push('\n');
+        }
+        std::fs::write(path, out).map_err(|e| format!("{path}: {e}"))
+    }
+
+    fn read(path: &str) -> Result<Net, String> {
+        let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+        let mut lines = text.lines();
+        let first = lines.next().ok_or_else(|| format!("{path} is empty"))?;
+        if !first.starts_with("rutrix-scale-weights") {
+            return Err(format!("{path} is not a weights file"));
+        }
+        let shape: Vec<&str> = lines.next().ok_or_else(|| format!("{path}: no shape"))?.split_whitespace().collect();
+        if shape.len() != 6 || shape[0] != "shape" {
+            return Err(format!("{path}: shape line is not a shape"));
+        }
+        let number = |text: &str| -> Result<f64, String> { text.parse::<f64>().map_err(|_| format!("{path}: {text} is not a number")) };
+        let width: usize = shape[1].parse().map_err(|_| format!("{path}: bad width"))?;
+        let span: usize = shape[2].parse().map_err(|_| format!("{path}: bad span"))?;
+        let hidden: usize = shape[3].parse().map_err(|_| format!("{path}: bad hidden"))?;
+        let symbols: usize = shape[4].parse().map_err(|_| format!("{path}: bad symbols"))?;
+        let gain = number(shape[5])?;
+        let seed: u64 = shape[6].parse().map_err(|_| format!("{path}: bad seed"))?;
+        let mut matrices: Vec<Vec<Vec<f64>>> = Vec::new();
+        let mut vectors: Vec<Vec<f64>> = Vec::new();
+        while let Some(line) = lines.next() {
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            if parts.is_empty() {
+                continue;
+            }
+            match parts[0] {
+                "matrix" => {
+                    let rows: usize = parts[2].parse().map_err(|_| format!("{path}: bad rows"))?;
+                    let cols: usize = parts[3].parse().map_err(|_| format!("{path}: bad cols"))?;
+                    let mut matrix = Vec::with_capacity(rows);
+                    for _ in 0..rows {
+                        let values: Vec<f64> = lines
+                            .next()
+                            .ok_or_else(|| format!("{path}: matrix ends early"))?
+                            .split_whitespace()
+                            .map(number)
+                            .collect::<Result<_, _>>()?;
+                        if values.len() != cols {
+                            return Err(format!("{path}: row is {} values, not {cols}", values.len()));
+                        }
+                        matrix.push(values);
+                    }
+                    matrices.push(matrix);
+                }
+                "vector" => {
+                    let values: Vec<f64> = lines
+                        .next()
+                        .ok_or_else(|| format!("{path}: vector ends early"))?
+                        .split_whitespace()
+                        .map(number)
+                        .collect::<Result<_, _>>()?;
+                    vectors.push(values);
+                }
+                other => return Err(format!("{path}: {other} is not a section")),
+            }
+        }
+        if matrices.len() != 7 || vectors.len() != 3 {
+            return Err(format!("{path}: {} matrices and {} vectors, not 7 and 3", matrices.len(), vectors.len()));
+        }
+        let mut it = matrices.into_iter();
+        let mut rest = vectors.into_iter();
+        Ok(Net {
+            width,
+            span,
+            hidden,
+            symbols,
+            embed: it.next().unwrap(),
+            wq: it.next().unwrap(),
+            wk: it.next().unwrap(),
+            wv: it.next().unwrap(),
+            w1: it.next().unwrap(),
+            w2: it.next().unwrap(),
+            wr: it.next().unwrap(),
+            b1: rest.next().unwrap(),
+            b2: rest.next().unwrap(),
+            br: rest.next().unwrap(),
+            gain,
+            seed,
+        })
+    }
+
     fn parameters(&self) -> usize {
         self.symbols * self.width * 2 + self.symbols + 3 * self.width * self.width
             + self.hidden * self.width + self.hidden + self.width * self.hidden + self.width + 1
@@ -413,7 +532,16 @@ fn main() -> Result<(), String> {
 
     let started = std::time::Instant::now();
     let mut net = Net::new(width, window, hidden, symbols);
-    net.train(&train, steps, rate);
+    // `SAVE_WEIGHTS` writes the trained weights so another binary can price the description of the
+    // model without training it again; `LOAD_WEIGHTS` reads them back and skips the training, which
+    // is what makes one training run affordable to score against several evals.
+    match std::env::var("LOAD_WEIGHTS") {
+        Ok(path) => net = Net::read(&path)?,
+        Err(_) => net.train(&train, steps, rate),
+    }
+    if let Ok(path) = std::env::var("SAVE_WEIGHTS") {
+        net.write(&path)?;
+    }
     let trained = started.elapsed();
     println!(
         "SCALE|{mode}|window {window}|dim {width}|hidden {hidden}|{steps} steps|{symbols} symbols|{} parameters|{} bytes|{} ms|measured",
