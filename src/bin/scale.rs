@@ -1,3 +1,5 @@
+//! A MEASUREMENT REFERENCE, NOT A MODEL: the character-level transformer every number in the notes was
+//! taken on. It stays so those numbers can be reproduced; new work belongs in `model`, not here.
 //! One network, one corpus, four registers, at whatever width, window and step count the
 //! environment asks for. This is the harness for the byte-versus-character question: the same
 //! network `attention_run` trains, with the dimensions lifted out of the constants so the two
