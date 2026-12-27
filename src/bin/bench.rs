@@ -139,6 +139,27 @@ fn held() {
         counted.entries(),
         counted.size()
     );
+    // The four numbers that belong together and must never be quoted apart: what the table holds,
+    // what it reads on the document from its own register, what it reads on one from another, and
+    // what an adapting counter reads on that same other document.
+    if let Ok(other_path) = std::env::var("OTHER") {
+        let other = std::fs::read(&other_path).expect("the other bytes");
+        let mut across = Packed::build(&counter, Pack::safe());
+        let (across_bits, _, _) = across.held_out(&other);
+        let mut adaptive = Counter::new(order, 4 << 20);
+        for byte in train.iter() {
+            adaptive.observe(*byte);
+        }
+        let mut adaptive_bits = 0f64;
+        for byte in other.iter() {
+            adaptive_bits += adaptive.observe(*byte).fine;
+        }
+        println!(
+            "BENCH|summary|{} bytes|{tilt_bits:.4} within register|{across_bits:.4} across registers|{:.4} adaptive across|measured",
+            tilt.size(),
+            adaptive_bits / other.len() as f64
+        );
+    }
 }
 
 /// The page path: strip a page to text and train on it, with no network in the way.

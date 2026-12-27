@@ -2780,6 +2780,16 @@ pub struct Costs {
 }
 
 /// The counter, counting as the bytes arrive.
+///
+/// THE FOUR NUMBERS, ALWAYS QUOTED TOGETHER. Trained on /downloads/arabic_train_clean-34f5ee3d.txt,
+/// read on /downloads/arabic_test_clean-1e7336f0.txt (the same register as the training text) and on
+/// 245,945 characters of Arabic Wikipedia from articles it never held (a different register):
+/// 216,452 bytes of table, 1.7454 bits a byte within register, 3.3744 across registers, and 1.7879
+/// for a counter that keeps counting on the document it reads |measured. A compressor reads that same
+/// Wikipedia document at 1.529 (bzip2) and 1.486 (ppmd), so the cross-register gap is adaptation and
+/// not the model: adapting closes 2.03 of the 2.29 bits between the static number and bzip2, and
+/// holding the base fixed while the rows adapt gives 0.33 of that back. Any comparison against
+/// published work has to say which of the four it is quoting.
 pub struct Counter {
     order: usize,
     cap: usize,
