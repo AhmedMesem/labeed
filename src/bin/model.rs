@@ -2385,6 +2385,57 @@ fn main() -> Result<(), String> {
         correct as f64 / positions as f64,
         if held_positions > 0 { bits_held / held_positions as f64 } else { f64::NAN }
     );
+    if std::env::var("GEN").map(|value| value == "1").unwrap_or(false) {
+        let count: usize = std::env::var("GEN_N").ok().and_then(|v| v.parse().ok()).unwrap_or(200);
+        let prompt_len: usize = std::env::var("GEN_PROMPT").ok().and_then(|v| v.parse().ok()).unwrap_or(20);
+        let temperature: f64 = std::env::var("TEMP").ok().and_then(|v| v.parse().ok()).unwrap_or(1.0);
+        let topk: usize = std::env::var("TOPK").ok().and_then(|v| v.parse().ok()).unwrap_or(40);
+        let vocabulary = unknown + 1;
+        let render = |id: usize| -> String {
+            if id == unknown { return "<unk>".to_string(); }
+            table[id].iter().filter_map(|code| char::from_u32(*code)).collect::<String>()
+        };
+        let mut context: Vec<usize> = train[..prompt_len.min(train.len())].to_vec();
+        let mut rng = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        let mut out: Vec<String> = context.iter().map(|id| render(*id)).collect();
+        let started_gen = std::time::Instant::now();
+        let mut generated = 0usize;
+        let mut entropy_total = 0f64;
+        for _ in 0..count {
+            let window = &context[context.len() - span..];
+            let (logits, _) = net.forward(window, &phi, prime_mode, false);
+            let mut order: Vec<usize> = (0..logits.len()).collect();
+            order.sort_by(|a, b| logits[*b].partial_cmp(&logits[*a]).unwrap_or(std::cmp::Ordering::Equal));
+            let keep = if topk == 0 { order.len() } else { topk.min(order.len()) };
+            let peak = logits[order[0]];
+            let weights: Vec<f64> = order[..keep].iter().map(|id| ((logits[*id] - peak) / temperature).exp()).collect();
+            let total: f64 = weights.iter().sum();
+            let mut draw = ((next_of(&mut rng) >> 11) as f64) / ((1u64 << 53) as f64) * total;
+            let mut pick = order[0];
+            for (at, weight) in weights.iter().enumerate() {
+                draw -= weight;
+                if draw <= 0.0 { pick = order[at]; break; }
+            }
+            let mut total_weight = 0f64;
+            for value in logits.iter() { total_weight += ((value - peak) / temperature).exp(); }
+            if total_weight > 0.0 {
+                let mut entropy = 0f64;
+                for value in logits.iter() {
+                    let probability = ((value - peak) / temperature).exp() / total_weight;
+                    if probability > 1e-300 { entropy -= probability * probability.ln(); }
+                }
+                entropy_total += entropy / std::f64::consts::LN_2;
+            }
+            out.push(render(pick));
+            context.push(pick);
+            if context.len() > span { let cut = context.len() - span; context.drain(..cut); }
+            generated += 1;
+        }
+        let seconds = started_gen.elapsed().as_secs_f64();
+        println!("GEN|{:.1} words a second|{} words|temperature {}|top-k {}|prompt {} words|measured", generated as f64 / seconds.max(1e-9), generated, temperature, topk, prompt_len);
+        println!("ENTROPY|{:.4} bits a step|{:.4} is log2 of the vocabulary|measured", entropy_total / generated.max(1) as f64, (vocabulary as f64).log2());
+        println!("TEXT|{}", out.join(" "));
+    }
     Ok(())
 }
 
