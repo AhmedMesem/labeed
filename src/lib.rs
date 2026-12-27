@@ -10,6 +10,9 @@
 
 pub mod hex;
 
+/// Bytes to symbols and back, total over every byte: the ground every measurement stands on.
+pub mod encode;
+
 /// The corpus the measurements run on, and nothing else.
 pub mod train;
 
