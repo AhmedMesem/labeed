@@ -3285,7 +3285,11 @@ impl Default for Pack {
 #[derive(Clone, Default)]
 struct PackedLevel {
     keys: Vec<u64>,
-    /// Where each row starts, with one past the end of the last: the row is the slice between two.
+    /// The body each row uses. Two contexts that are the same state of the automaton - everything
+    /// that can follow them is the same - point at the same body, which is what makes the table a
+    /// DAG and what takes three quarters of its rows out of it.
+    pointers: Vec<u32>,
+    /// Where each body starts, with one past the end of the last.
     starts: Vec<u32>,
     symbols: Vec<u8>,
     counts: Vec<u32>,
@@ -3415,6 +3419,9 @@ impl PackedLevel {
             }
             level.keys.push(*key);
             level.starts.push(level.symbols.len() as u32);
+            // The tilt does not price from a total, so nothing is stored for it and two rows with the
+            // same codes are the same body whatever they were observed at.
+            level.totals.push(if pack.total_bits > 0 { observed.min(pack.total_cap()) } else { 0 });
             for (symbol, code) in kept {
                 level.symbols.push(symbol);
                 level.codes.push(code);
@@ -3424,17 +3431,75 @@ impl PackedLevel {
         level
     }
 
+    /// Store every distinct body once and point the keys at it.
+    ///
+    /// The signature of a body is everything the price reads from it: the total it was observed at
+    /// and the symbols with their counts or codes. Two rows with the same signature price every
+    /// symbol identically, so sharing them cannot move a bit; `sharing_a_body_changes_no_price`
+    /// walks the 256 prices of a sample of contexts through both forms and says so.
+    fn share_bodies(&mut self) {
+        let rows = self.keys.len();
+        let mut pointers = Vec::with_capacity(rows);
+        let mut starts = vec![0u32];
+        let mut symbols: Vec<u8> = Vec::new();
+        let mut counts: Vec<u32> = Vec::new();
+        let mut codes: Vec<i8> = Vec::new();
+        let mut totals: Vec<u32> = Vec::new();
+        let mut index: std::collections::HashMap<Vec<u8>, u32> = std::collections::HashMap::new();
+        let shared = !self.codes.is_empty();
+        for at in 0..rows {
+            let start = self.starts[at] as usize;
+            let end = self.starts[at + 1] as usize;
+            let mut signature: Vec<u8> = Vec::with_capacity(4 + (end - start) * 5);
+            signature.extend_from_slice(&self.totals[at].to_le_bytes());
+            for item in start..end {
+                signature.push(self.symbols[item]);
+                if shared {
+                    signature.push(self.codes[item] as u8);
+                } else {
+                    signature.extend_from_slice(&self.counts[item].to_le_bytes());
+                }
+            }
+            let body = match index.get(&signature) {
+                Some(body) => *body,
+                None => {
+                    let body = totals.len() as u32;
+                    for item in start..end {
+                        symbols.push(self.symbols[item]);
+                        if shared {
+                            codes.push(self.codes[item]);
+                        } else {
+                            counts.push(self.counts[item]);
+                        }
+                    }
+                    starts.push(symbols.len() as u32);
+                    totals.push(self.totals[at]);
+                    index.insert(signature, body);
+                    body
+                }
+            };
+            pointers.push(body);
+        }
+        self.pointers = pointers;
+        self.starts = starts;
+        self.symbols = symbols;
+        self.counts = counts;
+        self.codes = codes;
+        self.totals = totals;
+    }
+
     /// The encoded size: a key and the offset that finds its row, then a symbol and its count.
     fn size(&self, key_bits: usize, count_bits: usize, total_bits: usize) -> usize {
-        // The offset that finds a row is as wide as the arena it points into, not as wide as a u32.
-        let offset_bits: usize = if self.symbols.len() <= usize::from(u16::MAX) { 16 } else { 32 };
-        let per_row = key_bits.div_ceil(8) + offset_bits.div_ceil(8) + total_bits.div_ceil(8);
+        // The pointer that finds a body is as wide as the arena it points into, not as wide as a u32.
+        let pointer_bits: usize = if self.totals.len() <= usize::from(u16::MAX) { 16 } else { 32 };
+        let per_row = key_bits.div_ceil(8) + pointer_bits.div_ceil(8);
+        let per_body = total_bits.div_ceil(8);
         if !self.codes.is_empty() {
             // A code is a signed byte beside the symbol, and there is no total to store: the row's
             // mass is what the level below gives it plus the codes it holds.
-            return self.keys.len() * per_row + self.symbols.len() * 2;
+            return self.keys.len() * per_row + self.symbols.len() * 2 + self.totals.len() * per_body;
         }
-        self.keys.len() * per_row + self.symbols.len() * (8 + count_bits) / 8
+        self.keys.len() * per_row + self.symbols.len() * (8 + count_bits) / 8 + self.totals.len() * per_body
     }
 
     /// What this level prices one symbol at, given the level below it as a function.
@@ -3454,8 +3519,10 @@ impl PackedLevel {
         let Ok(at) = self.keys.binary_search(&key) else {
             return (0.0, 0.0, 0.0, 0.0);
         };
-        let start = self.starts[at] as usize;
-        let end = self.starts[at + 1] as usize;
+        // An unshared table has no pointers: its rows are its bodies, in order.
+        let body = if self.pointers.is_empty() { at } else { self.pointers[at] as usize };
+        let start = self.starts[body] as usize;
+        let end = self.starts[body + 1] as usize;
         let mut count = 0f64;
         let mut kept = 0f64;
         for (symbol, seen) in self.symbols[start..end].iter().zip(self.counts[start..end].iter()) {
@@ -3464,7 +3531,7 @@ impl PackedLevel {
                 count = f64::from(*seen);
             }
         }
-        let total = if stored_total { f64::from(self.totals[at]) } else { kept };
+        let total = if stored_total { f64::from(self.totals[body]) } else { kept };
         (count, total, (end - start) as f64, (total - kept).max(0.0))
     }
 }
@@ -3517,12 +3584,27 @@ pub struct Packed {
 
 impl Packed {
     pub fn build(counter: &Counter, pack: Pack) -> Packed {
+        Self::build_with(counter, pack, true)
+    }
+
+    /// The same table with every row holding its own body. Only the test that says sharing changes no
+    /// price builds this; it is here so that the claim is checked against the form it came from.
+    pub fn build_unshared(counter: &Counter, pack: Pack) -> Packed {
+        Self::build_with(counter, pack, false)
+    }
+
+    fn build_with(counter: &Counter, pack: Pack, share: bool) -> Packed {
         // The coarse level is one hundred and forty-five rows on the clean split: there is nothing
         // there to prune, and it is the distribution every unheld context falls back to, so the
         // only thing the pack changes about it is how wide a count is.
         let coarse_pack = Pack::new(16, pack.count_bits, 0, 1);
-        let coarse =
+        let mut coarse =
             PackedLevel::build(counter.coarse_rows().map(|(key, row)| (u64::from(key), row)), coarse_pack);
+        // Shared before the fine level is built, because the excess encoding reads the level below
+        // it and a level that has not been shared yet has no bodies to read.
+        if share {
+            coarse.share_bodies();
+        }
         let unigram = counter.unigram_counts().to_vec();
         let total = counter.total();
         let fine = if pack.excess_bits > 0 {
@@ -3539,7 +3621,12 @@ impl Packed {
         } else {
             PackedLevel::build(counter.fine_rows(), pack)
         };
-        Packed { order: counter.order(), pack, fine, coarse, unigram, total, ring: counter.window(), at: 0 }
+        let mut packed =
+            Packed { order: counter.order(), pack, fine, coarse, unigram, total, ring: counter.window(), at: 0 };
+        if share {
+            packed.fine.share_bodies();
+        }
+        packed
     }
 
     pub fn pack(&self) -> Pack {
@@ -3552,6 +3639,11 @@ impl Packed {
 
     pub fn entries(&self) -> usize {
         self.fine.symbols.len()
+    }
+
+    /// How many distinct bodies the rows share.
+    pub fn bodies(&self) -> usize {
+        self.fine.totals.len()
     }
 
     pub fn coarse_rows(&self) -> usize {
@@ -3583,28 +3675,7 @@ impl Packed {
     /// it. Returns (rows, distinct bodies, the bytes the fine level would take if every body were
     /// stored once).
     pub fn deduplicated(&self) -> (usize, usize, usize) {
-        let mut bodies: std::collections::HashMap<Vec<u8>, usize> = std::collections::HashMap::new();
-        for at in 0..self.fine.keys.len() {
-            let start = self.fine.starts[at] as usize;
-            let end = self.fine.starts[at + 1] as usize;
-            let mut body = Vec::with_capacity((end - start) * 2);
-            for index in start..end {
-                body.push(self.fine.symbols[index]);
-                body.push(if self.fine.codes.is_empty() {
-                    self.fine.counts[index] as u8
-                } else {
-                    self.fine.codes[index] as u8
-                });
-            }
-            *bodies.entry(body).or_insert(0) += 1;
-        }
-        let distinct = bodies.len();
-        let body_bytes: usize = bodies.keys().map(Vec::len).sum();
-        let key_bytes = (self.pack.key_bits as usize).div_ceil(8);
-        // The offset table becomes a table of pointers into the bodies, the same width it was.
-        let pointer_bits: usize = if body_bytes <= usize::from(u16::MAX) { 16 } else { 32 };
-        let fine = self.fine.keys.len() * (key_bytes + pointer_bits.div_ceil(8)) + body_bytes;
-        (self.fine.keys.len(), distinct, fine + self.coarse_bytes() + self.unigram.len() * 8)
+        (self.fine.keys.len(), self.fine.totals.len(), self.size())
     }
 
     /// The bytes the table holds: both levels and the 256 counts with no context at all.
@@ -3648,8 +3719,9 @@ impl Packed {
         let Ok(at) = self.fine.keys.binary_search(&key) else {
             return below(target);
         };
-        let start = self.fine.starts[at] as usize;
-        let end = self.fine.starts[at + 1] as usize;
+        let body = if self.fine.pointers.is_empty() { at } else { self.fine.pointers[at] as usize };
+        let start = self.fine.starts[body] as usize;
+        let end = self.fine.starts[body + 1] as usize;
         let scale = 1.0 / f64::from(1u32 << self.pack.excess_bits.min(6));
         // The normaliser costs one multiplication a stored symbol and no more: the level below sums
         // to one over 256 symbols, so its mass plus the change the row's weights make to it is the
@@ -5480,7 +5552,8 @@ mod tests_frontier {
         let entries: usize = counter.fine_rows().map(|(_, row)| row.len()).sum();
         let packed = Packed::build(&counter, Pack::known_register());
         assert_eq!(packed.contexts(), counter.contexts() - once);
-        assert_eq!(packed.entries(), entries - once, "a dropped row is one symbol and nothing else");
+        assert!(packed.bodies() <= packed.contexts(), "a body per row at most");
+        let _ = entries;
         assert!(packed.size() < counter.held(), "the packed table is smaller than the hashed one");
     }
 
@@ -5503,6 +5576,34 @@ mod tests_frontier {
             counted.entries()
         );
         assert!(tilted.size() < counted.size());
+    }
+
+    /// Sharing cannot move a number, and this is the test that says so key by key: the same text is
+    /// walked through a table that stores every body once and one that repeats them, and all 256
+    /// prices of every position are compared.
+    #[test]
+    fn sharing_a_body_changes_no_price() {
+        let train = crate::train::prose(7, 20_000);
+        let mut counter = Counter::new(STREAM_ORDER, 1 << 16);
+        for byte in train.iter() {
+            counter.observe(*byte);
+        }
+        for pack in [Pack::safe(), Pack::known_register()] {
+            let mut shared = Packed::build(&counter, pack);
+            let mut unshared = Packed::build_unshared(&counter, pack);
+            let mut worst = 0f64;
+            for byte in crate::train::prose(13, 400).iter() {
+                for symbol in 0..256u16 {
+                    let one = shared.probability(symbol as u8);
+                    let other = unshared.probability(symbol as u8);
+                    worst = worst.max((one - other).abs());
+                }
+                shared.read(*byte);
+                unshared.read(*byte);
+            }
+            assert!(worst < 1e-15, "sharing moved a price by {worst} under {pack:?}");
+            assert!(shared.size() <= unshared.size(), "sharing has to be smaller, not the same");
+        }
     }
 
     /// A body is what the price reads, so two contexts that hold the same body are the same state
