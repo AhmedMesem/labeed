@@ -53,6 +53,7 @@ record.
 | `combine` | the table and the network on the same positions: both alone, the gate and the mix |
 | `quant` | the same trained network in f64, int8 and binary: bits a byte, V in bytes, and the crossover |
 | `gf2` | a net whose forward pass and fitting are both in GF(2): the affine part, the conjunctions, and what each earns |
+| `describe` | what the trained weights would cost as a description: distinct values, the dictionary, the entropy, and exact repeats |
 
 The corpora are paths on the machine the note was written on; the command behind each figure is
 written beside it.
