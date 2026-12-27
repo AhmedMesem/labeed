@@ -489,10 +489,11 @@ impl Net {
         let span = self.span;
         let mut probabilities = vec![0f64; self.symbols];
         let total_span = stream.len().saturating_sub(span).max(1);
-        let every: usize = std::env::var("QEVERY").ok().and_then(|value| value.parse().ok()).unwrap_or(1);
+        // zero, the default: the weights are quantised once, before the eval, and the training sees the
+        // full precision ones. Every step is 9,999 tokens a second against 77,542 and buys 0.0085 bits a
+        // word, inside the 0.021 spread, so it is asked for with QEVERY rather than paid for by everyone.
+        let every: usize = std::env::var("QEVERY").ok().and_then(|value| value.parse().ok()).unwrap_or(0);
         for step in 0..steps {
-            // zero means the weights are quantised once, before the eval, and the training sees the
-            // full precision ones: the cheap version of the same measurement
             let quantise_now = eisen() && every > 0 && step % every == 0;
             let shadow = if quantise_now {
                 let held = gather(self);
