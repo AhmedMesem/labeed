@@ -227,6 +227,120 @@ fn noise_of(seed: &mut u64) -> f64 {
     ((next_of(seed) % 2001) as f64 / 1000.0 - 1.0) * 0.1
 }
 
+
+// ---- the weights on the hexagonal lattice, two integers a pair, straight through
+
+const SQRT3: f64 = 1.7320508075688772;
+
+fn eisen() -> bool {
+    std::env::var("EIS").map(|value| value == "1").unwrap_or(false)
+}
+
+/// The nearest point of the triangular lattice, in the scaled units: the lattice is
+/// a (1,0) + b (1/2, sqrt 3 / 2), and the nearest point lies in the two by two box of the integer
+/// grid around the oblique coordinates, so four candidates settle it.
+fn nearest_pair(x: f64, y: f64) -> (f64, f64) {
+    let b = 2.0 * y / SQRT3;
+    let a = x - b / 2.0;
+    let (low_a, low_b) = (a.floor(), b.floor());
+    let (mut best, mut best_a, mut best_b) = (f64::INFINITY, low_a, low_b);
+    for step_a in [0.0, 1.0] {
+        for step_b in [0.0, 1.0] {
+            let (candidate_a, candidate_b) = (low_a + step_a, low_b + step_b);
+            let px = candidate_a + candidate_b / 2.0;
+            let py = candidate_b * SQRT3 / 2.0;
+            let distance = (x - px).powi(2) + (y - py).powi(2);
+            if distance < best {
+                best = distance;
+                best_a = candidate_a;
+                best_b = candidate_b;
+            }
+        }
+    }
+    (best_a + best_b / 2.0, best_b * SQRT3 / 2.0)
+}
+
+/// One row of weights, quantised in place: the scale is set by the row's own largest weight, so the
+/// covering radius follows the range instead of being chosen.
+fn quantise_row(row: &mut [f64]) {
+    let mut width = 0f64;
+    for value in row.iter() {
+        width = width.max(value.abs());
+    }
+    if width == 0.0 {
+        return;
+    }
+    let scale = 127.0 / width;
+    let mut at = 0;
+    while at + 1 < row.len() {
+        let (x, y) = (row[at] * scale, row[at + 1] * scale);
+        let (px, py) = nearest_pair(x, y);
+        row[at] = px / scale;
+        row[at + 1] = py / scale;
+        at += 2;
+    }
+}
+
+fn each_tensor_mut(net: &mut Net, mut apply: impl FnMut(&mut Vec<f64>)) {
+    for row in net.embed.iter_mut() {
+        apply(row);
+    }
+    for row in net.prime.iter_mut() {
+        apply(row);
+    }
+    for row in net.w1.iter_mut() {
+        apply(row);
+    }
+    apply(&mut net.b1);
+    for row in net.w2.iter_mut() {
+        apply(row);
+    }
+    apply(&mut net.b2);
+}
+
+fn gather(net: &Net) -> Vec<f64> {
+    let mut out = Vec::new();
+    let mut take = |row: &Vec<f64>| out.extend_from_slice(row);
+    for row in net.embed.iter() {
+        take(row);
+    }
+    for row in net.prime.iter() {
+        take(row);
+    }
+    for row in net.w1.iter() {
+        take(row);
+    }
+    take(&net.b1);
+    for row in net.w2.iter() {
+        take(row);
+    }
+    take(&net.b2);
+    out
+}
+
+fn scatter(net: &mut Net, flat: &[f64]) {
+    let mut at = 0usize;
+    let mut put = |row: &mut Vec<f64>| {
+        let width = row.len();
+        row.copy_from_slice(&flat[at..at + width]);
+        at += width;
+    };
+    for row in net.embed.iter_mut() {
+        put(row);
+    }
+    for row in net.prime.iter_mut() {
+        put(row);
+    }
+    for row in net.w1.iter_mut() {
+        put(row);
+    }
+    put(&mut net.b1);
+    for row in net.w2.iter_mut() {
+        put(row);
+    }
+    put(&mut net.b2);
+}
+
 struct Net {
     width: usize,
     span: usize,
@@ -376,6 +490,14 @@ impl Net {
         let mut probabilities = vec![0f64; self.symbols];
         let total_span = stream.len().saturating_sub(span).max(1);
         for _ in 0..steps {
+            let shadow = if eisen() {
+                let held = gather(self);
+                each_tensor_mut(self, |row| quantise_row(row));
+                held
+            } else {
+                Vec::new()
+            };
+            let quantised = if eisen() { gather(self) } else { Vec::new() };
             let at = span + (next_of(&mut rng) as usize) % total_span;
             let target = stream[at];
             let window = &stream[at - span..at];
@@ -488,6 +610,16 @@ impl Net {
                         self.embed[word][slot] -= rate * share * dcontext[slot];
                     }
                 }
+            }
+            // the step moved the quantised weights; the same move lands on the full precision shadow,
+            // which is the straight through estimator
+            if eisen() {
+                let moved = gather(self);
+                let mut next = shadow;
+                for slot in 0..moved.len() {
+                    next[slot] += moved[slot] - quantised[slot];
+                }
+                scatter(self, &next);
             }
         }
     }
@@ -1673,6 +1805,10 @@ fn main() -> Result<(), String> {
     let mut net = Net::new(width, span, hidden, unknown + 1, rows, seed);
     let started = std::time::Instant::now();
     net.train(&train, &phi, prime_mode, steps, rate, seed.wrapping_add(1));
+    // the deployed model carries the lattice weights, so the eval reads the quantised ones
+    if eisen() {
+        each_tensor_mut(&mut net, |row| quantise_row(row));
+    }
     let training_seconds = started.elapsed().as_secs_f64();
     let params = net.parameters(prime_mode);
 
