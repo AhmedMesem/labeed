@@ -12,7 +12,7 @@
 
 use std::time::Instant;
 
-use rutrix::hex::{BinaryAttention, BinaryGrads, BinaryMoments, Counter, Scratch};
+use rutrix::hex::{BinaryAttention, BinaryGrads, BinaryMoments, Counter, Pack, Packed, Scratch};
 
 fn main() {
     let mut args = std::env::args().skip(1);
@@ -59,6 +59,14 @@ fn counter(size: usize) {
 /// ```text
 /// TRAIN=... TEST=... ORDER=6 cargo run --release --bin bench -- held
 /// ```
+///
+/// THIS IS A WITHIN-REGISTER FIGURE AND IT HAS TO BE QUOTED AS ONE. 1.5704 bits a byte is what the
+/// counter reads on /downloads/arabic_test_clean-1e7336f0.txt, a document from the same source and
+/// the same register as the training text. On 245,945 characters of Arabic Wikipedia the training
+/// text never held - a different register, different articles, the same language - the same counter
+/// reads 3.8162, and with the safe pack 3.6198 |measured. Both are honest and they are not the same
+/// claim: any comparison against published work has to say which one it is quoting, because the
+/// second says the counter reads Arabic it has met and the first says it reads Arabic at all.
 fn held() {
     let path = |name: &str, fallback: &str| -> String {
         std::env::var(name).unwrap_or_else(|_| fallback.to_string())
@@ -75,6 +83,24 @@ fn held() {
     }
     let contexts = counter.contexts();
     let held_bytes = counter.held();
+    // The table's stored forms, built before the measurement walks the window: the packed table is
+    // what a run keeps, and its bytes and its bits are reported together or not at all. Both are
+    // printed, each named for the encoding it is, because they are better on different documents.
+    let mut tilt = Packed::build(&counter, Pack::safe());
+    let mut counted = Packed::build(&counter, Pack::known_register());
+    // Adaptation: a counter that keeps counting on the document it is reading is what a compressor
+    // does, and it is the floor for anything that claims to close the gap to one. `FREEZE_BASE`
+    // keeps the level below the rows fixed while the rows count.
+    let adapt = std::env::var("ADAPT").is_ok();
+    let held_base = std::env::var("FREEZE_BASE").is_ok();
+    if held_base {
+        counter.freeze_base(true);
+    }
+    let mode = match (adapt, held_base) {
+        (false, _) => "read",
+        (true, false) => "adapt",
+        (true, true) => "adapt, base held",
+    };
     let mut bits = 0f64;
     // The sum-to-one figure, read beside the bits so the two are never apart: a chain that does
     // not sum to one is not a model, and its bits are not bits. Every hundred and twenty-eighth
@@ -90,14 +116,50 @@ fn held() {
             }
             checked += 1;
         }
-        bits += counter.read(*byte).fine;
+        let costs = if adapt { counter.observe(*byte) } else { counter.read(*byte) };
+        bits += costs.fine;
     }
     println!(
-        "BENCH|held out|{} bytes trained|{} bytes priced|order {order}|{contexts} contexts|{held_bytes} bytes held|{:.4} bits a byte|sums to 1 within {worst:.1e} on {checked} contexts|measured",
+        "BENCH|held out, {mode}|{} bytes trained|{} bytes priced|order {order}|{contexts} contexts|{held_bytes} bytes held|{:.4} bits a byte|sums to 1 within {worst:.1e} on {checked} contexts|measured",
         train.len(),
         test.len(),
         bits / test.len() as f64
     );
+    let (tilt_bits, tilt_worst, tilt_checked) = tilt.held_out(&test);
+    println!(
+        "BENCH|held out, tilt|{} contexts|{} entries|{} bytes|{tilt_bits:.4} bits a byte|sums to 1 within {tilt_worst:.1e} on {tilt_checked} contexts|measured",
+        tilt.contexts(),
+        tilt.entries(),
+        tilt.size()
+    );
+    let (counted_bits, counted_worst, counted_checked) = counted.held_out(&test);
+    println!(
+        "BENCH|held out, counts|{} contexts|{} entries|{} bytes|{counted_bits:.4} bits a byte|sums to 1 within {counted_worst:.1e} on {counted_checked} contexts|measured",
+        counted.contexts(),
+        counted.entries(),
+        counted.size()
+    );
+    // The four numbers that belong together and must never be quoted apart: what the table holds,
+    // what it reads on the document from its own register, what it reads on one from another, and
+    // what an adapting counter reads on that same other document.
+    if let Ok(other_path) = std::env::var("OTHER") {
+        let other = std::fs::read(&other_path).expect("the other bytes");
+        let mut across = Packed::build(&counter, Pack::safe());
+        let (across_bits, _, _) = across.held_out(&other);
+        let mut adaptive = Counter::new(order, 4 << 20);
+        for byte in train.iter() {
+            adaptive.observe(*byte);
+        }
+        let mut adaptive_bits = 0f64;
+        for byte in other.iter() {
+            adaptive_bits += adaptive.observe(*byte).fine;
+        }
+        println!(
+            "BENCH|summary|{} bytes|{tilt_bits:.4} within register|{across_bits:.4} across registers|{:.4} adaptive across|measured",
+            tilt.size(),
+            adaptive_bits / other.len() as f64
+        );
+    }
 }
 
 /// The page path: strip a page to text and train on it, with no network in the way.
