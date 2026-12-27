@@ -13,6 +13,9 @@ pub mod hex;
 /// Bytes to symbols and back, total over every byte: the ground every measurement stands on.
 pub mod encode;
 
+/// A word as a set of points and the distance between two sets: the shape above the symbol.
+pub mod setword;
+
 /// The corpus the measurements run on, and nothing else.
 pub mod train;
 
