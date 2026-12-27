@@ -650,6 +650,301 @@ fn is_unit(value: H) -> bool {
     units().iter().any(|unit| unit.p == value.p)
 }
 
+// ---- the state law: is the map with a quadratic term still a bijection, and how long are its orbits?
+
+const SD: usize = 8;
+const SQ: usize = SD * (SD + 1) / 2;
+
+struct StateMap {
+    k: u32,
+    a: [[i128; SD]; SD],
+    q: [[i128; SQ]; SD],
+}
+
+impl StateMap {
+    fn build(seed: u64, k: u32) -> StateMap {
+        let mask = if k >= 64 { i128::MAX } else { (1i128 << k) - 1 };
+        let mut rng = seed | 1;
+        let mut draw = |bound: i128| -> i128 { (next_of(&mut rng) as i128) % bound };
+        let mut map = StateMap { k, a: [[0; SD]; SD], q: [[0; SQ]; SD] };
+        loop {
+            for row in map.a.iter_mut() {
+                for value in row.iter_mut() {
+                    *value = draw(mask + 1);
+                }
+            }
+            if odd_determinant(&map.a) {
+                break;
+            }
+        }
+        for row in map.q.iter_mut() {
+            let mut place = 0;
+            for first in 0..SD {
+                for second in first..SD {
+                    let value = draw(mask + 1);
+                    // the square terms are even, so the map is linear mod two and the lifting applies
+                    row[place] = if first == second { value & !1 } else { value };
+                    place += 1;
+                }
+            }
+        }
+        map
+    }
+
+    fn step(&self, state: &[i128; SD]) -> [i128; SD] {
+        let mask = if self.k >= 64 { i128::MAX } else { (1i128 << self.k) - 1 };
+        let mut out = [0i128; SD];
+        for row in 0..SD {
+            let mut sum = 0i128;
+            for column in 0..SD {
+                sum += self.a[row][column] * state[column];
+            }
+            let mut place = 0;
+            for first in 0..SD {
+                for second in first..SD {
+                    let product = if first == second { state[first] * state[second] } else { 2 * state[first] * state[second] };
+                    sum += self.q[row][place] * product;
+                    place += 1;
+                }
+            }
+            out[row] = sum & mask;
+        }
+        out
+    }
+
+}
+
+fn odd_determinant(matrix: &[[i128; SD]; SD]) -> bool {
+    // elimination over the field of two elements
+    let mut rows: Vec<Vec<u8>> = matrix.iter().map(|row| row.iter().map(|value| (value.rem_euclid(2)) as u8).collect()).collect();
+    let mut rank = 0usize;
+    for column in 0..SD {
+        let pivot = (rank..SD).find(|row| rows[*row][column] == 1);
+        if let Some(row) = pivot {
+            rows.swap(rank, row);
+            for other in 0..SD {
+                if other != rank && rows[other][column] == 1 {
+                    for slot in column..SD {
+                        rows[other][slot] ^= rows[rank][slot];
+                    }
+                }
+            }
+            rank += 1;
+        }
+    }
+    rank == SD
+}
+
+fn encode(state: &[i128; SD], k: u32) -> u64 {
+    let mut out = 0u64;
+    for (slot, value) in state.iter().enumerate() {
+        out |= (*value as u64) << (slot as u32 * k);
+    }
+    out
+}
+
+fn decode(index: u64, k: u32) -> [i128; SD] {
+    let mut state = [0i128; SD];
+    let mask = (1u64 << k) - 1;
+    for (slot, value) in state.iter_mut().enumerate() {
+        *value = ((index >> (slot as u32 * k)) & mask) as i128;
+    }
+    state
+}
+
+fn orbits(map: &StateMap) -> (usize, f64, usize, usize) {
+    let bits = (SD as u32) * map.k;
+    let total: u64 = 1u64 << bits;
+    let mut seen = vec![false; total as usize];
+    let (mut count, mut longest, mut total_length) = (0usize, 0usize, 0usize);
+    for start in 0..total {
+        if seen[start as usize] {
+            continue;
+        }
+        count += 1;
+        let mut at = start;
+        let mut length = 0usize;
+        loop {
+            seen[at as usize] = true;
+            length += 1;
+            let next = map.step(&decode(at, map.k));
+            at = encode(&next, map.k);
+            if seen[at as usize] {
+                break;
+            }
+        }
+        total_length += length;
+        longest = longest.max(length);
+    }
+    (count, total_length as f64 / count as f64, longest, total as usize)
+}
+
+/// The length of the cycle a start falls into, by Floyd, without keeping the states.
+fn cycle_length(map: &StateMap, start: [i128; SD], cap: usize) -> usize {
+    let (mut slow, mut fast) = (start, start);
+    let mut steps = 0usize;
+    loop {
+        slow = map.step(&slow);
+        fast = map.step(&map.step(&fast));
+        steps += 1;
+        if slow == fast {
+            break;
+        }
+        if steps > cap {
+            return 0;
+        }
+    }
+    let mut entry = 0usize;
+    slow = start;
+    while slow != fast {
+        slow = map.step(&slow);
+        fast = map.step(&fast);
+        entry += 1;
+        if entry > cap {
+            return 0;
+        }
+    }
+    let mut length = 1usize;
+    fast = map.step(&slow);
+    while slow != fast {
+        fast = map.step(&fast);
+        length += 1;
+        if length > cap {
+            return 0;
+        }
+    }
+    length
+}
+
+fn state_law() -> Result<(), String> {
+    let k: u32 = std::env::var("K").ok().and_then(|value| value.parse().ok()).unwrap_or(40);
+    let seed: u64 = std::env::var("SEED").ok().and_then(|value| value.parse().ok()).unwrap_or(11);
+    let map = StateMap::build(seed, k);
+    let small = StateMap::build(seed, 1);
+    // the two mod two conditions: the derivative is A, and the map itself is A plus the even squares
+    let derivative = odd_determinant(&map.a);
+    let mut points = [0i128; SD];
+    let mut hit = vec![false; 1 << SD];
+    for point in 0..(1usize << SD) {
+        for (slot, value) in points.iter_mut().enumerate() {
+            *value = ((point >> slot) & 1) as i128;
+        }
+        let mut reduced = map.step(&points);
+        for value in reduced.iter_mut() {
+            *value &= 1;
+        }
+        hit[encode(&reduced, 1) as usize] = true;
+    }
+    let permutation = hit.iter().filter(|value| **value).count();
+    println!(
+        "STATEMAP|{k} bits|the derivative has an odd determinant {derivative}|the map mod two reaches {permutation} of {} points|so the map is a bijection on (Z/2^{k})^{SD} {}\u{200b}|measured",
+        1usize << SD,
+        derivative && permutation == (1 << SD)
+    );
+
+    // the orbit law where the whole space can be walked
+    if std::env::var("ORBITS").is_ok() {
+        for small_k in [2u32, 3u32] {
+            let here = StateMap::build(seed, small_k);
+            let (count, mean, longest, total) = orbits(&here);
+            println!(
+                "ORBITS|{small_k} bits a coordinate|{total} states|{count} orbits|mean {mean:.1}|longest {longest}|the longest holds {:.4} of the space|measured",
+                longest as f64 / total as f64
+            );
+        }
+    }
+    // the cycle length from a random start, by Floyd, where the space is too large to walk
+    let starts = 20usize;
+    let highest: u32 = std::env::var("HIGHEST").ok().and_then(|value| value.parse().ok()).unwrap_or(16);
+    let mut law: Vec<(u32, f64, usize)> = Vec::new();
+    for small_k in 2..=highest {
+        let here = StateMap::build(seed, small_k);
+        let mut lengths: Vec<usize> = Vec::new();
+        for trial in 0..starts {
+            let mut start = [0i128; SD];
+            let mut rng = seed.wrapping_mul(7919).wrapping_add(trial as u64 * 104729 + 1);
+            for value in start.iter_mut() {
+                *value = (next_of(&mut rng) as i128) & ((1i128 << small_k) - 1);
+            }
+            lengths.push(cycle_length(&here, start, 20_000_000));
+        }
+        let mean = lengths.iter().sum::<usize>() as f64 / starts as f64;
+        let longest = *lengths.iter().max().unwrap_or(&0);
+        law.push((small_k, mean, longest));
+        println!("CYCLE|{small_k} bits a coordinate|{starts} starts|mean {mean:.1}|longest {longest}|measured");
+    }
+    // the law, fitted on the log of the mean, then read at the width the design uses
+    if law.len() >= 3 {
+        let n = law.len() as f64;
+        let mean_x = law.iter().map(|(k, _, _)| *k as f64).sum::<f64>() / n;
+        let mean_y = law.iter().map(|(_, mean, _)| mean.log2()).sum::<f64>() / n;
+        let mut num = 0f64;
+        let mut den = 0f64;
+        for (k, mean, _) in law.iter() {
+            num += (*k as f64 - mean_x) * (mean.log2() - mean_y);
+            den += (*k as f64 - mean_x).powi(2);
+        }
+        let slope = num / den;
+        let at = mean_y + slope * (k as f64 - mean_x);
+        println!("CYCLELAW|the mean cycle length grows {slope:.3} bits for every bit of a coordinate|at {k} bits that is 2^{at:.1}|measured");
+    }
+
+    // a long walk at the real width: does a state ever come back
+    if std::env::var("WALK").is_ok() {
+    let steps: usize = std::env::var("STEPS").ok().and_then(|value| value.parse().ok()).unwrap_or(10_000_000);
+    let mut at = [0i128; SD];
+    let mut rng = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+    for value in at.iter_mut() {
+        *value = (next_of(&mut rng) as i128) & ((1i128 << k) - 1);
+    }
+    let mut seen: std::collections::HashSet<[i128; SD]> = std::collections::HashSet::new();
+    let mut repeats = 0usize;
+    let mut first_repeat = 0usize;
+    for step in 0..steps {
+        if !seen.insert(at) {
+            repeats += 1;
+            if first_repeat == 0 {
+                first_repeat = step;
+            }
+        }
+        at = map.step(&at);
+    }
+    println!("WALK|{steps} steps at {k} bits|{repeats} repeated states|first repeat at step {first_repeat}|measured");
+    }
+
+    // the contractive variant: one coordinate, s <- (3 s + c) >> shift, which drops low bits and so merges states
+    let mask = (1i128 << k) - 1;
+    for shift in [1u32, 2u32, 4u32] {
+        let starts = 200usize;
+        let mut lengths: Vec<usize> = Vec::new();
+        for trial in 0..starts {
+            let mut at: i128 = (trial as i128 * 7919 + 13) & mask;
+            let mut seen: std::collections::HashSet<i128> = std::collections::HashSet::new();
+            let mut length = 0usize;
+            loop {
+                if !seen.insert(at) {
+                    break;
+                }
+                at = ((3 * at + 1) >> shift) & mask;
+                length += 1;
+                if length > 100_000 {
+                    break;
+                }
+            }
+            lengths.push(length);
+        }
+        lengths.sort_unstable();
+        println!(
+            "SHRINK|shift {shift}|{starts} starts|steps until the state repeats|smallest {}|median {}|largest {}|measured",
+            lengths[0],
+            lengths[starts / 2],
+            lengths[starts - 1]
+        );
+    }
+    let _ = small;
+    Ok(())
+}
+
 fn free() -> Result<(), String> {
     let list = primes(1024);
     let index: HashMap<H, usize> = list.iter().enumerate().map(|(id, prime)| (*prime, id)).collect();
@@ -1300,6 +1595,9 @@ fn main() -> Result<(), String> {
     }
     if std::env::var("MODE").map(|value| value == "free").unwrap_or(false) {
         return free();
+    }
+    if std::env::var("MODE").map(|value| value == "state").unwrap_or(false) {
+        return state_law();
     }
     let corpus_path = std::env::var("CORPUS").map_err(|_| "CORPUS is the training text".to_string())?;
     let eval_path = std::env::var("EVAL").map_err(|_| "EVAL is the held out text".to_string())?;
