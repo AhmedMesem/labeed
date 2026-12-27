@@ -61,6 +61,9 @@ rutrix - the model, as one program
   rutrix crawl --seed URL [--pages N] [--depth N] [--checkpoint FILE] ...
       A crawl that trains the counter on what it reads; --help lists every flag.
 
+  rutrix reference [--train FILE] [--test FILE] [--lengths LIST] [--start N] [--stride N] [--split NAME] [--test-bytes N]
+      The reference ladder: the table priced on the test text at each context length.
+
   rutrix unit --corpus add|mul|both [--test FILE]
       The unit and its gate on arithmetic: exactness per operator, where the gate opens, and what
       the composition costs beside the counter alone.
@@ -95,6 +98,8 @@ fn main() -> ExitCode {
         "frontier" => commands::frontier::run(&flags),
 
         "crawl" => commands::crawl::run(&flags),
+
+        "reference" => commands::reference::run(&flags),
         other => Err(format!("there is no command called {other}")),
     };
     match outcome {
