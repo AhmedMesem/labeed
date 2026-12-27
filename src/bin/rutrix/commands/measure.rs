@@ -30,9 +30,21 @@ pub fn run(flags: &Flags) -> Result<bool, String> {
     let shape = shape as u8;
     let constant = real(flags, "shape-c", 1.5403)?;
     let shape_rate = real(flags, "shape-rate", 0.0)?;
-    // Prune the contexts that earn less than the bits they occupy, at the threshold the packed
-    // table's own arithmetic gives.
+    // Prune the contexts that earn less than the bits they occupy. `--prune` uses the threshold the
+    // packed table's own arithmetic gives; `--prune-at N` sets it in bits a context, which is what
+    // makes the sweep and the empty table reproducible from the command line rather than from a
+    // binary that lives outside the tree.
     let pruning = flags.switch("prune");
+    let prune_at = match flags.value("prune-at") {
+        Some(text) => Some(text.parse::<f64>().map_err(|_| format!("prune-at is not a number: {text}"))?),
+        None => None,
+    };
+    let prune = |counter: &mut Counter| -> (usize, f64) {
+        match prune_at {
+            Some(bits) => (counter.prune(&train, bits), bits),
+            None => counter.prune_to_pay(&train),
+        }
+    };
 
     let mut counter = Counter::new(order, cells)
         .with_dial(dial, rate)
@@ -43,8 +55,8 @@ pub fn run(flags: &Flags) -> Result<bool, String> {
     let contexts = counter.contexts();
     let held = counter.held();
     say!("TABLE|order {order}|{contexts} contexts|{held} bytes held|measured");
-    if pruning {
-        let (gone, bits) = counter.prune_to_pay(&train);
+    if pruning || prune_at.is_some() {
+        let (gone, bits) = prune(&mut counter);
         let packed = rutrix::hex::Packed::build(&counter, rutrix::hex::Pack::safe()).size();
         say!("PRUNE|{gone} of {contexts} contexts dropped|threshold {bits:.1} bits a context|V {packed} bytes|measured");
     }
@@ -60,8 +72,8 @@ pub fn run(flags: &Flags) -> Result<bool, String> {
         for byte in train.iter() {
             counter.observe(*byte);
         }
-        if pruning {
-            counter.prune_to_pay(&train);
+        if pruning || prune_at.is_some() {
+            prune(&mut counter);
         }
         let mut bits = 0f64;
         let mut worst = 0f64;
