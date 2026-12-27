@@ -51,6 +51,8 @@ record.
 | `mixture` | the four-register mixture and its held-out slices, with the proportions |
 | `scale` | a network at any vocabulary, window, width and step count, priced per register |
 | `combine` | the table and the network on the same positions: both alone, the gate and the mix |
+| `quant` | the same trained network in f64, int8 and binary: bits a byte, V in bytes, and the crossover |
+| `gf2` | a net whose forward pass and fitting are both in GF(2): the affine part, the conjunctions, and what each earns |
 
 The corpora are paths on the machine the note was written on; the command behind each figure is
 written beside it.
