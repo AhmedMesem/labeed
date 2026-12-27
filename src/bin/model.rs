@@ -407,6 +407,28 @@ impl Net {
         }
     }
 
+    fn clone_for_check(&self) -> Net {
+        Net {
+            width: self.width,
+            span: self.span,
+            hidden: self.hidden,
+            symbols: self.symbols,
+            embed: self.embed.clone(),
+            prime: self.prime.clone(),
+            w1: self.w1.clone(),
+            b1: self.b1.clone(),
+            w2: self.w2.clone(),
+            b2: self.b2.clone(),
+            dec_w: self.dec_w.clone(),
+            dec_b: self.dec_b.clone(),
+            dec_e: self.dec_e.clone(),
+            dec_rec: self.dec_rec.clone(),
+            dec_in: self.dec_in.clone(),
+            dec_br: self.dec_br.clone(),
+            dec_rows: self.dec_rows,
+        }
+    }
+
     fn parameters(&self, prime_mode: bool) -> usize {
         let embed = if prime_mode { self.prime.len() * self.width } else { self.symbols * self.width };
         let body = embed + self.hidden * self.width + self.hidden;
@@ -460,12 +482,15 @@ impl Net {
             states.push(next);
             previous = prime;
         }
-        // the backward through time
-        let mut dst = vec![0f64; hidden];
+        // the backward through time. states[t] is what the logits at step t read; states[t] for t > 0
+        // was made by tanh(pres[t-1]), so the rectifier factor belongs to the state it produced, not to
+        // the state the logits read.
+        let mut carry = vec![0f64; hidden];
         let mut drec = vec![0f64; hidden * hidden];
         let mut din = vec![0f64; hidden * hidden];
         let mut dbr = vec![0f64; hidden];
         let mut de = vec![0f64; self.dec_e.len()];
+        let mut dh = vec![0f64; hidden];
         for at in (0..steps.len()).rev() {
             let prime = steps[at];
             let mut logits = vec![0f64; alphabet];
@@ -484,6 +509,7 @@ impl Net {
             }
             let mut dlogits: Vec<f64> = logits.iter().map(|value| value / total.max(1e-12)).collect();
             dlogits[prime] -= 1.0;
+            let mut dst = carry.clone();
             for row in 0..alphabet {
                 let delta = dlogits[row];
                 if delta == 0.0 {
@@ -495,35 +521,39 @@ impl Net {
                 }
                 self.dec_b[row] -= rate * delta;
             }
-            // through the rectifier of the recurrence
-            let mut dz = vec![0f64; hidden];
-            for unit in 0..hidden {
-                dz[unit] = dst[unit] * (1.0 - pres[at][unit].tanh().powi(2));
-            }
-            let before = if at == 0 { end } else { steps[at - 1] };
-            for unit in 0..hidden {
+            if at == 0 {
+                dh = dst;
+            } else {
+                // pres[at-1] made states[at], and it read the prime that came before it
+                let input = if at >= 2 { steps[at - 2] } else { end };
+                let mut dz = vec![0f64; hidden];
+                for unit in 0..hidden {
+                    dz[unit] = dst[unit] * (1.0 - states[at][unit].powi(2));
+                }
+                for unit in 0..hidden {
+                    for slot in 0..hidden {
+                        drec[unit * hidden + slot] += dz[unit] * states[at - 1][slot];
+                        din[unit * hidden + slot] += dz[unit] * self.dec_e[input * hidden + slot];
+                    }
+                    dbr[unit] += dz[unit];
+                }
                 for slot in 0..hidden {
-                    drec[unit * hidden + slot] += dz[unit] * states[at][slot];
-                    din[unit * hidden + slot] += dz[unit] * self.dec_e[before * hidden + slot];
+                    let mut sum = 0f64;
+                    for unit in 0..hidden {
+                        sum += dz[unit] * self.dec_in[unit * hidden + slot];
+                    }
+                    de[input * hidden + slot] += sum;
                 }
-                dbr[unit] += dz[unit];
-            }
-            for slot in 0..hidden {
-                let mut sum = 0f64;
-                for unit in 0..hidden {
-                    sum += dz[unit] * self.dec_in[unit * hidden + slot];
+                let mut next = vec![0f64; hidden];
+                for slot in 0..hidden {
+                    let mut sum = 0f64;
+                    for unit in 0..hidden {
+                        sum += dz[unit] * self.dec_rec[unit * hidden + slot];
+                    }
+                    next[slot] = sum;
                 }
-                de[before * hidden + slot] += sum;
+                carry = next;
             }
-            let mut next = vec![0f64; hidden];
-            for slot in 0..hidden {
-                let mut sum = 0f64;
-                for unit in 0..hidden {
-                    sum += dz[unit] * self.dec_rec[unit * hidden + slot];
-                }
-                next[slot] = sum;
-            }
-            dst = next;
         }
         for slot in 0..drec.len() {
             self.dec_rec[slot] -= rate * drec[slot];
@@ -535,7 +565,7 @@ impl Net {
         for slot in 0..self.dec_e.len() {
             self.dec_e[slot] -= rate * de[slot];
         }
-        dst
+        dh
     }
 
     /// The cost of one word under the compositional output, in bits, teacher forced.
@@ -1910,6 +1940,96 @@ fn link() -> Result<(), String> {
     Ok(())
 }
 
+fn decoder_check() -> Result<(), String> {
+    let hidden = 16usize;
+    let rows = 49usize;
+    let mut net = Net::new(8, 8, hidden, 60, rows, 11);
+    // a real shape of list: twelve primes then END, which is what a word costs
+    let mut list: Vec<usize> = vec![3, 17, 41, 2, 9, 33, 7, 21, 48, 5, 12, 30];
+    if let Ok(value) = std::env::var("LIST") {
+        let take: usize = value.parse().unwrap_or(1);
+        list.truncate(take);
+    }
+    if std::env::var("ZERO").is_ok() {
+        for value in net.dec_rec.iter_mut() {
+            *value = 0.0;
+        }
+        for value in net.dec_in.iter_mut() {
+            *value = 0.0;
+        }
+    }
+    let mut rng = 12345u64;
+    let h: Vec<f64> = (0..hidden).map(|_| noise_of(&mut rng)).collect();
+    let step = 1e-3f64;
+    let base = net.decoder_cost(&h, &list);
+    // the analytic gradients, from the update the step makes at a rate of one
+    let mut worker = net.clone_for_check();
+    let before_w = worker.dec_w.clone();
+    let before_b = worker.dec_b.clone();
+    let before_e = worker.dec_e.clone();
+    let before_rec = worker.dec_rec.clone();
+    let before_in = worker.dec_in.clone();
+    let before_br = worker.dec_br.clone();
+    let analytic_h = worker.decoder_step(&h, &list, 1.0);
+    let grad_of = |before: &Vec<f64>, after: &Vec<f64>| -> Vec<f64> { before.iter().zip(after.iter()).map(|(a, b)| a - b).collect() };
+    let _ = (&before_b, &before_e, &before_rec, &before_in, &before_br);
+    let mut worst = 0f64;
+    let mut report = Vec::new();
+    for (name, before, after) in [("dec_w", &before_w, &worker.dec_w), ("dec_b", &before_b, &worker.dec_b), ("dec_e", &before_e, &worker.dec_e), ("dec_rec", &before_rec, &worker.dec_rec), ("dec_in", &before_in, &worker.dec_in), ("dec_br", &before_br, &worker.dec_br)].iter() {
+        let grad = grad_of(before, after);
+        let mut worst_here = 0f64;
+        let (mut dot, mut na, mut nf) = (0f64, 0f64, 0f64);
+        for at in 0..grad.len() {
+            let mut up = net.clone_for_check();
+            let mut down = net.clone_for_check();
+            match *name {
+                "dec_w" => { up.dec_w[at] += step; down.dec_w[at] -= step; }
+                "dec_b" => { up.dec_b[at] += step; down.dec_b[at] -= step; }
+                "dec_e" => { up.dec_e[at] += step; down.dec_e[at] -= step; }
+                "dec_rec" => { up.dec_rec[at] += step; down.dec_rec[at] -= step; }
+                "dec_in" => { up.dec_in[at] += step; down.dec_in[at] -= step; }
+                _ => { up.dec_br[at] += step; down.dec_br[at] -= step; }
+            }
+            let here = (up.decoder_cost(&h, &list) - down.decoder_cost(&h, &list)) / (2.0 * step);
+            let scaled = grad[at] / std::f64::consts::LN_2;
+            dot += scaled * here;
+            na += scaled * scaled;
+            nf += here * here;
+            // the step works in nats and the cost is in bits, so the analytic gradient carries 1/ln 2
+            let relative = if scaled.abs() > 1e-7 { ((here - scaled) / scaled).abs() } else { (here - scaled).abs() };
+            worst_here = worst_here.max(relative);
+            if report.len() < 6 {
+                report.push(format!("{name}[{at}] analytic {:.6e} scaled {:.6e} finite {here:.6e}", grad[at], scaled));
+            }
+        }
+        worst = worst.max(worst_here);
+        let cosine = if na > 0.0 && nf > 0.0 { dot / (na.sqrt() * nf.sqrt()) } else { f64::NAN };
+        println!("CHECK|{name}|{} entries|cosine with the finite difference {cosine:.4}|worst relative difference {worst_here:.3}|measured", grad.len());
+    }
+    let mut worst_h = 0f64;
+    let (mut dot_h, mut na_h, mut nf_h) = (0f64, 0f64, 0f64);
+    for slot in 0..hidden {
+        let mut up = h.clone();
+        let mut down = h.clone();
+        up[slot] += step;
+        down[slot] -= step;
+        let here = (net.decoder_cost(&up, &list) - net.decoder_cost(&down, &list)) / (2.0 * step);
+        let scaled = analytic_h[slot] / std::f64::consts::LN_2;
+        dot_h += scaled * here;
+        na_h += scaled * scaled;
+        nf_h += here * here;
+        let relative = if scaled.abs() > 1e-7 { ((here - scaled) / scaled).abs() } else { (here - scaled).abs() };
+        worst_h = worst_h.max(relative);
+    }
+    let cosine_h = if na_h > 0.0 && nf_h > 0.0 { dot_h / (na_h.sqrt() * nf_h.sqrt()) } else { f64::NAN };
+    println!("CHECK|h|{hidden} entries|cosine {cosine_h:.4}|worst relative difference {worst_h:.3}|measured");
+    println!("CHECK|loss|{base:.6} bits for {} steps|measured", list.len() + 1);
+    for line in report {
+        println!("CHECK|{line}|measured");
+    }
+    Ok(())
+}
+
 fn main() -> Result<(), String> {
     if std::env::var("MODE").map(|value| value == "link").unwrap_or(false) {
         return link();
@@ -1919,6 +2039,9 @@ fn main() -> Result<(), String> {
     }
     if std::env::var("MODE").map(|value| value == "state").unwrap_or(false) {
         return state_law();
+    }
+    if std::env::var("MODE").map(|value| value == "checkdec").unwrap_or(false) {
+        return decoder_check();
     }
     let corpus_path = std::env::var("CORPUS").map_err(|_| "CORPUS is the training text".to_string())?;
     let eval_path = std::env::var("EVAL").map_err(|_| "EVAL is the held out text".to_string())?;
