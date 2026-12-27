@@ -15,6 +15,8 @@
 
 use rutrix::hex::characters;
 
+// Cloneable for the gradient check, which compares a stepped net against the net it came from.
+#[derive(Clone)]
 struct Net {
     width: usize,
     span: usize,
@@ -995,6 +997,92 @@ mod tests {
         let moved = with.iter().zip(without.iter()).map(|(one, other)| (one - other).abs()).fold(0f64, f64::max);
         assert!(moved > 0.0, "zeroing the position bias changed nothing, so the forward pass does not apply it");
     }
+
+    /// The training loop's own gradient, checked against a finite difference of the loss it claims to
+    /// be minimising. Nothing in this tree has ever verified the backward pass, and every reading
+    /// rests on it, so it is checked before any new architecture is built on top of it.
+    #[test]
+    fn the_gradient_matches_a_finite_difference() {
+        let corpus = b"the quick brown fox jumps over the lazy dog, and then the dog sleeps. ".repeat(8);
+        let codes: Vec<usize> = corpus.iter().map(|byte| usize::from(*byte)).collect();
+        let symbols = 256usize;
+        let (width, span, hidden) = (8usize, 8usize, 12usize);
+        let mut net = Net::new(width, span, hidden, symbols);
+        net.train(&codes, 2_000, 0.005);
+        let mut b = Buf::new(width, span, hidden, symbols);
+        let at = 40usize;
+        let loss = |n: &Net, b: &mut Buf| -> f64 {
+            let p = n.probs(&codes[at - span..at], b);
+            -p[codes[at]].max(1e-12).ln()
+        };
+        let rate = 1e-9;
+        let mut stepped = net.clone();
+        stepped.train(&codes[at - span..=at], 1, rate);
+        let delta = 1e-6;
+        let mut worst_absolute = 0f64;
+        let mut worst_at = (0f64, 0f64);
+        let mut checked = 0usize;
+        let mut compare = |analytic: f64, up: &Net, down: &Net, b: &mut Buf| {
+            let numeric = (loss(up, b) - loss(down, b)) / (2.0 * delta);
+            let absolute = (analytic - numeric).abs();
+            // The bound is absolute plus a term proportional to this parameter's own gradient, so a
+            // relative error on a gradient of 1e-9 is judged against 1e-9 and not against the
+            // loudest parameter in the net: asserting on the worst absolute difference alone lets a
+            // one-percent error in a quiet parameter through, which is how the embedding update
+            // passed this check before the bound was per parameter.
+            let bound = 1e-8 + 1e-4 * numeric.abs();
+            assert!(absolute <= bound, "parameter {checked} disagrees: analytic {analytic:.6e}, numeric {numeric:.6e}, absolute {absolute:.3e}, bound {bound:.3e}");
+            if absolute > worst_absolute {
+                worst_absolute = absolute;
+                worst_at = (analytic, numeric);
+            }
+            checked += 1;
+        };
+        // The embedding is only read at the symbols in the window, so those are the only ones with a
+        // gradient: sampling arbitrary symbols leaves half the check comparing zero against zero,
+        // and a one-percent error in the embedding update then passes unseen. Take the symbols the
+        // forward pass actually touched.
+        let mut touched: Vec<usize> = Vec::new();
+        for symbol in codes[at - span..at].iter() {
+            if !touched.contains(symbol) {
+                touched.push(*symbol);
+            }
+        }
+        for symbol in touched.iter().take(6).cloned() {
+            for slot in [0usize, 2, 5] {
+                let analytic = (net.embed[symbol][slot] - stepped.embed[symbol][slot]) / rate;
+                let mut up = net.clone();
+                let mut down = net.clone();
+                up.embed[symbol][slot] += delta;
+                down.embed[symbol][slot] -= delta;
+                compare(analytic, &up, &down, &mut b);
+            }
+        }
+        for symbol in [0usize, 3, 7, 11, 25] {
+            for slot in [0usize, 2, 5] {
+                let analytic = (net.wr[symbol][slot] - stepped.wr[symbol][slot]) / rate;
+                let mut up = net.clone();
+                let mut down = net.clone();
+                up.wr[symbol][slot] += delta;
+                down.wr[symbol][slot] -= delta;
+                compare(analytic, &up, &down, &mut b);
+            }
+        }
+        for unit in [0usize, 3, 7] {
+            for slot in [0usize, 4] {
+                let analytic = (net.w1[unit][slot] - stepped.w1[unit][slot]) / rate;
+                let mut up = net.clone();
+                let mut down = net.clone();
+                up.w1[unit][slot] += delta;
+                down.w1[unit][slot] -= delta;
+                compare(analytic, &up, &down, &mut b);
+            }
+        }
+        println!("GRADCHECK|{checked} parameters|worst absolute difference {worst_absolute:.3e} (analytic {:.3e}, numeric {:.3e})", worst_at.0, worst_at.1);
+        let relative = worst_absolute / worst_at.0.abs().max(worst_at.1.abs()).max(1e-12);
+        println!("GRADCHECK|relative at that parameter {relative:.3e}");
+    }
+
 
     /// A saved net reads back to the same numbers. The format has one definition and this is the
     /// test that keeps it that way: without it a seven-token shape line and a six-token reader sat
