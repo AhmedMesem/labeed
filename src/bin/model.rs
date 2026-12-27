@@ -2209,6 +2209,51 @@ fn main() -> Result<(), String> {
     let eval_codes: Vec<usize> = eval_words.iter().map(|word| encode(word)).collect();
     let held_mask: Vec<bool> = eval_words.iter().map(|word| held.contains(word)).collect();
 
+    if std::env::var("MODE").map(|value| value == "base").unwrap_or(false) {
+        let total = train.len();
+        let mut uni = vec![0usize; unknown + 1];
+        for word in train.iter() { uni[*word] += 1; }
+        let mut pairs: HashMap<(usize, usize), usize> = HashMap::new();
+        for at in 1..train.len() { *pairs.entry((train[at - 1], train[at])).or_default() += 1; }
+        let alpha = 0.5f64;
+        let mut uni_bits = 0f64;
+        let mut bi_bits = 0f64;
+        let mut positions = 0usize;
+        for at in 1..eval_codes.len() {
+            let target = eval_codes[at];
+            let context = eval_codes[at - 1];
+            let p_uni = (uni[target] as f64 + 1.0) / (total as f64 + (unknown + 1) as f64);
+            uni_bits -= p_uni.log2();
+            let c_pair = *pairs.get(&(context, target)).unwrap_or(&0) as f64;
+            let p_bi = (c_pair + alpha * p_uni) / (uni[context] as f64 + alpha);
+            bi_bits -= p_bi.log2();
+            positions += 1;
+        }
+        println!("BASE|unigram|{:.4} bits a word|{} positions|{} counters|{} bytes|measured", uni_bits / positions as f64, positions, unknown + 1, (unknown + 1) * 4);
+        println!("BASE|bigram|{:.4} bits a word|{} positions|{} distinct pairs|{} bytes dense|{} bytes sparse|measured", bi_bits / positions as f64, positions, pairs.len(), (unknown + 1) * (unknown + 1) * 4, pairs.len() * 4);
+        let mut kept: HashMap<(usize, usize), usize> = HashMap::new();
+        for (key, count) in pairs.iter() {
+            let p_uni = (uni[key.1] as f64 + 1.0) / (total as f64 + (unknown + 1) as f64);
+            let p_bi = (*count as f64 + alpha * p_uni) / (uni[key.0] as f64 + alpha);
+            let gain = *count as f64 * (p_bi / p_uni).log2();
+            if gain > 32.0 { kept.insert(*key, *count); }
+        }
+        let mut kept_bits = 0f64;
+        for at in 1..eval_codes.len() {
+            let target = eval_codes[at];
+            let context = eval_codes[at - 1];
+            let p_uni = (uni[target] as f64 + 1.0) / (total as f64 + (unknown + 1) as f64);
+            let p_bi = match kept.get(&(context, target)) {
+                Some(count) => (*count as f64 + alpha * p_uni) / (uni[context] as f64 + alpha),
+                None => p_uni,
+            };
+            kept_bits -= p_bi.log2();
+        }
+        println!("BASE|bigram pruned|{:.4} bits a word|{} positions|{} pairs kept of {}|{} bytes|measured", kept_bits / positions as f64, positions, kept.len(), pairs.len(), kept.len() * 4);
+        println!("BASE|constant|{:.4} bits a word|log2 of the vocabulary|measured", ((unknown + 1) as f64).log2());
+        return Ok(());
+    }
+
     let mut net = Net::new(width, span, hidden, unknown + 1, rows, seed);
     let started = std::time::Instant::now();
     net.train(&train, &phi, &seq, prime_mode, steps, rate, seed.wrapping_add(1));
