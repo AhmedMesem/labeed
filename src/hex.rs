@@ -2832,6 +2832,14 @@ pub struct Counter {
     dial: f64,
     /// How far the dial moves per bit of the position just priced, or zero to leave it fixed.
     dial_rate: f64,
+    /// Whether a row's weight on the level below takes the Dirichlet shape instead of the discount's.
+    /// Zero is the discount as it stands; one is `c * k/(N+k)`, which is what the held-out text
+    /// wants and what the six refinements before it did not have.
+    shape: u8,
+    /// The one constant that shape is scaled by, fitted on a training tail and then held.
+    shape_constant: f64,
+    /// How far that constant moves per bit of the position just priced, or zero to leave it fixed.
+    shape_rate: f64,
 }
 
 impl Counter {
@@ -2849,7 +2857,26 @@ impl Counter {
             refused: 0,
             dial: 1.0,
             dial_rate: 0.0,
+            shape: 0,
+            shape_constant: 1.0,
+            shape_rate: 0.0,
         }
+    }
+
+    /// The same counter with a row's weight on the level below taken from a shape rather than from
+    /// the discount, scaled by one constant that can be fitted per position. Shape zero leaves the
+    /// discount alone, and when a shape is set the dial does not apply: the dial corrects a constant
+    /// inside the discount's arithmetic, and the shape replaces that arithmetic.
+    pub fn with_shape(mut self, shape: u8, constant: f64, rate: f64) -> Counter {
+        self.shape = shape;
+        self.shape_constant = constant;
+        self.shape_rate = rate;
+        self
+    }
+
+    /// Where the shape's constant ended up: one number, 8 bytes, and the whole cost of the change.
+    pub fn shape_constant(&self) -> f64 {
+        self.shape_constant
     }
 
     /// The same counter with the dial set, and moved by this much per bit of the position just priced.
@@ -2967,6 +2994,45 @@ impl Counter {
         (((hit - DISCOUNT).max(0.0) + dial * escape * lower) / denominator).max(1e-12)
     }
 
+    /// The weight a row of `total` counts over `distinct` symbols puts on the level below it.
+    ///
+    /// The discount's weight is `D * k / N`, which trusts a row linearly in its total. A bound on the
+    /// error of an estimate from N observations falls as the square root of N and grows with the
+    /// number of outcomes, and the coding-side shape for that is the Dirichlet one, `k / (N + k)`:
+    /// it still falls with the total, but it falls faster on the rows that have hardly any counts,
+    /// which are the rows that decide an across-register number. Clamped, because a weight above one
+    /// would price the level below as more likely than the row itself.
+    fn shape_weight(shape: u8, distinct: f64, total: f64, constant: f64) -> f64 {
+        if total <= 0.0 {
+            return 1.0;
+        }
+        match shape {
+            1 => (constant * distinct / (total + distinct)).clamp(0.0, 1.0),
+            _ => 0.0,
+        }
+    }
+
+    /// The mixture a shape prices with: the row's own distribution and the level below it, in the
+    /// weight the shape gives. It sums to one over the 256 symbols for any weight at all, because
+    /// the row's counts sum to its total and the level below sums to one.
+    fn price_shaped(row: &Row, target: u8, lower: f64, shape: u8, constant: f64) -> f64 {
+        let (hit, total, distinct) = Self::hit(Some(row), target);
+        if total <= 0.0 {
+            return lower;
+        }
+        let weight = Self::shape_weight(shape, distinct, total, constant);
+        ((1.0 - weight) * hit / total + weight * lower).max(1e-12)
+    }
+
+    /// The one place a row is priced: the discount with its dial, or a shape with its constant.
+    fn price_of(row: &Row, target: u8, lower: f64, dial: f64, shape: u8, constant: f64) -> f64 {
+        if shape == 0 {
+            Self::price_dial(row, target, lower, dial)
+        } else {
+            Self::price_shaped(row, target, lower, shape, constant)
+        }
+    }
+
     fn hit(row: Option<&Row>, target: u8) -> (f64, f64, f64) {
         let Some(row) = row else {
             return (0.0, 0.0, 0.0);
@@ -2994,7 +3060,9 @@ impl Counter {
             .max(1e-12);
         let coarse = if self.order >= 2 {
             match self.coarse.get(&self.coarse_key()) {
-                Some(row) => Self::price_dial(row, target, unigram, self.dial),
+                Some(row) => {
+                    Self::price_of(row, target, unigram, self.dial, self.shape, self.shape_constant)
+                }
                 None => unigram,
             }
         } else {
@@ -3004,7 +3072,9 @@ impl Counter {
             return coarse;
         }
         match self.fine.get(&self.key()) {
-            Some(row) => Self::price_dial(row, target, coarse, self.dial),
+            Some(row) => {
+                Self::price_of(row, target, coarse, self.dial, self.shape, self.shape_constant)
+            }
             None => coarse,
         }
     }
@@ -3036,7 +3106,9 @@ impl Counter {
         let unigram = ((self.unigram[usize::from(target)] as f64 + 0.5) / (self.total as f64 + 0.5 * 256.0)).max(1e-12);
         let coarse = if self.order >= 2 {
             match self.coarse.get(&coarse_key) {
-                Some(row) => Self::price_dial(row, target, unigram, self.dial),
+                Some(row) => {
+                    Self::price_of(row, target, unigram, self.dial, self.shape, self.shape_constant)
+                }
                 None => unigram,
             }
         } else {
@@ -3044,7 +3116,9 @@ impl Counter {
         };
         let fine = if self.order >= 3 {
             match fine_key.and_then(|key| self.fine.get(&key)) {
-                Some(row) => Self::price_dial(row, target, coarse, self.dial),
+                Some(row) => {
+                    Self::price_of(row, target, coarse, self.dial, self.shape, self.shape_constant)
+                }
                 None => coarse,
             }
         } else {
@@ -3114,7 +3188,8 @@ impl Counter {
         let coarse = if self.order >= 2 {
             match self.coarse.get_mut(&coarse_key) {
                 Some(row) => {
-                    let price = Self::price_dial(row, byte, unigram, self.dial);
+                    let price =
+                        Self::price_of(row, byte, unigram, self.dial, self.shape, self.shape_constant);
                     if !self.freeze_base {
                         bump(row, byte);
                     }
@@ -3133,7 +3208,8 @@ impl Counter {
         let fine = match fine_key {
             Some(key) => match self.fine.get_mut(&key) {
                 Some(row) => {
-                    let price = Self::price_dial(row, byte, coarse, self.dial);
+                    let price =
+                        Self::price_of(row, byte, coarse, self.dial, self.shape, self.shape_constant);
                     bump(row, byte);
                     price
                 }
@@ -5806,7 +5882,7 @@ mod tests_frontier {
 
 #[cfg(test)]
 mod tests_dial {
-    use crate::hex::Counter;
+    use crate::hex::{Counter, Row};
 
     /// And any dial still prices one: the escape mass grows and the denominator follows it, so the
     /// 256 prices over a row are still a distribution. A dial that broke this would look cheap and be
@@ -5822,6 +5898,27 @@ mod tests_dial {
             let total: f64 = (0..=255u8).map(|symbol| (-counter.cost(symbol).fine).exp2()).sum();
             assert!((total - 1.0).abs() < 1e-9, "dial {dial}: prices sum to {total}");
         }
+    }
+
+    /// A shape prices one too, and the clamp at one is exercised rather than assumed: the weight
+    /// function reaches one on a wide row with one count, and a row priced with a weight of one is
+    /// the level below it, bit for bit.
+    #[test]
+    fn a_shape_sums_to_one_and_clamps_at_one() {
+        for constant in [0.3f64, 1.0, 3.0] {
+            let mut counter = Counter::new(6, 1 << 12).with_shape(1, constant, 0.0);
+            for byte in b"a row of counts to price against, long enough to open contexts.\n".iter() {
+                counter.observe(*byte);
+            }
+            let total: f64 = (0..=255u8).map(|symbol| (-counter.cost(symbol).fine).exp2()).sum();
+            assert!((total - 1.0).abs() < 1e-9, "constant {constant}: sums to {total}");
+        }
+        assert_eq!(Counter::shape_weight(1, 40.0, 1.0, 3.0), 1.0, "did not clamp");
+        assert!(Counter::shape_weight(1, 1.0, 1_000_000.0, 1.0) < 0.001, "holds on a thick row");
+        assert!(Counter::shape_weight(1, 1.0, 16.0, 1.5403) > 0.08, "the thin row is not thin enough");
+        let row: Row = vec![(7, 1), (9, 2)];
+        let lower = 0.004;
+        assert_eq!(Counter::price_shaped(&row, 7, lower, 1, 1e9).to_bits(), lower.to_bits());
     }
 
     /// The dial moves only from what it has already been paid for: with a rate, the dial after a
