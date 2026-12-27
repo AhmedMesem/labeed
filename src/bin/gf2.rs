@@ -31,6 +31,7 @@ const CODE_BITS: usize = 8;
 const SINGLE: u32 = u32::MAX;
 
 struct Net {
+    #[allow(dead_code, reason = "the input width the net was built for, kept with the layout it documents")]
     window: usize,
     symbols: usize,
     bits: usize,
@@ -111,9 +112,9 @@ impl Net {
             let mut total = 0f64;
             for symbol in 0..self.symbols {
                 let mut weight = 1f64;
-                for b in 0..CODE_BITS {
+                for (b, correct) in self.correct.iter().enumerate() {
                     let agrees = ((symbol >> b) & 1) == ((code >> b) & 1);
-                    weight *= if agrees { self.correct[b] } else { 1.0 - self.correct[b] };
+                    weight *= if agrees { *correct } else { 1.0 - *correct };
                 }
                 total += weight;
             }
@@ -181,6 +182,7 @@ fn spans(bytes: &[u8]) -> Vec<(usize, usize)> {
 /// single candidate improves any bit. Then conjunctions, drawn only from wires that already earned
 /// somewhere and from different slots so the conjunction is not dead by construction: a conjunction
 /// of two indicators is a bigram, and it is offered only after the affine part has stopped paying.
+#[allow(clippy::too_many_arguments, reason = "the search threads its own state explicitly so a run is reproducible from the call alone")]
 fn grow(
     net: &mut Net,
     sample: &Sample,
@@ -193,12 +195,12 @@ fn grow(
 ) {
     let mut out = [0u8; CODE_BITS];
     let mut scores = vec![vec![0usize; sample.len]; CODE_BITS];
-    let mut accuracy = vec![0usize; CODE_BITS];
+    let mut accuracy = [0usize; CODE_BITS];
     for at in 0..sample.len {
         net.forward(sample.bits(at), &mut out);
-        for b in 0..CODE_BITS {
-            scores[b][at] = usize::from(out[b] == ((sample.targets[at] >> b) & 1) as u8);
-            accuracy[b] += scores[b][at];
+        for (b, (row, hits)) in scores.iter_mut().zip(accuracy.iter_mut()).enumerate() {
+            row[at] = usize::from(out[b] == ((sample.targets[at] >> b) & 1) as u8);
+            *hits += row[at];
         }
     }
     let mut wires: Vec<u32> = Vec::new();
@@ -225,14 +227,14 @@ fn grow(
                         (first.min(second), first.max(second))
                     };
                     let mut score = 0usize;
-                    for at in 0..sample.len {
+                    for (at, correct) in scores[b].iter().enumerate() {
                         let bits = sample.bits(at);
                         let one = Net::bit(bits, i);
                         let gate = if j == SINGLE { one } else { one & Net::bit(bits, j) };
-                        score += scores[b][at] ^ usize::from(gate);
+                        score += *correct ^ usize::from(gate);
                     }
                     *evaluations += sample.len;
-                    if score > accuracy[b] && best.map_or(true, |(_, _, current)| score > current) {
+                    if score > accuracy[b] && best.is_none_or(|(_, _, current)| score > current) {
                         best = Some((i, j, score));
                     }
                 }
@@ -244,11 +246,11 @@ fn grow(
                         if j != SINGLE {
                             wires.push(j);
                         }
-                        for at in 0..sample.len {
+                        for (at, correct) in scores[b].iter_mut().enumerate() {
                             let bits = sample.bits(at);
                             let one = Net::bit(bits, i);
                             let gate = if j == SINGLE { one } else { one & Net::bit(bits, j) };
-                            scores[b][at] ^= usize::from(gate);
+                            *correct ^= usize::from(gate);
                         }
                         spent += 1;
                     }
@@ -306,9 +308,9 @@ fn solve_weights(net: &mut Net, sample: &Sample) -> (usize, usize) {
         let mut weights = vec![0u8; columns];
         for (at_pivot, pivot) in pivots.iter().enumerate().rev() {
             let mut value = (basis[at_pivot] >> 127) & 1;
-            for column in (pivot + 1)..columns {
+            for (column, weight) in weights.iter().enumerate().skip(pivot + 1) {
                 if (basis[at_pivot] >> column) & 1 == 1 {
-                    value ^= u128::from(weights[column]);
+                    value ^= u128::from(*weight);
                 }
             }
             weights[*pivot] = value as u8;
@@ -530,9 +532,9 @@ mod tests {
         let mut total = 0f64;
         for symbol in 0..net.symbols {
             let mut weight = 1f64;
-            for b in 0..8 {
+            for (b, correct) in net.correct.iter().enumerate() {
                 let agrees = ((symbol >> b) & 1) == ((code >> b) & 1);
-                weight *= if agrees { net.correct[b] } else { 1.0 - net.correct[b] };
+                weight *= if agrees { *correct } else { 1.0 - *correct };
             }
             total += weight;
         }
