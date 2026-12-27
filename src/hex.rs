@@ -3088,6 +3088,44 @@ impl Counter {
         }
     }
 
+    /// How many fine contexts the table holds, for a run that reports what pruning kept.
+    pub fn fine_len(&self) -> usize {
+        self.fine.len()
+    }
+
+    /// What each context earns: over this text, the bits the row saves against pricing the byte from
+    /// the level below alone. A row that saves less than it costs to store is a row that should not
+    /// be stored, and this is the number that decides it.
+    pub fn contributions(&mut self, text: &[u8]) -> HashMap<u64, f64> {
+        let mut out: HashMap<u64, f64> = HashMap::default();
+        for byte in text.iter() {
+            let key = self.key();
+            let costs = self.read(*byte);
+            *out.entry(key).or_insert(0.0) += costs.coarse - costs.fine;
+        }
+        out
+    }
+
+    /// Drop every context that earns less than `bits` over the text it was counted on, and say how
+    /// many went. The table prices exactly as before for the contexts that stay.
+    pub fn prune(&mut self, text: &[u8], bits: f64) -> usize {
+        let earnings = self.contributions(text);
+        let before = self.fine.len();
+        self.fine.retain(|key, _| earnings.get(key).copied().unwrap_or(0.0) >= bits);
+        before - self.fine.len()
+    }
+
+    /// Prune at the threshold the encoding itself gives: a context that earns less than the bits it
+    /// occupies in the packed table costs more to store than it saves. The number comes from the
+    /// table's own size and not from the bits a document then reads, so a run cannot choose it after
+    /// seeing the answer.
+    pub fn prune_to_pay(&mut self, text: &[u8]) -> (usize, f64) {
+        let contexts = self.fine.len().max(1);
+        let packed = Packed::build(self, Pack::safe()).size();
+        let bits = 8.0 * packed as f64 / contexts as f64;
+        (self.prune(text, bits), bits)
+    }
+
     /// Whether the fine table holds the context the reader is standing in. A run that asks this is
     /// asking how much of what it is reading it has already counted.
     pub fn holds(&self) -> bool {
@@ -5907,6 +5945,29 @@ mod tests_dial {
             let total: f64 = (0..=255u8).map(|symbol| (-counter.cost(symbol).fine).exp2()).sum();
             assert!((total - 1.0).abs() < 1e-9, "dial {dial}: prices sum to {total}");
         }
+    }
+
+    /// Pruning keeps what pays and drops what does not: a context seen once in a long text is the
+    /// one that goes, a context the text keeps returning to stays, and the table still prices one
+    /// after either.
+    #[test]
+    fn pruning_keeps_what_pays() {
+        let mut text = Vec::new();
+        for _ in 0..400 {
+            text.extend_from_slice(b"and the same words come back again. ");
+        }
+        text.extend_from_slice(b"once only: a single strange passage that never returns.\n");
+        let mut counter = Counter::new(6, 1 << 16);
+        for byte in text.iter() {
+            counter.observe(*byte);
+        }
+        let before = counter.fine_len();
+        let (gone, bits) = counter.prune_to_pay(&text);
+        assert!(bits > 0.0, "the threshold is the table's own arithmetic: {bits}");
+        assert!(gone > 0 && gone < before, "{gone} of {before} dropped at {bits:.1} bits");
+        assert!(counter.fine_len() > 0, "everything went, including the contexts the text returns to");
+        let total: f64 = (0..=255u8).map(|symbol| (-counter.cost(symbol).fine).exp2()).sum();
+        assert!((total - 1.0).abs() < 1e-9, "prices sum to {total} after pruning");
     }
 
     /// A shape prices one too, and the clamp at one is exercised rather than assumed: the weight
