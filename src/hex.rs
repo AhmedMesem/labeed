@@ -2828,6 +2828,28 @@ impl Counter {
         self.total
     }
 
+    /// The fine rows, as the packed table reads them: the key and the symbols that followed it.
+    pub fn fine_rows(&self) -> impl Iterator<Item = (u64, &[(u8, u32)])> {
+        self.fine.iter().map(|(key, row)| (*key, row.as_slice()))
+    }
+
+    /// The coarse rows, keyed by the last two bytes.
+    pub fn coarse_rows(&self) -> impl Iterator<Item = (u32, &[(u8, u32)])> {
+        self.coarse.iter().map(|(key, row)| (*key, row.as_slice()))
+    }
+
+    /// The window the counter is holding, oldest first: the last `order` bytes it saw. A reader
+    /// that starts from a zero window and one that starts from the end of the training text are
+    /// two different measurements, and the difference is visible in the fourth decimal.
+    pub fn window(&self) -> Vec<u8> {
+        (0..self.order).map(|back| self.ring[(self.at + back) % self.order.max(1)]).collect()
+    }
+
+    /// The counts with no context at all, which the packed table keeps as they are.
+    pub fn unigram_counts(&self) -> &[u64] {
+        &self.unigram
+    }
+
     /// A rough count of what the tables hold, for a run that has to say where its
     /// memory went: the keys and the rows, not the hasher's slack.
     pub fn held(&self) -> usize {
@@ -3111,6 +3133,405 @@ impl Counter {
             Ok(counter)
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// The counter, packed: the same chain read off a table that is encoded rather than hashed, and
+// pruned to a budget. The hashed counter is the model; this is that model with a size, so that
+// the two numbers a run reports are always a pair: the bits a byte and the bytes the table holds.
+//
+// Nothing here changes the chain. A row still prices a symbol as
+// `(hit - D + D * distinct * lower) / total`, and `total` is the sum of the counts the row
+// actually stores, so every pruned table sums to one over 256 symbols exactly as the hashed one
+// does: what pruning changes is which rows and which symbols are there to be read, never the
+// arithmetic that reads them. That is what makes the frontier a frontier and not a different model
+// at every point.
+// ---------------------------------------------------------------------------
+
+/// What a packed table keeps and what it throws away. Every field is a budget decision, and every
+/// combination of them is measured the same way, so the frontier is a set of pairs and not a claim.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Pack {
+    /// How many low bits of a context key survive. Fewer bits means keys collide and share a row:
+    /// the counts are added together, which is a merge of two contexts and not a loss of a row.
+    pub key_bits: u32,
+    /// How wide a stored count is. A count wider than this saturates, and a row's total is the sum
+    /// of the counts it stores, so a saturated row still sums to one.
+    pub count_bits: u32,
+    /// How many symbols a row keeps, most frequent first. Zero keeps every symbol it saw.
+    pub tail: usize,
+    /// A row whose observations total less than this is not stored at all.
+    pub min_total: u32,
+    /// How many bits of the row's observed total are stored. Zero derives the total from the
+    /// counts the row keeps, which is what the hashed counter does. Anything else stores the total
+    /// as it was observed, so that a row which dropped a symbol or saturated a count still knows
+    /// how much of its mass it is not showing, and hands that mass to the level below instead of
+    /// spreading it over the symbols it kept. That is the difference between a row that is
+    /// confident and a row that is certain: the first is a model, the second is a ceiling.
+    pub total_bits: u32,
+}
+
+impl Pack {
+    pub const fn new(key_bits: u32, count_bits: u32, tail: usize, min_total: u32) -> Pack {
+        Pack { key_bits, count_bits, tail, min_total, total_bits: 0 }
+    }
+
+    /// The same pack, storing the row's observed total at this width.
+    pub const fn with_total(self, total_bits: u32) -> Pack {
+        Pack { total_bits, ..self }
+    }
+
+    fn total_cap(&self) -> u32 {
+        if self.total_bits == 0 || self.total_bits >= 32 {
+            u32::MAX
+        } else {
+            (1u32 << self.total_bits) - 1
+        }
+    }
+
+    fn key_mask(&self) -> u64 {
+        if self.key_bits >= 64 { u64::MAX } else { (1u64 << self.key_bits) - 1 }
+    }
+
+    fn count_cap(&self) -> u32 {
+        if self.count_bits >= 32 { u32::MAX } else { (1u32 << self.count_bits) - 1 }
+    }
+}
+
+impl Default for Pack {
+    fn default() -> Pack {
+        Pack::new(64, 32, 0, 1)
+    }
+}
+
+/// One level of the packed table: the keys in order, and the rows flat behind them.
+#[derive(Clone, Default)]
+struct PackedLevel {
+    keys: Vec<u64>,
+    /// Where each row starts, with one past the end of the last: the row is the slice between two.
+    starts: Vec<u32>,
+    symbols: Vec<u8>,
+    counts: Vec<u32>,
+    /// The observed total of each row, at the pack's width. Equal to the sum of the counts when the
+    /// pack derives it, which is when nothing was dropped and nothing saturated.
+    totals: Vec<u32>,
+}
+
+impl PackedLevel {
+    fn build<'a, I: Iterator<Item = (u64, &'a [(u8, u32)])>>(rows: I, pack: Pack) -> PackedLevel {
+        let mask = pack.key_mask();
+        let cap = pack.count_cap();
+        let mut merged: std::collections::BTreeMap<u64, std::collections::BTreeMap<u8, u32>> =
+            std::collections::BTreeMap::new();
+        for (key, row) in rows {
+            let slot = merged.entry(key & mask).or_default();
+            for (symbol, seen) in row.iter() {
+                let cell = slot.entry(*symbol).or_insert(0);
+                *cell = cell.saturating_add(*seen);
+            }
+        }
+        let mut level = PackedLevel::default();
+        for (key, row) in merged.iter() {
+            let observed = row.values().copied().fold(0u32, u32::saturating_add);
+            if observed < pack.min_total {
+                continue;
+            }
+            let mut kept: Vec<(u8, u32)> = row.iter().map(|(symbol, seen)| (*symbol, *seen)).collect();
+            // Most frequent first, so the tail that goes is the least evidenced part of the row and
+            // so that two runs of the same pack encode the same bytes.
+            kept.sort_by(|one, other| other.1.cmp(&one.1).then(one.0.cmp(&other.0)));
+            let total = if pack.total_bits == 0 {
+                // Nothing stored: the total is the sum of the counts, each as wide as the pack
+                // allows. This is the hashed counter's own arithmetic, and it has to stay exactly
+                // that or the first point of the frontier is not the baseline.
+                for (_, count) in kept.iter_mut() {
+                    *count = (*count).min(cap);
+                }
+                kept.iter().map(|(_, count)| *count).fold(0u32, u32::saturating_add)
+            } else {
+                // The distribution stored rather than the counts: the row is scaled into the units
+                // its total can hold, so its shape survives a narrow count and its mass is exact.
+                let mut target = observed.min(pack.total_cap());
+                if (kept.len() as u32) > target {
+                    // More symbols than the stored total has units: only the most evidenced fit.
+                    kept.truncate(target as usize);
+                    target = kept.len() as u32;
+                }
+                quantise(&mut kept, observed, target);
+                target
+            };
+            if pack.tail > 0 && kept.len() > pack.tail {
+                kept.truncate(pack.tail);
+            }
+            level.keys.push(*key);
+            level.starts.push(level.symbols.len() as u32);
+            for (symbol, count) in kept {
+                level.symbols.push(symbol);
+                level.counts.push(count);
+            }
+            level.totals.push(total);
+        }
+        level.starts.push(level.symbols.len() as u32);
+        level
+    }
+
+    /// The encoded size: a key and the offset that finds its row, then a symbol and its count.
+    fn size(&self, key_bits: usize, count_bits: usize, total_bits: usize) -> usize {
+        // The offset that finds a row is as wide as the arena it points into, not as wide as a u32.
+        let offset_bits: usize = if self.symbols.len() <= usize::from(u16::MAX) { 16 } else { 32 };
+        self.keys.len() * (key_bits.div_ceil(8) + offset_bits.div_ceil(8) + total_bits.div_ceil(8))
+            + self.symbols.len() * (8 + count_bits) / 8
+    }
+
+    /// The price of a symbol in this level: what the row says about it, the row's total, how many
+    /// symbols it holds, and how much of its mass it is not showing.
+    fn hit(&self, key: u64, target: u8, stored_total: bool) -> (f64, f64, f64, f64) {
+        let Ok(at) = self.keys.binary_search(&key) else {
+            return (0.0, 0.0, 0.0, 0.0);
+        };
+        let start = self.starts[at] as usize;
+        let end = self.starts[at + 1] as usize;
+        let mut count = 0f64;
+        let mut kept = 0f64;
+        for (symbol, seen) in self.symbols[start..end].iter().zip(self.counts[start..end].iter()) {
+            kept += f64::from(*seen);
+            if *symbol == target {
+                count = f64::from(*seen);
+            }
+        }
+        let total = if stored_total { f64::from(self.totals[at]) } else { kept };
+        (count, total, (end - start) as f64, (total - kept).max(0.0))
+    }
+}
+
+/// Scale a row's counts into `target` units so that they sum to exactly `target`, every symbol keeps
+/// at least one unit, and the units the floor division leaves unspent land on the symbols with the
+/// most evidence. A row quantised this way keeps its shape, which is the whole point: the price of a
+/// symbol is its share of the row, and a share that is off by a unit out of two hundred and fifty is
+/// a rounding error, while a share that is off because the row's total was clipped is a wrong model.
+fn quantise(row: &mut [(u8, u32)], observed: u32, target: u32) {
+    let symbols = row.len() as u64;
+    let target64 = u64::from(target);
+    if observed == target || target64 < symbols {
+        return;
+    }
+    let observed64 = u64::from(observed);
+    // One unit each first, then the rest in proportion, then the remainders by size.
+    let remaining = target64 - symbols;
+    let mut assigned = 0u64;
+    let mut remainders: Vec<(u64, usize)> = Vec::with_capacity(row.len());
+    for (at, (_, count)) in row.iter_mut().enumerate() {
+        let ideal = u64::from(*count) * remaining;
+        let share = ideal / observed64;
+        *count = 1 + share as u32;
+        assigned += share;
+        remainders.push((ideal % observed64, at));
+    }
+    remainders.sort_by(|one, other| other.0.cmp(&one.0).then(one.1.cmp(&other.1)));
+    let mut left = remaining - assigned;
+    for (_, at) in remainders.iter() {
+        if left == 0 {
+            break;
+        }
+        row[*at].1 += 1;
+        left -= 1;
+    }
+}
+
+/// The hashed counter's tables, encoded and pruned to a `Pack`, read by the same chain.
+pub struct Packed {
+    order: usize,
+    pack: Pack,
+    fine: PackedLevel,
+    coarse: PackedLevel,
+    unigram: Vec<u64>,
+    total: u64,
+    ring: Vec<u8>,
+    at: usize,
+}
+
+impl Packed {
+    pub fn build(counter: &Counter, pack: Pack) -> Packed {
+        let fine = PackedLevel::build(counter.fine_rows(), pack);
+        // The coarse level is one hundred and forty-five rows on the clean split: there is nothing
+        // there to prune, and it is the distribution every unheld context falls back to, so the
+        // only thing the pack changes about it is how wide a count is.
+        let coarse_pack = Pack::new(16, pack.count_bits, 0, 1);
+        let coarse =
+            PackedLevel::build(counter.coarse_rows().map(|(key, row)| (u64::from(key), row)), coarse_pack);
+        Packed {
+            order: counter.order(),
+            pack,
+            fine,
+            coarse,
+            unigram: counter.unigram_counts().to_vec(),
+            total: counter.total(),
+            ring: counter.window(),
+            at: 0,
+        }
+    }
+
+    pub fn pack(&self) -> Pack {
+        self.pack
+    }
+
+    pub fn contexts(&self) -> usize {
+        self.fine.keys.len()
+    }
+
+    pub fn entries(&self) -> usize {
+        self.fine.symbols.len()
+    }
+
+    pub fn coarse_rows(&self) -> usize {
+        self.coarse.keys.len()
+    }
+
+    pub fn coarse_entries(&self) -> usize {
+        self.coarse.symbols.len()
+    }
+
+    pub fn fine_bytes(&self) -> usize {
+        self.fine.size(
+            self.pack.key_bits as usize,
+            self.pack.count_bits as usize,
+            self.pack.total_bits as usize,
+        )
+    }
+
+    pub fn coarse_bytes(&self) -> usize {
+        self.coarse.size(16, self.pack.count_bits as usize, self.pack.total_bits as usize)
+    }
+
+    /// The bytes the table holds: both levels and the 256 counts with no context at all.
+    pub fn size(&self) -> usize {
+        self.fine_bytes() + self.coarse_bytes() + self.unigram.len() * 8
+    }
+
+    fn key(&self) -> u64 {
+        let mut key = 0u64;
+        for back in 0..self.order {
+            let at = (self.at + back) % self.order.max(1);
+            key = key.wrapping_mul(POLY).wrapping_add(u64::from(self.ring[at]));
+        }
+        key & self.pack.key_mask()
+    }
+
+    fn coarse_key(&self) -> u64 {
+        if self.order == 0 {
+            return 0;
+        }
+        let last = (self.at + self.order - 1) % self.order.max(1);
+        let first = if self.order >= 2 {
+            let before = (self.at + self.order - 2) % self.order.max(1);
+            self.ring[before]
+        } else {
+            0
+        };
+        u64::from((u32::from(first) << 8) | u32::from(self.ring[last]))
+    }
+
+    /// The three prices for one symbol, as probabilities, before any of them is a cost in bits.
+    fn probabilities(&self, fine_key: Option<u64>, coarse_key: u64, target: u8) -> (f64, f64, f64) {
+        let unigram = ((self.unigram[usize::from(target)] as f64 + 0.5)
+            / (self.total as f64 + 0.5 * 256.0))
+            .max(1e-12);
+        let stored_total = self.pack.total_bits > 0;
+        let coarse = if self.order >= 2 {
+            let (hit, total, distinct, missing) = self.coarse.hit(coarse_key, target, stored_total);
+            if total > 0.0 {
+                (((hit - DISCOUNT).max(0.0) + (DISCOUNT * distinct + missing) * unigram) / total)
+                    .max(1e-12)
+            } else {
+                unigram
+            }
+        } else {
+            unigram
+        };
+        let fine = if self.order >= 3 {
+            let (hit, total, distinct, missing) = fine_key
+                .map(|key| self.fine.hit(key, target, stored_total))
+                .unwrap_or((0.0, 0.0, 0.0, 0.0));
+            if total > 0.0 {
+                (((hit - DISCOUNT).max(0.0) + (DISCOUNT * distinct + missing) * coarse) / total)
+                    .max(1e-12)
+            } else {
+                coarse
+            }
+        } else {
+            coarse
+        };
+        (unigram, coarse, fine)
+    }
+
+    fn cost_at(&self, fine_key: Option<u64>, coarse_key: u64, target: u8) -> Costs {
+        let (unigram, coarse, fine) = self.probabilities(fine_key, coarse_key, target);
+        Costs { unigram: -unigram.log2(), coarse: -coarse.log2(), fine: -fine.log2() }
+    }
+
+    /// The probability the packed chain gives one symbol, so the sum-to-one check runs on a pruned
+    /// table exactly as it runs on the hashed one.
+    pub fn probability(&self, target: u8) -> f64 {
+        let fine = if self.order >= 3 { Some(self.key()) } else { None };
+        self.probabilities(fine, self.coarse_key(), target).2
+    }
+
+    fn advance(&mut self, byte: u8) {
+        if self.order > 0 {
+            self.ring[self.at] = byte;
+            self.at = (self.at + 1) % self.order;
+        }
+    }
+
+    /// The price of a byte the table never counted, then the window moves onto it.
+    pub fn read(&mut self, byte: u8) -> Costs {
+        let fine = if self.order >= 3 { Some(self.key()) } else { None };
+        let costs = self.cost_at(fine, self.coarse_key(), byte);
+        self.advance(byte);
+        costs
+    }
+
+    /// A text the table never counted: bits a byte, the worst sum-to-one error on the way, and how
+    /// many contexts that was checked on. The three come back together because a bits figure
+    /// without the sum-to-one figure beside it is a number nobody can trust.
+    pub fn held_out(&mut self, test: &[u8]) -> (f64, f64, usize) {
+        let mut bits = 0f64;
+        let mut worst = 0f64;
+        let mut checked = 0usize;
+        for (index, byte) in test.iter().enumerate() {
+            if index % 128 == 0 {
+                let total: f64 = (0..256).map(|symbol| self.probability(symbol as u8)).sum();
+                let off = (total - 1.0).abs();
+                if off > worst {
+                    worst = off;
+                }
+                checked += 1;
+            }
+            bits += self.read(*byte).fine;
+        }
+        (bits / test.len().max(1) as f64, worst, checked)
+    }
+}
+
+/// The gate every counter change goes through, as a function so a packed table is held to the same
+/// standard as the hashed one: a text with nothing in it must cost what nothing costs. Returns the
+/// bits a byte the table reads on structureless bytes and the unigram it has to not beat.
+pub fn noise_gate(pack: Pack) -> (f64, f64) {
+    let train = crate::train::generated(7, 40_000);
+    let test = crate::train::generated(13, 20_000);
+    let mut counter = Counter::new(STREAM_ORDER, 1 << 16);
+    for byte in train.iter() {
+        counter.learn(*byte);
+    }
+    let mut packed = Packed::build(&counter, pack);
+    let mut fine = 0f64;
+    let mut unigram = 0f64;
+    for byte in test.iter() {
+        let costs = packed.read(*byte);
+        fine += costs.fine;
+        unigram += costs.unigram;
+    }
+    (fine / test.len() as f64, unigram / test.len() as f64)
 }
 
 fn bad(why: &str) -> std::io::Error {
@@ -4569,6 +4990,84 @@ unsafe fn dot_avx2(a: &[f64], b: &[f64]) -> f64 {
         total += a[at] * b[at];
     }
     total
+}
+
+#[cfg(test)]
+mod tests_frontier {
+    use crate::hex::{noise_gate, Counter, Pack, Packed, STREAM_ORDER};
+
+    /// The packed table with nothing pruned is the hashed table, to the last bit of every price.
+    /// If this fails, every number on the frontier is a number about a different model.
+    #[test]
+    fn the_packed_table_is_the_hashed_table() {
+        let train = crate::train::prose(7, 40_000);
+        let test = crate::train::prose(13, 2_000);
+        let mut counter = Counter::new(STREAM_ORDER, 1 << 16);
+        for byte in train.iter() {
+            counter.observe(*byte);
+        }
+        let mut packed = Packed::build(&counter, Pack::default());
+        let mut hashed = counter;
+        let mut worst = 0f64;
+        for byte in test.iter() {
+            let one = hashed.read(*byte).fine;
+            let other = packed.read(*byte).fine;
+            worst = worst.max((one - other).abs());
+        }
+        assert!(worst < 1e-12, "the packed chain and the hashed chain disagree by {worst}");
+    }
+
+    /// Every configuration the frontier reports sums to one over 256 symbols. This is not a
+    /// formality: the first attempt at storing a row's total stored one smaller than the counts it
+    /// held, and that table read 1.4000 bits a byte on the held-out document because it summed to
+    /// eleven. A chain that does not sum to one is not a model and its bits are not bits.
+    #[test]
+    fn every_packed_configuration_sums_to_one() {
+        let train = crate::train::prose(7, 40_000);
+        let mut counter = Counter::new(STREAM_ORDER, 1 << 16);
+        for byte in train.iter() {
+            counter.observe(*byte);
+        }
+        let packs = [
+            Pack::default(),
+            Pack::new(32, 8, 0, 1).with_total(8),
+            Pack::new(32, 8, 0, 2).with_total(8),
+            Pack::new(24, 8, 4, 3).with_total(8),
+            Pack::new(16, 4, 2, 1).with_total(4),
+        ];
+        for pack in packs {
+            let mut packed = Packed::build(&counter, pack);
+            for byte in crate::train::prose(17, 400).iter() {
+                let total: f64 = (0..256).map(|symbol| packed.probability(symbol as u8)).sum();
+                assert!(
+                    (total - 1.0).abs() < 1e-9,
+                    "the 256 probabilities summed to {total} under {pack:?}"
+                );
+                packed.read(*byte);
+            }
+        }
+    }
+
+    /// And every configuration goes through the gate: a text with nothing in it must cost what
+    /// nothing costs. Pruning is where a counter learns to be certain, so this is the test that
+    /// catches a frontier point that is cheap because it is cheating.
+    #[test]
+    fn every_packed_configuration_passes_the_gate() {
+        let packs = [
+            Pack::default(),
+            Pack::new(32, 8, 0, 1).with_total(8),
+            Pack::new(32, 8, 0, 2).with_total(8),
+            Pack::new(24, 8, 8, 3).with_total(8),
+            Pack::new(16, 8, 4, 5).with_total(8),
+        ];
+        for pack in packs {
+            let (fine, unigram) = noise_gate(pack);
+            assert!(
+                fine > unigram - 0.05,
+                "a text with nothing in it must cost what nothing costs: {fine:.4} against {unigram:.4} under {pack:?}"
+            );
+        }
+    }
 }
 
 #[cfg(test)]
