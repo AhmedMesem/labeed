@@ -232,6 +232,10 @@ fn noise_of(seed: &mut u64) -> f64 {
 
 const SQRT3: f64 = 1.7320508075688772;
 
+fn tie() -> bool {
+    std::env::var("TIE").map(|value| value == "1").unwrap_or(false)
+}
+
 fn ideal() -> bool {
     std::env::var("IDEAL").map(|value| value == "1").unwrap_or(false)
 }
@@ -446,6 +450,8 @@ impl Net {
         let body = embed + self.hidden * self.width + self.hidden;
         if decoder() {
             body + self.dec_w.len() + self.dec_b.len() + self.dec_e.len() + self.dec_rec.len() + self.dec_in.len() + self.dec_br.len()
+        } else if tie() {
+            body + self.symbols
         } else {
             body + self.symbols * self.hidden + self.symbols
         }
@@ -677,12 +683,35 @@ impl Net {
             pre.iter().map(|value| value.max(0.0)).collect()
         };
         let mut logits = vec![0f64; self.symbols];
-        for symbol in 0..self.symbols {
-            let mut sum = self.b2[symbol];
-            for (unit, value) in h.iter().enumerate() {
-                sum += value * self.w2[symbol][unit];
+        if tie() {
+            // the output is the input read backwards: logits_v = <h, A phi(v)>, so the head costs nothing
+            for symbol in 0..self.symbols {
+                let mut sum = self.b2[symbol];
+                if prime_mode {
+                    for (id, weight) in phi[symbol].iter() {
+                        let row = &self.prime[*id];
+                        let mut dot = 0f64;
+                        for slot in 0..self.width {
+                            dot += row[slot] * h[slot];
+                        }
+                        sum += weight * dot;
+                    }
+                } else {
+                    let row = &self.embed[symbol];
+                    for slot in 0..self.width {
+                        sum += row[slot] * h[slot];
+                    }
+                }
+                logits[symbol] = sum;
             }
-            logits[symbol] = sum;
+        } else {
+            for symbol in 0..self.symbols {
+                let mut sum = self.b2[symbol];
+                for (unit, value) in h.iter().enumerate() {
+                    sum += value * self.w2[symbol][unit];
+                }
+                logits[symbol] = sum;
+            }
         }
         let state = if keep {
             let _ = &weights;
@@ -755,6 +784,23 @@ impl Net {
                 for symbol in 0..self.symbols {
                     let delta = dlogits[symbol];
                     if delta == 0.0 {
+                        continue;
+                    }
+                    if tie() {
+                        if prime_mode {
+                            for (id, weight) in phi[symbol].iter() {
+                                for slot in 0..self.width {
+                                    dh[slot] += delta * weight * self.prime[*id][slot];
+                                    self.prime[*id][slot] -= rate * delta * weight * state.h[slot];
+                                }
+                            }
+                        } else {
+                            for slot in 0..self.width {
+                                dh[slot] += delta * self.embed[symbol][slot];
+                                self.embed[symbol][slot] -= rate * delta * state.h[slot];
+                            }
+                        }
+                        self.b2[symbol] -= rate * delta;
                         continue;
                     }
                     for unit in 0..self.hidden {
