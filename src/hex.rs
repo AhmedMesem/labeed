@@ -3228,21 +3228,35 @@ impl Pack {
 }
 
 impl Pack {
-    /// The configuration that lands: thirty-two key bits, eight-bit counts, the row's total stored
-    /// in eight bits beside them, and a row seen once not stored at all.
+    /// The configuration that lands: thirty-two key bits, eight-bit counts, a row seen once not
+    /// stored at all, and every row stored as its tilt of the level below rather than as counts.
     ///
-    /// THE ROWS SEEN ONCE ARE NOT NEUTRAL, THEY ARE DAMAGE. They are 27.6% of the rows on the clean
+    /// THE TILT IS THE MODEL. A model that only works on the register it was trained on is a lookup
+    /// table. On the clean held-out document the count encoding is better - 1.5704 against 1.7454 -
+    /// and on 245,945 characters of Arabic Wikipedia the training text never held the tilt is better
+    /// by 0.2454: 3.3744 against 3.6198 |measured. Across registers is worth more than within one.
+    ///
+    /// The rows seen once are not neutral, they are damage. They are 27.6% of the rows on the clean
     /// Arabic split, 9,907 of 35,885, and on the document they were counted on they cost nothing to
-    /// drop: 1.5704 either way. On a register the table has not met they are worse than no row at
-    /// all. On 245,945 characters of Arabic Wikipedia the training text never held, dropping them
-    /// takes the counter from 3.8162 to 3.6198 bits a byte |measured - 0.1964 bits a byte, for rows
-    /// that were a single observation and cannot be evidence about anything. A row that has seen a
-    /// symbol once and nothing else is certain, and certainty from one observation is the thing the
-    /// noise gate exists to catch; here it is caught by the document instead.
+    /// drop. On a register the table has not met they are worse than no row at all: dropping them
+    /// takes the count encoding from 3.8162 to 3.6198 bits a byte |measured. A row that has seen a
+    /// symbol once and nothing else is certain, and certainty from one observation is what the noise
+    /// gate exists to catch; here it is caught by the document instead.
     ///
-    /// The memory is the smaller half of the argument. The same table is 299,747 bytes against the
-    /// hashed table's 912,675, at 1.5704 on /downloads/arabic_test_clean-1e7336f0.txt |measured.
+    /// The memory is the smaller half of the argument. This table is 268,608 bytes.
     pub const fn safe() -> Pack {
+        Pack { key_bits: 32, count_bits: 8, tail: 0, min_total: 2, total_bits: 0, excess_bits: 3 }
+    }
+
+    /// The count encoding: the same table with each row stored as its counts, which reads better on
+    /// a document from the register the table was built on and worse on one from another.
+    ///
+    /// Clean held-out document /downloads/arabic_test_clean-1e7336f0.txt: 299,747 bytes, 1.5704
+    /// bits a byte. Arabic Wikipedia, different articles, 245,945 characters: 299,747 bytes, 3.6198
+    /// |measured. `safe()` reads 1.7454 and 3.3744 at 268,608 bytes on the same two documents, so
+    /// this is the option to reach for when the text being read is known to be from the register
+    /// the table was built on, and it is named for that and nothing else.
+    pub const fn known_register() -> Pack {
         Pack { key_bits: 32, count_bits: 8, tail: 0, min_total: 2, total_bits: 8, excess_bits: 0 }
     }
 }
@@ -4462,6 +4476,9 @@ impl BinaryBlock {
 
 /// The whole model: the embedding, the head, and the blocks.
 pub struct BinaryAttention {
+    /// The rank the projections are stored at, or zero for the full matrix. A rank-one projection
+    /// is two vectors, so it costs `4 * width` numbers for both of them instead of `2 * width * width`.
+    pub rank: usize,
     pub width: usize,
     pub window: usize,
     pub symbols: usize,
@@ -4558,6 +4575,7 @@ impl BinaryAttention {
             ((state >> 33) % 2001) as f64 / 1000.0 - 1.0
         };
         BinaryAttention {
+            rank: 0,
             width,
             window,
             symbols,
@@ -4567,6 +4585,39 @@ impl BinaryAttention {
                 .map(|block| BinaryBlock::new(width, window, seed.wrapping_add(block as u64 * 7919)))
                 .collect(),
         }
+    }
+
+    /// Replace every projection with its best rank-one approximation: the largest singular triple,
+    /// which is the fewest numbers that carry the direction the projection mostly has. The model is
+    /// not retrained, so what this measures is what the truncation costs the number the run already
+    /// had, which is the question a parameter count asks.
+    pub fn rank_one(&mut self) {
+        let width = self.width;
+        for block in self.blocks.iter_mut() {
+            block.latent_q = rank_one_matrix(&block.latent_q, width);
+            block.latent_k = rank_one_matrix(&block.latent_k, width);
+            block.repack(width);
+        }
+        self.rank = 1;
+    }
+
+    /// The numbers the model learns, counted the way a parameter count is counted everywhere else:
+    /// every weight the forward pass reads, and nothing it derives from them.
+    pub fn parameters(&self) -> usize {
+        self.embed.len()
+            + self.head.len()
+            + self
+                .blocks
+                .iter()
+                .map(|block| {
+                    let projections = if self.rank == 0 {
+                        block.latent_q.len() + block.latent_k.len()
+                    } else {
+                        4 * self.rank * self.width
+                    };
+                    projections + block.bias.len() + 1
+                })
+                .sum::<usize>()
     }
 
     /// The projections of one position, packed: one bit a row, set when the weight is not
@@ -4982,6 +5033,12 @@ pub fn binary_attention_run() {
     // The windows are laid end to end and do not overlap, so each position is priced once,
     // by the row that saw the symbols before it and not itself - the objective the pass
     // trains with. A window's first symbol has no context and is not priced.
+    // The parameter question, asked after training and not before: the projections the run learned
+    // are replaced by their best rank-one approximation, so what comes out is what those 2,048
+    // numbers were worth, measured on the number they were part of.
+    if std::env::var("RANK1").is_ok() {
+        model.rank_one();
+    }
     let measure = |model: &BinaryAttention, codes: &[usize], name: &str| -> f64 {
         let mut cost = 0f64;
         let mut counted = 0usize;
@@ -5002,12 +5059,69 @@ pub fn binary_attention_run() {
         }
         let bits = cost / counted.max(1) as f64;
         println!(
-            "BINARY|{name}|{counted} positions|{bits:.4} bits a character|width {width}|window {window}|blocks {blocks}|steps {steps}|rate {rate}|measured"
+            "BINARY|{name}|{counted} positions|{bits:.4} bits a character|{} parameters|width {width}|window {window}|blocks {blocks}|steps {steps}|rate {rate}|measured",
+            model.parameters()
         );
         bits
     };
     measure(&model, &train, "the text it trained on");
     measure(&model, &test, "the held-out text");
+    // A second document, in the same language and a different register: the counter's number had to
+    // be read on one before it meant anything, and this model's number is no different.
+    if let Ok(other_path) = std::env::var("OTHER") {
+        let other_chars = characters(&std::fs::read(&other_path).expect("other"));
+        let other = encode(&other_chars);
+        measure(&model, &other, "the other document");
+    }
+}
+
+/// The best rank-one approximation of a square matrix, by power iteration on `M^T M`: the top right
+/// singular vector, then the left one and the singular value that go with it.
+fn rank_one_matrix(matrix: &[f64], width: usize) -> Vec<f64> {
+    let mut v = vec![1.0 / (width as f64).sqrt(); width];
+    let mut w = vec![0f64; width];
+    let mut next = vec![0f64; width];
+    for _ in 0..64 {
+        for row in 0..width {
+            let mut sum = 0f64;
+            for column in 0..width {
+                sum += matrix[row * width + column] * v[column];
+            }
+            w[row] = sum;
+        }
+        for column in 0..width {
+            let mut sum = 0f64;
+            for row in 0..width {
+                sum += matrix[row * width + column] * w[row];
+            }
+            next[column] = sum;
+        }
+        let norm = next.iter().map(|value| value * value).sum::<f64>().sqrt();
+        if norm <= 0.0 {
+            break;
+        }
+        for column in 0..width {
+            v[column] = next[column] / norm;
+        }
+    }
+    for row in 0..width {
+        let mut sum = 0f64;
+        for column in 0..width {
+            sum += matrix[row * width + column] * v[column];
+        }
+        w[row] = sum;
+    }
+    let sigma = w.iter().map(|value| value * value).sum::<f64>().sqrt();
+    if sigma <= 0.0 {
+        return vec![0f64; width * width];
+    }
+    let mut out = vec![0f64; width * width];
+    for row in 0..width {
+        for column in 0..width {
+            out[row * width + column] = sigma * (w[row] / sigma) * v[column];
+        }
+    }
+    out
 }
 
 /// What the gradient says against what the cost does, for a handful of parameters.
@@ -5102,6 +5216,7 @@ impl BinaryAttention {
     /// A copy for the finite difference, which has to move one weight at a time.
     pub fn clone_for_check(&self) -> BinaryAttention {
         BinaryAttention {
+            rank: self.rank,
             width: self.width,
             window: self.window,
             symbols: self.symbols,
@@ -5253,10 +5368,10 @@ mod tests_frontier {
         }
     }
 
-    /// The safe pack drops exactly the rows the table saw once, and keeps every other row and every
-    /// symbol: the memory it saves is the rows with one observation and nothing else.
+    /// The count encoding drops exactly the rows the table saw once, and keeps every other row and
+    /// every symbol: the memory it saves is the rows with one observation and nothing else.
     #[test]
-    fn the_safe_pack_drops_only_the_rows_seen_once() {
+    fn the_count_pack_drops_only_the_rows_seen_once() {
         let train = crate::train::prose(7, 40_000);
         let mut counter = Counter::new(STREAM_ORDER, 1 << 16);
         for byte in train.iter() {
@@ -5267,10 +5382,31 @@ mod tests_frontier {
             .filter(|(_, row)| row.iter().map(|(_, seen)| seen).sum::<u32>() == 1)
             .count();
         let entries: usize = counter.fine_rows().map(|(_, row)| row.len()).sum();
-        let packed = Packed::build(&counter, Pack::safe());
+        let packed = Packed::build(&counter, Pack::known_register());
         assert_eq!(packed.contexts(), counter.contexts() - once);
         assert_eq!(packed.entries(), entries - once, "a dropped row is one symbol and nothing else");
         assert!(packed.size() < counter.held(), "the packed table is smaller than the hashed one");
+    }
+
+    /// The tilt keeps every row the count encoding keeps and stores fewer symbols than it, because a
+    /// symbol whose deviation rounds to nothing is not a deviation at all.
+    #[test]
+    fn the_tilt_stores_fewer_symbols_than_the_counts() {
+        let train = crate::train::prose(7, 40_000);
+        let mut counter = Counter::new(STREAM_ORDER, 1 << 16);
+        for byte in train.iter() {
+            counter.observe(*byte);
+        }
+        let counted = Packed::build(&counter, Pack::known_register());
+        let tilted = Packed::build(&counter, Pack::safe());
+        assert_eq!(tilted.contexts(), counted.contexts(), "the same rows survive both encodings");
+        assert!(
+            tilted.entries() < counted.entries(),
+            "the tilt stores {} symbols against the counts' {}",
+            tilted.entries(),
+            counted.entries()
+        );
+        assert!(tilted.size() < counted.size());
     }
 
     /// And every configuration goes through the gate: a text with nothing in it must cost what
