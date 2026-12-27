@@ -1,24 +1,12 @@
-//! The unit computes, then reduces modulo m: the arithmetic that has something to commute with.
-//!
-//! ```text
-//! cargo run --release --bin modulus
-//! ```
-//!
-//! The line carries the modulus, so the unit reads it out of the question like the operands, and the
-//! answer is `(a op b) mod m` padded to four digits. The question is still exactly the window at the
-//! first answer byte: six spaces, two digits, the operator, two digits, `%`, three digits of modulus,
-//! and the equals sign.
-//!
-//! Three moduli: 7, where the reduction collapses every product onto seven residues; 97, where it
-//! collapses onto ninety-seven; and 9,973, which is larger than any product of two two-digit numbers
-//! and therefore never reduces anything at all.
-//!
-//! The control that decides whether any of this shows anything: the same corpus with the same modulus
-//! in the text, and a unit that computes the product but does not reduce it. If that control reads as
-//! well as the real unit, the answer is being read out of the line rather than computed and the result
-//! is an artefact. The same mistake was made once already, with an injected result the table copied.
+//! The unit with a modulus: the residue computed rather than indexed, and the control that computes
+//! the product without reducing it. This is the harness that measured the modulus binary, kept line for
+//! line so `rutrix modulus` prints what that binary printed.
 
 use rutrix::hex::{Counter, Pack, Packed};
+
+use crate::flags::Flags;
+use crate::say;
+use crate::util::read;
 
 const FIRST: u32 = 10;
 const LIMIT: u32 = 100;
@@ -42,9 +30,8 @@ fn line(pair: (u32, u32), op: char, modulus: u32) -> String {
     format!("{}{}\n", question(pair, op, modulus), answer(pair, op, modulus))
 }
 
-fn main() {
-    let path = |name: &str, fallback: &str| std::env::var(name).unwrap_or_else(|_| fallback.to_string());
-    let clean_test = std::fs::read(path("TEST", "/downloads/arabic_test_clean.txt")).expect("test");
+pub fn run(flags: &Flags) -> Result<bool, String> {
+    let clean_test = read(flags.value("test").unwrap_or("/downloads/arabic_test_clean.txt"))?;
 
     let pairs: Vec<(u32, u32)> = (FIRST..LIMIT).flat_map(|a| (FIRST..LIMIT).map(move |b| (a, b))).collect();
     let mut shuffled = pairs.clone();
@@ -107,7 +94,7 @@ fn main() {
                 counter.observe(*byte);
             }
             let mut packed = Packed::build(&counter, Pack::safe());
-            println!(
+            say!(
                 "TABLE|{tag}|{} contexts|{} entries|{} bytes|measured",
                 packed.contexts(),
                 packed.entries(),
@@ -127,7 +114,7 @@ fn main() {
                         control_right += 1;
                     }
                 }
-                println!(
+                say!(
                     "UNIT|{tag}|operator {op}|exact right {right} of {}|{:.4}|the control without the reduction {control_right} of {}|{:.4}|measured",
                     test.len(),
                     right as f64 / test.len().max(1) as f64,
@@ -152,7 +139,7 @@ fn main() {
                 prose_total += sigmoid(dot(&weights, &record.features));
                 prose_count += 1;
             }
-            println!(
+            say!(
                 "GATE|{tag}|weights {}|mean on prose {:.4}|measured",
                 weights.iter().map(|value| format!("{value:.3}")).collect::<Vec<String>>().join(" "),
                 prose_total / prose_count.max(1) as f64
@@ -182,7 +169,7 @@ fn main() {
                 }
             }
             let n = symbols.max(1) as f64;
-            println!(
+            say!(
                 "COMPOSE|{tag}|the counter alone {:.4} bits a character|with the unit {:.4}|with the unit not reducing {:.4}|mean gate {:.4}|{symbols} positions|measured",
                 plain / n,
                 with_unit / n,
@@ -191,9 +178,10 @@ fn main() {
             );
         }
     }
-    println!(
+    say!(
         "PARAMETERS|the gate has 6 weights, 48 bytes as f64|the unit has 0 parameters, it parses, computes and reduces|the modulus is in the line and nowhere else|measured"
     );
+    Ok(true)
 }
 
 #[derive(Clone)]
