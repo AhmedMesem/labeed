@@ -590,6 +590,275 @@ fn median(values: &mut [f64]) -> f64 {
     }
 }
 
+// ---- is the ordered prime list a free monoid, and how far does one number carry it?
+
+fn mul_checked(a: H, b: H) -> Option<H> {
+    let [a0, a1, a2, a3] = a.p;
+    let [b0, b1, b2, b3] = b.p;
+    let raw = [
+        a0.checked_mul(b0)?.checked_sub(a1.checked_mul(b1)?)?.checked_sub(a2.checked_mul(b2)?)?.checked_sub(a3.checked_mul(b3)?)?,
+        a0.checked_mul(b1)?.checked_add(a1.checked_mul(b0)?)?.checked_add(a2.checked_mul(b3)?)?.checked_sub(a3.checked_mul(b2)?)?,
+        a0.checked_mul(b2)?.checked_sub(a1.checked_mul(b3)?)?.checked_add(a2.checked_mul(b0)?)?.checked_add(a3.checked_mul(b1)?)?,
+        a0.checked_mul(b3)?.checked_add(a1.checked_mul(b2)?)?.checked_sub(a2.checked_mul(b1)?)?.checked_add(a3.checked_mul(b0)?)?,
+    ];
+    Some(H { p: [raw[0] / 2, raw[1] / 2, raw[2] / 2, raw[3] / 2] })
+}
+
+fn mul_checked_64(a: H, b: H) -> Option<H> {
+    let narrow = |value: i128| -> Option<i64> { i64::try_from(value).ok() };
+    let [a0, a1, a2, a3] = [narrow(a.p[0])?, narrow(a.p[1])?, narrow(a.p[2])?, narrow(a.p[3])?];
+    let [b0, b1, b2, b3] = [narrow(b.p[0])?, narrow(b.p[1])?, narrow(b.p[2])?, narrow(b.p[3])?];
+    let raw = [
+        a0.checked_mul(b0)?.checked_sub(a1.checked_mul(b1)?)?.checked_sub(a2.checked_mul(b2)?)?.checked_sub(a3.checked_mul(b3)?)?,
+        a0.checked_mul(b1)?.checked_add(a1.checked_mul(b0)?)?.checked_add(a2.checked_mul(b3)?)?.checked_sub(a3.checked_mul(b2)?)?,
+        a0.checked_mul(b2)?.checked_sub(a1.checked_mul(b3)?)?.checked_add(a2.checked_mul(b0)?)?.checked_add(a3.checked_mul(b1)?)?,
+        a0.checked_mul(b3)?.checked_add(a1.checked_mul(b2)?)?.checked_sub(a2.checked_mul(b1)?)?.checked_add(a3.checked_mul(b0)?)?,
+    ];
+    Some(H { p: [i128::from(raw[0] / 2), i128::from(raw[1] / 2), i128::from(raw[2] / 2), i128::from(raw[3] / 2)] })
+}
+
+fn factor_element(x: H, list: &[H], sizes: &[i128], index: &HashMap<H, usize>) -> (Vec<usize>, H) {
+    let mut remaining = x;
+    let mut ids = Vec::new();
+    loop {
+        let mut moved = false;
+        let size = norm(remaining);
+        for (place, prime) in list.iter().enumerate() {
+            // a prime can only divide what its own norm divides, which is what makes the scan cheap
+            if sizes[place] <= 1 || size % sizes[place] != 0 {
+                continue;
+            }
+            while let Some(next) = divide(*prime, remaining) {
+                remaining = next;
+                ids.push(*index.get(prime).unwrap_or(&0));
+                moved = true;
+            }
+            while let Some(next) = divide_right(remaining, *prime) {
+                remaining = next;
+                ids.push(*index.get(prime).unwrap_or(&0));
+                moved = true;
+            }
+        }
+        if !moved {
+            break;
+        }
+    }
+    (ids, remaining)
+}
+
+fn is_unit(value: H) -> bool {
+    units().iter().any(|unit| unit.p == value.p)
+}
+
+fn free() -> Result<(), String> {
+    let list = primes(1024);
+    let index: HashMap<H, usize> = list.iter().enumerate().map(|(id, prime)| (*prime, id)).collect();
+    let prime_sizes: Vec<i128> = list.iter().map(|prime| norm(*prime)).collect();
+    let two = *list.iter().find(|prime| norm(**prime) == 2).ok_or("no prime of norm two")?;
+    let three = *list.iter().find(|prime| norm(**prime) == 3).ok_or("no prime of norm three")?;
+    let forward = mul(two, three);
+    let backward = mul(three, two);
+    // the unit that carries one order to the other: u = (p1 p0) (p0 p1)^-1
+    let scale = norm(forward);
+    let scaled = raw_mul(backward.p, conj(forward).p);
+    let mut unit = H { p: [0; 4] };
+    let mut exact = true;
+    for slot in 0..4 {
+        if scaled[slot] % (2 * scale) != 0 {
+            exact = false;
+        }
+        unit.p[slot] = scaled[slot] / (2 * scale);
+    }
+    println!(
+        "FREE|the two bit primes|norm {} and {}|p0 p1 and p1 p0 differ|their ratio divides exactly {exact}|the ratio is a unit {}|the ratio {:?}|measured",
+        norm(two),
+        norm(three),
+        is_unit(unit),
+        unit.p
+    );
+
+    // every bit string up to length twelve, for two choices of generator pair
+    let longest = std::env::var("LONGEST").ok().and_then(|value| value.parse().ok()).unwrap_or(12usize);
+    let pair_of = |first: i128, second: i128| -> (H, H) {
+        let left = *list.iter().find(|prime| norm(**prime) == first).unwrap_or(&two);
+        let right = *list.iter().find(|prime| norm(**prime) == second).unwrap_or(&three);
+        (left, right)
+    };
+    for (first, second) in [(2i128, 3i128), (3, 5)] {
+        let (p0, p1) = pair_of(first, second);
+        let forward = mul(p0, p1);
+        let backward = mul(p1, p0);
+        let scale = norm(forward);
+        let scaled = raw_mul(backward.p, conj(forward).p);
+        let mut ratio = H { p: [0; 4] };
+        let mut divides = true;
+        for slot in 0..4 {
+            if scaled[slot] % (2 * scale) != 0 {
+                divides = false;
+            }
+            ratio.p[slot] = scaled[slot] / (2 * scale);
+        }
+        println!(
+            "FREE|generators of norm {first} and {second}|p0 p1 and p1 p0 are {}|their ratio divides exactly {divides}|that ratio is a unit {}|{:?}|measured",
+            if forward.p == backward.p { "equal" } else { "different" },
+            divides && is_unit(ratio),
+            ratio.p
+        );
+        let mut strings = 0usize;
+        let mut same = 0usize;
+        let mut backwards = 0usize;
+        let mut other = 0usize;
+        let mut elements: std::collections::HashSet<H> = std::collections::HashSet::new();
+        let mut lists: std::collections::HashSet<Vec<usize>> = std::collections::HashSet::new();
+        let mut example: Option<(String, Vec<usize>, Vec<usize>)> = None;
+        let mut leftover = 0usize;
+        let mut seen: HashMap<H, String> = HashMap::new();
+        let mut collision: Option<(String, String)> = None;
+        for length in 1..=longest {
+            for mask in 0..(1u32 << length) {
+                let mut element = H { p: [2, 0, 0, 0] };
+                let mut wanted: Vec<usize> = Vec::with_capacity(length);
+                let mut written = String::new();
+                for at in 0..length {
+                    let bit = (mask >> (length - 1 - at)) & 1;
+                    let prime = if bit == 0 { p0 } else { p1 };
+                    element = mul(element, prime);
+                    wanted.push(*index.get(&prime).unwrap_or(&0));
+                    written.push(if bit == 0 { '0' } else { '1' });
+                }
+                strings += 1;
+                let shape = canonical(element);
+                elements.insert(shape);
+                if collision.is_none() {
+                    match seen.get(&shape) {
+                        Some(earlier) => collision = Some((earlier.clone(), written.clone())),
+                        None => {
+                            seen.insert(shape, written.clone());
+                        }
+                    }
+                }
+                let (found, rest) = factor_element(element, &list, &prime_sizes, &index);
+                if !is_unit(rest) {
+                    leftover += 1;
+                }
+                lists.insert(found.clone());
+                if found == wanted {
+                    same += 1;
+                } else {
+                    let mut reversed = wanted.clone();
+                    reversed.reverse();
+                    if found == reversed {
+                        backwards += 1;
+                    } else {
+                        other += 1;
+                    }
+                    if example.is_none() {
+                        example = Some((written.clone(), wanted.clone(), found.clone()));
+                    }
+                }
+            }
+        }
+        println!(
+            "FREE|bit alphabet of norms {first} and {second}|{strings} strings up to length {longest}|{same} factor back in the order they were built|{backwards} come back reversed|{other} come back in another order|{} distinct elements|{} distinct factor lists|{leftover} leave a unit behind|measured",
+            elements.len(),
+            lists.len()
+        );
+        if let Some((written, wanted, found)) = example {
+            let name = |ids: &[usize]| -> String { ids.iter().map(|id| id.to_string()).collect::<Vec<String>>().join(",") };
+            println!("FREE|first disagreement at norms {first} and {second}|the string {written} was built as [{}] and factors back as [{}]|measured", name(&wanted), name(&found));
+        }
+        if let Some((earlier, later)) = collision {
+            println!("FREE|first collision at norms {first} and {second}|the strings {earlier} and {later} are the same element after the units are divided out|measured");
+        }
+    }
+
+    // the byte alphabet: 256 prime classes, a sample of the strings
+    let alphabet: Vec<H> = list.iter().take(256).copied().collect();
+    let highest = alphabet.iter().map(|prime| norm(*prime)).max().unwrap_or(0);
+    let draws = std::env::var("DRAWS").ok().and_then(|value| value.parse().ok()).unwrap_or(3_000usize);
+    let mut rng: u64 = std::env::var("SEED").ok().and_then(|value| value.parse().ok()).unwrap_or(11);
+    let mut sampled = 0usize;
+    let mut sampled_same = 0usize;
+    let mut sampled_elements: std::collections::HashSet<H> = std::collections::HashSet::new();
+    for _ in 0..draws {
+        let length = 4 + (next_of(&mut rng) as usize) % 9;
+        let mut element = H { p: [2, 0, 0, 0] };
+        let mut wanted: Vec<usize> = Vec::with_capacity(length);
+        for _ in 0..length {
+            let pick = (next_of(&mut rng) as usize) % alphabet.len();
+            element = mul(element, alphabet[pick]);
+            wanted.push(pick);
+        }
+        sampled += 1;
+        sampled_elements.insert(canonical(element));
+        let (found, _) = factor_element(element, &list, &prime_sizes, &index);
+        if found == wanted {
+            sampled_same += 1;
+        }
+    }
+    println!(
+        "FREE|byte alphabet|{} primes, norm up to {highest}|{sampled} sampled strings of length 4 to 12|{sampled_same} factor back in the order they were built|{} distinct elements|measured",
+        alphabet.len(),
+        sampled_elements.len()
+    );
+
+    // how far one number carries a string
+    let corpus = std::env::var("CORPUS").ok();
+    let mut letters: Vec<u32> = Vec::new();
+    if let Some(path) = corpus {
+        let bytes = std::fs::read(&path).map_err(|e| format!("{path}: {e}"))?;
+        for character in characters(&bytes) {
+            if (0x0600..=0x06ff).contains(&character) && !letters.contains(&character) {
+                letters.push(character);
+            }
+        }
+    }
+    letters.sort_unstable();
+    let mut lowest = (i128::MAX, 0u32);
+    let mut highest_norm = (0i128, 0u32);
+    for code in letters.iter() {
+        let size = norm(character(*code));
+        if size < lowest.0 {
+            lowest = (size, *code);
+        }
+        if size > highest_norm.0 {
+            highest_norm = (size, *code);
+        }
+    }
+    let reach = |prime: H| -> (usize, usize) {
+        let mut wide = H { p: [2, 0, 0, 0] };
+        let mut narrow = H { p: [2, 0, 0, 0] };
+        let mut wide_at = 0usize;
+        let mut narrow_at = 0usize;
+        while let Some(next) = mul_checked(wide, prime) {
+            wide = next;
+            wide_at += 1;
+        }
+        while let Some(next) = mul_checked_64(narrow, prime) {
+            narrow = next;
+            narrow_at += 1;
+        }
+        (wide_at, narrow_at)
+    };
+    let (wide_big, narrow_big) = reach(character(highest_norm.1));
+    let (wide_small, narrow_small) = reach(character(lowest.1));
+    println!(
+        "NORM|the letter map|{} letters|norm from {} to {}|{:.2} to {:.2} bits a letter|the widest letter carries {narrow_big} in i64 and {wide_big} in i128|the narrowest carries {narrow_small} in i64 and {wide_small} in i128|measured",
+        letters.len(),
+        lowest.0,
+        highest_norm.0,
+        (lowest.0 as f64).log2(),
+        (highest_norm.0 as f64).log2()
+    );
+    let (bit_wide, bit_narrow) = reach(three);
+    let (two_wide, two_narrow) = reach(two);
+    println!(
+        "NORM|bit alphabet|the larger prime has norm {}|carries {bit_narrow} in i64 and {bit_wide} in i128|the norm two prime carries {two_narrow} in i64 and {two_wide} in i128|measured",
+        norm(three)
+    );
+    Ok(())
+}
+
 fn link() -> Result<(), String> {
     let corpus_path = std::env::var("CORPUS").map_err(|_| "CORPUS is the text".to_string())?;
     let bytes = std::fs::read(&corpus_path).map_err(|e| format!("{corpus_path}: {e}"))?;
@@ -1028,6 +1297,9 @@ fn link() -> Result<(), String> {
 fn main() -> Result<(), String> {
     if std::env::var("MODE").map(|value| value == "link").unwrap_or(false) {
         return link();
+    }
+    if std::env::var("MODE").map(|value| value == "free").unwrap_or(false) {
+        return free();
     }
     let corpus_path = std::env::var("CORPUS").map_err(|_| "CORPUS is the training text".to_string())?;
     let eval_path = std::env::var("EVAL").map_err(|_| "EVAL is the held out text".to_string())?;
