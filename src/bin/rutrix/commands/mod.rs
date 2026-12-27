@@ -1,0 +1,6 @@
+//! One file per command, next to the binary each one replaces.
+
+pub mod measure;
+pub mod predict;
+pub mod table;
+pub mod unit;
