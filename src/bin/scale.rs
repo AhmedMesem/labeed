@@ -204,7 +204,7 @@ impl Net {
             return Err(format!("{path} is not a weights file"));
         }
         let shape: Vec<&str> = lines.next().ok_or_else(|| format!("{path}: no shape"))?.split_whitespace().collect();
-        if shape.len() != 6 || shape[0] != "shape" {
+        if shape.len() != 7 || shape[0] != "shape" {
             return Err(format!("{path}: shape line is not a shape"));
         }
         let number = |text: &str| -> Result<f64, String> { text.parse::<f64>().map_err(|_| format!("{path}: {text} is not a number")) };
@@ -610,5 +610,29 @@ mod tests {
         let per = bits / n as f64;
         println!("TESTSCALE|{per:.6}");
         assert!((per - 7.479866).abs() < 1e-6);
+    }
+
+    /// A saved net reads back to the same numbers. The format has one definition and this is the
+    /// test that keeps it that way: without it a seven-token shape line and a six-token reader sat
+    /// next to each other and the round trip never ran.
+    #[test]
+    fn a_saved_net_reads_back_to_the_same_numbers() {
+        let corpus = b"the quick brown fox jumps over the lazy dog. ".repeat(2);
+        let codes: Vec<usize> = corpus.iter().map(|byte| usize::from(*byte)).collect();
+        let mut net = Net::new(4, 4, 8, 256);
+        net.train(&codes, 200, 0.02);
+        let path = std::env::temp_dir().join("rutrix-scale-roundtrip.txt");
+        let path = path.to_str().expect("a temp path");
+        net.write(path).expect("the weights write");
+        let loaded = Net::read(path).expect("the weights read back");
+        let mut before = Buf::new(4, 4, 8, 256);
+        let mut after = Buf::new(4, 4, 8, 256);
+        for at in 4..codes.len() {
+            let first = net.probs(&codes[at - 4..at], &mut before);
+            let second = loaded.probs(&codes[at - 4..at], &mut after);
+            for (one, other) in first.iter().zip(second.iter()) {
+                assert_eq!(one.to_bits(), other.to_bits());
+            }
+        }
     }
 }
