@@ -12,12 +12,15 @@
 use rutrix::hex::characters;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
+#[allow(dead_code, reason = "the ring's vocabulary, kept with the representation it defines")]
 struct E {
     a: i128,
     b: i128,
 }
 
+#[allow(dead_code, reason = "the ring's vocabulary, kept with the representation it defines")]
 const ZERO: E = E { a: 0, b: 0 };
+#[allow(dead_code, reason = "the ring's vocabulary, kept with the representation it defines")]
 const ONE: E = E { a: 1, b: 0 };
 
 fn mul(x: E, y: E) -> Option<E> {
@@ -27,6 +30,7 @@ fn mul(x: E, y: E) -> Option<E> {
     Some(E { a, b })
 }
 
+#[allow(dead_code, reason = "the ring's vocabulary, kept with the representation it defines")]
 fn sub(x: E, y: E) -> Option<E> {
     Some(E { a: x.a.checked_sub(y.a)?, b: x.b.checked_sub(y.b)? })
 }
@@ -37,6 +41,7 @@ fn norm(x: E) -> i128 {
 }
 
 /// Turn by w^turns, t in 0..3: w is (0,1), w^2 is (-1,-1).
+#[allow(dead_code, reason = "the ring's vocabulary, kept with the representation it defines")]
 fn turn(x: E, turns: u32) -> E {
     match turns % 3 {
         0 => x,
@@ -111,12 +116,14 @@ fn matrix_distance(x: [[i128; 2]; 2], y: [[i128; 2]; 2]) -> f64 {
 }
 
 /// The direction of an Eisenstein number in the plane, with w at 120 degrees.
+#[allow(dead_code, reason = "the ring's vocabulary, kept with the representation it defines")]
 fn direction(x: E) -> f64 {
     let real = x.a as f64 - x.b as f64 / 2.0;
     let imaginary = x.b as f64 * 3f64.sqrt() / 2.0;
     imaginary.atan2(real)
 }
 
+#[allow(dead_code, reason = "the ring's vocabulary, kept with the representation it defines")]
 fn conjugate(x: E) -> E {
     E { a: x.a - x.b, b: -x.b }
 }
@@ -124,6 +131,7 @@ fn conjugate(x: E) -> E {
 /// The quotient in the lattice: x times the conjugate of y, divided by the norm of y, rounded to the
 /// nearest Eisenstein integer. Euclidean division exists in this ring, which is why it can be used at
 /// all.
+#[allow(dead_code, reason = "the ring's vocabulary, kept with the representation it defines")]
 fn divide(x: E, y: E) -> Option<E> {
     let norm_y = norm(y);
     if norm_y == 0 {

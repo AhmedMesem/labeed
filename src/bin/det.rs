@@ -78,9 +78,9 @@ fn is_letter(code: u32) -> bool {
 fn transition(current: Matrix, next: Matrix, denominator: i128) -> Option<([i128; 4], i128)> {
     let numerator = matrix_mul(adjacent(current), next)?;
     let mut factor = denominator;
-    for row in 0..2 {
-        for column in 0..2 {
-            factor = gcd(factor, numerator[row][column]);
+    for row in numerator.iter() {
+        for cell in row.iter() {
+            factor = gcd(factor, *cell);
         }
     }
     if factor == 0 {
@@ -155,11 +155,10 @@ fn main() -> Result<(), String> {
     let mut overflowed = 0usize;
     for word in words.iter() {
         let mut kept = None;
-        if let Some(matrix) = word_matrix(word) {
-            if determinant(matrix).is_some() {
+        if let Some(matrix) = word_matrix(word)
+            && determinant(matrix).is_some() {
                 kept = Some(matrix);
             }
-        }
         match kept {
             Some(matrix) => {
                 matrices.push(Some(matrix));
@@ -173,8 +172,8 @@ fn main() -> Result<(), String> {
         }
     }
     let mut by_determinant: HashMap<i128, Vec<u32>> = HashMap::new();
-    for id in 0..word_count {
-        if let Some(value) = determinants[id] {
+    for (id, determinant) in determinants.iter().enumerate() {
+        if let Some(value) = *determinant {
             by_determinant.entry(value).or_default().push(id as u32);
         }
     }
@@ -207,7 +206,7 @@ fn main() -> Result<(), String> {
         }
     }
     let mut ranked: Vec<(([i128; 4], i128), u32)> = transitions.into_iter().collect();
-    ranked.sort_by(|a, b| b.1.cmp(&a.1));
+    ranked.sort_by_key(|row| std::cmp::Reverse(row.1));
     println!(
         "TRANSITION|{} distinct transitions over {} pairs|{skipped} pairs skipped|the commonest appears {} times|measured",
         ranked.len(),
@@ -290,10 +289,10 @@ fn main() -> Result<(), String> {
         if pick as usize == truth {
             exact += 1;
         }
-        let span = words[pick as usize].len().max(words[truth as usize].len()).max(1);
+        let span = words[pick as usize].len().max(words[truth].len()).max(1);
         let mut hit = 0usize;
         for index in 0..span {
-            if index < words[pick as usize].len() && index < words[truth as usize].len() && words[pick as usize][index] == words[truth as usize][index] {
+            if index < words[pick as usize].len() && index < words[truth].len() && words[pick as usize][index] == words[truth][index] {
                 hit += 1;
             }
         }
