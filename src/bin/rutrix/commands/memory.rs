@@ -1,31 +1,21 @@
-//! Does accumulating memory keep paying, or does it plateau.
-//!
-//! ```text
-//! TRAIN=... TEST=... WIKI=... cargo run --release --bin memory
-//! ```
-//!
-//! The training text is accumulated in doubling slices and then repeated: 100 KB, 200 KB, 400 KB, the
-//! whole 709,942 bytes, then twice and four times. Each accumulated size is read on Arabic Wikipedia
-//! and on the clean held-out document, with adaptation on, and three numbers sit beside every point
-//! because they are the three walls: the rows and the bytes the table holds, the time a position
-//! costs, and for the repeated passes the fraction of positions whose context was already in the table
-//! before it was counted.
-//!
-//! The repeats are the point. A second pass over the same text that still improves says memory can
-//! grow beyond the data; a second pass that does not says the table has learned what there is and the
-//! rest is remembering.
+//! The accumulation curve, as a command: the training text in doubling slices and then repeated, with
+//! rows, bytes and time beside every point. This is the harness that measured the memory binary, kept
+//! line for line.
 
 use std::time::Instant;
 
 use rutrix::hex::{Counter, STREAM_ORDER};
 
-fn main() {
-    let path = |name: &str, fallback: &str| std::env::var(name).unwrap_or_else(|_| fallback.to_string());
-    let train = std::fs::read(path("TRAIN", "/downloads/arabic_train_clean.txt")).expect("train");
-    let test = std::fs::read(path("TEST", "/downloads/arabic_test_clean.txt")).expect("test");
-    let wiki = std::fs::read(path("WIKI", "/workspace/wiki_ar.txt")).expect("wiki");
-    let order: usize = std::env::var("ORDER").ok().and_then(|value| value.parse().ok()).unwrap_or(STREAM_ORDER);
-    println!(
+use crate::flags::Flags;
+use crate::say;
+use crate::util::read;
+
+pub fn run(flags: &Flags) -> Result<bool, String> {
+    let train = read(flags.need("train")?)?;
+    let test = read(flags.need("test")?)?;
+    let wiki = read(flags.value("wiki").unwrap_or("/workspace/wiki_ar.txt"))?;
+    let order = flags.number("order", STREAM_ORDER)?;
+    say!(
         "NOTE|the deleted model's curve is not recorded here: this note carries the counter line only, so the two are not comparable from memory and I am not inventing one|measured"
     );
     let whole = train.len();
@@ -71,7 +61,7 @@ fn main() {
             within_bits += within.observe(*byte).fine;
         }
         let within_elapsed = started_within.elapsed();
-        println!(
+        say!(
             "POINT|{label}|{rows} rows|{bytes} bytes|wiki {:.4} bits a byte|{:.0} ns a position|clean {:.4}|{:.0} ns a position|{:.1}% of clean positions already held|measured",
             bits / wiki.len() as f64,
             elapsed.as_nanos() as f64 / wiki.len() as f64,
@@ -103,11 +93,12 @@ fn main() {
             }
             bits += counter.observe(*byte).fine;
         }
-        println!(
+        say!(
             "PASS|pass {pass} over the same text|{rows_before} rows before it, {} after|{:.1}% of positions already held|{:.4} bits a byte on it|measured",
             counter.contexts(),
             100.0 * held as f64 / train.len() as f64,
             bits / train.len() as f64
         );
     }
+    Ok(true)
 }
