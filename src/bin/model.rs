@@ -232,6 +232,18 @@ fn noise_of(seed: &mut u64) -> f64 {
 
 const SQRT3: f64 = 1.7320508075688772;
 
+fn tie() -> bool {
+    std::env::var("TIE").map(|value| value == "1").unwrap_or(false)
+}
+
+fn ideal() -> bool {
+    std::env::var("IDEAL").map(|value| value == "1").unwrap_or(false)
+}
+
+fn decoder() -> bool {
+    std::env::var("DECODER").map(|value| value == "1").unwrap_or(false)
+}
+
 fn eisen() -> bool {
     std::env::var("EIS").map(|value| value == "1").unwrap_or(false)
 }
@@ -354,6 +366,17 @@ struct Net {
     b1: Vec<f64>,
     w2: Vec<Vec<f64>>,
     b2: Vec<f64>,
+    /// the compositional output: the primes in order, the previous one and the context state
+    dec_w: Vec<f64>,
+    dec_b: Vec<f64>,
+    dec_e: Vec<f64>,
+    dec_rec: Vec<f64>,
+    dec_in: Vec<f64>,
+    dec_br: Vec<f64>,
+    dec_rows: usize,
+    /// the diagnostic table: the word's own identity handed to the decoder, so the factorisation is
+    /// measured with the context out of the way
+    ideal: Vec<Vec<f64>>,
 }
 
 impl Net {
@@ -373,12 +396,65 @@ impl Net {
             b1: vec![0.0; hidden],
             w2: fill(symbols, hidden),
             b2: vec![0.0; symbols],
+            dec_w: {
+                let mut rng = seed.wrapping_mul(31).wrapping_add(7);
+                (0..(rows + 1) * hidden).map(|_| noise_of(&mut rng)).collect()
+            },
+            dec_b: vec![0.0; rows + 1],
+            dec_e: {
+                let mut rng = seed.wrapping_mul(17).wrapping_add(3);
+                (0..(rows + 1) * hidden).map(|_| noise_of(&mut rng)).collect()
+            },
+            dec_rec: {
+                let mut rng = seed.wrapping_mul(13).wrapping_add(5);
+                (0..hidden * hidden).map(|_| noise_of(&mut rng)).collect()
+            },
+            dec_in: {
+                let mut rng = seed.wrapping_mul(23).wrapping_add(9);
+                (0..hidden * hidden).map(|_| noise_of(&mut rng)).collect()
+            },
+            dec_br: vec![0.0; hidden],
+            dec_rows: rows,
+            ideal: {
+                let mut rng = seed.wrapping_mul(29).wrapping_add(11);
+                (0..symbols).map(|_| (0..hidden).map(|_| noise_of(&mut rng)).collect()).collect()
+            },
+        }
+    }
+
+    fn clone_for_check(&self) -> Net {
+        Net {
+            width: self.width,
+            span: self.span,
+            hidden: self.hidden,
+            symbols: self.symbols,
+            embed: self.embed.clone(),
+            prime: self.prime.clone(),
+            w1: self.w1.clone(),
+            b1: self.b1.clone(),
+            w2: self.w2.clone(),
+            b2: self.b2.clone(),
+            dec_w: self.dec_w.clone(),
+            dec_b: self.dec_b.clone(),
+            dec_e: self.dec_e.clone(),
+            dec_rec: self.dec_rec.clone(),
+            dec_in: self.dec_in.clone(),
+            dec_br: self.dec_br.clone(),
+            dec_rows: self.dec_rows,
+            ideal: self.ideal.clone(),
         }
     }
 
     fn parameters(&self, prime_mode: bool) -> usize {
         let embed = if prime_mode { self.prime.len() * self.width } else { self.symbols * self.width };
-        embed + self.hidden * self.width + self.hidden + self.symbols * self.hidden + self.symbols
+        let body = embed + self.hidden * self.width + self.hidden;
+        if decoder() {
+            body + self.dec_w.len() + self.dec_b.len() + self.dec_e.len() + self.dec_rec.len() + self.dec_in.len() + self.dec_br.len()
+        } else if tie() {
+            body + self.symbols
+        } else {
+            body + self.symbols * self.hidden + self.symbols
+        }
     }
 
     /// The word's vector: a row of the id table, or the weighted sum of its primes' rows with the weight
@@ -394,6 +470,156 @@ impl Net {
             }
         }
         out
+    }
+
+    /// One word through the compositional output: a state that carries the prefix, the primes of the
+    /// target in order, and END after the last. Teacher forced, so the cost is the chain rule and the
+    /// backward runs through the recurrence exactly.
+    fn decoder_step(&mut self, h: &[f64], list: &[usize], rate: f64) -> Vec<f64> {
+        let hidden = self.hidden;
+        let alphabet = self.dec_rows + 1;
+        let end = self.dec_rows;
+        let steps: Vec<usize> = list.iter().copied().chain(std::iter::once(end)).collect();
+        let mut states: Vec<Vec<f64>> = Vec::with_capacity(steps.len() + 1);
+        let mut pres: Vec<Vec<f64>> = Vec::with_capacity(steps.len());
+        states.push(h.to_vec());
+        let mut previous = end;
+        for prime in steps.iter().copied() {
+            let state = states.last().unwrap().clone();
+            let mut pre = vec![0f64; hidden];
+            for unit in 0..hidden {
+                let mut sum = self.dec_br[unit];
+                for slot in 0..hidden {
+                    sum += self.dec_rec[unit * hidden + slot] * state[slot];
+                    sum += self.dec_in[unit * hidden + slot] * self.dec_e[previous * hidden + slot];
+                }
+                pre[unit] = sum;
+            }
+            let next: Vec<f64> = pre.iter().map(|value| value.tanh()).collect();
+            pres.push(pre);
+            states.push(next);
+            previous = prime;
+        }
+        // the backward through time. states[t] is what the logits at step t read; states[t] for t > 0
+        // was made by tanh(pres[t-1]), so the rectifier factor belongs to the state it produced, not to
+        // the state the logits read.
+        let mut carry = vec![0f64; hidden];
+        let mut drec = vec![0f64; hidden * hidden];
+        let mut din = vec![0f64; hidden * hidden];
+        let mut dbr = vec![0f64; hidden];
+        let mut de = vec![0f64; self.dec_e.len()];
+        let mut dh = vec![0f64; hidden];
+        for at in (0..steps.len()).rev() {
+            let prime = steps[at];
+            let mut logits = vec![0f64; alphabet];
+            for row in 0..alphabet {
+                let mut sum = self.dec_b[row];
+                for slot in 0..hidden {
+                    sum += self.dec_w[row * hidden + slot] * states[at][slot];
+                }
+                logits[row] = sum;
+            }
+            let peak = logits.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+            let mut total = 0f64;
+            for value in logits.iter_mut() {
+                *value = (*value - peak).exp();
+                total += *value;
+            }
+            let mut dlogits: Vec<f64> = logits.iter().map(|value| value / total.max(1e-12)).collect();
+            dlogits[prime] -= 1.0;
+            let mut dst = carry.clone();
+            for row in 0..alphabet {
+                let delta = dlogits[row];
+                if delta == 0.0 {
+                    continue;
+                }
+                for slot in 0..hidden {
+                    dst[slot] += delta * self.dec_w[row * hidden + slot];
+                    self.dec_w[row * hidden + slot] -= rate * delta * states[at][slot];
+                }
+                self.dec_b[row] -= rate * delta;
+            }
+            if at == 0 {
+                dh = dst;
+            } else {
+                // pres[at-1] made states[at], and it read the prime that came before it
+                let input = if at >= 2 { steps[at - 2] } else { end };
+                let mut dz = vec![0f64; hidden];
+                for unit in 0..hidden {
+                    dz[unit] = dst[unit] * (1.0 - states[at][unit].powi(2));
+                }
+                for unit in 0..hidden {
+                    for slot in 0..hidden {
+                        drec[unit * hidden + slot] += dz[unit] * states[at - 1][slot];
+                        din[unit * hidden + slot] += dz[unit] * self.dec_e[input * hidden + slot];
+                    }
+                    dbr[unit] += dz[unit];
+                }
+                for slot in 0..hidden {
+                    let mut sum = 0f64;
+                    for unit in 0..hidden {
+                        sum += dz[unit] * self.dec_in[unit * hidden + slot];
+                    }
+                    de[input * hidden + slot] += sum;
+                }
+                let mut next = vec![0f64; hidden];
+                for slot in 0..hidden {
+                    let mut sum = 0f64;
+                    for unit in 0..hidden {
+                        sum += dz[unit] * self.dec_rec[unit * hidden + slot];
+                    }
+                    next[slot] = sum;
+                }
+                carry = next;
+            }
+        }
+        for slot in 0..drec.len() {
+            self.dec_rec[slot] -= rate * drec[slot];
+            self.dec_in[slot] -= rate * din[slot];
+        }
+        for slot in 0..hidden {
+            self.dec_br[slot] -= rate * dbr[slot];
+        }
+        for slot in 0..self.dec_e.len() {
+            self.dec_e[slot] -= rate * de[slot];
+        }
+        dh
+    }
+
+    /// The cost of one word under the compositional output, in bits, teacher forced.
+    fn decoder_cost(&self, h: &[f64], list: &[usize]) -> f64 {
+        let hidden = self.hidden;
+        let alphabet = self.dec_rows + 1;
+        let end = self.dec_rows;
+        let mut state = h.to_vec();
+        let mut previous = end;
+        let mut bits = 0f64;
+        for prime in list.iter().copied().chain(std::iter::once(end)) {
+            let mut logits = vec![0f64; alphabet];
+            for row in 0..alphabet {
+                let mut sum = self.dec_b[row];
+                for slot in 0..hidden {
+                    sum += self.dec_w[row * hidden + slot] * state[slot];
+                }
+                logits[row] = sum;
+            }
+            let peak = logits.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+            let total: f64 = logits.iter().map(|value| (value - peak).exp()).sum();
+            let probability = ((logits[prime] - peak).exp() / total.max(1e-12)).max(1e-12);
+            bits -= probability.log2();
+            let mut next = vec![0f64; hidden];
+            for unit in 0..hidden {
+                let mut sum = self.dec_br[unit];
+                for slot in 0..hidden {
+                    sum += self.dec_rec[unit * hidden + slot] * state[slot];
+                    sum += self.dec_in[unit * hidden + slot] * self.dec_e[previous * hidden + slot];
+                }
+                next[unit] = sum.tanh();
+            }
+            state = next;
+            previous = prime;
+        }
+        bits
     }
 
     /// The forward pass, returning the logits and keeping what the backward needs.
@@ -457,12 +683,35 @@ impl Net {
             pre.iter().map(|value| value.max(0.0)).collect()
         };
         let mut logits = vec![0f64; self.symbols];
-        for symbol in 0..self.symbols {
-            let mut sum = self.b2[symbol];
-            for (unit, value) in h.iter().enumerate() {
-                sum += value * self.w2[symbol][unit];
+        if tie() {
+            // the output is the input read backwards: logits_v = <h, A phi(v)>, so the head costs nothing
+            for symbol in 0..self.symbols {
+                let mut sum = self.b2[symbol];
+                if prime_mode {
+                    for (id, weight) in phi[symbol].iter() {
+                        let row = &self.prime[*id];
+                        let mut dot = 0f64;
+                        for slot in 0..self.width {
+                            dot += row[slot] * h[slot];
+                        }
+                        sum += weight * dot;
+                    }
+                } else {
+                    let row = &self.embed[symbol];
+                    for slot in 0..self.width {
+                        sum += row[slot] * h[slot];
+                    }
+                }
+                logits[symbol] = sum;
             }
-            logits[symbol] = sum;
+        } else {
+            for symbol in 0..self.symbols {
+                let mut sum = self.b2[symbol];
+                for (unit, value) in h.iter().enumerate() {
+                    sum += value * self.w2[symbol][unit];
+                }
+                logits[symbol] = sum;
+            }
         }
         let state = if keep {
             let _ = &weights;
@@ -484,7 +733,8 @@ impl Net {
         (logits, state)
     }
 
-    fn train(&mut self, stream: &[usize], phi: &[Vec<(usize, f64)>], prime_mode: bool, steps: usize, rate: f64, seed: u64) {
+    #[allow(clippy::too_many_arguments)]
+    fn train(&mut self, stream: &[usize], phi: &[Vec<(usize, f64)>], seq: &[Vec<usize>], prime_mode: bool, steps: usize, rate: f64, seed: u64) {
         let mut rng = seed;
         let span = self.span;
         let mut probabilities = vec![0f64; self.symbols];
@@ -507,29 +757,58 @@ impl Net {
             let target = stream[at];
             let window = &stream[at - span..at];
             let (logits, state) = self.forward(window, phi, prime_mode, true);
-            let peak = logits.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
-            let mut sum = 0f64;
-            for (symbol, value) in probabilities.iter_mut().enumerate() {
-                *value = (logits[symbol] - peak).exp();
-                sum += *value;
-            }
-            for value in probabilities.iter_mut() {
-                *value /= sum.max(1e-12);
-            }
-            let mut dlogits = probabilities.clone();
-            dlogits[target] -= 1.0;
-            // the head
             let mut dh = vec![0f64; self.hidden];
-            for symbol in 0..self.symbols {
-                let delta = dlogits[symbol];
-                if delta == 0.0 {
-                    continue;
+            if decoder() {
+                let hidden_state = if ideal() { self.ideal[target].clone() } else { state.h.clone() };
+                let into = self.decoder_step(&hidden_state, &seq[target], rate);
+                if ideal() {
+                    for slot in 0..self.hidden {
+                        self.ideal[target][slot] -= rate * into[slot];
+                    }
+                } else {
+                    dh = into;
                 }
-                for unit in 0..self.hidden {
-                    dh[unit] += delta * self.w2[symbol][unit];
-                    self.w2[symbol][unit] -= rate * delta * state.h[unit];
+            } else {
+                let peak = logits.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+                let mut sum = 0f64;
+                for (symbol, value) in probabilities.iter_mut().enumerate() {
+                    *value = (logits[symbol] - peak).exp();
+                    sum += *value;
                 }
-                self.b2[symbol] -= rate * delta;
+                for value in probabilities.iter_mut() {
+                    *value /= sum.max(1e-12);
+                }
+                let mut dlogits = probabilities.clone();
+                dlogits[target] -= 1.0;
+                // the head
+                for symbol in 0..self.symbols {
+                    let delta = dlogits[symbol];
+                    if delta == 0.0 {
+                        continue;
+                    }
+                    if tie() {
+                        if prime_mode {
+                            for (id, weight) in phi[symbol].iter() {
+                                for slot in 0..self.width {
+                                    dh[slot] += delta * weight * self.prime[*id][slot];
+                                    self.prime[*id][slot] -= rate * delta * weight * state.h[slot];
+                                }
+                            }
+                        } else {
+                            for slot in 0..self.width {
+                                dh[slot] += delta * self.embed[symbol][slot];
+                                self.embed[symbol][slot] -= rate * delta * state.h[slot];
+                            }
+                        }
+                        self.b2[symbol] -= rate * delta;
+                        continue;
+                    }
+                    for unit in 0..self.hidden {
+                        dh[unit] += delta * self.w2[symbol][unit];
+                        self.w2[symbol][unit] -= rate * delta * state.h[unit];
+                    }
+                    self.b2[symbol] -= rate * delta;
+                }
             }
             // the rectifier
             let mut dpre = vec![0f64; self.hidden];
@@ -1726,6 +2005,96 @@ fn link() -> Result<(), String> {
     Ok(())
 }
 
+fn decoder_check() -> Result<(), String> {
+    let hidden = 16usize;
+    let rows = 49usize;
+    let mut net = Net::new(8, 8, hidden, 60, rows, 11);
+    // a real shape of list: twelve primes then END, which is what a word costs
+    let mut list: Vec<usize> = vec![3, 17, 41, 2, 9, 33, 7, 21, 48, 5, 12, 30];
+    if let Ok(value) = std::env::var("LIST") {
+        let take: usize = value.parse().unwrap_or(1);
+        list.truncate(take);
+    }
+    if std::env::var("ZERO").is_ok() {
+        for value in net.dec_rec.iter_mut() {
+            *value = 0.0;
+        }
+        for value in net.dec_in.iter_mut() {
+            *value = 0.0;
+        }
+    }
+    let mut rng = 12345u64;
+    let h: Vec<f64> = (0..hidden).map(|_| noise_of(&mut rng)).collect();
+    let step = 1e-3f64;
+    let base = net.decoder_cost(&h, &list);
+    // the analytic gradients, from the update the step makes at a rate of one
+    let mut worker = net.clone_for_check();
+    let before_w = worker.dec_w.clone();
+    let before_b = worker.dec_b.clone();
+    let before_e = worker.dec_e.clone();
+    let before_rec = worker.dec_rec.clone();
+    let before_in = worker.dec_in.clone();
+    let before_br = worker.dec_br.clone();
+    let analytic_h = worker.decoder_step(&h, &list, 1.0);
+    let grad_of = |before: &Vec<f64>, after: &Vec<f64>| -> Vec<f64> { before.iter().zip(after.iter()).map(|(a, b)| a - b).collect() };
+    let _ = (&before_b, &before_e, &before_rec, &before_in, &before_br);
+    let mut worst = 0f64;
+    let mut report = Vec::new();
+    for (name, before, after) in [("dec_w", &before_w, &worker.dec_w), ("dec_b", &before_b, &worker.dec_b), ("dec_e", &before_e, &worker.dec_e), ("dec_rec", &before_rec, &worker.dec_rec), ("dec_in", &before_in, &worker.dec_in), ("dec_br", &before_br, &worker.dec_br)].iter() {
+        let grad = grad_of(before, after);
+        let mut worst_here = 0f64;
+        let (mut dot, mut na, mut nf) = (0f64, 0f64, 0f64);
+        for at in 0..grad.len() {
+            let mut up = net.clone_for_check();
+            let mut down = net.clone_for_check();
+            match *name {
+                "dec_w" => { up.dec_w[at] += step; down.dec_w[at] -= step; }
+                "dec_b" => { up.dec_b[at] += step; down.dec_b[at] -= step; }
+                "dec_e" => { up.dec_e[at] += step; down.dec_e[at] -= step; }
+                "dec_rec" => { up.dec_rec[at] += step; down.dec_rec[at] -= step; }
+                "dec_in" => { up.dec_in[at] += step; down.dec_in[at] -= step; }
+                _ => { up.dec_br[at] += step; down.dec_br[at] -= step; }
+            }
+            let here = (up.decoder_cost(&h, &list) - down.decoder_cost(&h, &list)) / (2.0 * step);
+            let scaled = grad[at] / std::f64::consts::LN_2;
+            dot += scaled * here;
+            na += scaled * scaled;
+            nf += here * here;
+            // the step works in nats and the cost is in bits, so the analytic gradient carries 1/ln 2
+            let relative = if scaled.abs() > 1e-7 { ((here - scaled) / scaled).abs() } else { (here - scaled).abs() };
+            worst_here = worst_here.max(relative);
+            if report.len() < 6 {
+                report.push(format!("{name}[{at}] analytic {:.6e} scaled {:.6e} finite {here:.6e}", grad[at], scaled));
+            }
+        }
+        worst = worst.max(worst_here);
+        let cosine = if na > 0.0 && nf > 0.0 { dot / (na.sqrt() * nf.sqrt()) } else { f64::NAN };
+        println!("CHECK|{name}|{} entries|cosine with the finite difference {cosine:.4}|worst relative difference {worst_here:.3}|measured", grad.len());
+    }
+    let mut worst_h = 0f64;
+    let (mut dot_h, mut na_h, mut nf_h) = (0f64, 0f64, 0f64);
+    for slot in 0..hidden {
+        let mut up = h.clone();
+        let mut down = h.clone();
+        up[slot] += step;
+        down[slot] -= step;
+        let here = (net.decoder_cost(&up, &list) - net.decoder_cost(&down, &list)) / (2.0 * step);
+        let scaled = analytic_h[slot] / std::f64::consts::LN_2;
+        dot_h += scaled * here;
+        na_h += scaled * scaled;
+        nf_h += here * here;
+        let relative = if scaled.abs() > 1e-7 { ((here - scaled) / scaled).abs() } else { (here - scaled).abs() };
+        worst_h = worst_h.max(relative);
+    }
+    let cosine_h = if na_h > 0.0 && nf_h > 0.0 { dot_h / (na_h.sqrt() * nf_h.sqrt()) } else { f64::NAN };
+    println!("CHECK|h|{hidden} entries|cosine {cosine_h:.4}|worst relative difference {worst_h:.3}|measured");
+    println!("CHECK|loss|{base:.6} bits for {} steps|measured", list.len() + 1);
+    for line in report {
+        println!("CHECK|{line}|measured");
+    }
+    Ok(())
+}
+
 fn main() -> Result<(), String> {
     if std::env::var("MODE").map(|value| value == "link").unwrap_or(false) {
         return link();
@@ -1735,6 +2104,9 @@ fn main() -> Result<(), String> {
     }
     if std::env::var("MODE").map(|value| value == "state").unwrap_or(false) {
         return state_law();
+    }
+    if std::env::var("MODE").map(|value| value == "checkdec").unwrap_or(false) {
+        return decoder_check();
     }
     let corpus_path = std::env::var("CORPUS").map_err(|_| "CORPUS is the training text".to_string())?;
     let eval_path = std::env::var("EVAL").map_err(|_| "EVAL is the held out text".to_string())?;
@@ -1801,6 +2173,17 @@ fn main() -> Result<(), String> {
         }
     }
     let rows = used.len();
+    // the ordered prime list of every word, after the compaction: the compositional output reads this
+    let mut seq: Vec<Vec<usize>> = vec![Vec::new(); unknown + 1];
+    for (id, word) in table.iter().enumerate() {
+        let mut list: Vec<usize> = Vec::new();
+        for code in word.iter() {
+            for prime in letters.get(code).map(|value| value.as_slice()).unwrap_or(&[]).iter() {
+                list.push(*compact.get(prime).unwrap_or(&0));
+            }
+        }
+        seq[id] = list;
+    }
 
     let encode = |word: &[u32]| -> usize { *index.get(word).unwrap_or(&unknown) };
     let train: Vec<usize> = train_words.iter().map(|word| encode(word)).collect();
@@ -1809,7 +2192,7 @@ fn main() -> Result<(), String> {
 
     let mut net = Net::new(width, span, hidden, unknown + 1, rows, seed);
     let started = std::time::Instant::now();
-    net.train(&train, &phi, prime_mode, steps, rate, seed.wrapping_add(1));
+    net.train(&train, &phi, &seq, prime_mode, steps, rate, seed.wrapping_add(1));
     // the deployed model carries the lattice weights, so the eval reads the quantised ones
     if eisen() {
         each_tensor_mut(&mut net, |row| quantise_row(row));
@@ -1827,15 +2210,20 @@ fn main() -> Result<(), String> {
     let mut correct = 0usize;
     for at in span..eval_codes.len() {
         let window = &eval_codes[at - span..at];
-        let (logits, _) = net.forward(window, &phi, prime_mode, false);
-        let peak = logits.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
-        let sum: f64 = logits.iter().map(|value| (value - peak).exp()).sum();
+        let (logits, state) = net.forward(window, &phi, prime_mode, decoder());
         let target = eval_codes[at];
-        let probability = ((logits[target] - peak).exp() / sum.max(1e-12)).max(1e-12);
-        let cost = -probability.log2();
+        let cost = if decoder() {
+            let feeding = if ideal() { net.ideal[target].clone() } else { state.h.clone() };
+            net.decoder_cost(&feeding, &seq[target])
+        } else {
+            let peak = logits.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+            let sum: f64 = logits.iter().map(|value| (value - peak).exp()).sum();
+            let probability = ((logits[target] - peak).exp() / sum.max(1e-12)).max(1e-12);
+            -probability.log2()
+        };
         bits += cost;
         positions += 1;
-        if logits.iter().enumerate().max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal)).map(|(id, _)| id) == Some(target) {
+        if !decoder() && logits.iter().enumerate().max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal)).map(|(id, _)| id) == Some(target) {
             correct += 1;
         }
         if norm_gate() {
