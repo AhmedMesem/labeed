@@ -97,6 +97,7 @@ impl Net {
             + WIDTH * HIDDEN + WIDTH + 1
     }
 
+    #[allow(dead_code, clippy::type_complexity, reason = "the plain f64 forward the quantised arms are the reference against, and the six buffers it hands back")]
     fn forward(&self, tokens: &[usize]) -> (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>) {
         let mut x = vec![vec![0f64; WIDTH]; SPAN];
         for (position, slot) in x.iter_mut().enumerate() {
@@ -118,7 +119,7 @@ impl Net {
         for value in q.iter_mut() {
             *value /= q_size;
         }
-        let mut scores = vec![0f64; SPAN];
+        let mut scores = [0f64; SPAN];
         for position in 0..SPAN {
             let size = (0..WIDTH).map(|slot| k[position][slot] * k[position][slot]).sum::<f64>().sqrt() + 1e-9;
             for cell in k[position].iter_mut() {
@@ -169,9 +170,7 @@ impl Net {
             buffers.forward(self, tokens);
             let mut dlogits = vec![0f64; self.symbols];
             let mut total = 0f64;
-            for symbol in 0..self.symbols {
-                total += buffers.probabilities[symbol];
-            }
+            total += buffers.probabilities.iter().sum::<f64>();
             for symbol in 0..self.symbols {
                 buffers.probabilities[symbol] /= total.max(1e-12);
                 dlogits[symbol] = buffers.probabilities[symbol] - if symbol == target { 1.0 } else { 0.0 };
@@ -284,7 +283,7 @@ mod scale_like {
         }
 
         pub fn backward(&mut self, net: &mut Net, tokens: &[usize], dlogits: &[f64], rate: f64) {
-            let mut dout = vec![0f64; WIDTH];
+            let mut dout = [0f64; WIDTH];
             for symbol in 0..net.symbols {
                 net.br[symbol] -= rate * dlogits[symbol];
                 for slot in 0..WIDTH {
@@ -292,7 +291,7 @@ mod scale_like {
                     net.wr[symbol][slot] -= rate * dlogits[symbol] * self.o[slot];
                 }
             }
-            let mut df = vec![0f64; HIDDEN];
+            let mut df = [0f64; HIDDEN];
             for slot in 0..WIDTH {
                 net.b2[slot] -= rate * dout[slot];
                 for unit in 0..HIDDEN {
@@ -300,7 +299,7 @@ mod scale_like {
                     net.w2[slot][unit] -= rate * dout[slot] * self.f[unit];
                 }
             }
-            let mut dc = vec![0f64; WIDTH];
+            let mut dc = [0f64; WIDTH];
             for unit in 0..HIDDEN {
                 let live = if self.f[unit] > 0.0 { df[unit] } else { 0.0 };
                 net.b1[unit] -= rate * live;
@@ -310,13 +309,13 @@ mod scale_like {
                 }
             }
             let mut weighted = 0f64;
-            let mut dots = vec![0f64; super::SPAN];
+            let mut dots = [0f64; super::SPAN];
             for position in 0..super::SPAN {
                 dots[position] = (0..WIDTH).map(|slot| dc[slot] * self.v[position][slot]).sum::<f64>();
                 weighted += self.attention[position] * dots[position];
             }
             let mut dgain = 0f64;
-            let mut dq = vec![0f64; WIDTH];
+            let mut dq = [0f64; WIDTH];
             let mut dk = vec![vec![0f64; WIDTH]; super::SPAN];
             let mut dv = vec![vec![0f64; WIDTH]; super::SPAN];
             for position in 0..super::SPAN {
@@ -518,16 +517,16 @@ impl QuantNet {
         let mut q = self.wq.apply(&last, self.activation_scale(&last));
         let mut k = Vec::new();
         let mut v = Vec::new();
-        for position in 0..SPAN {
-            let scale = self.activation_scale(&x[position]);
-            k.push(self.wk.apply(&x[position], scale));
-            v.push(self.wv.apply(&x[position], scale));
+        for slot in x.iter() {
+            let scale = self.activation_scale(slot);
+            k.push(self.wk.apply(slot, scale));
+            v.push(self.wv.apply(slot, scale));
         }
         let q_size = (0..WIDTH).map(|slot| q[slot] * q[slot]).sum::<f64>().sqrt() + 1e-9;
         for value in q.iter_mut() {
             *value /= q_size;
         }
-        let mut scores = vec![0f64; SPAN];
+        let mut scores = [0f64; SPAN];
         for position in 0..SPAN {
             let size = (0..WIDTH).map(|slot| k[position][slot] * k[position][slot]).sum::<f64>().sqrt() + 1e-9;
             for cell in k[position].iter_mut() {
@@ -536,7 +535,7 @@ impl QuantNet {
             scores[position] = self.gain * (0..WIDTH).map(|slot| q[slot] * k[position][slot]).sum::<f64>();
         }
         let peak = scores.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
-        let mut attention = vec![0f64; SPAN];
+        let mut attention = [0f64; SPAN];
         let mut total = 0f64;
         for position in 0..SPAN {
             attention[position] = (scores[position] - peak).exp();
