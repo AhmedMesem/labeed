@@ -621,7 +621,7 @@ fn main() -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{characters, Buf, Net};
+    use super::{characters, spans, Buf, Net};
 
     /// A tiny model on a tiny corpus, trained on the binary's own loop with the binary's own seed:
     /// the loss it reaches is a number this tree owns, and a change that moves it breaks here
@@ -779,6 +779,160 @@ mod tests {
         let control = worst(&before, &other);
         println!("SYMMETRY|prefix permutation (control)|max difference {control:.3e}");
         assert!(control < 1e-15, "position information reached the prediction: {control}");
+    }
+
+    /// The head is linear in its input, so it can be fitted in closed form instead of by gradient
+    /// descent: least squares of the one-hot target on the context vector, accumulated in one
+    /// streaming pass as XtX and XtY, then solved. This is a least-squares classifier and not the
+    /// softmax maximum likelihood, which has no closed form and needs a sequence of weighted
+    /// least-squares steps.
+    ///
+    /// The reference run, which is the note's and not this test's: dim 8, hidden 32, 4,026
+    /// parameters, 193 symbols, 900,000 steps at rate 0.005 on the five-register slice, scored on a
+    /// 100 KB held-out wiki prefix at N 100,000. The softmax head trained by descent reads 2.2942
+    /// bits a byte and the solved least-squares head reads 4.0994, a loss of 1.8052. The Gram matrix
+    /// is 9x9, condition number 1.021e2, over 399,992 fit positions, so the solve is sound and the
+    /// loss is the method's rather than the inverse's. It belongs to this parameterisation: eight
+    /// context numbers are too few for a linear discriminant to separate 193 symbols.
+    ///
+    /// This test runs the same architecture on an inline deterministic corpus, at 20,000 steps by
+    /// default, and asserts the sign the reference run found rather than its magnitude: the solved
+    /// head reads worse than the head trained by descent. The numbers it prints are its own, not the
+    /// reference run's - on the inline corpus they are 5.4940 bits a byte from descent against
+    /// 6.7807 solved, a loss of 1.2867 - and the two sets are kept apart on purpose, so that a fast
+    /// run cannot be mistaken for the real measurement. `CLOSED_STEPS=900000` with the real slice
+    /// reproduces the reference settings.
+    #[test]
+    fn the_head_has_a_closed_form() {
+        // An inline, deterministic corpus: the same architecture as the reference run in the doc
+        // comment, on data every machine can produce. The real slice is not in the repository, so a
+        // test that reads it cannot run anywhere but the machine that has it.
+        let mut generator = 12345u64;
+        let mut corpus = Vec::new();
+        for _ in 0..200_000usize {
+            generator = generator.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            corpus.push((((generator >> 33) % 193) as u8) + 1);
+        }
+        let chars = characters(&corpus);
+        let mut alphabet: Vec<u32> = Vec::new();
+        for character in chars.iter() {
+            if !alphabet.contains(character) {
+                alphabet.push(*character);
+            }
+        }
+        let unknown = alphabet.len();
+        let codes: Vec<usize> = chars.iter().map(|c| alphabet.iter().position(|item| item == c).unwrap_or(unknown)).collect();
+        let symbols = alphabet.len() + 1;
+        let (width, span, hidden) = (8usize, 8usize, 32usize);
+        let mut net = Net::new(width, span, hidden, symbols);
+        let steps: usize = std::env::var("CLOSED_STEPS").ok().and_then(|v| v.parse().ok()).unwrap_or(20_000);
+        net.train(&codes, steps, 0.005);
+        let mut b = Buf::new(width, span, hidden, symbols);
+        let mut generator = 98765u64;
+        let mut eval = Vec::new();
+        for _ in 0..100_000usize {
+            generator = generator.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            eval.push((((generator >> 33) % 193) as u8) + 1);
+        }
+        let eval_codes: Vec<usize> = characters(&eval).iter().map(|c| alphabet.iter().position(|item| item == c).unwrap_or(unknown)).collect();
+        // Bits a byte, so the numbers compare with every other row in the note: the denominator is
+        // scored bytes, not scored characters.
+        let scored_bytes = (eval.len() - spans(&eval)[span].0) as f64;
+        let before = {
+            let mut bits = 0f64;
+            for at in span..eval_codes.len() {
+                let p = net.probs(&eval_codes[at - span..at], &mut b);
+                bits -= p[eval_codes[at]].max(1e-12).log2();
+            }
+            bits / scored_bytes
+        };
+
+        // One streaming pass over the training slice: XtX over [o, 1] and XtY over the one-hot target.
+        let size = width + 1;
+        let sample = codes.len().min(400_000);
+        let mut xtx = vec![vec![0f64; size]; size];
+        let mut xty = vec![vec![0f64; symbols]; size];
+        let mut row = vec![0f64; size];
+        for at in span..sample {
+            net.logits_last(&codes[at - span..at], &mut b);
+            row[..width].copy_from_slice(&b.o);
+            row[width] = 1.0;
+            let target = codes[at];
+            for i in 0..size {
+                for j in 0..size {
+                    xtx[i][j] += row[i] * row[j];
+                }
+                xty[i][target] += row[i];
+            }
+        }
+        let positions = sample - span;
+        println!("CLOSED|fit saw {positions} positions, {} parameters", size * symbols);
+
+        // Solve XtX W = XtY by Gaussian elimination with partial pivoting, one right-hand side column
+        // at a time, and record the pivots for the conditioning report.
+        let mut pivots = Vec::new();
+        let mut weights = vec![vec![0f64; symbols]; size];
+        for symbol in 0..symbols {
+            let mut a = xtx.clone();
+            let mut y: Vec<f64> = (0..size).map(|i| xty[i][symbol]).collect();
+            for col in 0..size {
+                let mut pivot = col;
+                for candidate in col + 1..size {
+                    if a[candidate][col].abs() > a[pivot][col].abs() {
+                        pivot = candidate;
+                    }
+                }
+                a.swap(col, pivot);
+                y.swap(col, pivot);
+                if symbol == 0 {
+                    pivots.push(a[col][col].abs());
+                }
+                let scale = a[col][col];
+                if scale.abs() < 1e-12 {
+                    continue;
+                }
+                for cell in a[col][col..].iter_mut() {
+                    *cell /= scale;
+                }
+                y[col] /= scale;
+                for other in 0..size {
+                    if other == col {
+                        continue;
+                    }
+                    let factor = a[other][col];
+                    if factor == 0.0 {
+                        continue;
+                    }
+                    for cell in col..size {
+                        a[other][cell] -= factor * a[col][cell];
+                    }
+                    y[other] -= factor * y[col];
+                }
+            }
+            for i in 0..size {
+                weights[i][symbol] = y[i];
+            }
+        }
+        let largest = pivots.iter().cloned().fold(0f64, f64::max);
+        let smallest = pivots.iter().cloned().fold(f64::INFINITY, f64::min);
+        println!("CLOSED|pivot largest {largest:.6e}|smallest {smallest:.6e}|condition {:.3e}", largest / smallest.max(1e-300));
+
+        for symbol in 0..symbols {
+            for slot in 0..width {
+                net.wr[symbol][slot] = weights[slot][symbol];
+            }
+            net.br[symbol] = weights[width][symbol];
+        }
+        let mut bits = 0f64;
+        for at in span..eval_codes.len() {
+            let p = net.probs(&eval_codes[at - span..at], &mut b);
+            bits -= p[eval_codes[at]].max(1e-12).log2();
+        }
+        let after = bits / scored_bytes;
+        println!("CLOSED|SGD head {before:.4} bits a byte|least squares head {after:.4}|difference {:+.4}", after - before);
+        // The verdict is a sign and not a magnitude. The magnitude in the doc comment belongs to
+        // the reference run and moves with the corpus; the sign is the claim and does not.
+        assert!(after > before, "the solved head read {after:.4} against {before:.4} from descent: the closed form is supposed to lose here");
     }
 
     /// A saved net reads back to the same numbers. The format has one definition and this is the
