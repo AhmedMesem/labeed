@@ -124,8 +124,8 @@ fn main() -> Result<(), String> {
     // the encoding has to be injective, and the product has to spread over the grades
     let shared: i128 = std::env::var("C").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
     let mut vectors: Vec<Vec<(usize, i128)>> = Vec::new();
-    for code in 0..alphabet.len() {
-        let vector = vector_of(alphabet[code], shared);
+    for code in alphabet.iter() {
+        let vector = vector_of(*code, shared);
         if !vectors.contains(&vector) {
             vectors.push(vector);
         }
