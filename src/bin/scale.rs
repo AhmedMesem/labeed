@@ -34,6 +34,9 @@ struct Net {
     /// A distance-proportional bias on the attention scores: score_i loses `alibi` times how many
     /// positions back position i is. Zero is the unpositioned net this harness has always run.
     alibi: f64,
+    /// A constant added to every attention score at every step. The softmax over positions cannot
+    /// see it, so the output distribution must not move. Zero by default, and adding zero is exact.
+    score_shift: f64,
     /// True only when `ALIBI` was asked for. An unset switch must reproduce the old numbers at any
     /// step count, so the update below is skipped entirely rather than applied to a zero.
     alibi_live: bool,
@@ -161,6 +164,7 @@ impl Net {
             br: vec![0f64; symbols],
             gain: 4.0,
             alibi: std::env::var("ALIBI").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0),
+            score_shift: 0.0,
             alibi_live: std::env::var("ALIBI").is_ok(),
             seed,
         }
@@ -284,6 +288,7 @@ impl Net {
             br: rest.next().unwrap(),
             gain,
             alibi,
+            score_shift: 0.0,
             alibi_live: alibi != 0.0,
             seed,
         })
@@ -333,7 +338,8 @@ impl Net {
                 *cell /= size;
             }
             b.scores[position] = self.gain * (0..width).map(|slot| b.q[slot] * b.k[position][slot]).sum::<f64>()
-                - self.alibi * (span - 1 - position) as f64;
+                - self.alibi * (span - 1 - position) as f64
+                + self.score_shift;
         }
         let peak = b.scores.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
         let mut total = 0f64;
