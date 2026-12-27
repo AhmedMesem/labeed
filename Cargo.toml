@@ -27,3 +27,7 @@ sigha-net = { git = "https://github.com/sigha-app/Sigha", rev = "ea4140d9123b55f
 # The DEFLATE a gzipped page is inflated with, from the same tree and the same revision.
 # Only the decoder is reached: the gzip container around it is written in src/fetch.rs.
 sigha-compress = { git = "https://github.com/sigha-app/Sigha", rev = "ea4140d9123b55fe68d3b8b56f3c8dc95565ebe9" }
+
+[[bin]]
+name = "rutrix_one"
+path = "src/bin/rutrix.rs"
