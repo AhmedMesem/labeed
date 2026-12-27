@@ -49,6 +49,9 @@ rutrix - the model, as one program
   rutrix mix --train FILE --test FILE [--wiki FILE] [--dim N] [--window N] [--steps N] [--rate F]
       The counter and the transformer on the same positions, blended at a fitted weight.
 
+  rutrix rank --train FILE --test FILE [--dim N] [--window N] [--steps N] [--rate F]
+      The same transformer at 100, 200, 400 and 710 KB: bits, effective rank, and what it has seen.
+
   rutrix unit --corpus add|mul|both [--test FILE]
       The unit and its gate on arithmetic: exactness per operator, where the gate opens, and what
       the composition costs beside the counter alone.
@@ -77,6 +80,7 @@ fn main() -> ExitCode {
         "unit" => commands::unit::run(&flags),
         "modulus" => commands::modulus::run(&flags),
         "mix" => commands::mix::run(&flags),
+        "rank" => commands::rank::run(&flags),
         other => Err(format!("there is no command called {other}")),
     };
     match outcome {

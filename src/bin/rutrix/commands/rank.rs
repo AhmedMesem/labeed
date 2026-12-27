@@ -1,31 +1,26 @@
-//! The transformer's rank curve: does a bigger training corpus buy rank or just count.
-//!
-//! ```text
-//! TRAIN=... TEST=... cargo run --release --bin rank
-//! ```
-//!
-//! The same model, the same parameter count, the same number of steps, trained on the first 100, 200,
-//! 400 and 710 KB of one document and read on the same held-out document every time. Four weight
-//! matrices are measured at each size: the embedding, the head, and the query and key projections, as
-//! the effective rank and the participation ratio of their squared singular values.
-//!
-//! The control is the part of the curve that is not learning at all: the fraction of held-out
-//! positions whose exact context of `window` characters appears somewhere in the training slice. A
-//! model that only ever sees a context it memorised cannot be credited with a rank it did not need.
+//! The transformer's rank curve, as a command: the same model at four corpus sizes, the effective rank
+//! of its four weight matrices, and the control that counts how much of the held-out document it has
+//! actually seen. This is the harness that measured the rank binary, kept line for line.
 
 use std::collections::HashSet;
 use std::time::Instant;
 
 use rutrix::hex::{characters, BinaryAttention, BinaryBlockGrads, BinaryGrads, BinaryMoments, Scratch};
 
-fn main() {
-    let path = |name: &str, fallback: &str| std::env::var(name).unwrap_or_else(|_| fallback.to_string());
-    let train_bytes = std::fs::read(path("TRAIN", "/downloads/arabic_train_clean.txt")).expect("train");
-    let test_bytes = std::fs::read(path("TEST", "/downloads/arabic_test_clean.txt")).expect("test");
-    let width: usize = std::env::var("DIM").ok().and_then(|value| value.parse().ok()).unwrap_or(16);
-    let window: usize = std::env::var("CWINDOW").ok().and_then(|value| value.parse().ok()).unwrap_or(32);
-    let steps: usize = std::env::var("STEPS").ok().and_then(|value| value.parse().ok()).unwrap_or(20_000);
-    let rate: f64 = std::env::var("RATE").ok().and_then(|value| value.parse().ok()).unwrap_or(0.01);
+use crate::flags::Flags;
+use crate::say;
+use crate::util::read;
+
+pub fn run(flags: &Flags) -> Result<bool, String> {
+    let train_bytes = read(flags.need("train")?)?;
+    let test_bytes = read(flags.need("test")?)?;
+    let width = flags.number("dim", 16)?;
+    let window = flags.number("window", 32)?;
+    let steps = flags.number("steps", 20_000)?;
+    let rate = match flags.value("rate") {
+        None => 0.01,
+        Some(text) => text.parse::<f64>().map_err(|_| format!("--rate {text} is not a number"))?,
+    };
 
     let train_chars = characters(&train_bytes);
     let mut alphabet: Vec<u32> = Vec::new();
@@ -44,7 +39,7 @@ fn main() {
     };
     let test_chars = characters(&test_bytes);
     let test = encode(&test_chars);
-    println!(
+    say!(
         "ALPHABET|{} characters|{symbols} symbols with the unknown|width {width}|window {window}|steps {steps}|the held-out document is {} characters|measured",
         alphabet.len(),
         test_chars.len()
@@ -155,16 +150,16 @@ fn main() {
         let k = effective_rank(&block.latent_k, width, width);
         let embed = effective_rank(&model.embed, symbols, width);
         let head = effective_rank(&model.head, symbols, width);
-        println!(
+        say!(
             "CURVE|{size} bytes|{count} characters trained|{:.4} bits a character held out|{counted} positions|{:.0} ms|running {running:.4}|measured",
             bits / counted.max(1) as f64,
             trained.as_millis() as f64
         );
-        println!(
+        say!(
             "RANK|{size} bytes|query {:.2}|key {:.2}|embedding {:.2}|head {:.2}|participation query {:.2}|key {:.2}|embedding {:.2}|head {:.2}|measured",
             q.0, k.0, embed.0, head.0, q.1, k.1, embed.1, head.1
         );
-        println!(
+        say!(
             "SEEN|{size} bytes|{appeared} of {positions} held-out positions have their exact {window} character context in the training slice|{:.4}|measured",
             appeared as f64 / positions.max(1) as f64
         );
@@ -177,12 +172,13 @@ fn main() {
     let differences: Vec<f64> = first.iter().zip(last.iter()).map(|(a, b)| a - b).collect();
     let mean = differences.iter().sum::<f64>() / n;
     let variance = differences.iter().map(|value| (value - mean) * (value - mean)).sum::<f64>() / (n - 1.0).max(1.0);
-    println!(
+    say!(
         "PAIRED|100000 bytes minus {} bytes|{mean:.4} bits a position|standard error {:.4}|{n} positions|measured",
         sizes[sizes.len() - 1],
         (variance / n).sqrt()
     );
-    println!("PARAMETERS|{} at width {width}|measured", BinaryAttention::new(width, window, symbols, 1, 1).parameters());
+    say!("PARAMETERS|{} at width {width}|measured", BinaryAttention::new(width, window, symbols, 1, 1).parameters());
+    Ok(true)
 }
 
 /// Effective rank as two to the entropy of the normalised squared singular values, and the
