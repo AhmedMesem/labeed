@@ -232,6 +232,10 @@ fn noise_of(seed: &mut u64) -> f64 {
 
 const SQRT3: f64 = 1.7320508075688772;
 
+fn ideal() -> bool {
+    std::env::var("IDEAL").map(|value| value == "1").unwrap_or(false)
+}
+
 fn decoder() -> bool {
     std::env::var("DECODER").map(|value| value == "1").unwrap_or(false)
 }
@@ -366,6 +370,9 @@ struct Net {
     dec_in: Vec<f64>,
     dec_br: Vec<f64>,
     dec_rows: usize,
+    /// the diagnostic table: the word's own identity handed to the decoder, so the factorisation is
+    /// measured with the context out of the way
+    ideal: Vec<Vec<f64>>,
 }
 
 impl Net {
@@ -404,6 +411,10 @@ impl Net {
             },
             dec_br: vec![0.0; hidden],
             dec_rows: rows,
+            ideal: {
+                let mut rng = seed.wrapping_mul(29).wrapping_add(11);
+                (0..symbols).map(|_| (0..hidden).map(|_| noise_of(&mut rng)).collect()).collect()
+            },
         }
     }
 
@@ -426,6 +437,7 @@ impl Net {
             dec_in: self.dec_in.clone(),
             dec_br: self.dec_br.clone(),
             dec_rows: self.dec_rows,
+            ideal: self.ideal.clone(),
         }
     }
 
@@ -718,8 +730,15 @@ impl Net {
             let (logits, state) = self.forward(window, phi, prime_mode, true);
             let mut dh = vec![0f64; self.hidden];
             if decoder() {
-                let hidden_state = state.h.clone();
-                dh = self.decoder_step(&hidden_state, &seq[target], rate);
+                let hidden_state = if ideal() { self.ideal[target].clone() } else { state.h.clone() };
+                let into = self.decoder_step(&hidden_state, &seq[target], rate);
+                if ideal() {
+                    for slot in 0..self.hidden {
+                        self.ideal[target][slot] -= rate * into[slot];
+                    }
+                } else {
+                    dh = into;
+                }
             } else {
                 let peak = logits.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
                 let mut sum = 0f64;
@@ -2148,7 +2167,8 @@ fn main() -> Result<(), String> {
         let (logits, state) = net.forward(window, &phi, prime_mode, decoder());
         let target = eval_codes[at];
         let cost = if decoder() {
-            net.decoder_cost(&state.h, &seq[target])
+            let feeding = if ideal() { net.ideal[target].clone() } else { state.h.clone() };
+            net.decoder_cost(&feeding, &seq[target])
         } else {
             let peak = logits.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
             let sum: f64 = logits.iter().map(|value| (value - peak).exp()).sum();
