@@ -34,9 +34,12 @@ const USAGE: &str = "\
 rutrix - the model, as one program
 
   rutrix measure --train FILE --test FILE [--wiki FILE] [--order N] [--cells N] [--frozen]
-                 [--dial F] [--dial-rate F]
+                 [--dial F] [--dial-rate F] [--shape N] [--shape-c F] [--shape-rate F]
       The counter's numbers on a document it never counted, and on a second one if given.
-      Adapting by default; --frozen prices without counting what it reads.
+      Adapting by default; --frozen prices without counting what it reads. --shape 1 prices a row
+      with the Dirichlet shape instead of the discount, and makes --dial inert, because it replaces
+      the arithmetic the dial corrects; --shape-c is the one constant it is scaled by, 1.5403, fitted
+      on a tail of the training text and then held.
 
   rutrix table --train FILE [--order N] [--encoding safe|counts]
       What the table holds: rows, symbols, observations, bytes, and which encoding.
