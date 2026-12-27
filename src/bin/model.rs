@@ -1681,6 +1681,8 @@ fn main() -> Result<(), String> {
     let mut bits_held = 0f64;
     let mut positions = 0usize;
     let mut held_positions = 0usize;
+    let mut bits_known = 0f64;
+    let mut known_positions = 0usize;
     let mut correct = 0usize;
     for at in span..eval_codes.len() {
         let window = &eval_codes[at - span..at];
@@ -1706,6 +1708,10 @@ fn main() -> Result<(), String> {
             bits_held += cost;
             held_positions += 1;
         }
+        if target != unknown {
+            bits_known += cost;
+            known_positions += 1;
+        }
     }
     let eval_seconds = eval_started.elapsed().as_secs_f64();
     // the cost of the representation alone: a row of the table against the weighted sum over the primes
@@ -1724,6 +1730,11 @@ fn main() -> Result<(), String> {
         steps as f64 / training_seconds,
         positions as f64 / eval_seconds,
         representation_seconds * 1e9 / probe as f64
+    );
+    println!(
+        "KNOWN|{known_positions} positions whose next word is in the vocabulary|{:.4} bits a word on those|{:.4} of the positions|measured",
+        if known_positions > 0 { bits_known / known_positions as f64 } else { f64::NAN },
+        known_positions as f64 / positions as f64
     );
     println!(
         "WORD|{}|{params} parameters|{rows} prime rows|{} symbols|{positions} positions|{:.4} bits a word|{:.4} bits a byte|{:.4} accuracy|{held_positions} held out positions|{:.4} bits a word on the held out|measured",
