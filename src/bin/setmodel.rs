@@ -287,6 +287,16 @@ fn main() {
     let bound: i64 = std::env::var("BOUND").ok().and_then(|v| v.parse().ok()).unwrap_or(44);
     let seed: u64 = std::env::var("SEED").ok().and_then(|v| v.parse().ok()).unwrap_or(11);
 
+    // layer 0 reads the window as its input, so a hidden width under the window is a shape that
+    // cannot be read: it was an index out of bounds inside the forward pass, and a run that dies
+    // there has no number to report. Refused by name, before the corpus is opened.
+    if width < window {
+        eprintln!(
+            "REFUSED|HIDDEN is {width} and WINDOW is {window}: layer 0 reads the window as its input, so the hidden width cannot be under the window|no number is produced"
+        );
+        std::process::exit(3);
+    }
+
     let corpus = std::fs::read(&corpus_path).unwrap_or_else(|e| {
         eprintln!("{corpus_path}: {e}");
         std::process::exit(2);
