@@ -49,8 +49,12 @@ pub fn run(flags: &Flags) -> Result<bool, String> {
     let mut counter = Counter::new(order, cells)
         .with_dial(dial, rate)
         .with_shape(shape, constant, shape_rate);
-    for byte in train.iter() {
-        counter.observe(*byte);
+    // The table from a sort over the contexts rather than a hash of every window: the same table,
+    // and the incremental walk is what runs when the sort cannot answer for this counter.
+    if !counter.fill(&train) {
+        for byte in train.iter() {
+            counter.observe(*byte);
+        }
     }
     let contexts = counter.contexts();
     let held = counter.held();
@@ -69,8 +73,10 @@ pub fn run(flags: &Flags) -> Result<bool, String> {
         let mut counter = Counter::new(order, cells)
             .with_dial(dial, rate)
             .with_shape(shape, constant, shape_rate);
-        for byte in train.iter() {
-            counter.observe(*byte);
+        if !counter.fill(&train) {
+            for byte in train.iter() {
+                counter.observe(*byte);
+            }
         }
         if pruning || prune_at.is_some() {
             prune(&mut counter);
