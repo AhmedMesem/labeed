@@ -4,5 +4,6 @@ pub mod measure;
 pub mod mix;
 pub mod modulus;
 pub mod predict;
+pub mod rank;
 pub mod table;
 pub mod unit;
