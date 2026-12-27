@@ -12,7 +12,7 @@
 
 use std::time::Instant;
 
-use rutrix::hex::{BinaryAttention, BinaryGrads, BinaryMoments, Counter, Pack, Packed, Scratch};
+use rutrix::hex::{Counter, Pack, Packed};
 
 fn main() {
     let mut args = std::env::args().skip(1);
@@ -26,9 +26,6 @@ fn main() {
     }
     if which == "held" {
         held();
-    }
-    if which == "all" || which == "transformer" {
-        transformer(size.min(20_000));
     }
 }
 
@@ -193,50 +190,5 @@ fn page(size: usize) {
         reader.page().links.len(),
         elapsed.as_millis(),
         page.len() as f64 / elapsed.as_secs_f64() / 1e6
-    );
-}
-
-/// The transformer's step: one window forward and back, and the update.
-fn transformer(steps: usize) {
-    let text = rutrix::train::prose(13, 200_000);
-    let mut alphabet: Vec<u8> = Vec::new();
-    for byte in text.iter() {
-        if !alphabet.contains(byte) {
-            alphabet.push(*byte);
-        }
-    }
-    let codes: Vec<usize> =
-        text.iter().map(|byte| alphabet.iter().position(|item| item == byte).unwrap_or(0)).collect();
-    let width = 64;
-    let window = 32;
-    let mut model = BinaryAttention::new(width, window, alphabet.len() + 1, 1, 20261226);
-    let mut grads = BinaryGrads {
-        embed: vec![0f64; model.embed.len()],
-        head: vec![0f64; model.head.len()],
-        blocks: (0..1)
-            .map(|_| rutrix::hex::BinaryBlockGrads {
-                latent_q: vec![0f64; width * width],
-                latent_k: vec![0f64; width * width],
-                gain: 0.0,
-                bias: vec![0f64; window],
-            })
-            .collect(),
-    };
-    let mut moments = BinaryMoments::default();
-    let mut scratch = Scratch::default();
-    let started = Instant::now();
-    let mut cost = 0f64;
-    for step in 0..steps {
-        let at = (step * 7919) % (codes.len() - window);
-        let tokens = &codes[at..at + window];
-        cost = model.loss_and_grads(tokens, &mut grads, &mut scratch);
-        model.step(&grads, 0.001, &mut moments);
-    }
-    let elapsed = started.elapsed();
-    println!(
-        "BENCH|transformer|{steps} steps|width {width}|window {window}|{:.4} bits a position|{} ms|{:.1} steps a second|measured",
-        cost,
-        elapsed.as_millis(),
-        steps as f64 / elapsed.as_secs_f64()
     );
 }
