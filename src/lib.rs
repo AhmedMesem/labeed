@@ -9,6 +9,7 @@
 //! when the modules became one file.
 
 pub mod hex;
+pub mod model;
 
 /// The corpus the measurements run on, and nothing else.
 pub mod train;
