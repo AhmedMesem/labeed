@@ -32,3 +32,25 @@ cargo test
 
 `sigha-base` and `sigha-hash` come from `sigha-app/Sigha` as git dependencies pinned to one
 revision, not as copies.
+
+## The harnesses
+
+The numbers in the working note are produced by these binaries. Each takes its corpora as paths -
+the texts are not in the repository - and each carries a test that runs a small inline text and
+asserts the value it prints, so a change that moves a number breaks the build rather than the
+record.
+
+| binary | what it prints |
+| --- | --- |
+| `mi` | the mutual information of the next byte with each context byte, the joint, and the leave-one-out sum |
+| `walk` | the same document priced by the adapting walk, the frozen walk and the packed table |
+| `letters` | the prune threshold and, per letter, the rows that end in it and what they earn |
+| `prefix` | what a table built on a prefix of a document reads the whole document at |
+| `fits` | the context growth exponent and the fits on an order sweep |
+| `chars` | bytes, characters, bytes a character and distinct characters of a document |
+| `mixture` | the four-register mixture and its held-out slices, with the proportions |
+| `scale` | a network at any vocabulary, window, width and step count, priced per register |
+| `combine` | the table and the network on the same positions: both alone, the gate and the mix |
+
+The corpora are paths on the machine the note was written on; the command behind each figure is
+written beside it.
