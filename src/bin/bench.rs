@@ -83,9 +83,11 @@ fn held() {
     }
     let contexts = counter.contexts();
     let held_bytes = counter.held();
-    // The table's stored form, built before the measurement walks the window: the packed table is
-    // what a run keeps, and its bytes and its bits are reported together or not at all.
-    let mut packed = Packed::build(&counter, Pack::safe());
+    // The table's stored forms, built before the measurement walks the window: the packed table is
+    // what a run keeps, and its bytes and its bits are reported together or not at all. Both are
+    // printed, each named for the encoding it is, because they are better on different documents.
+    let mut tilt = Packed::build(&counter, Pack::safe());
+    let mut counted = Packed::build(&counter, Pack::known_register());
     let mut bits = 0f64;
     // The sum-to-one figure, read beside the bits so the two are never apart: a chain that does
     // not sum to one is not a model, and its bits are not bits. Every hundred and twenty-eighth
@@ -109,15 +111,19 @@ fn held() {
         test.len(),
         bits / test.len() as f64
     );
-    let (packed_bits, packed_worst, packed_checked) = packed.held_out(&test);
+    let (tilt_bits, tilt_worst, tilt_checked) = tilt.held_out(&test);
     println!(
-        "BENCH|held out, packed|{} contexts|{} entries|{} bytes|{:.4} bits a byte|sums to 1 within {:.1e} on {} contexts|measured",
-        packed.contexts(),
-        packed.entries(),
-        packed.size(),
-        packed_bits,
-        packed_worst,
-        packed_checked
+        "BENCH|held out, tilt|{} contexts|{} entries|{} bytes|{tilt_bits:.4} bits a byte|sums to 1 within {tilt_worst:.1e} on {tilt_checked} contexts|measured",
+        tilt.contexts(),
+        tilt.entries(),
+        tilt.size()
+    );
+    let (counted_bits, counted_worst, counted_checked) = counted.held_out(&test);
+    println!(
+        "BENCH|held out, counts|{} contexts|{} entries|{} bytes|{counted_bits:.4} bits a byte|sums to 1 within {counted_worst:.1e} on {counted_checked} contexts|measured",
+        counted.contexts(),
+        counted.entries(),
+        counted.size()
     );
 }
 
