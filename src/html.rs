@@ -402,7 +402,14 @@ fn decode_entity(text: &[u8], numeric: bool) -> Option<String> {
         } else {
             std::str::from_utf8(rest).ok()?.parse::<u32>().ok()?
         };
-        let character = char::from_u32(value)?;
+        // The format's numeric character reference end state: zero, a surrogate and anything past
+        // the last code point are not characters, and the answer to each is the replacement
+        // character. Zero is the one that reaches the corpus: `&#0;` was handed on as a NUL byte,
+        // which is a symbol no page wrote and no model should be counting.
+        let character = match value {
+            0 | 0xD800..=0xDFFF | 0x110000.. => '\u{FFFD}',
+            _ => char::from_u32(value).unwrap_or('\u{FFFD}'),
+        };
         return Some(character.to_string());
     }
     let name = std::str::from_utf8(text).ok()?;
