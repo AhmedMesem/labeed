@@ -452,11 +452,20 @@ fn scheme(url: &Url) -> String {
 /// without a trailing slash, because `/x` and `/x/` are the same page to a server
 /// often enough that following both is following one twice.
 fn identify(url: &Url) -> String {
-    let mut text = format!("{}://{}{}", scheme(url), url.host_header(), url.path);
-    while text.ends_with('/') && text.matches('/').count() > 3 {
-        text.pop();
+    // The trailing slash comes off the path, and only off the path: `/x` and `/x/` are the same page
+    // to a server often enough that following both is following one twice. The query stays in, and
+    // that is the half that was missing. Dropping it made every address that differed only by its
+    // query the same page, so a crawl given `?p=1`, `?p=2` and `?p=3` read the first and dropped the
+    // other two without a line saying so - a paginated site was one page, and the report said
+    // nothing was skipped.
+    let mut path = url.path.as_str();
+    while path.len() > 1 && path.ends_with('/') {
+        path = &path[..path.len() - 1];
     }
-    text
+    match &url.query {
+        Some(query) => format!("{}://{}{}?{}", scheme(url), url.host_header(), path, query),
+        None => format!("{}://{}{}", scheme(url), url.host_header(), path),
+    }
 }
 
 /// The rules a host's `robots.txt` gives this client.
