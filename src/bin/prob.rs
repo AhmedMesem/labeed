@@ -148,7 +148,11 @@ fn take_one(number: &mut E, prime: E) -> usize {
 
 /// The word's prime multiset as counts over the prime list, sorted by prime id.
 fn counts(word: &[u32], list: &[E]) -> Option<Vec<(u16, u32)>> {
-    let mut rest = word_number(word)?;
+    factor_number(word_number(word)?, list)
+}
+
+/// The prime counts of a number in Z[w] itself, so that a unit can be applied before the factorisation.
+fn factor_number(mut rest: E, list: &[E]) -> Option<Vec<(u16, u32)>> {
     let mut out: Vec<(u16, u32)> = Vec::new();
     for (index, prime) in list.iter().enumerate() {
         let taken = take_one(&mut rest, *prime);
@@ -264,23 +268,33 @@ fn distance(metric: usize, a: &Dist, b: &Dist) -> f64 {
     }
 }
 
-fn main() -> Result<(), String> {
-    let path = std::env::var("CORPUS").map_err(|_| "CORPUS is the text".to_string())?;
-    let bytes = std::fs::read(&path).map_err(|e| format!("{path}: {e}"))?;
-    let chars = characters(&bytes);
-    // the stream keeps the repeats, so the prediction sees the text and not the vocabulary
-    let mut stream_words: Vec<Vec<u32>> = Vec::new();
+/// The words of a text: runs of Arabic characters at least three long, separated by anything else.
+fn split(bytes: &[u8]) -> Vec<Vec<u32>> {
+    let chars = characters(bytes);
+    let mut out: Vec<Vec<u32>> = Vec::new();
     let mut current: Vec<u32> = Vec::new();
     for character in chars.iter() {
         if (0x0600..=0x06ff).contains(character) {
             current.push(*character);
         } else if !current.is_empty() {
             if current.len() >= 3 {
-                stream_words.push(current.clone());
+                out.push(current.clone());
             }
             current.clear();
         }
     }
+    // the text's last word has no character after it to flush it
+    if current.len() >= 3 {
+        out.push(current);
+    }
+    out
+}
+
+fn main() -> Result<(), String> {
+    let path = std::env::var("CORPUS").map_err(|_| "CORPUS is the text".to_string())?;
+    let bytes = std::fs::read(&path).map_err(|e| format!("{path}: {e}"))?;
+    // the stream keeps the repeats, so the prediction sees the text and not the vocabulary
+    let mut stream_words: Vec<Vec<u32>> = split(&bytes);
     let limit: usize = std::env::var("LIMIT").ok().and_then(|v| v.parse().ok()).unwrap_or(120_000);
     stream_words.truncate(limit);
     let list = primes();
@@ -677,4 +691,186 @@ fn gcd(a: u32, b: u32) -> u32 {
         return b;
     }
     gcd(b % a, a)
+}
+
+#[cfg(test)]
+mod tokens {
+    use super::split;
+
+    /// A text whose last word has no separator after it keeps that word. The corpora end with a
+    /// newline, so this never showed in a measurement; a fixed text in a test was the first text
+    /// that did not.
+    #[test]
+    fn the_last_word_of_a_text_without_a_separator_is_kept() {
+        let with = split("كتب كتاب".as_bytes());
+        let without = split("كتب كتاب\n".as_bytes());
+        assert_eq!(with.len(), 2, "the last word was dropped: {with:?}");
+        assert_eq!(with, without, "the trailing separator changed the words");
+    }
+
+    /// A text that ends with a separator reads exactly as it did before the flush was added: the
+    /// last word was already flushed by the separator, so nothing moves for any corpus that ends
+    /// with a newline, which is every corpus a number here came from.
+    #[test]
+    fn a_text_that_ends_with_a_separator_reads_the_same() {
+        assert_eq!(split("كتب كتاب\n".as_bytes()), split("كتب كتاب \n".as_bytes()));
+        assert_eq!(split("كتب كتاب\n".as_bytes()).len(), 2);
+        assert_eq!(split("كتب كتاب قلم\n".as_bytes()).len(), 3);
+        assert_eq!(split("كتب\n".as_bytes()).len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn list() -> Vec<E> {
+        primes()
+    }
+
+    fn dist(word: &str) -> Dist {
+        let list = list();
+        let counted = counts(&characters(word.as_bytes()), &list).expect("the word factors");
+        Dist::of(&counted, list.len())
+    }
+
+    /// All the mass on one prime, so the ends of every bound are reachable.
+    fn point(size: usize, at: usize) -> Dist {
+        let mut p = vec![0.0f64; size];
+        p[at] = 1.0;
+        Dist { p }
+    }
+
+    /// The word's primes with their multiplicity, as coordinates, in the order of the prime list.
+    fn expanded(word: &str) -> Vec<(i128, i128)> {
+        let list = list();
+        let counted = counts(&characters(word.as_bytes()), &list).expect("the word factors");
+        let mut out = Vec::new();
+        for (id, count) in counted.iter() {
+            for _ in 0..*count {
+                let prime = list[*id as usize];
+                out.push((prime.a, prime.b));
+            }
+        }
+        out.sort_unstable();
+        out
+    }
+
+    #[test]
+    fn l1_is_symmetric_and_lives_between_zero_and_two() {
+        let size = list().len();
+        let (left, right) = (point(size, 0), point(size, 1));
+        assert_eq!(l1(&left, &left), 0.0);
+        assert!((l1(&left, &right) - 2.0).abs() < 1e-12, "two distributions with nothing in common are 2 apart");
+        let other = dist("محمد");
+        for word in ["كتب", "كتاب", "علم", "عالم", "قال"].iter() {
+            let value = dist(word);
+            assert_eq!(l1(&value, &other), l1(&other, &value), "L1 must not care which side it is on");
+            let measured = l1(&value, &other);
+            assert!((0.0..=2.0).contains(&measured), "L1 left the bound at {measured}");
+        }
+    }
+
+    #[test]
+    fn js_is_symmetric_and_lives_between_zero_and_the_natural_log_of_two() {
+        let size = list().len();
+        let (left, right) = (point(size, 0), point(size, 1));
+        assert_eq!(js(&left, &left), 0.0);
+        assert!(
+            (js(&left, &right) - std::f64::consts::LN_2).abs() < 1e-12,
+            "two distributions with nothing in common sit at ln 2 in nats, which is 1 in bits"
+        );
+        let other = dist("محمد");
+        for word in ["كتب", "كتاب", "علم", "عالم", "قال"].iter() {
+            let value = dist(word);
+            assert_eq!(js(&value, &other), js(&other, &value), "JS must not care which side it is on");
+            let measured = js(&value, &other);
+            assert!((0.0..=std::f64::consts::LN_2).contains(&measured), "JS left the bound at {measured}");
+        }
+        let a = dist("كتب");
+        let b = dist("كتاب");
+        assert_eq!(jeffreys(&a, &b), jeffreys(&b, &a), "the Jeffreys divergence must not care either");
+    }
+
+    #[test]
+    fn a_prime_one_word_has_and_the_other_does_not_does_not_break_js() {
+        let size = list().len();
+        let left = point(size, 0);
+        let right = point(size, 1);
+        let measured = js(&left, &right);
+        assert!(measured.is_finite(), "a zero must not send JS to infinity");
+        assert!(!measured.is_nan(), "a zero must not turn JS into a nan");
+        // and a real pair, where the supports differ in both directions
+        let a = dist("كتب");
+        let b = dist("قال");
+        assert!(js(&a, &b).is_finite());
+        assert!(jeffreys(&a, &b).is_finite(), "the floor under the primes must keep Jeffreys finite");
+    }
+
+    #[test]
+    fn the_distribution_of_a_word_is_the_same_every_time_it_is_read() {
+        let list = list();
+        let first = counts(&characters("كتابة".as_bytes()), &list).expect("the word factors");
+        let second = counts(&characters("كتابة".as_bytes()), &list).expect("the word factors");
+        assert_eq!(first, second, "the factorisation must not depend on anything but the word");
+        let left = Dist::of(&first, list.len());
+        let right = Dist::of(&second, list.len());
+        assert_eq!(left.p, right.p, "the distribution must be the same vector every time");
+        let total: f64 = left.p.iter().sum();
+        assert!((total - 1.0).abs() < 1e-12, "the distribution must sum to one, and summed to {total}");
+    }
+
+    #[test]
+    fn every_associate_lands_on_one_representative() {
+        // the six associates of a prime are one prime, and the one that is printed is the one with a
+        // positive real part and 0 <= b < a. If canonical() stops taking a representative out of the
+        // six, the same prime would print two ways and this fails.
+        for prime in primes() {
+            let base = canonical(prime);
+            assert!(base.a > 0 && base.b >= 0 && base.b < base.a, "{base:?} is not the printed form");
+            for turns in 0..3u32 {
+                let turned = turn(prime, turns);
+                for sign in [1i128, -1] {
+                    let associate = E { a: sign * turned.a, b: sign * turned.b };
+                    assert_eq!(canonical(associate), base, "{associate:?} left its class");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_unit_never_changes_the_shape() {
+        // the turn contributes nothing but a unit, and canonical() takes one associate out of the six,
+        // so a unit cannot move the factorisation. This is why the blindness below is structural.
+        let list = list();
+        for word in ["كتب", "كتاب", "قال", "عالم"].iter() {
+            let codes = characters(word.as_bytes());
+            let number = word_number(&codes).expect("the word has a number");
+            let plain = factor_number(number, &list).expect("it factors");
+            for turns in 0..3u32 {
+                let turned = factor_number(turn(number, turns), &list).expect("a unit still factors");
+                assert_eq!(plain, turned, "{word} changed its shape under a unit");
+            }
+            for sign in [1i128, -1] {
+                let flipped = factor_number(E { a: sign * number.a, b: sign * number.b }, &list)
+                    .expect("the conjugate still factors");
+                assert_eq!(plain, flipped, "{word} changed its shape under a sign");
+            }
+        }
+    }
+
+    #[test]
+    fn the_shape_does_not_see_the_order_of_the_letters() {
+        // this is the fact the commit states: the turn applied per position sums to n(n-1)/2 for any
+        // order, so a permutation reaches the same number and the same multiset. If the representation
+        // ever starts to see order, this fails.
+        assert_eq!(expanded("كتب"), expanded("بتك"), "كتب and بتك must factor the same way");
+        assert_eq!(expanded("كتب"), expanded("تكب"));
+        assert_eq!(expanded("كتاب"), expanded("باتك"));
+        let a = dist("كتب");
+        let b = dist("بتك");
+        assert_eq!(a.p, b.p, "the two words must carry the same distribution");
+        assert_eq!(js(&a, &b), 0.0);
+        assert_eq!(l1(&a, &b), 0.0);
+    }
 }

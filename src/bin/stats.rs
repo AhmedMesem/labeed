@@ -170,22 +170,64 @@ fn mode(counted: &[(u16, u32)]) -> (u16, u32) {
     best
 }
 
-fn main() -> Result<(), String> {
-    let path = std::env::var("CORPUS").map_err(|_| "CORPUS is the text".to_string())?;
-    let bytes = std::fs::read(&path).map_err(|e| format!("{path}: {e}"))?;
-    let chars = characters(&bytes);
-    let mut tokens: Vec<Vec<u32>> = Vec::new();
+/// The words of a text: runs of Arabic characters, three letters or more.
+fn split(bytes: &[u8]) -> Vec<Vec<u32>> {
+    let chars = characters(bytes);
+    let mut out: Vec<Vec<u32>> = Vec::new();
     let mut current: Vec<u32> = Vec::new();
     for character in chars.iter() {
         if (0x0600..=0x06ff).contains(character) {
             current.push(*character);
         } else if !current.is_empty() {
             if current.len() >= 3 {
-                tokens.push(current.clone());
+                out.push(current.clone());
             }
             current.clear();
         }
     }
+    // the text's last word has no character after it to flush it
+    if current.len() >= 3 {
+        out.push(current);
+    }
+    out
+}
+
+/// The count of every word in every block, the blocks of equal size and the last one taking the
+/// remainder.
+fn block_counts(stream: &[usize], vocab: usize, blocks: usize) -> Vec<Vec<u32>> {
+    let size = (stream.len() / blocks).max(1);
+    let mut out: Vec<Vec<u32>> = vec![vec![0u32; vocab]; blocks];
+    for (position, id) in stream.iter().enumerate() {
+        let block = (position / size).min(blocks - 1);
+        out[block][*id] += 1;
+    }
+    out
+}
+
+/// The concordant and discordant pairs of blocks for two series of counts: a pair of blocks is
+/// concordant when both counts move the same way and discordant when they move apart, and a pair where
+/// either series is tied says nothing and is left out.
+fn association(a: &[u32], b: &[u32]) -> (i64, i64) {
+    let (mut agree, mut disagree) = (0i64, 0i64);
+    for x in 0..a.len() {
+        for y in (x + 1)..a.len() {
+            if a[x] == a[y] || b[x] == b[y] {
+                continue;
+            }
+            if (a[x] > a[y]) == (b[x] > b[y]) {
+                agree += 1;
+            } else {
+                disagree += 1;
+            }
+        }
+    }
+    (agree, disagree)
+}
+
+fn main() -> Result<(), String> {
+    let path = std::env::var("CORPUS").map_err(|_| "CORPUS is the text".to_string())?;
+    let bytes = std::fs::read(&path).map_err(|e| format!("{path}: {e}"))?;
+    let mut tokens = split(&bytes);
     let limit: usize = std::env::var("LIMIT").ok().and_then(|v| v.parse().ok()).unwrap_or(600_000);
     tokens.truncate(limit);
     let list = primes();
@@ -340,12 +382,7 @@ fn main() -> Result<(), String> {
 
     // ---- the ratio between two words, and whether it holds across contexts
     let blocks = 100usize;
-    let size = stream.len() / blocks;
-    let mut per_block: Vec<Vec<u32>> = vec![vec![0u32; vocab.len()]; blocks];
-    for (position, id) in stream.iter().enumerate() {
-        let block = (position / size).min(blocks - 1);
-        per_block[block][*id] += 1;
-    }
+    let per_block = block_counts(&stream, vocab.len(), blocks);
     let pairs: Vec<(&str, &str)> = vec![
         ("كتاب", "كتب"),
         ("عالم", "علم"),
@@ -417,11 +454,7 @@ fn main() -> Result<(), String> {
         let other = draw() % (position + 1);
         shuffled.swap(position, other);
     }
-    let mut shuffled_blocks: Vec<Vec<u32>> = vec![vec![0u32; vocab.len()]; blocks];
-    for (position, id) in shuffled.iter().enumerate() {
-        let block = (position / size).min(blocks - 1);
-        shuffled_blocks[block][*id] += 1;
-    }
+    let shuffled_blocks = block_counts(&shuffled, vocab.len(), blocks);
     for (name, table) in [("real", &per_block), ("shuffled", &shuffled_blocks)].iter() {
         let mut direct = 0usize;
         let mut inverse = 0usize;
@@ -433,23 +466,9 @@ fn main() -> Result<(), String> {
             for j in (i + 1)..top.len() {
                 let a = top[i];
                 let b = top[j];
-                let (mut agree, mut disagree) = (0i64, 0i64);
-                for x in 0..blocks {
-                    for y in (x + 1)..blocks {
-                        let a_x = table[x][a];
-                        let a_y = table[y][a];
-                        let b_x = table[x][b];
-                        let b_y = table[y][b];
-                        if a_x == a_y || b_x == b_y {
-                            continue;
-                        }
-                        if (a_x > a_y) == (b_x > b_y) {
-                            agree += 1;
-                        } else {
-                            disagree += 1;
-                        }
-                    }
-                }
+                let series_a: Vec<u32> = table.iter().map(|row| row[a]).collect();
+                let series_b: Vec<u32> = table.iter().map(|row| row[b]).collect();
+                let (agree, disagree) = association(&series_a, &series_b);
                 if agree == 0 && disagree == 0 {
                     flat += 1;
                     continue;
@@ -504,4 +523,92 @@ fn word_bytes(word: &[u32]) -> Vec<u8> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn list() -> Vec<E> {
+        primes()
+    }
+
+    fn counted(word: &str) -> Vec<(u16, u32)> {
+        counts(&characters(word.as_bytes()), &list()).expect("the word factors")
+    }
+
+    #[test]
+    fn the_mode_and_the_sum_do_not_move_when_the_word_is_read_twice() {
+        for word in ["كتب", "كتاب", "عالم", "محمد", "كتابة"].iter() {
+            let first = counted(word);
+            let second = counted(word);
+            assert_eq!(first, second, "reading {word} twice must give one answer");
+            assert_eq!(mode(&first), mode(&second), "the mode of {word} must not move");
+            let list = list();
+            assert_eq!(norm_sum(&first, &list), norm_sum(&second, &list), "the sum of {word} must not move");
+        }
+        // and the values themselves, so a change in the algebra shows up here and not only downstream
+        let list = list();
+        let book = counted("كتب");
+        let letters: Vec<(i128, i128)> = {
+            let mut out = Vec::new();
+            for (id, count) in book.iter() {
+                for _ in 0..*count {
+                    let prime = list[*id as usize];
+                    out.push((prime.a, prime.b));
+                }
+            }
+            out.sort_unstable();
+            out
+        };
+        assert_eq!(letters, vec![(2, 0), (2, 0), (9, 2), (11, 2)], "كتب must be these four primes");
+        assert_eq!(norm_sum(&book, &list), 4 + 4 + 67 + 103, "its sum of norms must be 178");
+        let top = mode(&book);
+        assert_eq!(list[top.0 as usize], E { a: 2, b: 0 }, "its mode must be the prime two");
+        assert_eq!(top.1, 2, "and it must appear twice");
+    }
+
+    /// Four blocks of twelve words. The first two carry the prayer formula, the last two do not, so
+    /// صلى and وسلم rise and fall together while صلى and قال move apart.
+    const TEXT: &str = concat!(
+        "صلى الله عليه وسلم صلى الله عليه وسلم صلى الله عليه وسلم ",
+        "صلى الله عليه وسلم قال الله كان البيت قال الله كان البيت ",
+        "قال الله كان البيت قال الله كان البيت قال الله كان البيت ",
+        "قال الله كان البيت قال الله كان البيت قال الله كان البيت"
+    );
+
+    fn series(text: &str, left: &str, right: &str) -> (Vec<u32>, Vec<u32>) {
+        let tokens = split(text.as_bytes());
+        assert_eq!(tokens.len(), 48, "the fixed text must be forty-eight words");
+        let mut index: HashMap<Vec<u32>, usize> = HashMap::new();
+        let mut stream: Vec<usize> = Vec::new();
+        for token in tokens.iter() {
+            let next = index.len();
+            let id = *index.entry(token.clone()).or_insert(next);
+            stream.push(id);
+        }
+        let table = block_counts(&stream, index.len(), 4);
+        let find = |word: &str| *index.get(&characters(word.as_bytes())).expect("the word is in the text");
+        let (a, b) = (find(left), find(right));
+        (
+            table.iter().map(|row| row[a]).collect(),
+            table.iter().map(|row| row[b]).collect(),
+        )
+    }
+
+    #[test]
+    fn a_pair_that_moves_together_is_direct_and_a_pair_that_moves_apart_is_inverse() {
+        let (prayed, greeted) = series(TEXT, "صلى", "وسلم");
+        assert_eq!(prayed, vec![3, 1, 0, 0], "the text must put the formula in the first two blocks");
+        assert_eq!(greeted, vec![3, 1, 0, 0]);
+        let (agree, disagree) = association(&prayed, &greeted);
+        assert!(agree > disagree, "صلى and وسلم must come out direct, and came out {agree} to {disagree}");
+        assert_eq!(disagree, 0, "they never move apart in this text");
+
+        let (_, said) = series(TEXT, "صلى", "قال");
+        assert_eq!(said, vec![0, 2, 3, 3], "the second pair of blocks must carry قال and the first must not");
+        let (agree, disagree) = association(&prayed, &said);
+        assert!(disagree > agree, "صلى and قال must come out inverse, and came out {agree} to {disagree}");
+        assert_eq!(agree, 0, "they never move together in this text");
+    }
 }
