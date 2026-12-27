@@ -41,7 +41,12 @@ enum State {
     Inside,
     /// Inside an attribute value, with the quote that opened it.
     Quoted(u8),
-    /// A comment, a doctype or a processing instruction: skipped to `>`.
+    /// `<!` has been read: a comment if two dashes follow it, a declaration otherwise.
+    Bang { dashes: u8 },
+    /// A comment, with the last three bytes and whether anything has been read yet: `<!-->` closes
+    /// a comment before it holds anything, and `-->` closes one that does.
+    Comment { tail: [u8; 3], empty: bool },
+    /// A doctype or another declaration: skipped to `>`.
     Skip,
     /// The body of a script or a style element, skipped to its closing tag.
     Raw,
@@ -126,9 +131,10 @@ impl Reader {
             }
             State::TagOpen => match byte {
                 b'!' => {
-                    // A comment or a doctype: both end at the next `>`, and neither
-                    // carries a word the model should read.
-                    self.state = State::Skip;
+                    // A comment or a doctype: neither carries a word the model should read, but
+                    // they do not end at the same place. `--` after the `!` is a comment and ends
+                    // at `-->`; anything else is a declaration and ends at `>`.
+                    self.state = State::Bang { dashes: 0 };
                 }
                 b'/' => {
                     self.closing = true;
@@ -189,6 +195,29 @@ impl Reader {
                     self.state = State::Inside;
                 } else {
                     self.value.push(byte);
+                }
+            }
+            State::Bang { dashes } => {
+                if byte == b'-' {
+                    if dashes == 0 {
+                        self.state = State::Bang { dashes: 1 };
+                    } else {
+                        self.state = State::Comment { tail: [0; 3], empty: true };
+                    }
+                } else {
+                    self.state = State::Skip;
+                    self.step(byte, out);
+                }
+            }
+            State::Comment { tail, empty } => {
+                // `-->` ends a comment, and so does `--!>`. A `>` inside one is text of the
+                // comment, not the end of it: ending at the first `>` put the rest of the comment
+                // into the page as words nobody wrote.
+                let next = [tail[1], tail[2], byte];
+                if next == *b"-->" || next == *b"-!>" || (empty && byte == b'>') {
+                    self.state = State::Text;
+                } else {
+                    self.state = State::Comment { tail: next, empty: false };
                 }
             }
             State::Skip => {
