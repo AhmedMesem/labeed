@@ -85,6 +85,19 @@ fn main() {
     };
     for pack in packs {
         let mut packed = Packed::build(&counter, pack);
+        if std::env::var("DAG").is_ok() {
+            let (rows, distinct, bytes) = packed.deduplicated();
+            println!(
+                "DAG|key {}|count {}|tail {}|min {}|total {}|excess {}|{rows} rows|{distinct} distinct bodies|{bytes} bytes if shared|{} bytes as stored|measured",
+                pack.key_bits,
+                pack.count_bits,
+                pack.tail,
+                pack.min_total,
+                pack.total_bits,
+                pack.excess_bits,
+                packed.size()
+            );
+        }
         if std::env::var("MISS").is_ok() {
             let (held, held_count, missing, missing_count) = packed.held_out_split(&test);
             println!(
