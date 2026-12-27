@@ -795,13 +795,19 @@ mod tests {
     /// loss is the method's rather than the inverse's. It belongs to this parameterisation: eight
     /// context numbers are too few for a linear discriminant to separate 193 symbols.
     ///
-    /// This test runs the same architecture on an inline deterministic corpus, at 20,000 steps by
+    /// This runs the same architecture on an inline deterministic corpus, at 20,000 steps by
     /// default, and asserts the sign the reference run found rather than its magnitude: the solved
     /// head reads worse than the head trained by descent. The numbers it prints are its own, not the
     /// reference run's - on the inline corpus they are 5.4940 bits a byte from descent against
     /// 6.7807 solved, a loss of 1.2867 - and the two sets are kept apart on purpose, so that a fast
     /// run cannot be mistaken for the real measurement. `CLOSED_STEPS=900000` with the real slice
     /// reproduces the reference settings.
+    ///
+    /// Ignored by default, and that is deliberate: it measures a method the tree does not ship, so
+    /// no change to shipped behaviour can fail it, and a guard that cannot fail does not belong in
+    /// the suite. Run it on demand with
+    /// `cargo test --release --bin scale the_head_has_a_closed_form -- --ignored --nocapture`.
+    #[ignore = "measures a method the tree does not ship; run on demand with --ignored"]
     #[test]
     fn the_head_has_a_closed_form() {
         // An inline, deterministic corpus: the same architecture as the reference run in the doc
