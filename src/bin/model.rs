@@ -236,6 +236,22 @@ fn tie() -> bool {
     std::env::var("TIE").map(|value| value == "1").unwrap_or(false)
 }
 
+/// The tied head is the bilinear form `logits_v = <h, x_v>`: `h` is the hidden layer and `x_v` the
+/// vector the input side builds, so the two have to be the same width. When the hidden layer is the
+/// wider one the head reads a prefix of `h` and the run is a different model under the same name
+/// (`DIM=8` with the default `HIDDEN=16` read eight of sixteen units and printed a number anyway);
+/// when it is the narrower one the read is out of bounds. The width is refused rather than trimmed,
+/// because a silently shorter vector is a result about a model nobody asked for.
+fn tie_width_error(tied: bool, width: usize, hidden: usize) -> Option<String> {
+    if tied && width != hidden {
+        Some(format!(
+            "TIE=1 reads the head as <h, x>, so HIDDEN has to equal DIM: DIM={width}, HIDDEN={hidden}"
+        ))
+    } else {
+        None
+    }
+}
+
 fn ideal() -> bool {
     std::env::var("IDEAL").map(|value| value == "1").unwrap_or(false)
 }
@@ -2119,6 +2135,9 @@ fn main() -> Result<(), String> {
     let prime_mode = std::env::var("MODE").map(|value| value == "prime").unwrap_or(false);
     let vocab: usize = std::env::var("VOCAB").ok().and_then(|v| v.parse().ok()).unwrap_or(500);
     let holdout: usize = std::env::var("HOLDOUT").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
+    if let Some(message) = tie_width_error(tie(), width, hidden) {
+        return Err(message);
+    }
 
     let corpus = std::fs::read(&corpus_path).map_err(|e| format!("{corpus_path}: {e}"))?;
     let eval = std::fs::read(&eval_path).map_err(|e| format!("{eval_path}: {e}"))?;
@@ -2295,4 +2314,21 @@ fn words(bytes: &[u8]) -> Vec<Vec<u32>> {
         out.push(current);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::tie_width_error;
+
+    /// The tied head reads one vector against another, so a hidden layer of a different width is a
+    /// different model. The guard is on the shape, not on the flag alone: with the tie off the two
+    /// widths are free, and with it on they are one number.
+    #[test]
+    fn the_tied_head_refuses_a_width_it_cannot_read() {
+        assert!(tie_width_error(true, 16, 16).is_none());
+        assert!(tie_width_error(true, 8, 16).is_some(), "a hidden layer wider than the embedding is trimmed silently");
+        assert!(tie_width_error(true, 16, 8).is_some(), "a hidden layer narrower than the embedding reads out of bounds");
+        assert!(tie_width_error(false, 8, 16).is_none(), "untied, the head has its own matrix and the widths are free");
+        assert!(tie_width_error(false, 16, 8).is_none());
+    }
 }
