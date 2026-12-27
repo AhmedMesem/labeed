@@ -19,8 +19,15 @@ pub fn run(flags: &Flags) -> Result<bool, String> {
     // wants, which the counter's own note records.
     let dial = real(flags, "dial", 1.0)?;
     let rate = real(flags, "dial-rate", 0.0)?;
+    // A row's weight on the level below, taken from the Dirichlet shape rather than from the
+    // discount, scaled by one constant and optionally fitted per position.
+    let shape = flags.number("shape", 0)? as u8;
+    let constant = real(flags, "shape-c", 1.5403)?;
+    let shape_rate = real(flags, "shape-rate", 0.0)?;
 
-    let mut counter = Counter::new(order, cells).with_dial(dial, rate);
+    let mut counter = Counter::new(order, cells)
+        .with_dial(dial, rate)
+        .with_shape(shape, constant, shape_rate);
     for byte in train.iter() {
         counter.observe(*byte);
     }
@@ -33,7 +40,9 @@ pub fn run(flags: &Flags) -> Result<bool, String> {
         let Some(document) = document else { continue };
         // Each document is read by its own counter: a counter that has read the test document has
         // counted it, and pricing the second document with it would be pricing text it has seen.
-        let mut counter = Counter::new(order, cells).with_dial(dial, rate);
+        let mut counter = Counter::new(order, cells)
+            .with_dial(dial, rate)
+            .with_shape(shape, constant, shape_rate);
         for byte in train.iter() {
             counter.observe(*byte);
         }
@@ -53,8 +62,10 @@ pub fn run(flags: &Flags) -> Result<bool, String> {
         }
         let bits = bits / positions.max(1) as f64;
         say!(
-            "BITS|{name}|{mode}|{bits:.4} bits a byte|dial {:.3}|sums to 1 within {worst:.1e} on {checked} positions|{positions} bytes|measured",
-            counter.dial()
+            "BITS|{name}|{mode}|{bits:.4} bits a byte|dial {:.3}|shape {} c {:.4}|sums to 1 within {worst:.1e} on {checked} positions|{positions} bytes|measured",
+            counter.dial(),
+            shape,
+            counter.shape_constant()
         );
         claims &= worst < 1e-9;
     }
