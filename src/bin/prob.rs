@@ -268,23 +268,33 @@ fn distance(metric: usize, a: &Dist, b: &Dist) -> f64 {
     }
 }
 
-fn main() -> Result<(), String> {
-    let path = std::env::var("CORPUS").map_err(|_| "CORPUS is the text".to_string())?;
-    let bytes = std::fs::read(&path).map_err(|e| format!("{path}: {e}"))?;
-    let chars = characters(&bytes);
-    // the stream keeps the repeats, so the prediction sees the text and not the vocabulary
-    let mut stream_words: Vec<Vec<u32>> = Vec::new();
+/// The words of a text: runs of Arabic characters at least three long, separated by anything else.
+fn split(bytes: &[u8]) -> Vec<Vec<u32>> {
+    let chars = characters(bytes);
+    let mut out: Vec<Vec<u32>> = Vec::new();
     let mut current: Vec<u32> = Vec::new();
     for character in chars.iter() {
         if (0x0600..=0x06ff).contains(character) {
             current.push(*character);
         } else if !current.is_empty() {
             if current.len() >= 3 {
-                stream_words.push(current.clone());
+                out.push(current.clone());
             }
             current.clear();
         }
     }
+    // the text's last word has no character after it to flush it
+    if current.len() >= 3 {
+        out.push(current);
+    }
+    out
+}
+
+fn main() -> Result<(), String> {
+    let path = std::env::var("CORPUS").map_err(|_| "CORPUS is the text".to_string())?;
+    let bytes = std::fs::read(&path).map_err(|e| format!("{path}: {e}"))?;
+    // the stream keeps the repeats, so the prediction sees the text and not the vocabulary
+    let mut stream_words: Vec<Vec<u32>> = split(&bytes);
     let limit: usize = std::env::var("LIMIT").ok().and_then(|v| v.parse().ok()).unwrap_or(120_000);
     stream_words.truncate(limit);
     let list = primes();
@@ -681,6 +691,33 @@ fn gcd(a: u32, b: u32) -> u32 {
         return b;
     }
     gcd(b % a, a)
+}
+
+#[cfg(test)]
+mod tokens {
+    use super::split;
+
+    /// A text whose last word has no separator after it keeps that word. The corpora end with a
+    /// newline, so this never showed in a measurement; a fixed text in a test was the first text
+    /// that did not.
+    #[test]
+    fn the_last_word_of_a_text_without_a_separator_is_kept() {
+        let with = split("كتب كتاب".as_bytes());
+        let without = split("كتب كتاب\n".as_bytes());
+        assert_eq!(with.len(), 2, "the last word was dropped: {with:?}");
+        assert_eq!(with, without, "the trailing separator changed the words");
+    }
+
+    /// A text that ends with a separator reads exactly as it did before the flush was added: the
+    /// last word was already flushed by the separator, so nothing moves for any corpus that ends
+    /// with a newline, which is every corpus a number here came from.
+    #[test]
+    fn a_text_that_ends_with_a_separator_reads_the_same() {
+        assert_eq!(split("كتب كتاب\n".as_bytes()), split("كتب كتاب \n".as_bytes()));
+        assert_eq!(split("كتب كتاب\n".as_bytes()).len(), 2);
+        assert_eq!(split("كتب كتاب قلم\n".as_bytes()).len(), 3);
+        assert_eq!(split("كتب\n".as_bytes()).len(), 1);
+    }
 }
 
 #[cfg(test)]
