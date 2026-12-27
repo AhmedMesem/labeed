@@ -34,6 +34,7 @@ const USAGE: &str = "\
 rutrix - the model, as one program
 
   rutrix measure --train FILE --test FILE [--wiki FILE] [--order N] [--cells N] [--frozen]
+                 [--dial F] [--dial-rate F]
       The counter's numbers on a document it never counted, and on a second one if given.
       Adapting by default; --frozen prices without counting what it reads.
 

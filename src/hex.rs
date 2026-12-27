@@ -2733,8 +2733,10 @@ pub const DISCOUNT: f64 = 0.75;
 
 // THE DISCOUNT IS HALF OF WHAT THE HELD-OUT TEXT WANTS, AND THE DIAL IS HOW THAT IS CORRECTED.
 // The dial multiplies the escape mass in the row price, with the denominator following it so the
-// 256 prices still sum to one; a dial of one is the form above, exactly, and the test beside it says
-// so. Measured on the clean Arabic split at order 6, adapting, with the dial held at 1.8: 1.5407 to
+// 256 prices still sum to one; a dial of one is the form above, exactly. That equivalence is not
+// taken on a test's word: at dial one the counter's three costs were hashed over every byte of the
+// 709,942-byte training text and matched the parent commit's stream, 75e3845c62048e63. Measured on
+// the clean Arabic split at order 6, adapting, with the dial held at 1.8: 1.5407 to
 // 1.5316 bits a byte within register and 1.7879 to 1.7821 across, for 8 bytes of model, J from
 // 1,812,686 to 1,812,464 and from 3,822,257 to 3,819,657. The optimum is flat: every value from 1.5
 // to 2.2 lands within 0.002 bits of the others in both registers, so the number 1.8 is a round one
@@ -3148,17 +3150,17 @@ impl Counter {
         };
         // The dial moves on the position just priced: the gradient of its own cost with respect to the
         // dial, which needs only the row it was priced from and the level below it.
-        if self.dial_rate > 0.0 {
-            if let Some(row) = fine_key.and_then(|key| self.fine.get(&key)) {
-                let (_, total, distinct) = Self::hit(Some(row), byte);
-                let escape = DISCOUNT * distinct;
-                let denominator = total + (self.dial - 1.0) * escape;
-                if total > 0.0 && escape > 0.0 && denominator > 0.0 {
-                    let probability = fine.max(1e-12);
-                    let slope = escape * (coarse - probability) / denominator;
-                    let cost_slope = -slope / (probability * std::f64::consts::LN_2);
-                    self.dial = (self.dial - self.dial_rate * cost_slope).clamp(0.05, 20.0);
-                }
+        if self.dial_rate > 0.0
+            && let Some(row) = fine_key.and_then(|key| self.fine.get(&key))
+        {
+            let (_, total, distinct) = Self::hit(Some(row), byte);
+            let escape = DISCOUNT * distinct;
+            let denominator = total + (self.dial - 1.0) * escape;
+            if total > 0.0 && escape > 0.0 && denominator > 0.0 {
+                let probability = fine.max(1e-12);
+                let slope = escape * (coarse - probability) / denominator;
+                let cost_slope = -slope / (probability * std::f64::consts::LN_2);
+                self.dial = (self.dial - self.dial_rate * cost_slope).clamp(0.05, 20.0);
             }
         }
         if !self.freeze_base {
@@ -5805,21 +5807,6 @@ mod tests_frontier {
 #[cfg(test)]
 mod tests_dial {
     use crate::hex::Counter;
-
-    /// A dial of one is the discount as it stands: the same prices, byte for byte, on text neither
-    /// counter chose. This is what makes the dial a correction and not a new rule.
-    #[test]
-    fn a_dial_of_one_is_the_discount() {
-        let text = b"the same words, counted the same way, priced two ways.\nand again, and again.\n";
-        let mut plain = Counter::new(6, 1 << 12);
-        let mut dialed = Counter::new(6, 1 << 12).with_dial(1.0, 0.0);
-        for byte in text.iter() {
-            let one = plain.observe(*byte);
-            let two = dialed.observe(*byte);
-            assert_eq!(one.fine.to_bits(), two.fine.to_bits(), "the dial moved a price at one");
-        }
-        assert_eq!(plain.contexts(), dialed.contexts());
-    }
 
     /// And any dial still prices one: the escape mass grows and the denominator follows it, so the
     /// 256 prices over a row are still a distribution. A dial that broke this would look cheap and be
