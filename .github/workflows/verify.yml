@@ -1,0 +1,68 @@
+name: verify
+#
+# The three things a change has to keep true: a fresh clone builds every target,
+# the suite passes, and clippy has nothing to say. They run on every pull request
+# and on main, and nothing here is advisory - a red run is a tree that does not
+# build or does not pass, and there is no fourth job that could pass around it.
+#
+# No cache step, deliberately: the tree is one crate and three of its own
+# dependencies, a cold build is under two minutes, and a cache that goes stale is
+# a way for a green run to be about something other than the commit it names.
+#
+# Nothing here reads a corpus. The binaries under src/bin do - the counter, the
+# frontier, the model, the ladder - and they need /downloads, which is not in this
+# repository and is not on a runner. The suite does not: no test reads a file, an
+# environment variable or a socket, so `cargo test` is the whole suite and not a
+# subset chosen to fit.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: verify-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux:
+    name: build, suite, clippy
+    runs-on: ubuntu-latest
+    # A bound and not a budget: the whole job is a couple of minutes, and hitting
+    # twenty means something is wrong rather than that the job needs longer.
+    timeout-minutes: 20
+    env:
+      # Every checkout is fresh and the compiler's incremental state is keyed to
+      # the one before it, so the artifacts are never reused here.
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@v7
+
+      # The sha this job built, before anything is compiled, so a red can be
+      # attributed to a tree instead of to a discussion about which tree.
+      - name: the sha this job built
+        run: |
+          echo "built-sha: $(git rev-parse HEAD)"
+          echo "event-sha: ${{ github.event.pull_request.head.sha || github.sha }}"
+          echo "event-ref: ${{ github.ref }}"
+
+      # rust-toolchain.toml names the channel and the components, so this is the
+      # compiler the owner's machine and the agents use, installed rather than
+      # assumed. --locked below is what makes the lock file part of the check.
+      - name: the toolchain the tree names
+        run: |
+          rustup show
+          rustc --version
+          cargo --version
+
+      - name: a fresh clone builds every target
+        run: cargo build --all-targets --locked
+
+      - name: the suite
+        run: cargo test --locked
+
+      - name: clippy, every warning an error
+        run: cargo clippy --all-targets --locked -- -D warnings
