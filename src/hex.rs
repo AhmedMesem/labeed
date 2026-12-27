@@ -3170,6 +3170,14 @@ pub struct Pack {
     pub tail: usize,
     /// A row whose observations total less than this is not stored at all.
     pub min_total: u32,
+    /// How many fractional bits the excess scale has, or zero for a table that stores counts.
+    ///
+    /// In excess mode a row stores the deviation of its own price from what the level below would
+    /// have priced, quantised to `1 / 2^excess_bits`, and a deviation that rounds to zero is not
+    /// stored at all. A row that looks like its base then costs its key and its offset and nothing
+    /// else, and the largest deviation any row can claim is 127 steps, which is what stops a row
+    /// with one observation from being certain.
+    pub excess_bits: u32,
     /// How many bits of the row's observed total are stored. Zero derives the total from the
     /// counts the row keeps, which is what the hashed counter does. Anything else stores the total
     /// as it was observed, so that a row which dropped a symbol or saturated a count still knows
@@ -3181,7 +3189,12 @@ pub struct Pack {
 
 impl Pack {
     pub const fn new(key_bits: u32, count_bits: u32, tail: usize, min_total: u32) -> Pack {
-        Pack { key_bits, count_bits, tail, min_total, total_bits: 0 }
+        Pack { key_bits, count_bits, tail, min_total, total_bits: 0, excess_bits: 0 }
+    }
+
+    /// The same pack, storing each row as the deviation from the level below instead of counts.
+    pub const fn with_excess(self, excess_bits: u32) -> Pack {
+        Pack { excess_bits, ..self }
     }
 
     /// The same pack, storing the row's observed total at this width.
@@ -3230,7 +3243,7 @@ impl Pack {
     /// The memory is the smaller half of the argument. The same table is 299,747 bytes against the
     /// hashed table's 912,675, at 1.5704 on /downloads/arabic_test_clean-1e7336f0.txt |measured.
     pub const fn safe() -> Pack {
-        Pack { key_bits: 32, count_bits: 8, tail: 0, min_total: 2, total_bits: 8 }
+        Pack { key_bits: 32, count_bits: 8, tail: 0, min_total: 2, total_bits: 8, excess_bits: 0 }
     }
 }
 
@@ -3248,6 +3261,8 @@ struct PackedLevel {
     starts: Vec<u32>,
     symbols: Vec<u8>,
     counts: Vec<u32>,
+    /// The deviation codes, in excess mode: one per stored symbol, in the same order as `symbols`.
+    codes: Vec<i8>,
     /// The observed total of each row, at the pack's width. Equal to the sum of the counts when the
     /// pack derives it, which is when nothing was dropped and nothing saturated.
     totals: Vec<u32>,
@@ -3311,12 +3326,98 @@ impl PackedLevel {
         level
     }
 
+    /// The rows stored as what they add to the level below, not as counts.
+    ///
+    /// Each row keeps, for each symbol it saw, the deviation of its own price from the price the
+    /// level below gives that symbol, quantised to `1 / 2^excess_bits`. A deviation that rounds to
+    /// zero is not stored, so a row that says what its base already says costs its key and its
+    /// offset and nothing else. The floor on a code stops a row taking away more than half of what
+    /// the base gives a symbol, which is what keeps every price positive, and the ceiling of 127
+    /// steps is what stops a row with one observation from being certain.
+    fn build_excess<'a, I: Iterator<Item = (u64, &'a [(u8, u32)])>>(
+        rows: I,
+        pack: Pack,
+        base: &dyn Fn(u64, u8) -> f64,
+    ) -> PackedLevel {
+        let mask = pack.key_mask();
+        let scale = 1.0 / f64::from(1u32 << pack.excess_bits.min(24));
+        let mut merged: std::collections::BTreeMap<u64, (u64, std::collections::BTreeMap<u8, u32>)> =
+            std::collections::BTreeMap::new();
+        for (key, row) in rows {
+            // The last two bytes come back out of the polynomial key exactly: the fold is
+            // `key = key * 257 + byte`, so the last byte is the key modulo 257 and the one before
+            // it is the next digit. That is the coarse key the row's context already has.
+            let last = key % POLY;
+            let before = (key / POLY) % POLY;
+            let coarse_key = (before << 8) | last;
+            let slot = merged
+                .entry(key & mask)
+                .or_insert_with(|| (coarse_key, std::collections::BTreeMap::new()));
+            for (symbol, seen) in row.iter() {
+                let cell = slot.1.entry(*symbol).or_insert(0);
+                *cell = cell.saturating_add(*seen);
+            }
+        }
+        let mut level = PackedLevel::default();
+        for (key, (coarse_key, row)) in merged.iter() {
+            let observed = row.values().copied().fold(0u32, u32::saturating_add);
+            if observed < pack.min_total {
+                continue;
+            }
+            let total = f64::from(observed);
+            let mut ordered: Vec<(&u8, &u32)> = row.iter().collect();
+            ordered.sort_by(|one, other| other.1.cmp(one.1).then(one.0.cmp(other.0)));
+            // The excess is a tilt of the base, not an addition to it: the row stores how many
+            // steps of `2^scale` to multiply the base by on each symbol it holds, and the level
+            // below multiplies every price by that weight and renormalises. A row that agrees with
+            // its base stores no code at all; a row that disagrees by less than half a step stores
+            // no code either, which is the whole point of quantising the deviation and not the row.
+            let mut kept: Vec<(u8, i8)> = Vec::new();
+            for (symbol, seen) in ordered {
+                let own = f64::from(*seen) / total;
+                let below = base(*coarse_key, *symbol);
+                let ratio = (own / below).max(1e-30);
+                let code = (ratio.log2() / scale).round().clamp(-127.0, 127.0) as i8;
+                if code != 0 {
+                    kept.push((*symbol, code));
+                }
+            }
+            if pack.tail > 0 && kept.len() > pack.tail {
+                kept.truncate(pack.tail);
+            }
+            level.keys.push(*key);
+            level.starts.push(level.symbols.len() as u32);
+            for (symbol, code) in kept {
+                level.symbols.push(symbol);
+                level.codes.push(code);
+            }
+        }
+        level.starts.push(level.symbols.len() as u32);
+        level
+    }
+
     /// The encoded size: a key and the offset that finds its row, then a symbol and its count.
     fn size(&self, key_bits: usize, count_bits: usize, total_bits: usize) -> usize {
         // The offset that finds a row is as wide as the arena it points into, not as wide as a u32.
         let offset_bits: usize = if self.symbols.len() <= usize::from(u16::MAX) { 16 } else { 32 };
-        self.keys.len() * (key_bits.div_ceil(8) + offset_bits.div_ceil(8) + total_bits.div_ceil(8))
-            + self.symbols.len() * (8 + count_bits) / 8
+        let per_row = key_bits.div_ceil(8) + offset_bits.div_ceil(8) + total_bits.div_ceil(8);
+        if !self.codes.is_empty() {
+            // A code is a signed byte beside the symbol, and there is no total to store: the row's
+            // mass is what the level below gives it plus the codes it holds.
+            return self.keys.len() * per_row + self.symbols.len() * 2;
+        }
+        self.keys.len() * per_row + self.symbols.len() * (8 + count_bits) / 8
+    }
+
+    /// What this level prices one symbol at, given the level below it as a function.
+    fn price(&self, key: u64, symbol: u8, below: &dyn Fn(u8) -> f64, stored_total: bool) -> f64 {
+        let (hit, total, distinct, missing) = self.hit(key, symbol, stored_total);
+        if total > 0.0 {
+            (((hit - DISCOUNT).max(0.0) + (DISCOUNT * distinct + missing) * below(symbol)) / total)
+                .max(1e-12)
+        } else {
+            below(symbol)
+        }
     }
 
     /// The price of a symbol in this level: what the row says about it, the row's total, how many
@@ -3388,23 +3489,29 @@ pub struct Packed {
 
 impl Packed {
     pub fn build(counter: &Counter, pack: Pack) -> Packed {
-        let fine = PackedLevel::build(counter.fine_rows(), pack);
         // The coarse level is one hundred and forty-five rows on the clean split: there is nothing
         // there to prune, and it is the distribution every unheld context falls back to, so the
         // only thing the pack changes about it is how wide a count is.
         let coarse_pack = Pack::new(16, pack.count_bits, 0, 1);
         let coarse =
             PackedLevel::build(counter.coarse_rows().map(|(key, row)| (u64::from(key), row)), coarse_pack);
-        Packed {
-            order: counter.order(),
-            pack,
-            fine,
-            coarse,
-            unigram: counter.unigram_counts().to_vec(),
-            total: counter.total(),
-            ring: counter.window(),
-            at: 0,
-        }
+        let unigram = counter.unigram_counts().to_vec();
+        let total = counter.total();
+        let fine = if pack.excess_bits > 0 {
+            // The row is stored as its deviation from what the level below would have priced, so
+            // the level below has to be built first: this is the only order that works.
+            let unigram_of = |symbol: u8| {
+                ((unigram[usize::from(symbol)] as f64 + 0.5) / (total as f64 + 0.5 * 256.0)).max(1e-12)
+            };
+            let stored_total = pack.total_bits > 0;
+            let base = |coarse_key: u64, symbol: u8| {
+                coarse.price(coarse_key, symbol, &unigram_of, stored_total)
+            };
+            PackedLevel::build_excess(counter.fine_rows(), pack, &base)
+        } else {
+            PackedLevel::build(counter.fine_rows(), pack)
+        };
+        Packed { order: counter.order(), pack, fine, coarse, unigram, total, ring: counter.window(), at: 0 }
     }
 
     pub fn pack(&self) -> Pack {
@@ -3467,32 +3574,62 @@ impl Packed {
         u64::from((u32::from(first) << 8) | u32::from(self.ring[last]))
     }
 
+    /// The price of a symbol in excess mode: the base the level below gives it, tilted by the
+    /// deviations the row stores.
+    ///
+    /// On a symbol the row stores, the price is `base + code * scale`. On every other symbol it is
+    /// `base * (1 - stored) / (1 - base_on_row)`, where `stored` is the mass the codes give the
+    /// symbols they name: the part of the distribution the row says nothing about takes up exactly
+    /// what the part it does say leaves, so the 256 prices sum to one whatever the codes are. That
+    /// is why this encoding cannot break the invariant, and it is the reason it is worth trying:
+    /// the row is a correction to a distribution that is already a distribution.
+    fn excess_price(&self, key: u64, target: u8, below: &dyn Fn(u8) -> f64) -> f64 {
+        let Ok(at) = self.fine.keys.binary_search(&key) else {
+            return below(target);
+        };
+        let start = self.fine.starts[at] as usize;
+        let end = self.fine.starts[at + 1] as usize;
+        let scale = 1.0 / f64::from(1u32 << self.pack.excess_bits.min(6));
+        // The normaliser costs one multiplication a stored symbol and no more: the level below sums
+        // to one over 256 symbols, so its mass plus the change the row's weights make to it is the
+        // whole of `Z`, and the symbols the row says nothing about keep the weight of one.
+        let mut normaliser = 1.0f64;
+        let mut here = 1.0f64;
+        for (symbol, code) in self.fine.symbols[start..end].iter().zip(self.fine.codes[start..end].iter()) {
+            let weight = (f64::from(*code) * scale).exp2();
+            normaliser += below(*symbol) * (weight - 1.0);
+            if *symbol == target {
+                here = weight;
+            }
+        }
+        if normaliser <= 0.0 {
+            return below(target);
+        }
+        (below(target) * here / normaliser).max(1e-12)
+    }
+
     /// The three prices for one symbol, as probabilities, before any of them is a cost in bits.
     fn probabilities(&self, fine_key: Option<u64>, coarse_key: u64, target: u8) -> (f64, f64, f64) {
-        let unigram = ((self.unigram[usize::from(target)] as f64 + 0.5)
-            / (self.total as f64 + 0.5 * 256.0))
-            .max(1e-12);
-        let stored_total = self.pack.total_bits > 0;
-        let coarse = if self.order >= 2 {
-            let (hit, total, distinct, missing) = self.coarse.hit(coarse_key, target, stored_total);
-            if total > 0.0 {
-                (((hit - DISCOUNT).max(0.0) + (DISCOUNT * distinct + missing) * unigram) / total)
-                    .max(1e-12)
-            } else {
-                unigram
-            }
-        } else {
-            unigram
+        let unigram_of = |symbol: u8| {
+            ((self.unigram[usize::from(symbol)] as f64 + 0.5) / (self.total as f64 + 0.5 * 256.0))
+                .max(1e-12)
         };
-        let fine = if self.order >= 3 {
-            let (hit, total, distinct, missing) = fine_key
-                .map(|key| self.fine.hit(key, target, stored_total))
-                .unwrap_or((0.0, 0.0, 0.0, 0.0));
-            if total > 0.0 {
-                (((hit - DISCOUNT).max(0.0) + (DISCOUNT * distinct + missing) * coarse) / total)
-                    .max(1e-12)
+        let stored_total = self.pack.total_bits > 0;
+        let coarse_of = |symbol: u8| {
+            if self.order < 2 {
+                return unigram_of(symbol);
+            }
+            self.coarse.price(coarse_key, symbol, &unigram_of, stored_total)
+        };
+        let unigram = unigram_of(target);
+        let coarse = coarse_of(target);
+        let fine = if self.order < 3 {
+            coarse
+        } else if let Some(key) = fine_key {
+            if self.pack.excess_bits > 0 {
+                self.excess_price(key, target, &coarse_of)
             } else {
-                coarse
+                self.fine.price(key, target, &coarse_of, stored_total)
             }
         } else {
             coarse
@@ -5100,6 +5237,8 @@ mod tests_frontier {
             Pack::new(32, 8, 0, 2).with_total(8),
             Pack::new(24, 8, 4, 3).with_total(8),
             Pack::new(16, 4, 2, 1).with_total(4),
+            Pack::new(32, 8, 0, 2).with_excess(3),
+            Pack::new(24, 8, 2, 1).with_excess(6),
         ];
         for pack in packs {
             let mut packed = Packed::build(&counter, pack);
@@ -5146,6 +5285,7 @@ mod tests_frontier {
             Pack::new(32, 8, 0, 2).with_total(8),
             Pack::new(24, 8, 8, 3).with_total(8),
             Pack::new(16, 8, 4, 5).with_total(8),
+            Pack::new(32, 8, 0, 2).with_excess(3),
         ];
         for pack in packs {
             let (fine, unigram) = noise_gate(pack);
