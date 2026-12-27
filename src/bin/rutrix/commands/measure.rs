@@ -30,6 +30,9 @@ pub fn run(flags: &Flags) -> Result<bool, String> {
     let shape = shape as u8;
     let constant = real(flags, "shape-c", 1.5403)?;
     let shape_rate = real(flags, "shape-rate", 0.0)?;
+    // Prune the contexts that earn less than the bits they occupy, at the threshold the packed
+    // table's own arithmetic gives.
+    let pruning = flags.switch("prune");
 
     let mut counter = Counter::new(order, cells)
         .with_dial(dial, rate)
@@ -40,6 +43,11 @@ pub fn run(flags: &Flags) -> Result<bool, String> {
     let contexts = counter.contexts();
     let held = counter.held();
     say!("TABLE|order {order}|{contexts} contexts|{held} bytes held|measured");
+    if pruning {
+        let (gone, bits) = counter.prune_to_pay(&train);
+        let packed = rutrix::hex::Packed::build(&counter, rutrix::hex::Pack::safe()).size();
+        say!("PRUNE|{gone} of {contexts} contexts dropped|threshold {bits:.1} bits a context|V {packed} bytes|measured");
+    }
 
     let mut claims = true;
     for (name, document) in [("test", Some(&test)), ("wiki", wiki.as_ref())] {
@@ -51,6 +59,9 @@ pub fn run(flags: &Flags) -> Result<bool, String> {
             .with_shape(shape, constant, shape_rate);
         for byte in train.iter() {
             counter.observe(*byte);
+        }
+        if pruning {
+            counter.prune_to_pay(&train);
         }
         let mut bits = 0f64;
         let mut worst = 0f64;
