@@ -43,6 +43,9 @@ rutrix - the model, as one program
   rutrix predict --train FILE --input FILE [--order N] [--top N]
       The model's own output, position by position: what it guessed and what it cost.
 
+  rutrix modulus [--test FILE]
+      The unit with a modulus: the residue computed, and the control that does not reduce it.
+
   rutrix unit --corpus add|mul|both [--test FILE]
       The unit and its gate on arithmetic: exactness per operator, where the gate opens, and what
       the composition costs beside the counter alone.
@@ -69,6 +72,7 @@ fn main() -> ExitCode {
         "table" => commands::table::run(&flags),
         "predict" => commands::predict::run(&flags),
         "unit" => commands::unit::run(&flags),
+        "modulus" => commands::modulus::run(&flags),
         other => Err(format!("there is no command called {other}")),
     };
     match outcome {
