@@ -2799,6 +2799,15 @@ pub struct Costs {
     pub fine: f64,
 }
 
+/// The objective every change here is judged by, stated in the README under "The objective":
+///
+/// ```text
+/// J = H·N + 8·V
+/// ```
+///
+/// H is bits a byte on the data, N the bytes of data, V the bytes of model. A change lands when J
+/// falls, and a change that trades H for V, or V for H, has to show which way J moved.
+///
 /// The counter, counting as the bytes arrive.
 ///
 /// THE FOUR NUMBERS, ALWAYS QUOTED TOGETHER. Trained on /downloads/arabic_train_clean-34f5ee3d.txt,
