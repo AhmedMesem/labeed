@@ -4476,6 +4476,9 @@ impl BinaryBlock {
 
 /// The whole model: the embedding, the head, and the blocks.
 pub struct BinaryAttention {
+    /// The rank the head and the embedding are stored at, or zero for the full table.
+    pub head_rank: usize,
+    pub embed_rank: usize,
     /// The rank the projections are stored at, or zero for the full matrix. A rank-one projection
     /// is two vectors, so it costs `4 * width` numbers for both of them instead of `2 * width * width`.
     pub rank: usize,
@@ -4576,6 +4579,8 @@ impl BinaryAttention {
         };
         BinaryAttention {
             rank: 0,
+            head_rank: 0,
+            embed_rank: 0,
             width,
             window,
             symbols,
@@ -4594,18 +4599,39 @@ impl BinaryAttention {
     pub fn rank_one(&mut self) {
         let width = self.width;
         for block in self.blocks.iter_mut() {
-            block.latent_q = rank_one_matrix(&block.latent_q, width);
-            block.latent_k = rank_one_matrix(&block.latent_k, width);
+            block.latent_q = rank_one_matrix(&block.latent_q, width, width);
+            block.latent_k = rank_one_matrix(&block.latent_k, width, width);
             block.repack(width);
         }
         self.rank = 1;
     }
 
+    /// The same truncation for the head, which turns a hidden state into a price for every symbol.
+    /// A rank-one head is one direction in the hidden space read out through one vector over the
+    /// symbols: `symbols + width` numbers instead of `symbols * width`.
+    pub fn rank_one_head(&mut self) {
+        self.head = rank_one_matrix(&self.head, self.symbols, self.width);
+        self.head_rank = 1;
+    }
+
+    /// And for the embedding, which is the same kind of table read the other way round.
+    pub fn rank_one_embed(&mut self) {
+        self.embed = rank_one_matrix(&self.embed, self.symbols, self.width);
+        self.embed_rank = 1;
+    }
+
     /// The numbers the model learns, counted the way a parameter count is counted everywhere else:
     /// every weight the forward pass reads, and nothing it derives from them.
     pub fn parameters(&self) -> usize {
-        self.embed.len()
-            + self.head.len()
+        let table = |rank: usize, symbols: usize, width: usize| {
+            if rank == 0 {
+                symbols * width
+            } else {
+                rank * (symbols + width)
+            }
+        };
+        table(self.embed_rank, self.symbols, self.width)
+            + table(self.head_rank, self.symbols, self.width)
             + self
                 .blocks
                 .iter()
@@ -5039,6 +5065,12 @@ pub fn binary_attention_run() {
     if std::env::var("RANK1").is_ok() {
         model.rank_one();
     }
+    if std::env::var("HEAD1").is_ok() {
+        model.rank_one_head();
+    }
+    if std::env::var("EMBED1").is_ok() {
+        model.rank_one_embed();
+    }
     let measure = |model: &BinaryAttention, codes: &[usize], name: &str| -> f64 {
         let mut cost = 0f64;
         let mut counted = 0usize;
@@ -5077,22 +5109,22 @@ pub fn binary_attention_run() {
 
 /// The best rank-one approximation of a square matrix, by power iteration on `M^T M`: the top right
 /// singular vector, then the left one and the singular value that go with it.
-fn rank_one_matrix(matrix: &[f64], width: usize) -> Vec<f64> {
-    let mut v = vec![1.0 / (width as f64).sqrt(); width];
-    let mut w = vec![0f64; width];
-    let mut next = vec![0f64; width];
+fn rank_one_matrix(matrix: &[f64], rows: usize, columns: usize) -> Vec<f64> {
+    let mut v = vec![1.0 / (columns as f64).sqrt(); columns];
+    let mut w = vec![0f64; rows];
+    let mut next = vec![0f64; columns];
     for _ in 0..64 {
-        for row in 0..width {
+        for row in 0..rows {
             let mut sum = 0f64;
-            for column in 0..width {
-                sum += matrix[row * width + column] * v[column];
+            for column in 0..columns {
+                sum += matrix[row * columns + column] * v[column];
             }
             w[row] = sum;
         }
-        for column in 0..width {
+        for column in 0..columns {
             let mut sum = 0f64;
-            for row in 0..width {
-                sum += matrix[row * width + column] * w[row];
+            for row in 0..rows {
+                sum += matrix[row * columns + column] * w[row];
             }
             next[column] = sum;
         }
@@ -5100,25 +5132,25 @@ fn rank_one_matrix(matrix: &[f64], width: usize) -> Vec<f64> {
         if norm <= 0.0 {
             break;
         }
-        for column in 0..width {
+        for column in 0..columns {
             v[column] = next[column] / norm;
         }
     }
-    for row in 0..width {
+    for row in 0..rows {
         let mut sum = 0f64;
-        for column in 0..width {
-            sum += matrix[row * width + column] * v[column];
+        for column in 0..columns {
+            sum += matrix[row * columns + column] * v[column];
         }
         w[row] = sum;
     }
     let sigma = w.iter().map(|value| value * value).sum::<f64>().sqrt();
     if sigma <= 0.0 {
-        return vec![0f64; width * width];
+        return vec![0f64; rows * columns];
     }
-    let mut out = vec![0f64; width * width];
-    for row in 0..width {
-        for column in 0..width {
-            out[row * width + column] = sigma * (w[row] / sigma) * v[column];
+    let mut out = vec![0f64; rows * columns];
+    for row in 0..rows {
+        for column in 0..columns {
+            out[row * columns + column] = sigma * (w[row] / sigma) * v[column];
         }
     }
     out
@@ -5217,6 +5249,8 @@ impl BinaryAttention {
     pub fn clone_for_check(&self) -> BinaryAttention {
         BinaryAttention {
             rank: self.rank,
+            head_rank: self.head_rank,
+            embed_rank: self.embed_rank,
             width: self.width,
             window: self.window,
             symbols: self.symbols,
