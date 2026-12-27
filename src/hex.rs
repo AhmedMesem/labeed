@@ -3185,6 +3185,14 @@ impl Pack {
     }
 
     /// The same pack, storing the row's observed total at this width.
+    ///
+    /// This is what makes the quantised distribution possible, and it is measured as an option and
+    /// not as the default: 32 key bits, 8-bit counts and an 8-bit total read 460,680 bytes at
+    /// 1.5615 bits a byte on the clean held-out document |measured and 3.6144 on the Arabic
+    /// Wikipedia document the training text never held |measured, against this pack's 1.5704 and
+    /// 3.6198. The gain is real on both documents and it is 0.0054 on the one that was not used to
+    /// build anything, for 160,933 more bytes than `safe()` - more than half the safe table's whole
+    /// size. It stays a documented option: a gain that small does not buy that much memory.
     pub const fn with_total(self, total_bits: u32) -> Pack {
         Pack { total_bits, ..self }
     }
@@ -3210,13 +3218,17 @@ impl Pack {
     /// The configuration that lands: thirty-two key bits, eight-bit counts, the row's total stored
     /// in eight bits beside them, and a row seen once not stored at all.
     ///
-    /// It is the point on the frontier with no selection in it. Rows seen once are 27.6% of the
-    /// table on the clean Arabic split and dropping them moves the held-out number by nothing:
-    /// 299,747 bytes at 1.5704 against 912,675 bytes at 1.5704 on
-    /// /downloads/arabic_test_clean-1e7336f0.txt |measured. On a different Arabic document, 245,945
-    /// characters of Wikipedia articles the training text never held, the same table reads 3.6198
-    /// against the hashed table's 3.8162 |measured: a row with one observation is not evidence, and
-    /// on a register the counter has not seen it is worse than no row at all.
+    /// THE ROWS SEEN ONCE ARE NOT NEUTRAL, THEY ARE DAMAGE. They are 27.6% of the rows on the clean
+    /// Arabic split, 9,907 of 35,885, and on the document they were counted on they cost nothing to
+    /// drop: 1.5704 either way. On a register the table has not met they are worse than no row at
+    /// all. On 245,945 characters of Arabic Wikipedia the training text never held, dropping them
+    /// takes the counter from 3.8162 to 3.6198 bits a byte |measured - 0.1964 bits a byte, for rows
+    /// that were a single observation and cannot be evidence about anything. A row that has seen a
+    /// symbol once and nothing else is certain, and certainty from one observation is the thing the
+    /// noise gate exists to catch; here it is caught by the document instead.
+    ///
+    /// The memory is the smaller half of the argument. The same table is 299,747 bytes against the
+    /// hashed table's 912,675, at 1.5704 on /downloads/arabic_test_clean-1e7336f0.txt |measured.
     pub const fn safe() -> Pack {
         Pack { key_bits: 32, count_bits: 8, tail: 0, min_total: 2, total_bits: 8 }
     }
@@ -3507,6 +3519,13 @@ impl Packed {
         }
     }
 
+    /// Whether the fine table holds the context the reader is standing in. A run that asks this is
+    /// asking how much of its cost is the rows it does not store, which is the ceiling on what any
+    /// model that predicts a row could be worth.
+    pub fn holds(&self) -> bool {
+        self.order >= 3 && self.fine.keys.binary_search(&self.key()).is_ok()
+    }
+
     /// The price of a byte the table never counted, then the window moves onto it.
     pub fn read(&mut self, byte: u8) -> Costs {
         let fine = if self.order >= 3 { Some(self.key()) } else { None };
@@ -3518,6 +3537,28 @@ impl Packed {
     /// A text the table never counted: bits a byte, the worst sum-to-one error on the way, and how
     /// many contexts that was checked on. The three come back together because a bits figure
     /// without the sum-to-one figure beside it is a number nobody can trust.
+    /// The same walk, split by whether the row was there: bits and positions on the contexts the
+    /// table holds, and bits and positions on the ones it does not. Returns
+    /// (held bits, held count, missing bits, missing count).
+    pub fn held_out_split(&mut self, test: &[u8]) -> (f64, usize, f64, usize) {
+        let mut held = 0f64;
+        let mut held_count = 0usize;
+        let mut missing = 0f64;
+        let mut missing_count = 0usize;
+        for byte in test.iter() {
+            let there = self.holds();
+            let cost = self.read(*byte).fine;
+            if there {
+                held += cost;
+                held_count += 1;
+            } else {
+                missing += cost;
+                missing_count += 1;
+            }
+        }
+        (held, held_count, missing, missing_count)
+    }
+
     pub fn held_out(&mut self, test: &[u8]) -> (f64, f64, usize) {
         let mut bits = 0f64;
         let mut worst = 0f64;
