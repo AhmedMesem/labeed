@@ -352,7 +352,18 @@ impl Net {
         }
         let state = if keep {
             let _ = &weights;
-            State { shares, context, pre, h }
+            // the backward works in the unscaled ratio, so the slope and the weight are in one unit: the
+            // integer weights above are the same numbers carried on a fixed scale of 2^40
+            let raw: Vec<f64> = fixed
+                .iter()
+                .map(|value| {
+                    let turned = value >> 1;
+                    let num = (12 * FIX * FIX + 6 * FIX * turned + turned * turned) as f64;
+                    let den = (12 * FIX * FIX - 6 * FIX * turned + turned * turned) as f64;
+                    (num / den).powi(2)
+                })
+                .collect();
+            State { scores, raw, x_rows: x, shares, context, pre, h }
         } else {
             State::default()
         };
@@ -422,7 +433,44 @@ impl Net {
                 }
                 self.b1[unit] -= rate * delta;
             }
-            // through the attention as if the weights were fixed, which is the same for both models
+            // The forward weight is the integer Pade ratio; the backward is the analytic derivative of the
+            // same rational function, which is the straight-through estimator: no approximation in the
+            // forward pass, and the exact slope behind it.
+            let straight_through = std::env::var("ST").map(|value| value == "1").unwrap_or(false);
+            let width = self.width;
+            let root = (width as f64).sqrt();
+            let mut dweight = vec![0f64; span];
+            for position in 0..span {
+                dweight[position] = state.x_rows[position].iter().zip(dcontext.iter()).map(|(value, delta)| value * delta).sum::<f64>();
+            }
+            let total: f64 = state.raw.iter().sum::<f64>().max(1e-12);
+            let weighted: f64 = dweight.iter().zip(state.raw.iter()).map(|(delta, weight)| delta * weight).sum::<f64>() / total;
+            let mut dscore = vec![0f64; span];
+            for position in 0..span {
+                let draw = (dweight[position] - weighted) / total;
+                let s = state.scores[position] / 2.0;
+                let (p, q) = (12.0 + 6.0 * s + s * s, 12.0 - 6.0 * s + s * s);
+                let slope = if q.abs() < 1e-12 { 0.0 } else { ((6.0 + 2.0 * s) * q - p * (-6.0 + 2.0 * s)) / (q * q) };
+                // the forward squares the half-score ratio, so the slope of the weight is P * P'
+                dscore[position] = draw * 2.0 * p * slope;
+            }
+            if std::env::var("DEBUG_GRAD").is_ok() {
+                eprintln!("DSCORE|{:.6e}|{:.6e}", dscore.iter().map(|v| v.abs()).sum::<f64>(), dcontext.iter().map(|v| v.abs()).sum::<f64>());
+            }
+            // the scores are the dot product of the last row with each row over the square root of the width
+            let mut dlast = vec![0f64; width];
+            for position in 0..span {
+                for slot in 0..width {
+                    dlast[slot] += dscore[position] * state.x_rows[position][slot] / root;
+                }
+            }
+            if straight_through {
+                let reach: f64 = dscore.iter().sum::<f64>() / root;
+                for slot in 0..width {
+                    dcontext[slot] += reach * state.x_rows[span - 1][slot];
+                }
+            }
+            let _ = dlast;
             for position in 0..span {
                 let share = state.shares[position];
                 if share == 0.0 {
@@ -447,6 +495,9 @@ impl Net {
 
 #[derive(Default)]
 struct State {
+    scores: Vec<f64>,
+    raw: Vec<f64>,
+    x_rows: Vec<Vec<f64>>,
     shares: Vec<f64>,
     context: Vec<f64>,
     pre: Vec<f64>,
