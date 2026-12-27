@@ -50,12 +50,6 @@ rutrix - the model, as one program
   rutrix modulus [--test FILE]
       The unit with a modulus: the residue computed, and the control that does not reduce it.
 
-  rutrix mix --train FILE --test FILE [--wiki FILE] [--dim N] [--window N] [--steps N] [--rate F]
-      The counter and the transformer on the same positions, blended at a fitted weight.
-
-  rutrix rank --train FILE --test FILE [--dim N] [--window N] [--steps N] [--rate F]
-      The same transformer at 100, 200, 400 and 710 KB: bits, effective rank, and what it has seen.
-
   rutrix memory --train FILE --test FILE [--wiki FILE] [--order N]
       The training text in doubling slices and repeated: rows, bytes, bits and time at every point.
 
@@ -95,8 +89,6 @@ fn main() -> ExitCode {
         "predict" => commands::predict::run(&flags),
         "unit" => commands::unit::run(&flags),
         "modulus" => commands::modulus::run(&flags),
-        "mix" => commands::mix::run(&flags),
-        "rank" => commands::rank::run(&flags),
         "memory" => commands::memory::run(&flags),
 
         "frontier" => commands::frontier::run(&flags),
