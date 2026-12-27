@@ -123,8 +123,13 @@ fn matches(pattern: &str, path: &str) -> Option<usize> {
         }
         return None;
     }
+    // A `*` at the front of the pattern is a wildcard with nothing in front of it to anchor: the
+    // part after it is searched for, not required at the start of the path. The first version
+    // skipped the empty part and went on treating the next one as the anchor, so `*.gif$` - the
+    // example in RFC 9309, Section 5.1 - was read as a path that starts with `.gif`, and a rule
+    // that refuses every gif matched none of them.
     let mut at = 0usize;
-    let mut first = true;
+    let mut first = !body.starts_with('*');
     for part in body.split('*') {
         if part.is_empty() {
             continue;
@@ -140,7 +145,9 @@ fn matches(pattern: &str, path: &str) -> Option<usize> {
             at += found + part.len();
         }
     }
-    if anchored && at != path.len() {
+    // `$` asks for the end of the path, and a `*` at the end of the pattern is what reaches it:
+    // `/a*$` matches `/abc`, because the wildcard may take the rest.
+    if anchored && !body.ends_with('*') && at != path.len() {
         return None;
     }
     Some(at)
