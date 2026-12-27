@@ -2906,6 +2906,21 @@ impl Counter {
         (u32::from(first) << 8) | u32::from(self.ring[last])
     }
 
+    /// The price a row gives one symbol: its own count for the symbol, discounted, with the mass
+    /// the discount takes away handed to the level below, over the counts the row holds.
+    ///
+    /// It is written once here because three places read it - the price of a byte on the read
+    /// side, the price of a byte on the count side, and the sum-to-one check - and a row that is
+    /// priced two ways is a row that sums to one in one place and not in the other.
+    fn price(row: &Row, target: u8, lower: f64) -> f64 {
+        let (hit, total, distinct) = Self::hit(Some(row), target);
+        if total > 0.0 {
+            (((hit - DISCOUNT).max(0.0) + DISCOUNT * distinct * lower) / total).max(1e-12)
+        } else {
+            lower
+        }
+    }
+
     fn hit(row: Option<&Row>, target: u8) -> (f64, f64, f64) {
         let Some(row) = row else {
             return (0.0, 0.0, 0.0);
@@ -2932,11 +2947,9 @@ impl Counter {
             / (self.total as f64 + 0.5 * 256.0))
             .max(1e-12);
         let coarse = if self.order >= 2 {
-            let (hit, total, distinct) = Self::hit(self.coarse.get(&self.coarse_key()), target);
-            if total > 0.0 {
-                (((hit - DISCOUNT).max(0.0) + DISCOUNT * distinct * unigram) / total).max(1e-12)
-            } else {
-                unigram
+            match self.coarse.get(&self.coarse_key()) {
+                Some(row) => Self::price(row, target, unigram),
+                None => unigram,
             }
         } else {
             unigram
@@ -2944,14 +2957,9 @@ impl Counter {
         if self.order < 3 {
             return coarse;
         }
-        let Some(row) = self.fine.get(&self.key()) else {
-            return coarse;
-        };
-        let (hit, total, distinct) = Self::hit(Some(row), target);
-        if total > 0.0 {
-            (((hit - DISCOUNT).max(0.0) + DISCOUNT * distinct * coarse) / total).max(1e-12)
-        } else {
-            coarse
+        match self.fine.get(&self.key()) {
+            Some(row) => Self::price(row, target, coarse),
+            None => coarse,
         }
     }
 
@@ -2981,22 +2989,17 @@ impl Counter {
         // cost more than the unigram it was supposed to improve on.
         let unigram = ((self.unigram[usize::from(target)] as f64 + 0.5) / (self.total as f64 + 0.5 * 256.0)).max(1e-12);
         let coarse = if self.order >= 2 {
-            let (hit, total, distinct) = Self::hit(self.coarse.get(&coarse_key), target);
-            if total > 0.0 {
-                (((hit - DISCOUNT).max(0.0) + DISCOUNT * distinct * unigram) / total).max(1e-12)
-            } else {
-                unigram
+            match self.coarse.get(&coarse_key) {
+                Some(row) => Self::price(row, target, unigram),
+                None => unigram,
             }
         } else {
             unigram
         };
         let fine = if self.order >= 3 {
-            let row = fine_key.and_then(|key| self.fine.get(&key));
-            let (hit, total, distinct) = Self::hit(row, target);
-            if total > 0.0 {
-                (((hit - DISCOUNT).max(0.0) + DISCOUNT * distinct * coarse) / total).max(1e-12)
-            } else {
-                coarse
+            match fine_key.and_then(|key| self.fine.get(&key)) {
+                Some(row) => Self::price(row, target, coarse),
+                None => coarse,
             }
         } else {
             coarse
@@ -3050,12 +3053,61 @@ impl Counter {
     }
 
     /// The price of the byte, and then the byte is counted: the training side.
+    ///
+    /// The price is read off each row as it stands and the count is added after it, which is the
+    /// order the two separate passes ran in. What changes is that the row is found once instead of
+    /// twice: the fine table was looked up to price the byte and looked up again to count it, and a
+    /// lookup in that table is a walk out to memory the size of the text's contexts, so the second
+    /// one was a walk that did not have to happen.
     pub fn observe(&mut self, byte: u8) -> Costs {
-        let fine = if self.order >= 3 { Some(self.key()) } else { None };
-        let coarse = self.coarse_key();
-        let costs = self.cost_at(fine, coarse, byte);
-        self.learn_at(fine, coarse, byte);
-        costs
+        let fine_key = if self.order >= 3 { Some(self.key()) } else { None };
+        let coarse_key = self.coarse_key();
+        let unigram = ((self.unigram[usize::from(byte)] as f64 + 0.5)
+            / (self.total as f64 + 0.5 * 256.0))
+            .max(1e-12);
+        let coarse = if self.order >= 2 {
+            match self.coarse.get_mut(&coarse_key) {
+                Some(row) => {
+                    let price = Self::price(row, byte, unigram);
+                    if !self.freeze_base {
+                        bump(row, byte);
+                    }
+                    price
+                }
+                None => {
+                    if !self.freeze_base {
+                        self.coarse.insert(coarse_key, vec![(byte, 1)]);
+                    }
+                    unigram
+                }
+            }
+        } else {
+            unigram
+        };
+        let fine = match fine_key {
+            Some(key) => match self.fine.get_mut(&key) {
+                Some(row) => {
+                    let price = Self::price(row, byte, coarse);
+                    bump(row, byte);
+                    price
+                }
+                None => {
+                    if self.fine.len() < self.cap {
+                        self.fine.insert(key, vec![(byte, 1)]);
+                    } else {
+                        self.refused += 1;
+                    }
+                    coarse
+                }
+            },
+            None => coarse,
+        };
+        if !self.freeze_base {
+            self.unigram[usize::from(byte)] += 1;
+            self.total += 1;
+        }
+        self.advance(byte);
+        Costs { unigram: -unigram.log2(), coarse: -coarse.log2(), fine: -fine.log2() }
     }
 
     /// The price of the byte, and then the window moves onto it without counting
