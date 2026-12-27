@@ -504,7 +504,531 @@ struct State {
     h: Vec<f64>,
 }
 
+// ---- can the representation produce the correlation, or does it have to be stored?
+
+/// Ranks with ties averaged, one based.
+fn rank_of(values: &[f64]) -> Vec<f64> {
+    let mut order: Vec<usize> = (0..values.len()).collect();
+    order.sort_by(|a, b| values[*a].partial_cmp(&values[*b]).unwrap_or(std::cmp::Ordering::Equal));
+    let mut out = vec![0f64; values.len()];
+    let mut at = 0usize;
+    while at < order.len() {
+        let mut end = at + 1;
+        while end < order.len() && values[order[end]] == values[order[at]] {
+            end += 1;
+        }
+        let shared = (at + end + 1) as f64 / 2.0;
+        for slot in at..end {
+            out[order[slot]] = shared;
+        }
+        at = end;
+    }
+    out
+}
+
+fn spearman(left: &[f64], right: &[f64]) -> f64 {
+    let a = rank_of(left);
+    let b = rank_of(right);
+    let n = a.len() as f64;
+    let ma = a.iter().sum::<f64>() / n;
+    let mb = b.iter().sum::<f64>() / n;
+    let (mut cov, mut va, mut vb) = (0f64, 0f64, 0f64);
+    for slot in 0..a.len() {
+        let x = a[slot] - ma;
+        let y = b[slot] - mb;
+        cov += x * y;
+        va += x * x;
+        vb += y * y;
+    }
+    if va == 0.0 || vb == 0.0 {
+        return f64::NAN;
+    }
+    cov / (va.sqrt() * vb.sqrt())
+}
+
+/// The probability that a positive is closer than a negative, with the score being minus the distance.
+fn auc_of_closer(entries: &[(f64, bool)]) -> f64 {
+    let scores: Vec<f64> = entries.iter().map(|(value, _)| *value).collect();
+    let ranks = rank_of(&scores);
+    let (mut sum, mut positives, mut negatives) = (0f64, 0usize, 0usize);
+    for (place, (_, positive)) in entries.iter().enumerate() {
+        if *positive {
+            sum += ranks[place];
+            positives += 1;
+        } else {
+            negatives += 1;
+        }
+    }
+    let u = sum - (positives * (positives + 1)) as f64 / 2.0;
+    u / (positives * negatives) as f64
+}
+
+fn edit_distance(left: &[usize], right: &[usize]) -> f64 {
+    let mut previous: Vec<usize> = (0..=right.len()).collect();
+    let mut current = vec![0usize; right.len() + 1];
+    for i in 1..=left.len() {
+        current[0] = i;
+        for j in 1..=right.len() {
+            let cost = if left[i - 1] == right[j - 1] { 0 } else { 1 };
+            current[j] = (previous[j] + 1).min(current[j - 1] + 1).min(previous[j - 1] + cost);
+        }
+        std::mem::swap(&mut previous, &mut current);
+    }
+    previous[right.len()] as f64
+}
+
+fn median(values: &mut [f64]) -> f64 {
+    if values.is_empty() {
+        return f64::NAN;
+    }
+    values.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let middle = values.len() / 2;
+    if values.len() % 2 == 0 {
+        (values[middle - 1] + values[middle]) / 2.0
+    } else {
+        values[middle]
+    }
+}
+
+fn link() -> Result<(), String> {
+    let corpus_path = std::env::var("CORPUS").map_err(|_| "CORPUS is the text".to_string())?;
+    let bytes = std::fs::read(&corpus_path).map_err(|e| format!("{corpus_path}: {e}"))?;
+    let limit: usize = std::env::var("LIMIT").ok().and_then(|value| value.parse().ok()).unwrap_or(600_000);
+    let top_size: usize = std::env::var("TOP").ok().and_then(|value| value.parse().ok()).unwrap_or(200);
+    let blocks: usize = std::env::var("BLOCKS").ok().and_then(|value| value.parse().ok()).unwrap_or(100);
+    let seed: u64 = std::env::var("SEED").ok().and_then(|value| value.parse().ok()).unwrap_or(11);
+    let mut tokens = words(&bytes);
+    tokens.truncate(limit);
+
+    let mut index: HashMap<Vec<u32>, usize> = HashMap::new();
+    let mut vocab: Vec<Vec<u32>> = Vec::new();
+    let mut stream: Vec<usize> = Vec::with_capacity(tokens.len());
+    for word in tokens.iter() {
+        let id = match index.get(word) {
+            Some(id) => *id,
+            None => {
+                let id = vocab.len();
+                index.insert(word.clone(), id);
+                vocab.push(word.clone());
+                id
+            }
+        };
+        stream.push(id);
+    }
+    let mut frequency = vec![0u32; vocab.len()];
+    for id in stream.iter() {
+        frequency[*id] += 1;
+    }
+    let mut order: Vec<usize> = (0..vocab.len()).collect();
+    order.sort_by(|a, b| frequency[*b].cmp(&frequency[*a]).then(a.cmp(b)));
+    let top: Vec<usize> = order.iter().take(top_size).copied().collect();
+
+    // the representation, built exactly as the model builds it
+    let list = primes(1024);
+    let prime_index: HashMap<H, usize> = list.iter().enumerate().map(|(id, prime)| (*prime, id)).collect();
+    let mut letters: HashMap<u32, Vec<usize>> = HashMap::new();
+    for word in vocab.iter() {
+        for code in word.iter() {
+            if !letters.contains_key(code) {
+                letters.insert(*code, letter_primes(*code, &list, &prime_index));
+            }
+        }
+    }
+    let ordered: Vec<Vec<usize>> = vocab.iter().map(|word| word.iter().flat_map(|code| letters[code].iter().copied()).collect()).collect();
+    let mut used: Vec<usize> = ordered.iter().flat_map(|row| row.iter().copied()).collect();
+    used.sort_unstable();
+    used.dedup();
+    println!("PRIMES|{} distinct primes over {} words|{} letters|measured", used.len(), vocab.len(), letters.len());
+    let slot: HashMap<usize, usize> = used.iter().enumerate().map(|(place, id)| (*id, place)).collect();
+    let multiset: Vec<Vec<u32>> = ordered
+        .iter()
+        .map(|row| {
+            let mut out = vec![0u32; used.len()];
+            for prime in row.iter() {
+                out[slot[prime]] += 1;
+            }
+            out
+        })
+        .collect();
+    let weighted: Vec<Vec<f64>> = vocab
+        .iter()
+        .map(|word| {
+            let mut out = vec![0f64; used.len()];
+            for (position, code) in word.iter().enumerate() {
+                let weight = 1.0 / (1.0 + position.min(15) as f64);
+                for prime in letters[code].iter() {
+                    out[slot[prime]] += weight;
+                }
+            }
+            out
+        })
+        .collect();
+
+    let block_table = |stream: &[usize]| -> Vec<Vec<u32>> {
+        let size = (stream.len() / blocks).max(1);
+        let mut out = vec![vec![0u32; vocab.len()]; blocks];
+        for (position, id) in stream.iter().enumerate() {
+            out[(position / size).min(blocks - 1)][*id] += 1;
+        }
+        out
+    };
+    let table = block_table(&stream);
+    let mut shuffled = stream.clone();
+    let mut rng = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+    for position in (1..shuffled.len()).rev() {
+        let other = (next_of(&mut rng) as usize) % (position + 1);
+        shuffled.swap(position, other);
+    }
+    let shuffled_table = block_table(&shuffled);
+
+    let pair_count = top.len() * (top.len() - 1) / 2;
+    let pair_of = |place: usize| -> (usize, usize) {
+        // place is the index into the upper triangle in row order
+        let mut remaining = place;
+        for i in 0..top.len() {
+            let row = top.len() - i - 1;
+            if remaining < row {
+                return (i, i + 1 + remaining);
+            }
+            remaining -= row;
+        }
+        (0, 1)
+    };
+    let margins = |table: &Vec<Vec<u32>>| -> Vec<(i64, i64)> {
+        let mut out = Vec::with_capacity(pair_count);
+        for i in 0..top.len() {
+            for j in (i + 1)..top.len() {
+                let (a, b) = (top[i], top[j]);
+                let (mut agree, mut disagree) = (0i64, 0i64);
+                for x in 0..blocks {
+                    for y in (x + 1)..blocks {
+                        let (a_x, a_y) = (table[x][a], table[y][a]);
+                        let (b_x, b_y) = (table[x][b], table[y][b]);
+                        if a_x == a_y || b_x == b_y {
+                            continue;
+                        }
+                        if (a_x > a_y) == (b_x > b_y) {
+                            agree += 1;
+                        } else {
+                            disagree += 1;
+                        }
+                    }
+                }
+                out.push((agree, disagree));
+            }
+        }
+        out
+    };
+    let real = margins(&table);
+    let shuffled_marks = margins(&shuffled_table);
+    let count = |marks: &Vec<(i64, i64)>| -> (usize, usize, usize, usize, usize) {
+        let (mut direct, mut inverse, mut flat, mut strong_direct, mut strong_inverse) = (0, 0, 0, 0, 0);
+        for (agree, disagree) in marks.iter() {
+            let margin = agree - disagree;
+            let total = agree + disagree;
+            if total == 0 || margin == 0 {
+                flat += 1;
+            } else if margin > 0 {
+                direct += 1;
+                if 4 * margin > total {
+                    strong_direct += 1;
+                }
+            } else {
+                inverse += 1;
+                if -4 * margin > total {
+                    strong_inverse += 1;
+                }
+            }
+        }
+        (direct, inverse, flat, strong_direct, strong_inverse)
+    };
+    for (name, marks) in [("real", &real), ("shuffled", &shuffled_marks)].iter() {
+        let (direct, inverse, flat, strong_direct, strong_inverse) = count(marks);
+        println!("LINKREPRO|{name}|{} words|{pair_count} pairs|{direct} direct|{inverse} inverse|{flat} flat|{strong_direct} strong direct|{strong_inverse} strong inverse|{blocks} blocks|measured", top.len());
+    }
+
+    let margin: Vec<f64> = real.iter().map(|(agree, disagree)| (agree - disagree) as f64).collect();
+    let strength: Vec<f64> = real
+        .iter()
+        .map(|(agree, disagree)| {
+            let total = (agree + disagree) as f64;
+            if total == 0.0 {
+                0.0
+            } else {
+                (agree - disagree).abs() as f64 / total
+            }
+        })
+        .collect();
+    let mut distance_ordered = Vec::with_capacity(pair_count);
+    let mut distance_multiset = Vec::with_capacity(pair_count);
+    let mut distance_weighted = Vec::with_capacity(pair_count);
+    for place in 0..pair_count {
+        let (i, j) = pair_of(place);
+        let (a, b) = (top[i], top[j]);
+        distance_ordered.push(edit_distance(&ordered[a], &ordered[b]));
+        distance_multiset.push(
+            multiset[a]
+                .iter()
+                .zip(multiset[b].iter())
+                .map(|(left, right)| (*left as i64 - *right as i64).unsigned_abs() as f64)
+                .sum::<f64>(),
+        );
+        distance_weighted.push(weighted[a].iter().zip(weighted[b].iter()).map(|(left, right)| (left - right).abs()).sum::<f64>());
+    }
+
+    // the same number of random pairs, matched on the pair's two lengths
+    let mut pool: HashMap<usize, Vec<usize>> = HashMap::new();
+    for (id, word) in vocab.iter().enumerate() {
+        pool.entry(word.len()).or_default().push(id);
+    }
+    // ten draws for every pair, so the mean is the pair's own length matched null and can be subtracted
+    let draws = 10usize;
+    let mut control_ordered = Vec::with_capacity(pair_count);
+    let mut control_multiset = Vec::with_capacity(pair_count);
+    for place in 0..pair_count {
+        let (i, j) = pair_of(place);
+        let left_pool = &pool[&vocab[top[i]].len()];
+        let right_pool = &pool[&vocab[top[j]].len()];
+        let (mut sum_ordered, mut sum_multiset) = (0f64, 0f64);
+        for _ in 0..draws {
+            let a = left_pool[(next_of(&mut rng) as usize) % left_pool.len()];
+            let b = right_pool[(next_of(&mut rng) as usize) % right_pool.len()];
+            sum_ordered += edit_distance(&ordered[a], &ordered[b]);
+            sum_multiset += multiset[a]
+                .iter()
+                .zip(multiset[b].iter())
+                .map(|(left, right)| (*left as i64 - *right as i64).unsigned_abs() as f64)
+                .sum::<f64>();
+        }
+        control_ordered.push(sum_ordered / draws as f64);
+        control_multiset.push(sum_multiset / draws as f64);
+    }
+    let residual_ordered: Vec<f64> = (0..pair_count).map(|place| distance_ordered[place] - control_ordered[place]).collect();
+    let residual_multiset: Vec<f64> = (0..pair_count).map(|place| distance_multiset[place] - control_multiset[place]).collect();
+    println!(
+        "RESIDUAL|the pair's ordered distance minus the mean of {draws} length matched random pairs|rho {:+.4} against the margin|rho {:+.4} against the absolute margin over its total|measured",
+        spearman(&residual_ordered, &margin),
+        spearman(&residual_ordered, &strength)
+    );
+    println!("RESIDUAL|multiset|rho {:+.4} against the margin|measured", spearman(&residual_multiset, &margin));
+    let group = |values: &Vec<f64>, want: i64| -> (f64, f64, usize) {
+        let taken: Vec<f64> = (0..pair_count)
+            .filter(|place| {
+                let margin_here = real[*place].0 - real[*place].1;
+                (margin_here > 0 && want > 0) || (margin_here < 0 && want < 0)
+            })
+            .map(|place| values[place])
+            .collect();
+        let n = taken.len();
+        let mean = taken.iter().sum::<f64>() / n as f64;
+        let variance = taken.iter().map(|value| (value - mean).powi(2)).sum::<f64>() / (n as f64 - 1.0);
+        (mean, variance, n)
+    };
+    for (name, values) in [("ordered", &residual_ordered), ("multiset", &residual_multiset)].iter() {
+        let (direct_mean, direct_variance, direct_n) = group(values, 1);
+        let (inverse_mean, inverse_variance, inverse_n) = group(values, -1);
+        let standard = (direct_variance / direct_n as f64 + inverse_variance / inverse_n as f64).sqrt();
+        println!(
+            "RESIDUAL|{name}|direct mean {direct_mean:+.3} of {direct_n}|inverse mean {inverse_mean:+.3} of {inverse_n}|difference {:+.3}|z {:+.2}|measured",
+            direct_mean - inverse_mean,
+            (direct_mean - inverse_mean) / standard.max(1e-12)
+        );
+    }
+    // the same correlation inside each length stratum, so no length term can produce it
+    let mut strata: HashMap<(usize, usize), Vec<usize>> = HashMap::new();
+    for place in 0..pair_count {
+        let (i, j) = pair_of(place);
+        strata.entry((vocab[top[i]].len(), vocab[top[j]].len())).or_default().push(place);
+    }
+    let mut weighted_rho = 0f64;
+    let mut weight_total = 0usize;
+    let mut used_strata = 0usize;
+    let mut lowest = f64::INFINITY;
+    let mut highest = f64::NEG_INFINITY;
+    let mut keys: Vec<(usize, usize)> = strata.keys().copied().collect();
+    keys.sort_unstable();
+    for key in keys.iter() {
+        let places = &strata[key];
+        if places.len() < 100 {
+            continue;
+        }
+        let left: Vec<f64> = places.iter().map(|place| distance_ordered[*place]).collect();
+        let right: Vec<f64> = places.iter().map(|place| margin[*place]).collect();
+        let rho = spearman(&left, &right);
+        if rho.is_nan() {
+            continue;
+        }
+        weighted_rho += rho * places.len() as f64;
+        weight_total += places.len();
+        used_strata += 1;
+        lowest = lowest.min(rho);
+        highest = highest.max(rho);
+    }
+    println!(
+        "STRATUM|ordered distance against the margin, inside a fixed pair of lengths|weighted mean rho {:+.4}|{used_strata} strata of at least 100 pairs|{weight_total} pairs|range {lowest:+.4} to {highest:+.4}|measured",
+        if weight_total > 0 { weighted_rho / weight_total as f64 } else { f64::NAN }
+    );
+    let mut length_sum: Vec<f64> = Vec::with_capacity(pair_count);
+    for place in 0..pair_count {
+        let (i, j) = pair_of(place);
+        length_sum.push((vocab[top[i]].len() + vocab[top[j]].len()) as f64);
+    }
+    println!(
+        "CONFOUND|the two lengths added, against the margin|rho {:+.4}|against the ordered distance|rho {:+.4}|measured",
+        spearman(&length_sum, &margin),
+        spearman(&length_sum, &distance_ordered)
+    );
+    let mut entries_residual: Vec<(f64, bool)> = Vec::new();
+    for place in 0..pair_count {
+        let margin_here = real[place].0 - real[place].1;
+        if margin_here == 0 {
+            continue;
+        }
+        entries_residual.push((-residual_ordered[place], margin_here > 0));
+    }
+    let auc_residual = auc_of_closer(&entries_residual);
+    let positive_residual = entries_residual.iter().filter(|(_, positive)| *positive).count();
+    let negative_residual = entries_residual.len() - positive_residual;
+    let null_residual = (((positive_residual + negative_residual + 1) as f64) / (12.0 * positive_residual as f64 * negative_residual as f64)).sqrt();
+    println!("AUC|length controlled|{auc_residual:.4}|{positive_residual} direct|{negative_residual} inverse|z {:+.2}|measured", (auc_residual - 0.5) / null_residual);
+    let mut cut_residual = residual_ordered.clone();
+    let cut_at = median(&mut cut_residual);
+    let mut hit_residual = 0usize;
+    for place in 0..pair_count {
+        if real[place].0 == real[place].1 {
+            continue;
+        }
+        if (residual_ordered[place] <= cut_at) == (real[place].0 > real[place].1) {
+            hit_residual += 1;
+        }
+    }
+    let non_flat = real.iter().filter(|(agree, disagree)| agree != disagree).count();
+    println!("SIGN|length controlled, closer than the median predicts direct|{hit_residual} of {non_flat} correct|{:.4}|measured", hit_residual as f64 / non_flat as f64);
+
+    for (name, distance) in [
+        ("ordered hurwitz list", &distance_ordered),
+        ("multiset of primes", &distance_multiset),
+        ("position weighted primes", &distance_weighted),
+        ("random pairs, matched lengths", &control_ordered),
+    ]
+    .iter()
+    {
+        let rho = spearman(distance, &margin);
+        let rho_strength = spearman(distance, &strength);
+        println!("SPEARMAN|{name} vs the block margin|rho {rho:+.4}|vs the absolute margin over its total|rho {rho_strength:+.4}|{pair_count} pairs|measured");
+    }
+    println!("SPEARMAN|random pairs, matched lengths, multiset vs the block margin|rho {:+.4}|{pair_count} pairs|measured", spearman(&control_multiset, &margin));
+    println!("SPEARMAN|shuffled stream margin vs the ordered distance|rho {:+.4}|{pair_count} pairs|measured", spearman(&distance_ordered, &shuffled_marks.iter().map(|(agree, disagree)| (agree - disagree) as f64).collect::<Vec<f64>>()));
+
+    // the permutation null for the correlation itself
+    let permutations = 200usize;
+    let mut exceed = 0usize;
+    let mut null: Vec<f64> = Vec::with_capacity(permutations);
+    for _ in 0..permutations {
+        let mut drawn = margin.clone();
+        for position in (1..drawn.len()).rev() {
+            let other = (next_of(&mut rng) as usize) % (position + 1);
+            drawn.swap(position, other);
+        }
+        let rho = spearman(&distance_ordered, &drawn);
+        if rho.abs() >= spearman(&distance_ordered, &margin).abs() {
+            exceed += 1;
+        }
+        null.push(rho);
+    }
+    let mean_null = null.iter().sum::<f64>() / permutations as f64;
+    let sd_null = (null.iter().map(|value| (value - mean_null).powi(2)).sum::<f64>() / (permutations - 1) as f64).sqrt();
+    println!("NULL|{permutations} permutations of the margin|ordered distance|null mean {mean_null:+.4}|null sd {sd_null:.4}|{exceed} of {permutations} at least as large as the observed|measured");
+
+    // is the inverse farther, or is it only not close: the two distributions against each other
+    let mut entries: Vec<(f64, bool)> = Vec::new();
+    for place in 0..pair_count {
+        let margin_here = real[place].0 - real[place].1;
+        if margin_here == 0 {
+            continue;
+        }
+        entries.push((-distance_ordered[place], margin_here > 0));
+    }
+    let auc = auc_of_closer(&entries);
+    let positives = entries.iter().filter(|(_, positive)| *positive).count();
+    let negatives = entries.len() - positives;
+    let null_sd = (((positives + negatives + 1) as f64) / (12.0 * positives as f64 * negatives as f64)).sqrt();
+    println!("AUC|a direct pair is closer than an inverse pair, ordered distance|{auc:.4}|{positives} direct|{negatives} inverse|z {:+.2}|measured", (auc - 0.5) / null_sd);
+
+    let mut direct_ordered: Vec<f64> = Vec::new();
+    let mut inverse_ordered: Vec<f64> = Vec::new();
+    let mut direct_multiset: Vec<f64> = Vec::new();
+    let mut inverse_multiset: Vec<f64> = Vec::new();
+    for place in 0..pair_count {
+        let margin_here = real[place].0 - real[place].1;
+        if margin_here > 0 {
+            direct_ordered.push(distance_ordered[place]);
+            direct_multiset.push(distance_multiset[place]);
+        } else if margin_here < 0 {
+            inverse_ordered.push(distance_ordered[place]);
+            inverse_multiset.push(distance_multiset[place]);
+        }
+    }
+    let mut control_here = control_ordered.clone();
+    println!(
+        "DISTRIBUTION|ordered distance|direct median {:.1} mean {:.2}|inverse median {:.1} mean {:.2}|random pairs median {:.1} mean {:.2}|measured",
+        median(&mut direct_ordered.clone()),
+        direct_ordered.iter().sum::<f64>() / direct_ordered.len() as f64,
+        median(&mut inverse_ordered.clone()),
+        inverse_ordered.iter().sum::<f64>() / inverse_ordered.len() as f64,
+        median(&mut control_here),
+        control_ordered.iter().sum::<f64>() / control_ordered.len() as f64
+    );
+    println!(
+        "DISTRIBUTION|multiset distance|direct median {:.1}|inverse median {:.1}|random pairs median {:.1}|measured",
+        median(&mut direct_multiset.clone()),
+        median(&mut inverse_multiset.clone()),
+        median(&mut control_multiset.clone())
+    );
+
+    // the rule the question asks for: close means direct
+    let mut threshold = distance_ordered.clone();
+    let cut = median(&mut threshold);
+    let mut hit = 0usize;
+    for place in 0..pair_count {
+        if real[place].0 == real[place].1 {
+            continue;
+        }
+        let guess = distance_ordered[place] <= cut;
+        if guess == (real[place].0 > real[place].1) {
+            hit += 1;
+        }
+    }
+    let base = (positives as f64 / entries.len() as f64).max(negatives as f64 / entries.len() as f64);
+    println!(
+        "SIGN|closer than the median distance predicts direct|{hit} of {} correct|{:.4}|the best constant guess is the base rate {:.4}|measured",
+        entries.len(),
+        hit as f64 / entries.len() as f64,
+        base
+    );
+
+    // anagram pairs: distance zero in the multiset, so the multiset cannot separate them at all
+    let mut zero_multiset = 0usize;
+    let mut zero_direct = 0usize;
+    let mut zero_inverse = 0usize;
+    for place in 0..pair_count {
+        if distance_multiset[place] == 0.0 {
+            zero_multiset += 1;
+            if real[place].0 > real[place].1 {
+                zero_direct += 1;
+            } else if real[place].0 < real[place].1 {
+                zero_inverse += 1;
+            }
+        }
+    }
+    println!("ZERO|{zero_multiset} pairs at multiset distance zero|{zero_direct} direct|{zero_inverse} inverse|measured");
+    Ok(())
+}
+
 fn main() -> Result<(), String> {
+    if std::env::var("MODE").map(|value| value == "link").unwrap_or(false) {
+        return link();
+    }
     let corpus_path = std::env::var("CORPUS").map_err(|_| "CORPUS is the training text".to_string())?;
     let eval_path = std::env::var("EVAL").map_err(|_| "EVAL is the held out text".to_string())?;
     let width: usize = std::env::var("DIM").ok().and_then(|v| v.parse().ok()).unwrap_or(8);
