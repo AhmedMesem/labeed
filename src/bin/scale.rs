@@ -15,6 +15,7 @@
 
 use rutrix::hex::characters;
 
+#[derive(Clone)]
 struct Net {
     width: usize,
     span: usize,
@@ -621,7 +622,7 @@ fn main() -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{characters, Buf, Net};
+    use super::{characters, spans, Buf, Net};
 
     /// A tiny model on a tiny corpus, trained on the binary's own loop with the binary's own seed:
     /// the loss it reaches is a number this tree owns, and a change that moves it breaks here
@@ -779,6 +780,378 @@ mod tests {
         let control = worst(&before, &other);
         println!("SYMMETRY|prefix permutation (control)|max difference {control:.3e}");
         assert!(control < 1e-15, "position information reached the prediction: {control}");
+    }
+
+    /// The head is linear in its input, so it can be fitted in closed form instead of by gradient
+    /// descent: least squares of the one-hot target on the context vector, accumulated in one
+    /// streaming pass as XtX and XtY, then solved. This is a least-squares classifier and not the
+    /// softmax maximum likelihood, which has no closed form and needs a sequence of weighted
+    /// least-squares steps.
+    ///
+    /// The reference run, which is the note's and not this test's: dim 8, hidden 32, 4,026
+    /// parameters, 193 symbols, 900,000 steps at rate 0.005 on the five-register slice, scored on a
+    /// 100 KB held-out wiki prefix at N 100,000. The softmax head trained by descent reads 2.2942
+    /// bits a byte and the solved least-squares head reads 4.0994, a loss of 1.8052. The Gram matrix
+    /// is 9x9, condition number 1.021e2, over 399,992 fit positions, so the solve is sound and the
+    /// loss is the method's rather than the inverse's. It belongs to this parameterisation: eight
+    /// context numbers are too few for a linear discriminant to separate 193 symbols.
+    ///
+    /// This test runs the same architecture on an inline deterministic corpus, at 20,000 steps by
+    /// default, and asserts the sign the reference run found rather than its magnitude: the solved
+    /// head reads worse than the head trained by descent. The numbers it prints are its own, not the
+    /// reference run's - on the inline corpus they are 5.4940 bits a byte from descent against
+    /// 6.7807 solved, a loss of 1.2867 - and the two sets are kept apart on purpose, so that a fast
+    /// run cannot be mistaken for the real measurement. `CLOSED_STEPS=900000` with the real slice
+    /// reproduces the reference settings.
+    #[test]
+    fn the_head_has_a_closed_form() {
+        // An inline, deterministic corpus: the same architecture as the reference run in the doc
+        // comment, on data every machine can produce. The real slice is not in the repository, so a
+        // test that reads it cannot run anywhere but the machine that has it.
+        let mut generator = 12345u64;
+        let mut corpus = Vec::new();
+        for _ in 0..200_000usize {
+            generator = generator.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            corpus.push((((generator >> 33) % 193) as u8) + 1);
+        }
+        let chars = characters(&corpus);
+        let mut alphabet: Vec<u32> = Vec::new();
+        for character in chars.iter() {
+            if !alphabet.contains(character) {
+                alphabet.push(*character);
+            }
+        }
+        let unknown = alphabet.len();
+        let codes: Vec<usize> = chars.iter().map(|c| alphabet.iter().position(|item| item == c).unwrap_or(unknown)).collect();
+        let symbols = alphabet.len() + 1;
+        let (width, span, hidden) = (8usize, 8usize, 32usize);
+        let mut net = Net::new(width, span, hidden, symbols);
+        let steps: usize = std::env::var("CLOSED_STEPS").ok().and_then(|v| v.parse().ok()).unwrap_or(20_000);
+        net.train(&codes, steps, 0.005);
+        let mut b = Buf::new(width, span, hidden, symbols);
+        let mut generator = 98765u64;
+        let mut eval = Vec::new();
+        for _ in 0..100_000usize {
+            generator = generator.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            eval.push((((generator >> 33) % 193) as u8) + 1);
+        }
+        let eval_codes: Vec<usize> = characters(&eval).iter().map(|c| alphabet.iter().position(|item| item == c).unwrap_or(unknown)).collect();
+        // Bits a byte, so the numbers compare with every other row in the note: the denominator is
+        // scored bytes, not scored characters.
+        let scored_bytes = (eval.len() - spans(&eval)[span].0) as f64;
+        let before = {
+            let mut bits = 0f64;
+            for at in span..eval_codes.len() {
+                let p = net.probs(&eval_codes[at - span..at], &mut b);
+                bits -= p[eval_codes[at]].max(1e-12).log2();
+            }
+            bits / scored_bytes
+        };
+
+        // One streaming pass over the training slice: XtX over [o, 1] and XtY over the one-hot target.
+        let size = width + 1;
+        let sample = codes.len().min(400_000);
+        let mut xtx = vec![vec![0f64; size]; size];
+        let mut xty = vec![vec![0f64; symbols]; size];
+        let mut row = vec![0f64; size];
+        for at in span..sample {
+            net.logits_last(&codes[at - span..at], &mut b);
+            row[..width].copy_from_slice(&b.o);
+            row[width] = 1.0;
+            let target = codes[at];
+            for i in 0..size {
+                for j in 0..size {
+                    xtx[i][j] += row[i] * row[j];
+                }
+                xty[i][target] += row[i];
+            }
+        }
+        let positions = sample - span;
+        println!("CLOSED|fit saw {positions} positions, {} parameters", size * symbols);
+
+        // Solve XtX W = XtY by Gaussian elimination with partial pivoting, one right-hand side column
+        // at a time, and record the pivots for the conditioning report.
+        let mut pivots = Vec::new();
+        let mut weights = vec![vec![0f64; symbols]; size];
+        for symbol in 0..symbols {
+            let mut a = xtx.clone();
+            let mut y: Vec<f64> = (0..size).map(|i| xty[i][symbol]).collect();
+            for col in 0..size {
+                let mut pivot = col;
+                for candidate in col + 1..size {
+                    if a[candidate][col].abs() > a[pivot][col].abs() {
+                        pivot = candidate;
+                    }
+                }
+                a.swap(col, pivot);
+                y.swap(col, pivot);
+                if symbol == 0 {
+                    pivots.push(a[col][col].abs());
+                }
+                let scale = a[col][col];
+                if scale.abs() < 1e-12 {
+                    continue;
+                }
+                for cell in a[col][col..].iter_mut() {
+                    *cell /= scale;
+                }
+                y[col] /= scale;
+                for other in 0..size {
+                    if other == col {
+                        continue;
+                    }
+                    let factor = a[other][col];
+                    if factor == 0.0 {
+                        continue;
+                    }
+                    for cell in col..size {
+                        a[other][cell] -= factor * a[col][cell];
+                    }
+                    y[other] -= factor * y[col];
+                }
+            }
+            for i in 0..size {
+                weights[i][symbol] = y[i];
+            }
+        }
+        let largest = pivots.iter().cloned().fold(0f64, f64::max);
+        let smallest = pivots.iter().cloned().fold(f64::INFINITY, f64::min);
+        println!("CLOSED|pivot largest {largest:.6e}|smallest {smallest:.6e}|condition {:.3e}", largest / smallest.max(1e-300));
+
+        for symbol in 0..symbols {
+            for slot in 0..width {
+                net.wr[symbol][slot] = weights[slot][symbol];
+            }
+            net.br[symbol] = weights[width][symbol];
+        }
+        let mut bits = 0f64;
+        for at in span..eval_codes.len() {
+            let p = net.probs(&eval_codes[at - span..at], &mut b);
+            bits -= p[eval_codes[at]].max(1e-12).log2();
+        }
+        let after = bits / scored_bytes;
+        println!("CLOSED|SGD head {before:.4} bits a byte|least squares head {after:.4}|difference {:+.4}", after - before);
+        // The verdict is a sign and not a magnitude. The magnitude in the doc comment belongs to
+        // the reference run and moves with the corpus; the sign is the claim and does not.
+        assert!(after > before, "the solved head read {after:.4} against {before:.4} from descent: the closed form is supposed to lose here");
+    }
+
+    /// A full Gauss-Newton step on all the parameters, and the measurement that kills it: the rank of
+    /// JtJ. The gradient at one position is extracted exactly rather than re-derived, by taking one
+    /// step at a rate of 1e-6 and dividing the weight change by the rate, so there is no second
+    /// implementation of the backward pass to disagree with the first. JtJ is then the sum of outer
+    /// products of those gradients, and one step is solved from it.
+    ///
+    /// The reference run, which is the note's and not this test's: dim 8, hidden 32, 4,026
+    /// parameters, 900,000 steps at rate 0.005, 10,000 positions, scored on a 100 KB held-out wiki
+    /// prefix at N 100,000. The undamped JtJ has rank 1,644 of 4,026, so most directions carry no
+    /// information from any single position. The reading before the step is 2.2942 bits a byte; at
+    /// 1% of the step 2.3165, at 10% 18.8480, at 30% 22.0355, at 100% 22.0357. The line search is
+    /// monotone worse, so no fraction helps.
+    ///
+    /// The mechanism: at one position only the symbols in the window take an embedding gradient, and
+    /// the head's gradient is a single outer product of the error vector with one context vector, so
+    /// the sample excites a subspace and ten thousand positions do not fill it.
+    ///
+    /// This test runs the same architecture on an inline deterministic corpus and asserts the two
+    /// claims rather than their magnitudes: the undamped rank is below the parameter count, and every
+    /// fraction of the step reads worse than no step at all. Its own defaults - 20,000 steps, 300
+    /// positions - print a rank of 286 of 2,938 and a reading of 5.4940 bits a byte before the step
+    /// against 5.4952, 5.5423, 5.7843 and 7.0042 at the four fractions. Those are the test's numbers,
+    /// kept apart from the reference run's on purpose, so a fast run cannot be mistaken for the
+    /// measurement.
+    ///
+    /// Knobs: `GN_STEPS` (default 20,000), `GN_SAMPLE` (default 300 positions) and `GN_RATE` for the
+    /// finite difference. The reference settings are `GN_STEPS=900000 GN_SAMPLE=10000 GN_RATE=1e-6`
+    /// with the real slice mounted; that run takes minutes, which is why it is not the default.
+    #[test]
+    fn gauss_newton_on_all_the_parameters() {
+        // Inline and deterministic: the reference run below needs a slice that is not in the
+        // repository, and a test that reads it cannot run anywhere but the machine that has it.
+        let mut generator = 12345u64;
+        let mut corpus = Vec::new();
+        for _ in 0..200_000usize {
+            generator = generator.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            corpus.push((((generator >> 33) % 193) as u8) + 1);
+        }
+        let chars = characters(&corpus);
+        let mut alphabet: Vec<u32> = Vec::new();
+        for character in chars.iter() {
+            if !alphabet.contains(character) {
+                alphabet.push(*character);
+            }
+        }
+        let unknown = alphabet.len();
+        let codes: Vec<usize> = chars.iter().map(|c| alphabet.iter().position(|item| item == c).unwrap_or(unknown)).collect();
+        let symbols = alphabet.len() + 1;
+        let (width, span, hidden) = (8usize, 8usize, 32usize);
+        let mut net = Net::new(width, span, hidden, symbols);
+        let steps: usize = std::env::var("GN_STEPS").ok().and_then(|v| v.parse().ok()).unwrap_or(20_000);
+        net.train(&codes, steps, 0.005);
+        let count = net.parameters();
+        let flat = |n: &Net| -> Vec<f64> {
+            let mut out = Vec::with_capacity(count);
+            for row in n.embed.iter() { out.extend_from_slice(row); }
+            out.extend_from_slice(&n.br);
+            for row in [&n.wq, &n.wk, &n.wv] { for r in row.iter() { out.extend_from_slice(r); } }
+            for row in n.w1.iter() { out.extend_from_slice(row); }
+            out.extend_from_slice(&n.b1);
+            for row in n.w2.iter() { out.extend_from_slice(row); }
+            out.extend_from_slice(&n.b2);
+            for row in n.wr.iter() { out.extend_from_slice(row); }
+            out.push(n.gain);
+            out
+        };
+        let mut b = Buf::new(width, span, hidden, symbols);
+        let mut generator = 98765u64;
+        let mut eval = Vec::new();
+        for _ in 0..100_000usize {
+            generator = generator.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            eval.push((((generator >> 33) % 193) as u8) + 1);
+        }
+        let eval_codes: Vec<usize> = characters(&eval).iter().map(|c| alphabet.iter().position(|item| item == c).unwrap_or(unknown)).collect();
+        let scored_bytes = (eval.len() - spans(&eval)[span].0) as f64;
+        let reading = |n: &Net, b: &mut Buf| -> f64 {
+            let mut bits = 0f64;
+            for at in span..eval_codes.len() {
+                let p = n.probs(&eval_codes[at - span..at], b);
+                bits -= p[eval_codes[at]].max(1e-12).log2();
+            }
+            bits / scored_bytes
+        };
+        let before = reading(&net, &mut b);
+
+        let sample: usize = std::env::var("GN_SAMPLE").ok().and_then(|v| v.parse().ok()).unwrap_or(300);
+        let step_rate: f64 = std::env::var("GN_RATE").ok().and_then(|v| v.parse().ok()).unwrap_or(1e-6);
+        let mut jtj = vec![0f64; count * count];
+        let mut gt = vec![0f64; count];
+        let mut used = 0usize;
+        for k in 0..sample {
+            let at = span + (codes.len() - span) * k / sample;
+            let mut moved = net.clone();
+            let start = flat(&moved);
+            moved.train(&codes[at - span..=at], 1, step_rate);
+            let end = flat(&moved);
+            let g: Vec<f64> = start.iter().zip(end.iter()).map(|(a, z)| (a - z) / step_rate).collect();
+            for i in 0..count {
+                if g[i] == 0.0 { continue; }
+                gt[i] += g[i];
+                let row = i * count;
+                // Only the lower triangle: JtJ is symmetric and this halves the work.
+                for j in 0..=i {
+                    jtj[row + j] += g[i] * g[j];
+                }
+            }
+            used += 1;
+        }
+        println!("GN|fit saw {used} positions|{count} parameters|JtJ {} entries", count * count);
+
+        // The rank of the undamped JtJ, counted from a Cholesky that refuses nothing: a pivot at or
+        // below tolerance means that direction carries no information in the sample.
+        let mut rank_low = vec![0f64; count * count];
+        let mut rank_pivots = 0usize;
+        let mut rank_ok = true;
+        for i in 0..count {
+            for j in 0..=i {
+                let mut sum = jtj[i * count + j];
+                for k in 0..j { sum -= rank_low[i * count + k] * rank_low[j * count + k]; }
+                if i == j {
+                    if sum > 1e-12 * jtj[i * count + i].abs().max(1e-300) && sum > 0.0 {
+                        rank_low[i * count + i] = sum.sqrt();
+                        rank_pivots += 1;
+                    } else {
+                        rank_low[i * count + i] = 0.0;
+                        rank_ok = false;
+                    }
+                } else {
+                    rank_low[i * count + j] = if rank_low[j * count + j] > 0.0 { sum / rank_low[j * count + j] } else { 0.0 };
+                }
+            }
+        }
+        println!("GN|undamped rank {rank_pivots} of {count} (full rank {})", rank_pivots == count && rank_ok);
+        // The claim is that one position excites only a subspace, so the undamped JtJ is rank
+        // deficient however many parameters it has. An integer inequality, not a magnitude: it
+        // holds or it does not, on any machine.
+        assert!(rank_pivots < count, "the undamped JtJ had full rank {rank_pivots} of {count}: the sample filled every direction, so this step is not rank deficient here");
+
+        let trace: f64 = (0..count).map(|i| jtj[i * count + i]).sum();
+        let damping = 1e-6 * trace / count as f64;
+        for i in 0..count { jtj[i * count + i] += damping; }
+        let mut low = vec![0f64; count * count];
+        let mut smallest = f64::INFINITY;
+        let mut largest = 0f64;
+        let mut ok = true;
+        for i in 0..count {
+            for j in 0..=i {
+                let mut sum = jtj[i * count + j];
+                for k in 0..j { sum -= low[i * count + k] * low[j * count + k]; }
+                if i == j {
+                    if sum <= 0.0 { ok = false; println!("GN|non-positive pivot at {i}: {sum:.3e}"); }
+                    let root = sum.max(1e-300).sqrt();
+                    low[i * count + i] = root;
+                    smallest = smallest.min(root);
+                    largest = largest.max(root);
+                } else {
+                    low[i * count + j] = sum / low[j * count + j];
+                }
+            }
+        }
+        println!("GN|cholesky pivot largest {largest:.6e}|smallest {smallest:.6e}|condition {:.3e}|damping {damping:.3e}|positive definite {ok}", largest / smallest.max(1e-300));
+
+        let mut y = vec![0f64; count];
+        for i in 0..count {
+            let mut sum = -gt[i];
+            for k in 0..i { sum -= low[i * count + k] * y[k]; }
+            y[i] = sum / low[i * count + i];
+        }
+        let mut d = vec![0f64; count];
+        for i in (0..count).rev() {
+            let mut sum = y[i];
+            for k in i + 1..count { sum -= low[k * count + i] * d[k]; }
+            d[i] = sum / low[i * count + i];
+        }
+        let norm: f64 = d.iter().map(|v| v * v).sum::<f64>().sqrt();
+        println!("GN|step norm {norm:.6e}");
+
+        for fraction in [0.01f64, 0.1, 0.3, 1.0] {
+        let d: Vec<f64> = d.iter().map(|v| v * fraction).collect();
+        let mut moved = net.clone();
+        let mut cursor = 0usize;
+        let mut take = |n: usize, sink: &mut Vec<f64>| { sink.extend_from_slice(&d[cursor..cursor + n]); cursor += n; };
+        let mut embed = Vec::new(); take(symbols * width, &mut embed);
+        for symbol in 0..symbols { for slot in 0..width { moved.embed[symbol][slot] += embed[symbol * width + slot]; } }
+        let mut br = Vec::new(); take(symbols, &mut br);
+        for symbol in 0..symbols { moved.br[symbol] += br[symbol]; }
+        for matrix in [&mut moved.wq, &mut moved.wk, &mut moved.wv] {
+            for target in matrix.iter_mut() {
+                let mut row = Vec::new(); take(width, &mut row);
+                for (cell, value) in target.iter_mut().zip(row.iter()) { *cell += *value; }
+            }
+        }
+        for unit in moved.w1.iter_mut() {
+            let mut row = Vec::new(); take(width, &mut row);
+            for (cell, value) in unit.iter_mut().zip(row.iter()) { *cell += *value; }
+        }
+        let mut b1 = Vec::new(); take(hidden, &mut b1);
+        for unit in 0..hidden { moved.b1[unit] += b1[unit]; }
+        for slot in moved.w2.iter_mut() {
+            let mut row = Vec::new(); take(hidden, &mut row);
+            for (cell, value) in slot.iter_mut().zip(row.iter()) { *cell += *value; }
+        }
+        let mut b2 = Vec::new(); take(width, &mut b2);
+        for slot in 0..width { moved.b2[slot] += b2[slot]; }
+        for output in moved.wr.iter_mut() {
+            let mut row = Vec::new(); take(width, &mut row);
+            for (cell, value) in output.iter_mut().zip(row.iter()) { *cell += *value; }
+        }
+        let mut gain = Vec::new(); take(1, &mut gain);
+        moved.gain += gain[0];
+        let after = reading(&moved, &mut b);
+        println!("GN|before {before:.4} bits a byte|step {fraction}|after {after:.4}|difference {:+.4}", after - before);
+        // The other half of the claim is the sign: every fraction of the step reads worse than no
+        // step at all. The magnitude belongs to the reference run and moves with the corpus.
+        assert!(after > before, "the step at {fraction} read {after:.4} against {before:.4}: this step is supposed to be harmful at every fraction");
+        }
     }
 
     /// A saved net reads back to the same numbers. The format has one definition and this is the
