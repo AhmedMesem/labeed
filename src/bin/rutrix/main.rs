@@ -58,6 +58,9 @@ rutrix - the model, as one program
   rutrix frontier --train FILE --test FILE [--order N] [--packs LIST] [--dag] [--miss]
       The table's size frontier: bytes held against bits a byte, pack by pack.
 
+  rutrix crawl --seed URL [--pages N] [--depth N] [--checkpoint FILE] ...
+      A crawl that trains the counter on what it reads; --help lists every flag.
+
   rutrix unit --corpus add|mul|both [--test FILE]
       The unit and its gate on arithmetic: exactness per operator, where the gate opens, and what
       the composition costs beside the counter alone.
@@ -90,6 +93,8 @@ fn main() -> ExitCode {
         "memory" => commands::memory::run(&flags),
 
         "frontier" => commands::frontier::run(&flags),
+
+        "crawl" => commands::crawl::run(&flags),
         other => Err(format!("there is no command called {other}")),
     };
     match outcome {
