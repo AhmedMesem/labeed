@@ -204,11 +204,11 @@ pub fn omega(power: i64) -> (i64, i64) {
 /// The identity is cited, not argued. It is the entry `eisenstein_divmod` in
 /// `crates/burhan/library.proofs` of sigha-app/Sigha, line 2379 at `c9549c08` (2026-12-26): for a
 /// divisor beta whose norm is `S(Dp)` and any dividend alpha there are a quotient and a remainder
-/// with `alpha = beta*q + r` and `3*N(r) <= N(beta)`, and `3*N(r) <= N(beta)` is `N(r) < N(beta)`
-/// for every divisor of norm at least one. That is the pair this function computes: the quotient
-/// is the nearest lattice point, and the nine points around the rounded one are compared because
-/// rounding each coordinate separately can land half a step away, so the nearest of them is the
-/// one whose remainder is smallest.
+/// with `alpha = beta*q + r` and `3*N(r) <= N(beta)`. That is the bound this function returns, not
+/// the weaker `N(r) < N(beta)` that follows from it, and the test asserts it as written on two
+/// boxes of dividends and divisors. The quotient is the nearest lattice point, and the nine points
+/// around the rounded one are compared because rounding each coordinate separately can land half a
+/// step away, so the nearest of them is the one whose remainder is smallest.
 pub fn divide(x: (i64, i64), y: (i64, i64)) -> ((i64, i64), (i64, i64)) {
     let n = norm(y);
     if n == 0 {
@@ -287,7 +287,27 @@ mod tests {
                         let x = (a, b);
                         let (q, r) = divide(x, y);
                         assert_eq!(mul(y, q), (x.0 - r.0, x.1 - r.1), "{x:?} {y:?}");
-                        assert!(norm(r) < norm(y), "{x:?} {y:?} {q:?} {r:?}");
+                        assert!(3 * norm(r) <= norm(y), "{x:?} {y:?} {q:?} {r:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_bound_holds_at_the_divisors_own_norm_on_a_bigger_box() {
+        for a in -24i64..24 {
+            for b in -24i64..24 {
+                for c in -24i64..24 {
+                    for d in -24i64..24 {
+                        let y = (c, d);
+                        if norm(y) == 0 {
+                            continue;
+                        }
+                        let x = (a, b);
+                        let (q, r) = divide(x, y);
+                        assert_eq!(mul(y, q), (x.0 - r.0, x.1 - r.1), "{x:?} {y:?}");
+                        assert!(3 * norm(r) <= norm(y), "{x:?} {y:?} {q:?} {r:?} N(r)={}", norm(r));
                     }
                 }
             }
