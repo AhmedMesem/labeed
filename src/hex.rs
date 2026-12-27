@@ -3294,6 +3294,122 @@ impl Counter {
         Costs { unigram: -unigram.log2(), coarse: -coarse.log2(), fine: -fine.log2() }
     }
 
+    /// The same table, built by sorting the contexts instead of hashing every window as it arrives.
+    ///
+    /// The incremental build opens a row the first time a context is seen and bumps it after that,
+    /// so the table is a function of the text and not of the order the rows were met in, with one
+    /// exception: the symbols inside a row are in the order they first followed that context, and
+    /// that is the order the walk below reproduces. A radix sort over the `order` bytes of every
+    /// position, the oldest byte sorted last, brings equal contexts together and leaves them in the
+    /// order they arrived; a run-length walk then counts each run's symbols. The result is the table
+    /// the walk builds, row for row: same contexts, same symbols in the same order, same counts.
+    ///
+    /// Returns false and leaves the counter untouched when the text holds more contexts than the cap.
+    /// Which contexts a full table refuses is the order they were first seen, and that is the one
+    /// thing a sorted walk cannot say, so the caller falls back to the incremental build there.
+    /// The same answer for a counter whose dial moves per priced position (there is nothing to price
+    /// here) and for one holding its base (there is nothing to hold).
+    pub fn fill(&mut self, text: &[u8]) -> bool {
+        let order = self.order;
+        if order < 3 || self.freeze_base || self.dial_rate > 0.0 || text.len() > u32::MAX as usize {
+            return false;
+        }
+        // The counts with no context: every byte of the text, the first `order` of them included.
+        let mut unigram = vec![0u64; 256];
+        for byte in text.iter() {
+            unigram[usize::from(*byte)] += 1;
+        }
+        // The positions, sorted by their context. Least significant byte first: the newest byte of
+        // the context is the last one, so the oldest is sorted last and is the one the runs end up
+        // ordered by.
+        let mut positions: Vec<u32> = (0..text.len() as u32).collect();
+        let mut scratch: Vec<u32> = vec![0; text.len()];
+        for level in (0..order).rev() {
+            // The byte this pass sorts on is `shift` places before the position, and only the first
+            // `shift` positions of the text reach past its start, so the padding is a branch on the
+            // position and not index arithmetic in the inner loop.
+            let shift = order - level;
+            let mut counts = [0usize; 256];
+            for position in positions.iter() {
+                let at = *position as usize;
+                counts[usize::from(if at >= shift { text[at - shift] } else { 0 })] += 1;
+            }
+            let mut starts = [0usize; 256];
+            let mut sum = 0usize;
+            for value in 0..256 {
+                starts[value] = sum;
+                sum += counts[value];
+            }
+            for position in positions.iter() {
+                let at = *position as usize;
+                let byte = usize::from(if at >= shift { text[at - shift] } else { 0 });
+                scratch[starts[byte]] = *position;
+                starts[byte] += 1;
+            }
+            std::mem::swap(&mut positions, &mut scratch);
+        }
+        // How many runs there are, before anything is written: a text past the cap is refused whole.
+        let mut runs = 0usize;
+        let mut start = 0usize;
+        while start < positions.len() {
+            let mut end = start + 1;
+            while end < positions.len() && same_context(text, positions[end - 1], positions[end], order) {
+                end += 1;
+            }
+            runs += 1;
+            start = end;
+        }
+        if runs > self.cap {
+            return false;
+        }
+        let mut fine: HashMap<u64, Row, BuildHasherDefault<Multiply>> = HashMap::default();
+        fine.reserve(runs);
+        let mut start = 0usize;
+        while start < positions.len() {
+            let mut end = start + 1;
+            while end < positions.len() && same_context(text, positions[end - 1], positions[end], order) {
+                end += 1;
+            }
+            let at = positions[start] as isize;
+            let mut key = 0u64;
+            for level in 0..order {
+                key = key.wrapping_mul(POLY).wrapping_add(u64::from(context_byte(text, at + level as isize - order as isize)));
+            }
+            let mut row: Row = Vec::new();
+            for position in positions[start..end].iter() {
+                bump(&mut row, text[*position as usize]);
+            }
+            fine.insert(key, row);
+            start = end;
+        }
+        // The backoff level: the two bytes before the position, in the order they arrived.
+        let mut coarse: HashMap<u32, Row, BuildHasherDefault<Multiply>> = HashMap::default();
+        for position in 0..text.len() {
+            let first = context_byte(text, position as isize - 2);
+            let last = context_byte(text, position as isize - 1);
+            let key = (u32::from(first) << 8) | u32::from(last);
+            match coarse.get_mut(&key) {
+                Some(row) => bump(row, text[position]),
+                None => {
+                    coarse.insert(key, vec![(text[position], 1)]);
+                }
+            }
+        }
+        // The window the walk would be holding when the last byte had been counted.
+        let held = text.len() % order;
+        let mut ring = vec![0u8; order];
+        for (back, byte) in text[text.len().saturating_sub(order)..].iter().enumerate() {
+            ring[(held + back) % order] = *byte;
+        }
+        self.fine = fine;
+        self.coarse = coarse;
+        self.unigram = unigram;
+        self.total = text.len() as u64;
+        self.ring = ring;
+        self.at = held;
+        true
+    }
+
     /// The price of the byte, and then the window moves onto it without counting
     /// it: the measurement side, where the text has never been trained on and
     /// must not be.
@@ -4141,6 +4257,28 @@ pub fn noise_gate(pack: Pack) -> (f64, f64) {
 
 fn bad(why: &str) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::InvalidData, format!("counter checkpoint: {why}"))
+}
+
+/// The byte at `index` of the text, or zero when the index is before it. The window a walk starts
+/// with is zeroes, so a context that reaches past the start of the text is padded with them, and
+/// those padded contexts are rows of the table like any other.
+fn context_byte(text: &[u8], index: isize) -> u8 {
+    if index < 0 || index as usize >= text.len() { 0 } else { text[index as usize] }
+}
+
+/// Whether two positions carry the same `order` bytes of context.
+fn same_context(text: &[u8], one: u32, other: u32, order: usize) -> bool {
+    let (one, other) = (one as usize, other as usize);
+    if one >= order && other >= order {
+        return text[one - order..one] == text[other - order..other];
+    }
+    for level in 0..order {
+        let back = level as isize - order as isize;
+        if context_byte(text, one as isize + back) != context_byte(text, other as isize + back) {
+            return false;
+        }
+    }
+    true
 }
 
 fn bump(row: &mut Row, symbol: u8) {
@@ -6441,5 +6579,82 @@ mod tests_model {
         assert!(step.unit, "the step did not report the unit");
         assert!(step.bits < 0.01, "the unit's answer was not cheap: {}", step.bits);
         assert!(step.gate.unwrap_or(0.0) > 0.99);
+    }
+}
+
+#[cfg(test)]
+mod tests_build {
+    use crate::hex::{Counter, Pack, Packed, STREAM_ORDER};
+
+    /// The sorted build is the table the hash map builds: the same contexts, the same rows with the
+    /// same symbols in the same order, the same counts, the same coarse level, the same counts with
+    /// no context, the same window, and the same packed size.
+    #[test]
+    fn the_sorted_build_is_the_hashed_table_row_for_row() {
+        let train = crate::train::prose(7, 60_000);
+        let mut hashed = Counter::new(STREAM_ORDER, 1 << 20);
+        for byte in train.iter() {
+            hashed.observe(*byte);
+        }
+        let mut sorted = Counter::new(STREAM_ORDER, 1 << 20);
+        assert!(sorted.fill(&train), "the text fits the cap");
+
+        assert_eq!(hashed.contexts(), sorted.contexts(), "different context counts");
+        let mut one: Vec<(u64, Vec<(u8, u32)>)> =
+            hashed.fine_rows().map(|(key, row)| (key, row.to_vec())).collect();
+        one.sort();
+        let mut other: Vec<(u64, Vec<(u8, u32)>)> =
+            sorted.fine_rows().map(|(key, row)| (key, row.to_vec())).collect();
+        other.sort();
+        assert_eq!(one, other, "the rows are not the rows");
+
+        let mut one: Vec<(u32, Vec<(u8, u32)>)> =
+            hashed.coarse_rows().map(|(key, row)| (key, row.to_vec())).collect();
+        one.sort();
+        let mut other: Vec<(u32, Vec<(u8, u32)>)> =
+            sorted.coarse_rows().map(|(key, row)| (key, row.to_vec())).collect();
+        other.sort();
+        assert_eq!(one, other, "the coarse rows are not the coarse rows");
+
+        assert_eq!(hashed.unigram_counts(), sorted.unigram_counts());
+        assert_eq!(hashed.total(), sorted.total());
+        assert_eq!(hashed.window(), sorted.window());
+        assert_eq!(hashed.held(), sorted.held());
+        assert_eq!(
+            Packed::build(&hashed, Pack::safe()).size(),
+            Packed::build(&sorted, Pack::safe()).size(),
+            "the two tables do not pack to the same size"
+        );
+    }
+
+    /// And the two tables read the same: every level of every position of a text neither has seen,
+    /// compared as the bits of the f64 the price is.
+    #[test]
+    fn the_sorted_build_reads_the_same_prices() {
+        let train = crate::train::prose(7, 60_000);
+        let mut hashed = Counter::new(STREAM_ORDER, 1 << 20);
+        for byte in train.iter() {
+            hashed.observe(*byte);
+        }
+        let mut sorted = Counter::new(STREAM_ORDER, 1 << 20);
+        assert!(sorted.fill(&train));
+        for byte in crate::train::prose(13, 4_000).iter() {
+            let one = hashed.read(*byte);
+            let other = sorted.read(*byte);
+            assert_eq!(one.fine.to_bits(), other.fine.to_bits(), "the fine price moved");
+            assert_eq!(one.coarse.to_bits(), other.coarse.to_bits(), "the coarse price moved");
+            assert_eq!(one.unigram.to_bits(), other.unigram.to_bits(), "the unigram moved");
+        }
+    }
+
+    /// A text with more contexts than the cap is refused rather than filled differently: which
+    /// contexts a full table refuses is the order they were first seen.
+    #[test]
+    fn a_text_past_the_cap_is_refused() {
+        let train = crate::train::prose(7, 20_000);
+        let mut counter = Counter::new(STREAM_ORDER, 16);
+        assert!(!counter.fill(&train));
+        assert_eq!(counter.contexts(), 0, "a refused fill leaves the counter untouched");
+        assert_eq!(counter.total(), 0);
     }
 }
