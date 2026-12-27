@@ -21,7 +21,13 @@ pub fn run(flags: &Flags) -> Result<bool, String> {
     let rate = real(flags, "dial-rate", 0.0)?;
     // A row's weight on the level below, taken from the Dirichlet shape rather than from the
     // discount, scaled by one constant and optionally fitted per position.
-    let shape = flags.number("shape", 0)? as u8;
+    let shape = flags.number("shape", 0)?;
+    if shape > 1 {
+        return Err(format!(
+            "there is no shape {shape}: zero is the discount as it stands, one is the Dirichlet shape"
+        ));
+    }
+    let shape = shape as u8;
     let constant = real(flags, "shape-c", 1.5403)?;
     let shape_rate = real(flags, "shape-rate", 0.0)?;
 
