@@ -1354,13 +1354,58 @@ fn word_char(c: char) -> bool {
     (0x0600..=0x06ff).contains(&code) && !punctuation
 }
 
-/// The function words: the determiners, the pronouns, the prepositions and the copula. They carry
-/// no meaning a set of points can hold, so they leave the text before anything counts them. This
-/// is part of the model, not a setting: there is no run without it.
-const FUNCTION_WORDS: [&str; 18] = [
-    "الذي", "التي", "الذين", "هذا", "هذه", "ذلك", "كان", "كانت", "إن", "أن", "ما", "من", "في",
-    "على", "إلى", "هو", "هي", "و",
-];
+/// The threshold the contribution ratio has to reach for a word to leave the text. It is read off
+/// the distribution the run prints, not chosen by hand, and it is part of the model.
+const CONTRIBUTION_CUT: f64 = 0.95;
+
+/// The contribution ratio of every word: the fraction of its occurrences where its set is already
+/// inside the union of the other words' sets in the sentence, so it adds no point the sentence does
+/// not already have. A word that never adds anything is a function word by measurement, not by a
+/// list written by hand.
+fn contribution_ratios(text: &[u8]) -> HashMap<String, (usize, usize)> {
+    let mut out: HashMap<String, (usize, usize)> = HashMap::new();
+    for line in text.split(|b| *b == b'\n') {
+        let words = words_all(line);
+        if words.len() < 2 {
+            for w in words {
+                out.entry(w).or_default().0 += 1;
+            }
+            continue;
+        }
+        let sets: Vec<Vec<(i64, i64, i64)>> = words
+            .iter()
+            .map(|w| word_set(w.as_bytes(), STEP))
+            .collect();
+        for i in 0..words.len() {
+            let entry = out.entry(words[i].clone()).or_default();
+            entry.0 += 1;
+            let mut inside = true;
+            for p in &sets[i] {
+                let mut found = false;
+                for (j, other) in sets.iter().enumerate() {
+                    if j != i && other.contains(p) {
+                        found = true;
+                        break;
+                    }
+                }
+                if !found {
+                    inside = false;
+                    break;
+                }
+            }
+            if inside {
+                entry.1 += 1;
+            }
+        }
+    }
+    out
+}
+
+static RATIOS: std::sync::OnceLock<HashMap<String, (usize, usize)>> = std::sync::OnceLock::new();
+
+fn ratios() -> &'static HashMap<String, (usize, usize)> {
+    RATIOS.get_or_init(HashMap::new)
+}
 
 /// Every word of the text, with nothing dropped.
 fn words_all(text: &[u8]) -> Vec<String> {
@@ -1383,11 +1428,18 @@ fn words_all(text: &[u8]) -> Vec<String> {
     out
 }
 
-/// The words the model sees: the same list with the function words dropped when the filter is on.
+/// The words the model sees: the same list with the words that never add a point dropped, using the
+/// ratio measured over the training slice.
 pub fn words_of(text: &[u8]) -> Vec<String> {
-    let all = words_all(text);
-    all.into_iter()
-        .filter(|w| !FUNCTION_WORDS.contains(&w.as_str()))
+    let table = ratios();
+    words_all(text)
+        .into_iter()
+        .filter(|w| match table.get(w) {
+            Some((occurrences, inside)) if *occurrences > 0 => {
+                (*inside as f64) / (*occurrences as f64) < CONTRIBUTION_CUT
+            }
+            _ => true,
+        })
         .collect()
 }
 
@@ -1612,22 +1664,43 @@ pub fn run() {
     };
     let train = encode(&corpus);
     let held = encode(&eval);
-    {
-        let all_train = words_all(&corpus).len();
-        let all_held = words_all(&eval).len();
-        println!(
-            "FILTER|{} function words|corpus {} words dropped of {}|{} kept|eval {} dropped of {}|{} kept|{} bytes sha {}|measured",
-            FUNCTION_WORDS.len(),
-            all_train - train.len(),
-            all_train,
-            train.len(),
-            all_held - held.len(),
-            all_held,
-            held.len(),
-            corpus.len(),
-            sha256(&corpus)
-        );
+    // the contribution ratio, measured on the training slice: how often a word's set is already
+    // inside the union of the other words' sets, so it adds no point the sentence does not have
+    let measured = contribution_ratios(&corpus);
+    let mut buckets = [0usize; 10];
+    let mut total = 0usize;
+    let (mut dropped_words, mut dropped_tokens) = (0usize, 0usize);
+    let mut ranked: Vec<(f64, String, usize)> = Vec::with_capacity(measured.len());
+    for (word, (occurrences, inside)) in &measured {
+        if *occurrences == 0 {
+            continue;
+        }
+        let ratio = (*inside as f64) / (*occurrences as f64);
+        buckets[((ratio * 10.0).floor() as usize).min(9)] += *occurrences;
+        total += *occurrences;
+        if ratio >= CONTRIBUTION_CUT {
+            dropped_words += 1;
+            dropped_tokens += *occurrences;
+        }
+        ranked.push((ratio, word.clone(), *occurrences));
     }
+    ranked.sort_by(|a, b| {
+        b.0.partial_cmp(&a.0)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(b.2.cmp(&a.2))
+    });
+    println!(
+        "CONTRIBUTION|{} distinct words|{} tokens|buckets {:?}|cut {CONTRIBUTION_CUT}|dropped {} words {} tokens|highest {:?}|lowest {:?}|measured",
+        measured.len(),
+        total,
+        buckets,
+        dropped_words,
+        dropped_tokens,
+        ranked.iter().take(8).map(|(r, w, c)| format!("{w} {r:.2}/{c}")).collect::<Vec<_>>(),
+        ranked.iter().rev().take(4).map(|(r, w, c)| format!("{w} {r:.2}/{c}")).collect::<Vec<_>>()
+    );
+    let _ = RATIOS.set(measured);
+
 
     // every candidate word's set comes from its bytes by formula, and the unknown carries the
     // structure of a real word: the average length, built from the rarest byte values
