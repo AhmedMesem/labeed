@@ -10,7 +10,8 @@ documentation and nothing else. The crate is the model work that used to live in
 as `crates/rutrix`, moved out with its history; the commits are the ones that touched that path,
 not a fresh copy.
 
-The width `D` is fixed at build time by `build.rs` from `RUTRIX_D` (256 when unset).
+There is no build-time width: `build.rs` and `RUTRIX_D` are gone. The block reads its width from `D` (32 when
+unset) and the counts path carries none, so nothing in the tree is fixed by a build script.
 
 The model's persistent state is a file the run names with `SAVE` and reads back with `LOAD`; the
 tree carries none.
@@ -39,7 +40,7 @@ change has to keep true are `cargo build --all-targets --locked`, `cargo test --
 `cargo clippy --all-targets --locked -- -D warnings`, and `.github/workflows/verify.yml` runs them
 on every pull request and on main.
 
-The model's path reads two texts, `CORPUS` (default `/tmp/corpus/slice24.txt`) and `EVAL` (default
-`/tmp/corpus/w100k24.txt`); the block's path has no default and requires `CORPUS` and `EVAL` along
-with `PAIRS`, `TRAIN_OUT` and `EVAL_OUT`, printing one line and exiting 2 if one is missing. None of
-these files is in the repository, and no test reads one.
+Both paths require their texts and default none: the counts path reads `CORPUS` and `EVAL`, and the
+block's path reads those along with `PAIRS`, `TRAIN_OUT` and `EVAL_OUT`, printing one line and
+exiting 2 if one is missing. A path under `/tmp` is not a corpus the tree can reproduce, so there is
+no fallback to one. None of these files is in the repository, and no test reads one.
