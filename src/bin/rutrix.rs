@@ -313,9 +313,9 @@ pub fn word_set(bytes: &[u8], _d: (i64, i64)) -> Vec<(i64, i64, i64)> {
 
 /// The word a set of points came from: every point carries its character's number in the value part
 /// and its place in the word in the e part, so ordering by the place and reading the numbers back
-/// gives the word again, and a character that appeared twice comes back twice. Nothing in the run
-/// calls it: it is the inverse of `word_points`, and `every_word_round_trips` is its caller.
-#[allow(dead_code)]
+/// gives the word again, and a character that appeared twice comes back twice. It is the inverse of
+/// `word_points` and it is built for the tests that check the round trip.
+#[cfg(test)]
 pub fn decode_word(points: &[DualPoint]) -> Vec<u8> {
     let mut ordered: Vec<(i64, i64)> = points.iter().map(|p| (p.3, p.0)).collect();
     ordered.sort_unstable();
@@ -1485,6 +1485,7 @@ pub fn run() {
 mod gradient_tests {
     use super::*;
     use crate::representation::decode_word;
+
 
     /// The check that used to be a run mode, now a test: for every channel weight, the step the
     /// model takes has to lower the smooth loss. The loss is the one the model reports, the step is
