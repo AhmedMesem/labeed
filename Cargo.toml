@@ -18,16 +18,10 @@ path = "src/lib.rs"
 # The cell row: one definition, in the crate every table already has. Both of these are git
 # dependencies on the Sigha repository at one revision and not copies: the definition stays in
 # one place, and a change to it is a change of that revision, not a silent second version here.
-sigha-base = { git = "https://github.com/sigha-app/Sigha", rev = "40bd27fe776e872c16cd6e22eeffa26548a265d0" }
 # The fingerprint a printed number is keyed by: one definition, with the digests.
-sigha-hash = { git = "https://github.com/sigha-app/Sigha", rev = "40bd27fe776e872c16cd6e22eeffa26548a265d0" }
 # The transport a training run reads from: the client, the socket, the request and the
 # secure layer, written in the Sigha tree. The stream the model trains on is a reply.
 sigha-net = { git = "https://github.com/sigha-app/Sigha", rev = "ea4140d9123b55fe68d3b8b56f3c8dc95565ebe9" }
 # The DEFLATE a gzipped page is inflated with, from the same tree and the same revision.
 # Only the decoder is reached: the gzip container around it is written in src/fetch.rs.
 sigha-compress = { git = "https://github.com/sigha-app/Sigha", rev = "ea4140d9123b55fe68d3b8b56f3c8dc95565ebe9" }
-
-[[bin]]
-name = "rutrix_one"
-path = "src/bin/rutrix.rs"
