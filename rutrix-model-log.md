@@ -331,7 +331,7 @@ number and the verdict. New experiments are appended here; this file is not repl
   numbers did not move: **4.1711 / 3.3911 / 2.8501 bits a character**, top-1 11,558 / 18,934 / 24,665, medians 5 / 3 / 2.
   The six numbers are cut out of the code's bits: the point takes the low nine, the dual the twelve above them plus their
   ones, **117 distinct points, 0 collisions**, and the round trip **23,900,000 in, 23,900,000 out, 0 differences**.
-- **Repo state:** `main` at `8831d0d` when this entry was written, which carries entries 50 to 70; entries 71 to 97's
+- **Repo state:** `main` at `8831d0d` when this entry was written, which carries entries 50 to 70; entries 71 to 98's
   patch is against it. Every experiment leaves as a patch against the main it was
   measured on, and the tree is returned to it. No branches are kept.
 - **The log domain (entry 75): no table, no division, and the cost is speed.** `ln2` from `2·atanh(1/3)` in 6 terms
@@ -2763,3 +2763,21 @@ data falls by 17.5 million bits from one to three and by 1.76 million from three
 depth - so the deepest depth the run can build wins, and the default stays three until the owner says otherwise. With the
 memory as a limit, the table at depth three is thirty five times its stored form and the law stops at one. The two answers are
 not in conflict: they are the law applied to the variables and to the machine.
+
+### 98. Every number the run can be steered by is a name
+Rule: the owner's rule - anything that can be adjusted, and any number that could be a named variable, is a named variable;
+no number is left loose in the code. The run's behaviour is not to change: the numbers stay the same, the names are new.
+**What was loose.** Nineteen places held a number the run could be steered by, and they are now eight names:
+`SCALE_BITS` (the fixed point the exponential is held at, 40), `SQUARING_ROUNDS` (the rounds of squaring, 16),
+`DEFAULT_ORDER` (the stream's context, 4), `DEFAULT_DEPTH` (the depth the run starts at, 3), `DEFAULT_SAY` (how much `talk`
+says, 200), `KEPT_CHARACTERS` (how much of a result the agent keeps, 2,000), `TINY` (the divisor that keeps a timing from
+dividing by zero, 1e-9) and `BITS_A_BYTE` (the bits a byte is counted at, 8). The eight names sit together at the head of the
+model, so the run's dials are read in one place.
+**What stays a number, and why.** The zero, the one and the two of counting and of bit arithmetic, the six and the three of the
+point's own algebra, the sixty four of a word and the sixty three of its mask: those are the machine's and the algebra's, not
+the run's, and naming them would hide them rather than show them.
+**And Law 5's memory.** With the owner's decision that memory is counted on the stored form and not on the form the run opens
+at work, `J` counts the packed table again: the law gives **depth one on the eval's scale and depth three on the corpus's**,
+which is the depth the run already uses, and the matrix stays the working shape whose size `LAW|11` prints.
+**Checked.** Build, `cargo clippy --all-targets -- -D warnings` 0 errors, three tests, and the default run reads **4.1711 /
+3.3911 / 2.8501 bits a character** exactly as before the sweep.
