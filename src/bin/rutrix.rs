@@ -1079,7 +1079,20 @@ mod model {
 //! level is entered by the same structural question - is the candidate present here at all - and the
 //! product costs one integer multiplication, with no division anywhere in the loop.
 //!
+//! Beside those references the same pass runs the loop of base three: from the candidate's count in the row,
+//! `acc = ((acc mod 3) times the frequency) divided by 3`, K times, in the stated form, the same three
+//! operations mirrored, and the digit alone with the frequency left out. The collapse check comes first,
+//! because a step that keeps only a residue cannot carry more than three distinctions.
+//!
+//! The class sequence of a number is its digits in base three, the least significant first: residue 0
+//! ramified, 1 split, 2 inert. Inside a count block, where the count is the same for every candidate by
+//! definition, the tie order is the class sequence of the candidate's corpus frequency, compared digit by
+//! digit from the least significant, a sequence that ends being read as continuing with zeros, and the
+//! vocabulary's index deciding a tie that survives that too. The frequency block keeps the index, because
+//! there the count is zero for every candidate.
+//!
 //!     CORPUS=/tmp/corpus/slice24.txt EVAL=/tmp/corpus/w100k24.txt ./target/release/rutrix
+//!     CORPUS=/tmp/corpus/slice24.txt EVAL=/tmp/corpus/w100k24.txt ./target/release/rutrix class
 //!     CORPUS=/tmp/corpus/slice24.txt EVAL=/tmp/corpus/w100k24.txt ./target/release/rutrix scaling
 //!     CORPUS=/tmp/corpus/slice24.txt Z=196 ./target/release/rutrix generate
 //!
@@ -1256,7 +1269,11 @@ pub fn run() {
     let mut count_rank: Vec<u32> = vec![0; count_of_words];
     let mut switched_below: Vec<u32> = vec![0; count_of_words];
     let mut product: Vec<u64> = vec![0; count_of_words];
-    let mut ranked: [Vec<u32>; 5] = [
+    let mut ranked: [Vec<u32>; 9] = [
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
         Vec::new(),
         Vec::new(),
         Vec::new(),
@@ -1277,6 +1294,16 @@ pub fn run() {
     let mut stopped_winner = 0usize;
     let mut in_regime = 0usize;
     let mut flips_in_regime = 0usize;
+    let mut mod3_flips = [0usize; 4];
+    let mut mod3_values_most = 0usize;
+    let mut count_values_total = 0usize;
+    let mut acc: Vec<u64> = vec![0; count_of_words];
+    let variants: [(&str, usize, u32); 4] = [
+        ("mod3_k1", 0, 1),
+        ("mod3_k3", 0, 3),
+        ("mod3_other_order", 1, 1),
+        ("mod3_no_frequency", 2, 1),
+    ];
     for &at in &positions {
         let previous = index_of(&held_words[at - 1]);
         let earlier = if at >= 2 {
@@ -1446,12 +1473,57 @@ pub fn run() {
                 stopped_winner += 1;
             }
         }
-        compared += 2 * count_of_words as u64;
+        let mut distinct_counts = 0usize;
+        for value in histogram.iter().take(total + 1) {
+            if *value > 0 {
+                distinct_counts += 1;
+            }
+        }
+        count_values_total += distinct_counts;
+        for (which, (_, variant, iterations)) in variants.iter().enumerate() {
+            for (k, count) in counts.iter().enumerate() {
+                let mut value = u64::from(*count);
+                for _ in 0..*iterations {
+                    value = mod3_step(value, u64::from(model.frequency[k]), *variant);
+                }
+                acc[k] = value;
+            }
+            let mut distinct: Vec<u64> = acc.clone();
+            distinct.sort_unstable();
+            distinct.dedup();
+            mod3_values_most = mod3_values_most.max(distinct.len());
+            let truth = acc[target];
+            let mut better = 0u32;
+            let mut winner = usize::MAX;
+            let mut best = 0u64;
+            for (k, value) in acc.iter().enumerate() {
+                if *value > truth || (*value == truth && k < target) {
+                    better += 1;
+                }
+                if winner == usize::MAX || *value > best {
+                    best = *value;
+                    winner = k;
+                }
+            }
+            ranked[5 + which].push(better + 1);
+            if winner != switch_winner {
+                mod3_flips[which] += 1;
+            }
+        }
+        compared += 10 * count_of_words as u64;
         ranked[0].push(count_rank[target]);
         ranked[1].push(frequency_rank[target] + 1);
     }
     let spent = started.elapsed().as_secs_f64();
 
+    println!(
+        "COLLAPSE|the final acc takes at most {mod3_values_most} distinct values at any position, against {:.1} distinct counts at a position on average and {empty_rows} positions with an empty row|the winner changes against the plain count at {} positions for K 1, {} for K 3, {} for the mirrored order and {} for the loop without the frequency|so the loop is not another way of writing the count: it is a different order, and the loop without the frequency is a constant, which leaves the vocabulary's index and reproduces the dictionary floor of entry 33|measured",
+        count_values_total as f64 / positions.len() as f64,
+        mod3_flips[0],
+        mod3_flips[1],
+        mod3_flips[2],
+        mod3_flips[3]
+    );
     println!(
         "SAMPLE|{} positions|{empty_rows} of them have an empty row for the previous word|{pair_rows} have a non-empty row for the two previous words together|{count_of_words} words in the vocabulary|measured",
         positions.len()
@@ -1474,6 +1546,10 @@ pub fn run() {
         "switch_two_levels",
         "switch_three_levels",
         "product_in_count_regime",
+        "mod3_k1",
+        "mod3_k3",
+        "mod3_other_order",
+        "mod3_no_frequency",
     ];
     for (which, name) in names.iter().enumerate() {
         let mut sorted = ranked[which].clone();
@@ -1481,10 +1557,10 @@ pub fn run() {
         print_rank(which, name, &sorted, count_of_words);
     }
     println!(
-        "COST|{compared} comparisons over {} positions|{} comparisons and {} operations per position, six passes over the vocabulary of {count_of_words}|{spent:.1} s|{} bytes of trigram table|no division and no ratio in the loop|measured",
+        "COST|{compared} comparisons over {} positions|{} comparisons and {} operations per position, fourteen passes over the vocabulary of {count_of_words}, ten of them the four forms of the loop of base three|{spent:.1} s|{} bytes of trigram table|no division by anything but three and no ratio in the loop|measured",
         positions.len(),
-        2 * count_of_words,
-        6 * count_of_words,
+        10 * count_of_words,
+        14 * count_of_words,
         trigrams.len() * 16
     );
 
@@ -1710,6 +1786,261 @@ fn trigram_row(table: &[(u64, u32, u32)], key: u64) -> &[(u64, u32, u32)] {
     let start = table.partition_point(|row| row.0 < key);
     let end = table.partition_point(|row| row.0 <= key);
     &table[start..end]
+}
+
+/// One iteration of the loop of entry 43, in the three forms that were measured: the stated one, the same
+/// three operations mirrored, and the digit alone with the frequency left out, which is zero at once.
+fn mod3_step(value: u64, frequency: u64, variant: usize) -> u64 {
+    match variant {
+        0 => ((value % 3) * frequency) / 3,
+        1 => ((value / 3) * frequency) % 3,
+        _ => (value % 3) / 3,
+    }
+}
+
+/// The class sequence of a number as the tie-break inside a count block.
+///
+/// The count rank of a candidate is one more than the number of candidates with a higher count, plus the ones
+/// with the same count that come before it in the tie order. Inside a count block the count is the same for
+/// every candidate by definition, so the tie order cannot come from the count: it comes from the class
+/// sequence of the candidate's corpus frequency, the digits of the frequency in base three, the least
+/// significant first, compared digit by digit from the least significant, a sequence that ends being read as
+/// continuing with zeros. Where the frequency ties too, the vocabulary's index stays. The frequency block
+/// keeps the vocabulary's index, because there the count is zero for every candidate.
+pub fn class() {
+    let (corpus_path, corpus, eval_path, eval, seed) = texts();
+    let train_words = words_of(&corpus);
+    let held_words = words_of(&eval);
+    println!(
+        "SETTINGS|corpus {corpus_path} sha {} {} bytes|eval {eval_path} sha {} {} bytes|seed {seed}|the vocabulary is every distinct word of the corpus|the class sequence of a number is its digits in base three, the least significant first, and two sequences are compared digit by digit from the least significant, the first digit that differs deciding, a sequence that ends being read as continuing with zeros|the count rank of a candidate is one more than the number of candidates with a higher count, plus the ones with the same count that come before it in the tie order|the rule is the structural switch of entries 40 and 41: a candidate that appears in the context word's row at all is ranked by its count rank, and a candidate that does not appear in the row is ranked by its frequency rank|the tie order inside a count block is the class sequence of the candidate's corpus frequency, because the count is the same inside the block by definition and the frequency is the number that still differs there, and a class sequence that ties too leaves the vocabulary's index|the frequency block keeps the vocabulary's index, because there the count is zero for every candidate and the class sequence of the count cannot discriminate|no minimum, no weight and no fitted constant|every score is an integer and two scores are compared as they are, with no division and no ratio inside the loop, the class keys being built once outside it|the count with its own index tie-break and the switch with its own index tie-break are recomputed beside it|sampled every {SAMPLE}th position from the first, the first position excluded, and only those whose true word is in the vocabulary|measured",
+        sha256(&corpus),
+        corpus.len(),
+        sha256(&eval),
+        eval.len()
+    );
+
+    let model = count_model(&train_words);
+    let count_of_words = model.vocabulary.len();
+    let mut index: HashMap<&str, u32> = HashMap::new();
+    for (k, word) in model.vocabulary.iter().enumerate() {
+        index.insert(word.as_str(), k as u32);
+    }
+    let unknown = u32::MAX;
+    let index_of = |w: &str| -> u32 { index.get(w).copied().unwrap_or(unknown) };
+    let mut frequency_rank: Vec<u32> = vec![0; count_of_words];
+    let mut by_frequency: Vec<u32> = (0..count_of_words as u32).collect();
+    by_frequency.sort_by(|a, b| {
+        model.frequency[*b as usize]
+            .cmp(&model.frequency[*a as usize])
+            .then(a.cmp(b))
+    });
+    for (rank, word) in by_frequency.iter().enumerate() {
+        frequency_rank[*word as usize] = rank as u32;
+    }
+    let class: Vec<u32> = model.frequency.iter().map(|f| class_key(*f)).collect();
+    println!(
+        "MATRIX|{} non-zero entries in M over {count_of_words} words|{} bytes|built in {:.1} s|measured",
+        model.pairs,
+        model.pairs * 12,
+        model.built
+    );
+    println!(
+        "CLASS|the class key of a frequency is built once per word, ten base-three digits packed so that comparing the keys compares the sequences digit by digit from the least significant, with the missing digits read as zeros|{} bytes of keys|the class sequence of the count itself cannot break a count tie, because two candidates with the same count have the same digits|measured",
+        count_of_words * 4
+    );
+
+    let mut positions: Vec<usize> = Vec::new();
+    for (at, word) in held_words.iter().enumerate() {
+        if at % SAMPLE == 0 && at > 0 && index.contains_key(word.as_str()) {
+            positions.push(at);
+        }
+    }
+    let started = std::time::Instant::now();
+    let mut counts: Vec<u32> = vec![0; count_of_words];
+    let mut histogram: Vec<u32> = Vec::new();
+    let mut higher: Vec<u32> = Vec::new();
+    let mut seen: Vec<u32> = Vec::new();
+    let mut count_rank: Vec<u32> = vec![0; count_of_words];
+    let mut switched: Vec<u32> = vec![0; count_of_words];
+    let mut ranked: [Vec<u32>; 4] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+    let mut flips = 0usize;
+    let mut toward = 0usize;
+    let mut away = 0usize;
+    let mut tie_sizes: Vec<u32> = Vec::new();
+    let mut empty_rows = 0usize;
+    let mut compared = 0u64;
+    for &at in &positions {
+        let previous = index_of(&held_words[at - 1]);
+        let target = index[held_words[at].as_str()] as usize;
+        for value in counts.iter_mut() {
+            *value = 0;
+        }
+        let mut total = 0usize;
+        let mut support = 0usize;
+        if previous != unknown {
+            for (column, count) in &model.rows[previous as usize] {
+                counts[*column as usize] = *count;
+            }
+            total = model.row_total[previous as usize] as usize;
+            support = model.rows[previous as usize].len();
+        }
+        if support == 0 {
+            empty_rows += 1;
+        }
+        histogram.clear();
+        histogram.resize(total + 2, 0);
+        for count in &counts {
+            histogram[*count as usize] += 1;
+        }
+        higher.clear();
+        higher.resize(total + 2, 0);
+        let mut running = 0u32;
+        for value in (0..=total).rev() {
+            higher[value] = running;
+            running += histogram[value];
+        }
+        seen.clear();
+        seen.resize(total + 2, 0);
+        for (k, count) in counts.iter().enumerate() {
+            count_rank[k] = higher[*count as usize] + seen[*count as usize] + 1;
+            seen[*count as usize] += 1;
+        }
+        for (k, count) in counts.iter().enumerate() {
+            switched[k] = if *count > 0 {
+                count_rank[k]
+            } else {
+                support as u32 + frequency_rank[k] + 1
+            };
+        }
+        let truth = switched[target];
+        let mut better = 0u32;
+        for (k, value) in switched.iter().enumerate() {
+            if *value < truth || (*value == truth && k < target) {
+                better += 1;
+            }
+        }
+        ranked[2].push(better + 1);
+        ranked[0].push(count_rank[target]);
+        ranked[1].push(frequency_rank[target] + 1);
+        let count_true = counts[target];
+        let class_true = class[target];
+        let rank_class = if count_true > 0 {
+            let mut better = higher[count_true as usize];
+            let mut tied = 0u32;
+            for (k, count) in counts.iter().enumerate() {
+                if *count == count_true {
+                    tied += 1;
+                    if class[k] < class_true || (class[k] == class_true && k < target) {
+                        better += 1;
+                    }
+                }
+            }
+            tie_sizes.push(tied);
+            better + 1
+        } else {
+            let mut better = support as u32;
+            for (k, count) in counts.iter().enumerate() {
+                if *count == 0
+                    && (frequency_rank[k] < frequency_rank[target]
+                        || (frequency_rank[k] == frequency_rank[target] && k < target))
+                {
+                    better += 1;
+                }
+            }
+            better + 1
+        };
+        ranked[3].push(rank_class);
+        let mut winner_index = usize::MAX;
+        let mut best = 0u32;
+        for (k, count) in counts.iter().enumerate() {
+            if *count == 0 {
+                continue;
+            }
+            if winner_index == usize::MAX
+                || *count > best
+                || (*count == best
+                    && (class[k] < class[winner_index]
+                        || (class[k] == class[winner_index] && k < winner_index)))
+            {
+                best = *count;
+                winner_index = k;
+            }
+        }
+        let mut switch_winner = usize::MAX;
+        let mut switch_best = 0u32;
+        for (k, count) in counts.iter().enumerate() {
+            if *count > 0 && (switch_winner == usize::MAX || *count > switch_best) {
+                switch_best = *count;
+                switch_winner = k;
+            }
+        }
+        if switch_winner == usize::MAX {
+            switch_winner = by_frequency[0] as usize;
+            winner_index = by_frequency[0] as usize;
+        }
+        if winner_index != switch_winner {
+            flips += 1;
+            if rank_class < switched[target] {
+                toward += 1;
+            } else if rank_class > switched[target] {
+                away += 1;
+            }
+        }
+        compared += 2 * count_of_words as u64;
+    }
+    let spent = started.elapsed().as_secs_f64();
+    tie_sizes.sort_unstable();
+
+    let median_tie = if tie_sizes.is_empty() {
+        0
+    } else {
+        tie_sizes[tie_sizes.len() / 2]
+    };
+    let tied_blocks = tie_sizes.iter().filter(|size| **size > 1).count();
+    println!(
+        "TIE|the true word's count block holds {median_tie} candidates at the median of the {} positions where the count exists, and {} at most, and it holds more than one candidate at {tied_blocks} positions, which is where a tie-break can speak at all|measured",
+        tie_sizes.len(),
+        tie_sizes.last().copied().unwrap_or(0)
+    );
+    println!(
+        "FLIPS|the class tie-break changes the winner at {flips} of the {} positions|of those {flips}, the true word's rank moved toward it at {toward} and away at {away}|measured",
+        positions.len()
+    );
+    println!(
+        "SAMPLE|{} positions|{empty_rows} of them have an empty row for the context word|{count_of_words} words in the vocabulary|measured",
+        positions.len()
+    );
+    let names = [
+        "count_reference",
+        "unigram_floor",
+        "switch_index_tie",
+        "switch_class_tie",
+    ];
+    for (which, name) in names.iter().enumerate() {
+        let mut sorted = ranked[which].clone();
+        sorted.sort_unstable();
+        print_rank(which, name, &sorted, count_of_words);
+    }
+    println!(
+        "COST|{compared} comparisons over {} positions|{} comparisons and {} operations per position, four passes over the vocabulary of {count_of_words}|{spent:.1} s|no division and no ratio in the loop, the class keys built once|measured",
+        positions.len(),
+        2 * count_of_words,
+        4 * count_of_words
+    );
+
+}
+
+/// The class sequence of a number as one key: its digits in base three, the least significant first,
+/// packed with the least significant digit most significant, so that comparing two keys compares the two
+/// sequences digit by digit from the least significant, and a sequence that ends is read as continuing
+/// with zeros. Ten digits cover every frequency in the corpus.
+fn class_key(mut value: u32) -> u32 {
+    let mut key = 0u32;
+    for _ in 0..10 {
+        key = key * 3 + value % 3;
+        value /= 3;
+    }
+    key
 }
 
 /// The count model of a text: the vocabulary in the order of first appearance, the frequency of every
@@ -2131,6 +2462,7 @@ fn main() {
         Some("check") => checks::run(),
         Some("counts") => counts::run(),
         Some("collatz") => collatz::run(),
+        Some("class") => model::class(),
         Some("scaling") => model::scaling(),
         Some("generate") => model::generate(),
         _ => model::run(),
