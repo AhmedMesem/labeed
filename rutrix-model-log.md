@@ -1,0 +1,174 @@
+# Rutrix model line: the measurement log
+
+One running log. Every experiment on the line, oldest to newest, with the exact rule, the printed
+number and the verdict. New experiments are appended here; this file is not replaced.
+
+## Current state
+
+- **Best representation so far:** the epsilon weight on the list, **4458 of 10098 = 0.4415** (ties 10).
+  It beats the list baseline 0.4055 by **+0.0359** (362 picks).
+- **The weight formula in use:** the state is the ordered list of the words read so far, each word the
+  ordered list of its points, a point being `(n, 0, -n, p, 0, -p)` for character number `n` at place
+  `p`. A stored point's weight is `SCALE / (1 + |e1-c1| + |e2-c2| + |e3-c3|)`, where `e` is the point's
+  e part (the place) and `c` is the e part of the context point, which is the last stored point;
+  `SCALE = 1000`. The output is one point, the weighted mean of every stored point divided by the sum
+  of the weights. The pick is the candidate whose point set has the smallest symmetric Chamfer
+  distance to the output.
+- **Settings every number was measured under:** corpus `slice24` sha
+  `e5059a340c064bef11f7ac41f14c751a8fba5f7c11defb4bf2b2eb3097dfb694`, 23,900,000 bytes; eval
+  `w100k24` sha `ed7693256dbfad8ed6c65b6930d0600dc3d6c5c53253272016e582c06eea0bee`, 100,000 bytes;
+  seed 11; 10,098 positions (the count-only entry has 10,097, because the first word has nothing
+  before it); chance 0.3333; three-way pick, a pick counts only when it is the strict winner.
+- **Repo state:** `main` at `7bb8b3d`; every experiment leaves as a patch against that commit and the
+  tree is returned to it. No branches are kept.
+
+## Entries
+
+### 1. The list (baseline)
+Rule: the state is the ordered list of the words read so far, each the ordered list of its points. The
+layer gives back the last word's points, the decoder reads them as a word, and the three candidates
+are scored by the symmetric Chamfer distance on the lattice; the smallest wins.
+Number: **4095 of 10098 = 0.4055**; 18,879 of 89,905 characters right, 8,767 of 10,098 outputs are
+corpus words, 4,467 distinct outputs, state 20,196 words at the end.
+Verdict: the strongest simple shape of the early line, and the reference every later weight is
+compared against.
+Note: re-measured inside the weights build it prints 4096 of 10098 = 0.4056 (ties 26). One pick
+apart from the recorded 4095, a tie-counting difference; both numbers are shown rather than one
+being corrected away.
+
+### 2. Closed form from counts
+Rule: the score comes from counts in closed form, the geometry half from the point positions, the
+statistics half from the letter counts; 340,448 parameter bytes, nothing fitted.
+Number: geometry **4185 of 10098 = 0.4144**; statistics 2447 = 0.2423; both 3664 = 0.3628.
+Verdict: the geometry half alone beats the list (+0.0089); the statistics half alone collapses to
+0.2423, and putting both together is worse than geometry alone.
+
+### 3. Union
+Rule: the layer's output is the union of the stored words' point sets.
+Number: **3051 of 10098 = 0.3021**, 503 points in the output.
+Verdict: lost to the list by 0.1034.
+
+### 4. Chain
+Rule: each word chained to the one before it by the ring, the output a single chained point.
+Number: **532 of 10098 = 0.0527**; its own control 341 = 0.0338; ties 8510 of 9074.
+Verdict: lost by 0.3528, the worst shape on the line.
+
+### 5. Mod 3
+Rule: the coordinates reduced modulo three, three distinct values.
+Number: **1091 of 10098 = 0.1080**; ties 3300; 3512 zero-last positions.
+Verdict: lost by 0.2975.
+
+### 6. Repeated passes
+Rule: the reading itself repeated; a pass reads the list, its outputs join the list, and the next pass
+starts from the state the one before left. Nothing weighted, nothing repeated by hand.
+Number: pass 1 **4095 = 0.4055**, pass 2 4097 = 0.4057, pass 4 **4120 = 0.4080**, pass 8 4115 =
+0.4075; state 20,196 words at the end of pass 1 and 161,568 at the end of pass 8; 0.58 s.
+Verdict: +25 picks at pass 4 (0.4055 to 0.4080), then it stops and slips back at pass 8, while the
+state doubles every pass.
+
+### 7. The product of two word points
+Rule: a word's point is its letters' points composed in the ring, and the output is the set of ring
+products of each earlier word's point with the point of the word just read.
+Number: **3339 of 10098 = 0.3307**, ties 7; 21 of 89,905 characters right; the products overflow the
+integers (largest coordinate 9223371826541047496, 35,568,823 of 14,689,909 product coordinates past
+2^62).
+Verdict: lost by 0.0748, and the arithmetic does not fit: products of word points leave the integers.
+
+### 8. The sum point, products, nearest symbol
+Rule: a word's point is the sum of its letters' numbers; the output is the set of products with the
+word just read; the decode takes the nearest symbol rather than an exact match.
+Number: **3935 of 10098 = 0.3897**, ties 11; 4 of 45,391 characters right; 0 distances wrapped.
+Verdict: lost to the list by 0.0158; the products fit once the point is a sum, but they still do not
+read.
+
+### 9. Mix, sum point
+Rule: the weight between the last two words is the proportion of their shared letters to their union,
+and the output is the mix of their two points by that weight, summed in the ring and divided by the
+union.
+Number: **4049 of 10098 = 0.4010**, ties 15; output value 7131.4 on average, 24,050 at its largest;
+largest weighted coordinate 397,294; first 12 positions read as `௄ᰁ౫ኈಋṐᣨಏ∴✰Ⴍ⏎`.
+Verdict: lost to the list by 0.0045; the values sit inside the character range but the characters are
+not text.
+
+### 10. Mix, average point
+Rule: the same mix, with a word's point the average of its letters' numbers.
+Number: **3843 of 10098 = 0.3806**, ties 430; output value 1687.4 on average, 8,230 at its largest;
+first 12 positions read as `غظصحمطغهطؼكغ`.
+Verdict: lost by 0.0249; the characters are Arabic now, but the average collapses many words onto one
+point, which is where the 430 ties come from.
+
+### 11. Count only
+Rule: the pick alone, by how many times the previous word was followed by each candidate in the
+training part.
+Number: **3268 of 10097 = 0.3237**; 5,893 of 10,097 positions have all three counts at zero; 5,970 tie
+at the top; 1,330 previous words never appear in the training text.
+Verdict: lost by 0.0818 and below chance; the co-occurrence carries no signal at this granularity.
+
+### 12. Frequency divided attention
+Rule: every earlier word weighs its training frequency over the sum of the earlier frequencies, the
+output the weighted sum of their points divided by that sum.
+Number: **2837 of 10098 = 0.2809**, ties 213; output value 2411.0 on average; first 12 positions read
+as `غعصصقققككككك`.
+Verdict: lost by 0.1246; the high-frequency words take the whole weight and the output stops moving.
+
+### 13. Raw frequency sum
+Rule: the same frequencies with no division and no normalisation, the output the plain weighted sum.
+Number: **2941 of 10098 = 0.2912**, ties 207; output value 37,183,157,671.9 on average; 14,692 of
+30,294 distances wrapped.
+Verdict: lost by 0.1143; without the division the output leaves the character range.
+
+### 14. The 3n+1 prefix
+Rule: every number's 3n+1 trajectory to one, one bit a step, gives it an address; a candidate is scored
+by the prefix each of its characters' addresses shares with the closest address in the previous word.
+Number: **3151 of 10098 = 0.3120**, ties 158; 117 distinct character numbers, shortest trajectory 5
+steps, average 58.1, longest 166, largest number reached 250,504, 117 distinct addresses of 117.
+Verdict: lost by 0.0935; the addresses are clean but they do not pick the word.
+
+### 15. The real softmax
+Rule: every earlier word weighs exp of the proportion of shared letters over the sum of exp, with exp
+from the truncated series `1 + x + ... + x^10/10!` (10 terms, at most 2.73e-8 of the weight left at
+proportion 1, weights scaled by 1e9).
+Number: **3118 of 10098 = 0.3088**, ties 222; output value 1647.7 on average; first 12 positions read
+as `غعضزػطعؼعغؽغ`.
+Verdict: lost by 0.0967; no overflow anywhere, and still short of the plain list.
+
+### 16. 3n+1 node frequencies, depths 4, 8, 12, 16
+Rule: a node is a prefix of an address and its frequency is the character occurrences of the training
+text under it; a word's weight is the sum over its characters of their nodes' frequencies.
+Number: depth 4: 8 nodes, largest 2,726,595 occurrences, **2941 of 10098 = 0.2912**, ties 207;
+depth 8: 47 nodes, largest 2,080,938, 2941 = 0.2912; depth 12: 91 nodes, 2941 = 0.2912; depth 16: 112
+nodes, 2941 = 0.2912. One position of 10,098 has no weight at all; 1.1 s.
+Verdict: lost by 0.1143, and the depth changes nothing at all: all four give the same 2941, because
+the ordering follows the output's direction, which does not move between depths.
+
+### 17. 3n+1 tree distance as the weight
+Rule: two numbers meet at the first node their paths share; `d` is the steps from each to it. The
+weight of a context word is a function of `d` against the number of the word just read, the output the
+weighted sum of the context points divided by the sum of the weights.
+Number: 202 distinct word numbers, 20,301 pairs, shortest `d` 3, longest 336, mean 104.01, **0 pairs
+never meet**. Pick: `1/(1+d)` **3464 = 0.3430** (ties 373); `1/(1+d^2)` 3726 = 0.3690 (468); `2^-d`
+**3745 = 0.3709** (461); control, smallest total distance unweighted, 3355 = 0.3322 (148); the
+nearest-number diagnostic 3724 = 0.3688 (451). 892,818,026 steps walked, 15,157 nodes cached.
+Verdict: the sharp weight lost to the list by 0.0346, and nearly all of its gain over chance is the
+one-line nearest-number rule (0.3688), which needs no tree at all.
+Note: the first build of this measured the weight against the word being picked, which leaked the
+answer (the diagnostic printed 1.0000 and exposed it); the numbers above are from the fixed build,
+where the weight is measured against the word just read.
+
+### 18. Lattice weight on the list
+Rule: every stored point weighs `1/(1+norm)` where norm is the lattice distance from it to the context
+point, the context being the last stored point; the output is the weighted mean of the stored points.
+Number: `1/(1+norm)` **4061 of 10098 = 0.4022** (ties 13), `1/(1+norm^2)` **4072 = 0.4032** (ties 17);
+the baseline in the same build 4096 = 0.4056 (ties 26); 4,359,306 norms walked.
+Verdict: both lost, by 0.0034 and 0.0024; sharpening closed part of the gap and not all of it.
+
+### 19. Epsilon weight on the list
+Rule: the agreement rule, stated before measuring: a point's epsilon is its e part, the context is the
+last stored point, the agreement distance is `|e1-c1| + |e2-c2| + |e3-c3|` on the e parts, and the
+weight is `1/(1 + agreement distance)`; the output is the weighted mean of the stored points divided by
+the sum of the weights.
+Number: **4458 of 10098 = 0.4415**, ties 10; the baseline in the same build 4096 = 0.4056; the output
+lands in the Arabic block at 10,070 of 10,098 positions and is a character the corpus holds at 6,059;
+one position of 10,098 has no output at all.
+Verdict: **won by 0.0359 over the list baseline**, the first weight on the line that does; the epsilon
+(place in the word) carries signal the older shapes did not use.
