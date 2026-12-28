@@ -520,7 +520,7 @@ pub fn learn() {
     let (corpus_path, corpus, eval_path, eval, seed) = texts();
     let depth = DEFAULT_DEPTH;
     println!(
-        "SETTINGS|corpus {corpus_path} sha {} {} bytes|eval {eval_path} sha {} {} bytes|seed {seed}|{depth} symbols of context, the run's default|every position of the context gets an attention weight by its closeness to the context's point, the weights are divided to come to one, the state is the weighted sum of the positions' points, x is the closeness of every symbol to the state, W is the alphabet by the alphabet learned by W += y·x with y the row of the next symbol, and the output W·x is taken under the model's own softmax|the learning is the outer product and no descent, and the price is the model's own exponential, built by squaring, which is the only exponential in this path|measured",
+        "SETTINGS|corpus {corpus_path} sha {} {} bytes|eval {eval_path} sha {} {} bytes|seed {seed}|{depth} symbols of context, the run's default|every position of the context gets an attention weight by its closeness to the context's point, the weights are divided to come to one, the state is the weighted sum of the positions' points, x is the closeness of every symbol to the state, W is the pairs of the context by the alphabet, learned by the ordinary gradient of the loss - the derivative carried by the dual numbers and the step a subtraction at the rate the run prints - and the output W·x is taken under the model's own softmax|the step is a subtraction and not an addition or a turn, and the price is the model's own exponential, built by squaring, which is the only exponential in this path|measured",
         sha256(&corpus),
         corpus.len(),
         sha256(&eval),
