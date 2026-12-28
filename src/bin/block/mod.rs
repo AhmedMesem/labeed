@@ -904,6 +904,13 @@ impl Backoff {
             packed
         };
         let mut ranks: Vec<HashMap<u64, u32>> = vec![HashMap::new(); order + 1];
+        // **The rank below the first.** Rank `r`'s context is the rank `r-1` window, and rank 2's context is one symbol, so
+        // `ranks[1]` is the count of every symbol standing as a context. It was never filled: rank 2 read a context count of
+        // zero at every position, fell back to the unigram at every position, and the mixture the block was trained against
+        // was missing its bigram.
+        for at in 0..train.len() {
+            *ranks[1].entry(key(&train[at..at + 1])).or_insert(0) += 1;
+        }
         for rank in 2..=order {
             for at in rank - 1..train.len() {
                 *ranks[rank]
@@ -1283,7 +1290,9 @@ pub fn run() {
         let codes = &train_codes[at + 1 - window..=at];
         let target = train_codes[at + 1] as usize;
         let lambda_t = lambda * (1.0 - step as f64 / steps as f64);
-        let mix = teacher.distribution(&train_codes[..=at], at);
+        // The mixture's distribution for the symbol at `at + 1` is the one with the context ending at `at`, so the index
+        // is the target's and not the last symbol read: at `at` it taught the block the symbol it had already seen.
+        let mix = teacher.distribution(&train_codes[..=at + 1], at + 1);
         let (_, g) = loss_and_grads(&net, codes, target, &mix, lambda_t, kept);
         last_lambda = lambda_t;
         // The clip: the norm of the whole gradient, cut at `clip` before anything moves.
