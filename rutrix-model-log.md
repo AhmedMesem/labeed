@@ -331,8 +331,8 @@ number and the verdict. New experiments are appended here; this file is not repl
   numbers did not move: **4.1711 / 3.3911 / 2.8501 bits a character**, top-1 11,558 / 18,934 / 24,665, medians 5 / 3 / 2.
   The six numbers are cut out of the code's bits: the point takes the low nine, the dual the twelve above them plus their
   ones, **117 distinct points, 0 collisions**, and the round trip **23,900,000 in, 23,900,000 out, 0 differences**.
-- **Repo state:** `main` at `df37ac7` when this entry was written, which carries entries 50 to 102; entry 103's
-  patch is against it. Every experiment leaves as a patch against the main it was
+- **Repo state:** `main` at `8552585` when this entry was written, which carries entries 50 to 103; entries 104 to
+  106's patch is against it. Every experiment leaves as a patch against the main it was
   measured on, and the tree is returned to it. No branches are kept.
 - **The log domain (entry 75): no table, no division, and the cost is speed.** `ln2` from `2·atanh(1/3)` in 6 terms
   (Q24 11,629,072, relative error 6.85e-7), `ln(1+y)` 160 terms at y=1 and 19 at y=1/2, the exp series 35 terms at -ln2,
@@ -2940,3 +2940,66 @@ the matrix 117 by 117, 13,689 numbers, and the update a real outer product - abo
 multiply-adds for one pass at this corpus, a different order of work that is not measured here.
 **Checked.** Build, `cargo clippy --all-targets -- -D warnings` 0 errors, three tests, the default run 4.1711 / 3.3911 / 2.8501
 / 2.7173, and `learn` above.
+
+### 104. The second path widened: the alphabet by the alphabet, learned by the outer product
+Rule: the owner widened the matrix. `x` is a hundred and seventeen numbers, one for each symbol: the closeness of that symbol
+to the point of the context, the distance being `a² - a·b + b²` on the difference of the two points. `W` is the alphabet by the
+alphabet, the learning is the outer product `W += y·x` at every position with `y` the row of the symbol that came next, the
+prediction is `W·x`, and the row is normalized once. The learning has no descent and no exponential in it; the price has one, the
+model's own, built by squaring from no table and no library.
+**The numbers**, on `slice24` (sha `e5059a34...`, 23,900,000 bytes, 117 symbols) and `w100k24` (sha `ed769325...`, 55,488
+characters), four symbols of context:
+- 13,150,015 positions, 117 by 117 weights, **219,024 bytes**, learned in **3.79 s**.
+- the eval with the row shifted and divided once: **4.9912 bits a character**, 2.7695 a byte, top-1 **10,048 of 55,483**,
+  113,023 positions a second.
+- the same matrix under the model's own softmax over a row made thirty two nats wide: 18.1292 bits a character, 10.0596 a byte,
+  the same top-1, 92,128 positions a second. The width is a choice and not a law, so that number is the choice's.
+- the counts at the same depth: **2.7173 bits a character**, top-1 **27,038 of 55,483**, 2,610,680 bytes, 1,735,628 positions a
+  second.
+**What the widening did.** Top-1 went from 15 to 10,048 - the matrix now ranks - and the price is still 2.27 bits a character
+behind the counts. A sum of closenesses is a kernel over the points, and what is being predicted is a count of what followed
+what.
+**Checked.** Build, `cargo clippy --all-targets -- -D warnings` 0 errors, three tests, the default run 4.1711 / 3.3911 / 2.8501 /
+2.7173, and `learn` in both readings.
+
+### 105. The three together: attention, the matrix and the softmax, and they still do not reach the counts
+Rule: the owner asked for the three in one path - an attention weight for every position of the context, multiplied in, the
+weights divided so they come to one, the state the weighted sum of the positions' points, the matrix `W·x` learned by the outer
+product, and a softmax on the output.
+**What was built.** Every position of the context is weighted by its closeness to the point of the whole context; the weights are
+divided to one; the state is the weighted sum of the positions' points; `x` is the closeness of every symbol to that state; `W`
+is the alphabet by the alphabet, `W += y·x` with `y` the row of the next symbol; the output is `W·x` under the model's own
+softmax. Every path stays in the tree behind its own switch, and the default is still the counts.
+**The numbers**, the same corpus, the same eval, the same four symbols of context:
+- 13,150,015 positions, 117 by 117 weights, **109,512 bytes**, learned in **1.18 s**.
+- the eval with the row shifted and divided once: **4.8503 bits a character**, 2.6913 a byte, top-1 **10,048 of 55,483**,
+  **231,513 positions a second**.
+- the same under the model's own softmax: 18.3120 bits a character, 10.1609 a byte, the same top-1, 159,463 positions a second.
+- the wide matrix without the attention, entry 104: 4.9912 bits a character, top-1 the same, 219,024 bytes, 113,023 positions a
+  second.
+- the counts at the same depth: **2.7173 bits a character**, top-1 **27,038 of 55,483**, 1,735,628 positions a second.
+**What the attention bought.** 0.1409 of a bit a character (4.9912 to 4.8503), the same top-1, half the weights and twice the
+speed. What it did not buy: the counts are still **2.13 bits a character** ahead and pick the true symbol 2.69 times as often.
+**The verdict, plainly.** The counts win at this depth on this corpus. The second path ranks now - 10,048 top-1 against the
+counts' 27,038 - and its price is a kernel over points where the counts' is a count of what actually followed the same context.
+Every path stays behind its switch; the default is the counts; and the experiments of this shape stop here.
+**Checked.** Build, `cargo clippy --all-targets -- -D warnings` 0 errors, three tests, the default run 4.1711 / 3.3911 / 2.8501
+/ 2.7173, and `learn` in both readings above.
+
+### 106. The second path is the run's default, and the counts are behind COUNT=1
+Rule: the owner's final decision - the shared path, attention with the 117 by 117 matrix and the softmax, is the default of the
+run, and the counts sit behind `COUNT=1`.
+**What was built.** The run with no argument is the second path: it learns the weights from the corpus, prints the matrix and the
+price, and that is the default. `COUNT=1` runs the counts' four depths. `talk` and `agent` speak from the second path unless
+`COUNT=1`, and print which path they are on. Every path stays in the tree behind its own switch.
+**The numbers**, the same corpus and eval as entries 104 and 105.
+- the default run: 13,150,015 positions, 117 by 117 weights, **109,512 bytes**, learned in 1.24 s, **18.3120 bits a
+  character** under the model's own softmax, 10.1609 a byte, top-1 10,048 of 55,483, 159,299 positions a second.
+- the same weights with the row divided once and no exponential: **4.8503 bits a character**, top-1 the same.
+- `COUNT=1`: 4.1711 / 3.3911 / 2.8501 / **2.7173** bits a character at depths one to four, unchanged.
+**What it says on the three requests.** `talk` on `وقال إن` at SAY=80 says eighty spaces. `agent` on `اقرأ
+/tmp/corpus/w100k24.txt` at SAY=60 says sixty spaces, after the rule read 100,002 bytes and kept 2,000 characters. `agent` on
+`شغّل ls /tmp/corpus` at SAY=40 says forty spaces. The row's highest is the space at every step, so the speaker repeats it: the
+second path ranks the eval better than chance - 10,048 top-1 - and its argmax is still the commonest symbol of the alphabet.
+**Checked.** Build, `cargo clippy --all-targets -- -D warnings` 0 errors, three tests, the default run as above, `COUNT=1` with
+the four DEPTH lines, and the three requests in both paths.
