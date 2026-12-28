@@ -104,16 +104,33 @@ impl Reply {
 pub fn get(raw: &str, opts: &Options, sink: &mut dyn FnMut(&[u8]) -> Result<(), Error>) -> Result<Reply, Error> {
     let started = Instant::now();
     let deadline = Deadline::new(opts.deadline);
+    let mut reply = follow(raw, opts.max_redirects, |url| once(url, opts, &deadline, sink))?;
+    reply.elapsed = started.elapsed();
+    Ok(reply)
+}
+
+/// The redirect chain, walked: the reply that ended it, carrying the addresses it went
+/// through on the way.
+///
+/// The chain is the reply's, and it used to be the loop's local: `Reply::redirects` was
+/// declared, documented as the chain, and never written to, so every reply said it had gone
+/// nowhere. The walk is a function of its own so the chain can be checked without a socket.
+fn follow(
+    raw: &str,
+    max_redirects: u8,
+    mut once: impl FnMut(&Url) -> Result<(Reply, Option<String>), Error>,
+) -> Result<Reply, Error> {
     let mut url = Url::parse(raw)?;
     let mut redirects: Vec<Url> = Vec::new();
     loop {
-        let (reply, location) = once(&url, opts, &deadline, sink)?;
+        let (mut reply, location) = once(&url)?;
         let Some(location) = location else {
-            return Ok(Reply { elapsed: started.elapsed(), ..reply });
+            reply.redirects = redirects;
+            return Ok(reply);
         };
-        if redirects.len() >= opts.max_redirects as usize {
+        if redirects.len() >= max_redirects as usize {
             return Err(Error::Redirect {
-                detail: format!("more than {} redirects in a row, the last one from {}", opts.max_redirects, url),
+                detail: format!("more than {max_redirects} redirects in a row, the last one from {url}"),
             });
         }
         let next = Url::resolve(&url, &location)?;
@@ -275,43 +292,39 @@ pub fn gunzip(data: &[u8], cap: u64) -> Result<Vec<u8>, Error> {
     if method != 8 {
         return Err(bad("the method is not deflate"));
     }
-    let flags = *data.get(3).ok_or_else(|| bad("no flags"))?;
+    let flags = Flags(*data.get(3).ok_or_else(|| bad("no flags"))?);
     let mut at = 10usize;
-    if flags & 0x04 != 0 {
+    if flags.has(Flags::FEXTRA) {
         // FEXTRA: a little-endian length, then that many bytes.
-        let len = u16::from_le_bytes([*data.get(at).ok_or_else(|| bad("no extra length"))?, *data.get(at + 1).ok_or_else(|| bad("no extra length"))?]);
-        at += 2 + len as usize;
+        let low = *data.get(at).ok_or_else(|| bad("no extra length"))?;
+        let high = *data.get(at + 1).ok_or_else(|| bad("no extra length"))?;
+        at += 2 + u16::from_le_bytes([low, high]) as usize;
     }
-    for mask in [0x08u8, 0x10] {
-        // FNAME, FCOMMENT: a zero-terminated string each.
-        if flags & mask != 0 {
-            while *data.get(at).ok_or_else(|| bad("a name that never ends"))? != 0 {
-                at += 1;
-            }
+    for (bit, what) in [(Flags::FNAME, "a name that never ends"), (Flags::FCOMMENT, "a comment that never ends")] {
+        // A zero-terminated string each, and the terminator is the whole of the bound: a
+        // stream that ends before it is a stream whose header has no end.
+        if !flags.has(bit) {
+            continue;
+        }
+        while *data.get(at).ok_or_else(|| bad(what))? != 0 {
             at += 1;
         }
+        at += 1;
     }
-    if flags & 0x02 != 0 {
+    if flags.has(Flags::FHCRC) {
         at += 2;
     }
-    let Some(body) = data.get(at..) else {
-        return Err(bad("the header is longer than the stream"));
-    };
-    let Some(plain) = body.get(..body.len().saturating_sub(8)) else {
-        return Err(bad("no trailer"));
-    };
-    let Some(trailer) = body.get(body.len() - 8..) else {
-        return Err(bad("no trailer"));
-    };
+    // The trailer is eight bytes, so a stream with fewer than that left has no body and no
+    // checksum, whatever its header said. This was `body.len() - 8` on a slice that could be
+    // shorter: a subtraction that wraps in a release build and panics in a test one.
+    let body = data.get(at..).filter(|body| body.len() >= 8).ok_or_else(|| bad("no trailer"))?;
+    let (plain, trailer) = body.split_at(body.len() - 8);
     let limit = usize::try_from(cap.min(256 << 20)).unwrap_or(256 << 20);
     let out = sigha_compress::deflate::inflate::inflate_limited(plain, Some(limit))
         .map_err(|e| bad(e.message()))?;
-    let want = u32::from_le_bytes([
-        *trailer.first().ok_or_else(|| bad("no checksum"))?,
-        *trailer.get(1).ok_or_else(|| bad("no checksum"))?,
-        *trailer.get(2).ok_or_else(|| bad("no checksum"))?,
-        *trailer.get(3).ok_or_else(|| bad("no checksum"))?,
-    ]);
+    let want = u32::from_le_bytes(
+        trailer.get(..4).and_then(|four| four.try_into().ok()).ok_or_else(|| bad("no checksum"))?,
+    );
     let got = sigha_compress::deflate::crc::crc32(&out);
     if want != got {
         return Err(bad("the checksum does not match what it decoded to"));
@@ -319,9 +332,72 @@ pub fn gunzip(data: &[u8], cap: u64) -> Result<Vec<u8>, Error> {
     Ok(out)
 }
 
+/// The gzip header's flags, as the format numbers them.
+///
+/// Only the four fields this reader has to walk past are named. FTEXT and the reserved bits
+/// change nothing about where the body starts, so they are not read at all, and a bit that is
+/// not named here is a bit the header may set and the reader may ignore.
+#[derive(Clone, Copy)]
+struct Flags(u8);
+
+impl Flags {
+    const FHCRC: u8 = 0x02;
+    const FEXTRA: u8 = 0x04;
+    const FNAME: u8 = 0x08;
+    const FCOMMENT: u8 = 0x10;
+
+    fn has(self, bit: u8) -> bool {
+        self.0 & bit != 0
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use crate::fetch::gunzip;
+    use std::time::Duration;
+
+    use sigha_net::url::Url;
+
+    use crate::fetch::{Reply, follow, gunzip};
+
+    /// A reply with nothing in it but what the chain reads: the status and the address.
+    fn answer(url: &Url, status: u16) -> Reply {
+        Reply {
+            status,
+            reason: String::new(),
+            url: url.clone(),
+            redirects: Vec::new(),
+            headers: Vec::new(),
+            bytes: 0,
+            delivered: 0,
+            elapsed: Duration::ZERO,
+        }
+    }
+
+    /// The chain a reply went through is part of the reply: a caller that reports a page
+    /// has to be able to say where it was asked for and where it was answered.
+    #[test]
+    fn the_redirects_a_reply_went_through_are_kept() {
+        let mut step = |url: &Url| {
+            Ok(match url.path.as_str() {
+                "/a" => (answer(url, 302), Some("/b".to_string())),
+                "/b" => (answer(url, 301), Some("https://example.org/c".to_string())),
+                _ => (answer(url, 200), None),
+            })
+        };
+        let reply = follow("https://example.org/a", 8, &mut step).expect("the chain ends");
+        assert_eq!(reply.status, 200);
+        assert_eq!(reply.url.path, "/c");
+        let walked: Vec<&str> = reply.redirects.iter().map(|url| url.path.as_str()).collect();
+        assert_eq!(walked, ["/a", "/b"]);
+    }
+
+    /// A chain that never ends is refused at the limit it was given, not followed.
+    #[test]
+    fn a_chain_past_the_limit_is_refused() {
+        let mut step = |url: &Url| Ok((answer(url, 302), Some("/again".to_string())));
+        let error = follow("https://example.org/a", 2, &mut step).err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(error.contains("more than 2 redirects"), "{error}");
+    }
 
     /// A gzip stream this module can check itself: the encoder in `sigha-compress`
     /// writes the DEFLATE, and the container is written here, so the check is of the
@@ -365,6 +441,28 @@ mod tests {
         wrapped[last] ^= 0xff;
         let error = gunzip(&wrapped, 1 << 20).err().map(|e| e.to_string()).unwrap_or_default();
         assert!(error.contains("checksum"), "{error}");
+    }
+
+    /// A header field that runs to the end of the stream leaves no body and no trailer:
+    /// the answer is an error, not an index past the end of what arrived.
+    #[test]
+    fn a_header_field_that_ends_early_is_refused() {
+        // the header, FEXTRA set, a zero length, and nothing after it: eighteen bytes,
+        // which is a header and a trailer's worth and not a body's
+        let stream = [0x1f, 0x8b, 8, 0x04, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0];
+        let error = gunzip(&stream, 1 << 20).err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(error.contains("trailer"), "{error}");
+    }
+
+    /// The same for a name: the field is walked past, and what is left is shorter than
+    /// the trailer the stream promises.
+    #[test]
+    fn a_name_that_leaves_no_trailer_is_refused() {
+        let mut stream = vec![0x1f, 0x8b, 8, 0x08, 0, 0, 0, 0, 0, 255];
+        stream.extend_from_slice(b"page\0");
+        stream.extend_from_slice(&[0, 0, 0]);
+        let error = gunzip(&stream, 1 << 20).err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(error.contains("trailer"), "{error}");
     }
 
     /// Not a gzip stream at all is named as such, not decoded into rubbish.
