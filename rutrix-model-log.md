@@ -331,7 +331,7 @@ number and the verdict. New experiments are appended here; this file is not repl
   numbers did not move: **4.1711 / 3.3911 / 2.8501 bits a character**, top-1 11,558 / 18,934 / 24,665, medians 5 / 3 / 2.
   The six numbers are cut out of the code's bits: the point takes the low nine, the dual the twelve above them plus their
   ones, **117 distinct points, 0 collisions**, and the round trip **23,900,000 in, 23,900,000 out, 0 differences**.
-- **Repo state:** `main` at `8831d0d` when this entry was written, which carries entries 50 to 70; entries 71 to 93's
+- **Repo state:** `main` at `8831d0d` when this entry was written, which carries entries 50 to 70; entries 71 to 94's
   patch is against it. Every experiment leaves as a patch against the main it was
   measured on, and the tree is returned to it. No branches are kept.
 - **The log domain (entry 75): no table, no division, and the cost is speed.** `ln2` from `2·atanh(1/3)` in 6 terms
@@ -2663,6 +2663,10 @@ product runs to hundreds of thousands, so the exponential underflows for every s
 distribution is one spike; the model's own price is the counts over the row's total, which is already the normalised
 exponential of the log-weight. It stays behind `W=1`; the default run and its numbers are untouched.
 
+- **The price without a reciprocal (entry 94).** `log2(norm) - log2(Re(exp_x · conj(S)))` and no reciprocal anywhere: the
+  path divides nothing, **0 divisions for 55,484 positions**, and the number does not move - **23.6497 bits a character**
+  against the model's 2.8501, top-1 1,395 of 55,484, 929,064 positions a second. The second reading re-measured at
+  **6.0110 / 5.4560 / 5.2066 / 5.0817** over windows one to four. The reciprocal was not the cause.
 ### 93. The agent loop: a rule picks the action, the model says the words
 Rule: the binary should work at least like an agent - a request on stdin, an action chosen from a small fixed set by rules
 and not by training, the action's result back in the context, and a reply in the model's own words, with no external tools
@@ -2680,3 +2684,21 @@ And `printf 'شغّل ls /tmp/corpus' | CORPUS=... rutrix agent` prints
 The words are the model's and they are poor, because a four-symbol character state cannot answer a question; what the loop
 adds is the action: the rule reads and runs, the result lands in the context, and the reply is the model's continuation of
 it. Nothing external is called and no library is linked.
+
+### 94. The price without a reciprocal: log2 of the norm less log2 of the real part
+Rule: the row's price straight from the integers - `log2(norm) - log2(Re(exp_x · conj(S)))` - with no reciprocal anywhere, so
+the prediction path divides nothing at all, and the two readings reported again beside the model's 2.8501.
+**The change.** The reciprocal at a fixed scale is gone: the row's denominator is the norm of the sum, each symbol's numerator
+is the real part of its exponential's product with that sum's conjugate, and the price is the difference of their logarithms.
+The run counts the divisions it takes: **0 for 55,484 positions**.
+**The numbers.** `W=1`: **23.6497 bits a character** and 13.1228 bits a byte, top-1 **1,395 of 55,484**, 65 positions fell
+back, **929,064 positions a second**. The shift moves nothing that matters: 16 gives 23.6497, 32 gives 23.6497, 44 gives
+23.6486.
+**The second reading, re-measured.** `ATT2=1`: **6.0110 / 5.4560 / 5.2066 / 5.0817 bits a character** at windows one to four
+(3.3354 / 3.0274 / 2.8891 / 2.8197 bits a byte), top-1 8,254 / 9,420 / 9,693 / 9,693, at 1,313,230 / 1,356,002 / 1,262,886 /
+1,357,816 positions a second.
+Verdict: the reciprocal was not the cause - the number is the same without it - so what breaks the row is upstream. The
+ring's real part is signed: a symbol whose product points the other way has no probability at all and is clamped to zero,
+and the norm of a sum of 117 exponentials is far larger than any single term, so the price charges the whole row for each
+symbol. A distribution whose parts can be negative cannot be a probability without a rule that makes them non-negative
+first; the model's own price never leaves the positive integers.
