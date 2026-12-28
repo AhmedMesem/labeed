@@ -1070,12 +1070,14 @@ pub fn run() {
 }
 
 mod model {
-//! The zero-information floor: what a model that knows nothing but frequency gets.
+//! The column direction: what comes before a word, not after it.
 //!
-//! Two floors and one reference. The unigram floor orders the candidates by how often they appear in the
-//! corpus, so the rank of the true word is its frequency rank and the pick is the most frequent word. The
-//! dictionary floor orders them by their place in the vocabulary, which is the order of first appearance,
-//! so the rank of the true word is its own index. The reference is the count of the transition matrix.
+//! The row of the matrix is what follows a word, the column is what precedes it, and a cell is both at
+//! once: `M[i][j]` is row `i` entry `j` and column `j` entry `i`, so an unnormalised column score with
+//! one word of context is the count itself. The column score here is the share of the candidate's own
+//! occurrences that the context accounts for, `M[context][candidate]` over the column total; with two
+//! words of context it is the product of the two shares; the combination is the row share times the
+//! column share.
 //!
 //!     CORPUS=/tmp/corpus/slice24.txt EVAL=/tmp/corpus/w100k24.txt ./target/release/rutrix
 //!
@@ -1196,14 +1198,14 @@ pub fn run() {
     }
 
     println!(
-        "SETTINGS|corpus {corpus_path} sha {} {} bytes|eval {eval_path} sha {} {} bytes|seed {seed}|the vocabulary is every distinct word of the corpus|the unigram floor orders the candidates by how often they appear in the corpus, so the rank of the true word is its frequency rank and the pick is the corpus's most frequent word|the dictionary floor orders them by their place in the vocabulary, which is the order of first appearance, so the rank of the true word is its own index|the count reference is the row of the transition matrix for the word before the position, the index breaking its ties|sampled every {SAMPLE}th position from the first, the first position excluded|measured",
+        "SETTINGS|corpus {corpus_path} sha {} {} bytes|eval {eval_path} sha {} {} bytes|seed {seed}|the vocabulary is every distinct word of the corpus|the row of the matrix is what comes after a word and the column is what comes before it, and a cell is both at once: M[i][j] is the row i entry j and the column j entry i, so an unnormalised column score with one word of context is the count itself|the column score is the share of the candidate's own occurrences that the context accounts for: M[context][candidate] divided by the column total, which is how often the candidate appears with any predecessor at all|with two words of context the score is the product of the two shares, so the column has to match both|the combination is the row share times the column share: M[context][candidate] over the row total, times M[context][candidate] over the column total|every score is kept as a fraction and compared exactly by cross multiplication|references: the count 21/1,342 and the unigram floor 4/848|sampled every {SAMPLE}th position from the first, the first position excluded|measured",
         sha256(&corpus),
         corpus.len(),
         sha256(&eval),
         eval.len()
     );
 
-    // the vocabulary, its frequencies, and the two orders
+    // the vocabulary, its frequency, and its rank by frequency
     let mut index: HashMap<&str, u32> = HashMap::new();
     let mut vocabulary: Vec<&str> = Vec::new();
     for word in &train_words {
@@ -1222,22 +1224,11 @@ pub fn run() {
             frequency[at as usize] += 1;
         }
     }
-    let mut by_frequency: Vec<u32> = (0..count_of_words as u32).collect();
-    by_frequency.sort_by(|a, b| {
-        frequency[*b as usize]
-            .cmp(&frequency[*a as usize])
-            .then(a.cmp(b))
-    });
-    let mut frequency_rank: Vec<u32> = vec![0; count_of_words];
-    for (rank, word) in by_frequency.iter().enumerate() {
-        frequency_rank[*word as usize] = rank as u32;
-    }
     println!(
-        "VOCABULARY|{count_of_words} distinct words in the corpus|chance for top-1 is 1 in {count_of_words}|the most frequent word appears {} times|measured",
-        frequency[by_frequency[0] as usize]
+        "VOCABULARY|{count_of_words} distinct words in the corpus|chance for top-1 is 1 in {count_of_words}|the column total of a word is how often it appears with a predecessor, which is its frequency less the times it opens the corpus|measured"
     );
 
-    // the count
+    // M, and its two totals
     let started = std::time::Instant::now();
     let mut pairs: HashMap<u64, u32> = HashMap::new();
     for pair in train_words.windows(2) {
@@ -1245,8 +1236,13 @@ pub fn run() {
         *pairs.entry(key).or_insert(0) += 1;
     }
     let mut rows: Vec<Vec<(u32, u32)>> = vec![Vec::new(); count_of_words];
+    let mut row_total: Vec<u64> = vec![0; count_of_words];
+    let mut column_total: Vec<u64> = vec![0; count_of_words];
     for (key, count) in &pairs {
-        rows[(key >> 32) as usize].push((*key as u32, *count));
+        let at = (key >> 32) as usize;
+        rows[at].push((*key as u32, *count));
+        row_total[at] += *count as u64;
+        column_total[(*key & 0xffff_ffff) as usize] += *count as u64;
     }
     let built = started.elapsed().as_secs_f64();
     println!(
@@ -1257,12 +1253,10 @@ pub fn run() {
         built
     );
 
-    let mut counts: Vec<u32> = vec![0; count_of_words];
-    let mut ranks: [Vec<u32>; 3] = [Vec::new(), Vec::new(), Vec::new()];
-    let mut differences: Vec<i64> = Vec::new();
-    let mut count_better = 0usize;
-    let mut count_worse = 0usize;
-    let mut count_level = 0usize;
+    let mut first: Vec<u32> = vec![0; count_of_words];
+    let mut second: Vec<u32> = vec![0; count_of_words];
+    let mut ranks: [Vec<u32>; 4] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+    let mut empty = [0usize; 4];
     let mut scored = 0usize;
     let mut unranked = 0usize;
     let mut compared = 0u64;
@@ -1271,36 +1265,77 @@ pub fn run() {
             match index.get(word.as_str()) {
                 Some(target) => {
                     let target = *target as usize;
-                    let previous_word = index_of(&held_words[at - 1]);
-                    for value in counts.iter_mut() {
+                    let previous = index_of(&held_words[at - 1]);
+                    let earlier = if at >= 2 {
+                        index_of(&held_words[at - 2])
+                    } else {
+                        unknown
+                    };
+                    for value in first.iter_mut() {
                         *value = 0;
                     }
-                    if previous_word != unknown {
-                        for (column, count) in &rows[previous_word as usize] {
-                            counts[*column as usize] = *count;
+                    for value in second.iter_mut() {
+                        *value = 0;
+                    }
+                    if previous != unknown {
+                        for (column, count) in &rows[previous as usize] {
+                            first[*column as usize] = *count;
                         }
                     }
-                    let c_true = counts[target];
-                    let mut better = 0u32;
-                    for (k, count) in counts.iter().enumerate() {
-                        if *count > c_true || (*count == c_true && k < target) {
-                            better += 1;
+                    if earlier != unknown {
+                        for (column, count) in &rows[earlier as usize] {
+                            second[*column as usize] = *count;
                         }
-                        compared += 1;
                     }
-                    let unigram_rank = frequency_rank[target] + 1;
-                    let dictionary_rank = target as u32 + 1;
-                    let count_rank = better + 1;
-                    ranks[0].push(unigram_rank);
-                    ranks[1].push(dictionary_rank);
-                    ranks[2].push(count_rank);
-                    differences.push(unigram_rank as i64 - count_rank as i64);
-                    if count_rank < unigram_rank {
-                        count_better += 1;
-                    } else if count_rank > unigram_rank {
-                        count_worse += 1;
+                    let row = if previous == unknown {
+                        1u64
                     } else {
-                        count_level += 1;
+                        row_total[previous as usize].max(1)
+                    };
+                    let c_true = first[target];
+                    let d_true = second[target];
+                    let col_true = column_total[target].max(1);
+                    let mut better = [0u32; 4];
+                    let mut any = [false; 4];
+                    for k in 0..count_of_words {
+                        let col = column_total[k].max(1);
+                        if first[k] > c_true || (first[k] == c_true && k < target) {
+                            better[0] += 1;
+                        }
+                        let left = first[k] as u64 * col_true;
+                        let right = c_true as u64 * col;
+                        if left > right || (left == right && k < target) {
+                            better[1] += 1;
+                        }
+                        if left > 0 {
+                            any[1] = true;
+                        }
+                        let left = first[k] as u64 * second[k] as u64 * col_true * col_true;
+                        let right = c_true as u64 * d_true as u64 * col * col;
+                        if left > right || (left == right && k < target) {
+                            better[2] += 1;
+                        }
+                        if left > 0 {
+                            any[2] = true;
+                        }
+                        let left = first[k] as u64 * first[k] as u64 * col_true * row;
+                        let right = c_true as u64 * c_true as u64 * col * row;
+                        if left > right || (left == right && k < target) {
+                            better[3] += 1;
+                        }
+                        if left > 0 {
+                            any[3] = true;
+                        }
+                        if first[k] > 0 {
+                            any[0] = true;
+                        }
+                        compared += 4;
+                    }
+                    for f in 0..4 {
+                        ranks[f].push(better[f] + 1);
+                        if !any[f] {
+                            empty[f] += 1;
+                        }
                     }
                     scored += 1;
                 }
@@ -1316,8 +1351,13 @@ pub fn run() {
         unranked,
         count_of_words
     );
-    let names = ["unigram_floor", "dictionary_floor", "count_reference"];
-    for f in 0..3 {
+    let names = [
+        "count_reference",
+        "column_share_one_word",
+        "column_share_two_words",
+        "row_share_times_column_share",
+    ];
+    for f in 0..4 {
         let mut sorted = ranks[f].clone();
         sorted.sort_unstable();
         let n = sorted.len().max(1);
@@ -1325,7 +1365,7 @@ pub fn run() {
         let mean = sorted.iter().map(|r| *r as f64).sum::<f64>() / n as f64;
         let median = sorted[sorted.len() / 2];
         println!(
-            "RANK|{f}|{}|{n} positions|top-1 {} of {}|top-10 {}|top-100 {}|top-1000 {}|mean rank {:.1}|median rank {}|chance 1 in {}|measured",
+            "RANK|{f}|{}|{n} positions|top-1 {} of {}|top-10 {}|top-100 {}|top-1000 {}|mean rank {:.1}|median rank {}|{} of {n} positions have no evidence at all|chance 1 in {}|measured",
             names[f],
             top(1),
             n,
@@ -1334,20 +1374,12 @@ pub fn run() {
             top(1000),
             mean,
             median,
+            empty[f],
             count_of_words
         );
     }
-    differences.sort_unstable();
-    let n = differences.len().max(1);
-    let difference_mean = differences.iter().map(|d| *d as f64).sum::<f64>() / n as f64;
-    let difference_median = differences[differences.len() / 2];
-    let big = differences.iter().filter(|d| **d > 1_000).count();
-    let small = differences.iter().filter(|d| **d >= -1_000 && **d <= 1_000).count();
     println!(
-        "GAP|the count beats the unigram floor at {count_better} of {scored} positions, loses to it at {count_worse} and ties at {count_level}|the mean of (floor rank minus count rank) is {difference_mean:.1} and its median is {difference_median}|{big} positions are more than 1,000 ranks better than the floor and {small} are within 1,000 either way|measured"
-    );
-    println!(
-        "COST|{compared} comparisons over {scored} positions in {:.1} s including {} s for M|measured",
+        "COST|{compared} score comparisons over {scored} positions in {:.1} s including {} s for M|measured",
         spent, built
     );
 
