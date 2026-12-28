@@ -1070,13 +1070,13 @@ pub fn run() {
 }
 
 mod model {
-//! The two regimes: the count where the word is in the row, the frequency where it is not.
+//! Three levels: the previous word's row, then the two previous words' row, then the frequency.
 //!
-//! The count rank of a candidate is the size of the row's tail at or above its count, and the frequency
-//! rank is its place in the corpus. The switch between them is structural and not fitted: a candidate
-//! that appears in the context word's row at all is ranked by its count rank, and a candidate that does
-//! not is ranked by its frequency rank. The condition is count greater than zero, which is a fact about
-//! the data; there is no minimum, no weight and no constant.
+//! A candidate that appears in the row of the previous word at all is ranked by that count; one that does
+//! not but appears in the row of the previous two words together is ranked by that count; one that
+//! appears in neither is ranked by its corpus frequency. Every level is decided by the same structural
+//! question - is the candidate present here at all - so there is no threshold, no weight and no smoothing
+//! constant, and the two-word level costs one more table.
 //!
 //!     CORPUS=/tmp/corpus/slice24.txt EVAL=/tmp/corpus/w100k24.txt ./target/release/rutrix
 //!     CORPUS=/tmp/corpus/slice24.txt EVAL=/tmp/corpus/w100k24.txt ./target/release/rutrix scaling
@@ -1199,7 +1199,7 @@ pub fn run() {
     }
 
     println!(
-        "SETTINGS|corpus {corpus_path} sha {} {} bytes|eval {eval_path} sha {} {} bytes|seed {seed}|the vocabulary is every distinct word of the corpus|the count rank of a candidate is one more than the number of candidates with a higher count, plus the ones with the same count and a lower place in the vocabulary|the frequency rank of a candidate is its place in the corpus by frequency, the same tie-break|the rule is a structural switch and nothing else: a candidate that appears in the context word's row at all is ranked by its count rank, and a candidate that does not appear in the row is ranked by its frequency rank, so the condition is count greater than zero, which is a fact about the data and not a threshold|no minimum, no weight and no fitted constant|two readings of the same switch are measured: the switch gives every candidate one rank and the order is by that rank, and the same switch with the words outside the row placed strictly below every word inside it, the second one printed so the difference is a number|every score is an integer and two scores are compared as they are, with no division and no ratio inside the loop|the fusion of entry 38 is recomputed beside it for comparison|sampled every {SAMPLE}th position from the first, the first position excluded, and only those whose true word is in the vocabulary|measured",
+        "SETTINGS|corpus {corpus_path} sha {} {} bytes|eval {eval_path} sha {} {} bytes|seed {seed}|the vocabulary is every distinct word of the corpus|level 1 is the row of the previous word: a candidate whose count after the previous word is above zero is ranked by that count|level 2 is the row of the previous two words taken together: a candidate that level 1 does not have and whose count after that pair is above zero is ranked by that count|level 3 is the corpus frequency, which is the unigram floor|each level is decided by the same structural question, is the candidate present at this level at all, so there is no threshold, no weight and no smoothing constant|the blocks are ordered by level, then by the level's own rank, then by the vocabulary's index, which is the reading of the switch that entry 40 measured and the one the line uses|every score is an integer and two scores are compared as they are, with no division and no ratio inside the loop|the two-level switch of entry 40 is recomputed beside it for comparison|sampled every {SAMPLE}th position from the first, the first position excluded, and only those whose true word is in the vocabulary|measured",
         sha256(&corpus),
         corpus.len(),
         sha256(&eval),
@@ -1231,6 +1231,15 @@ pub fn run() {
         model.built
     );
 
+    let trigram_started = std::time::Instant::now();
+    let trigrams = trigram_table(&train_words, &index);
+    let trigram_built = trigram_started.elapsed().as_secs_f64();
+    println!(
+        "TRIGRAM|{} distinct three-word rows over {count_of_words} words|{} bytes as one sorted table of sixteen bytes a row|built in {trigram_built:.1} s|the row of a pair is the range of the table with that pair's key, found by binary search|measured",
+        trigrams.len(),
+        trigrams.len() * 16
+    );
+
     let mut positions: Vec<usize> = Vec::new();
     for (at, word) in held_words.iter().enumerate() {
         if at % SAMPLE == 0 && at > 0 && index.contains_key(word.as_str()) {
@@ -1239,50 +1248,64 @@ pub fn run() {
     }
     let started = std::time::Instant::now();
     let mut counts: Vec<u32> = vec![0; count_of_words];
+    let mut pair_counts: Vec<u32> = vec![0; count_of_words];
     let mut histogram: Vec<u32> = Vec::new();
     let mut higher: Vec<u32> = Vec::new();
     let mut seen: Vec<u32> = Vec::new();
     let mut count_rank: Vec<u32> = vec![0; count_of_words];
-    let mut fused: Vec<u32> = vec![0; count_of_words];
-    let mut switched: Vec<u32> = vec![0; count_of_words];
     let mut switched_below: Vec<u32> = vec![0; count_of_words];
-    let mut ranked: [Vec<u32>; 5] = [
-        Vec::new(),
-        Vec::new(),
-        Vec::new(),
-        Vec::new(),
-        Vec::new(),
-    ];
-    let mut in_row = 0usize;
-    let mut out_of_row = 0usize;
+    let mut ranked: [Vec<u32>; 4] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+    let mut level_one = 0usize;
+    let mut level_two = 0usize;
+    let mut level_three = 0usize;
     let mut empty_rows = 0usize;
-    let mut in_row_count_better = 0usize;
-    let mut in_row_count_worse = 0usize;
-    let mut in_row_tie = 0usize;
-    let mut out_row_count_better = 0usize;
-    let mut out_row_count_worse = 0usize;
-    let mut out_row_tie = 0usize;
+    let mut pair_rows = 0usize;
     let mut compared = 0u64;
+    let mut violations = 0usize;
     for &at in &positions {
         let previous = index_of(&held_words[at - 1]);
+        let earlier = if at >= 2 {
+            index_of(&held_words[at - 2])
+        } else {
+            unknown
+        };
         let target = index[held_words[at].as_str()] as usize;
         for value in counts.iter_mut() {
             *value = 0;
         }
+        for value in pair_counts.iter_mut() {
+            *value = 0;
+        }
         let mut total = 0usize;
+        let mut support = 0usize;
         if previous != unknown {
             for (column, count) in &model.rows[previous as usize] {
                 counts[*column as usize] = *count;
             }
             total = model.row_total[previous as usize] as usize;
+            support = model.rows[previous as usize].len();
         }
-        let support = if previous == unknown {
-            0
-        } else {
-            model.rows[previous as usize].len()
-        };
         if support == 0 {
             empty_rows += 1;
+        }
+        let mut pair_support = 0usize;
+        let key = if previous != unknown && earlier != unknown {
+            ((earlier as u64) << 32) | previous as u64
+        } else {
+            u64::MAX
+        };
+        if key != u64::MAX {
+            let row = trigram_row(&trigrams, key);
+            pair_support = row.len();
+            for (_, column, count) in row {
+                pair_counts[*column as usize] = *count;
+                if counts[*column as usize] == 0 {
+                    violations += 1;
+                }
+            }
+        }
+        if pair_support > 0 {
+            pair_rows += 1;
         }
         histogram.clear();
         histogram.resize(total + 2, 0);
@@ -1303,76 +1326,72 @@ pub fn run() {
             seen[*count as usize] += 1;
         }
         for (k, count) in counts.iter().enumerate() {
-            let rank = count_rank[k];
-            let floor = frequency_rank[k] + 1;
-            fused[k] = rank.min(floor);
-            if *count > 0 {
-                switched[k] = rank;
-                switched_below[k] = rank;
+            switched_below[k] = if *count > 0 {
+                count_rank[k]
             } else {
-                switched[k] = floor;
-                switched_below[k] = support as u32 + floor;
-            }
+                support as u32 + frequency_rank[k] + 1
+            };
         }
-        let truth = fused[target];
+        let truth = switched_below[target];
         let mut better = 0u32;
-        for (k, value) in fused.iter().enumerate() {
+        for (k, value) in switched_below.iter().enumerate() {
             if *value < truth || (*value == truth && k < target) {
                 better += 1;
             }
         }
         ranked[2].push(better + 1);
-        for which in [3usize, 4] {
-            let keys = if which == 3 { &switched } else { &switched_below };
-            let truth = keys[target];
-            let mut better = 0u32;
-            for (k, value) in keys.iter().enumerate() {
-                if *value < truth || (*value == truth && k < target) {
+        let bigram_count = counts[target];
+        let pair_count = pair_counts[target];
+        let rank_three = if bigram_count > 0 {
+            level_one += 1;
+            count_rank[target]
+        } else if pair_count > 0 {
+            level_two += 1;
+            let mut better = support as u32;
+            if key != u64::MAX {
+                for (_, column, count) in trigram_row(&trigrams, key) {
+                    if *count > pair_count || (*count == pair_count && (*column as usize) < target) {
+                        better += 1;
+                    }
+                }
+            }
+            better + 1
+        } else {
+            level_three += 1;
+            let mut better = support as u32;
+            for (k, count) in counts.iter().enumerate() {
+                if *count == 0
+                    && (frequency_rank[k] < frequency_rank[target]
+                        || (frequency_rank[k] == frequency_rank[target] && k < target))
+                {
                     better += 1;
                 }
             }
-            ranked[which].push(better + 1);
-        }
-        compared += 3 * count_of_words as u64;
+            better + 1
+        };
+        ranked[3].push(rank_three);
+        compared += count_of_words as u64;
         ranked[0].push(count_rank[target]);
         ranked[1].push(frequency_rank[target] + 1);
-        let count_side = count_rank[target];
-        let floor_side = frequency_rank[target] + 1;
-        if counts[target] > 0 {
-            in_row += 1;
-            if count_side < floor_side {
-                in_row_count_better += 1;
-            } else if count_side > floor_side {
-                in_row_count_worse += 1;
-            } else {
-                in_row_tie += 1;
-            }
-        } else {
-            out_of_row += 1;
-            if count_side < floor_side {
-                out_row_count_better += 1;
-            } else if count_side > floor_side {
-                out_row_count_worse += 1;
-            } else {
-                out_row_tie += 1;
-            }
-        }
     }
     let spent = started.elapsed().as_secs_f64();
 
     println!(
-        "SAMPLE|{} positions|{empty_rows} of them have an empty row for the context word|{count_of_words} words in the vocabulary|measured",
+        "SAMPLE|{} positions|{empty_rows} of them have an empty row for the previous word|{pair_rows} have a non-empty row for the two previous words together|{count_of_words} words in the vocabulary|measured",
         positions.len()
     );
     println!(
-        "REGIME|the true word appears in the context word's row at {in_row} positions and does not at {out_of_row}|in the row the count's rank is better than the floor's at {in_row_count_better}, worse at {in_row_count_worse} and equal at {in_row_tie}|out of the row it is better at {out_row_count_better}, worse at {out_row_count_worse} and equal at {out_row_tie}|measured"
+        "VIOLATIONS|{violations} candidates over the 179 positions have a count above zero after the two previous words and a count of zero after the previous word alone|measured"
+    );
+    println!(
+        "LEVELS|level 1 decides {level_one} positions, level 2 decides {level_two} and level 3 decides {level_three}|of the {} positions the bigram leaves empty, the two-word level decides {level_two} and leaves {level_three} to the frequency|measured",
+        level_two + level_three
     );
     let names = [
         "count_reference",
         "unigram_floor",
-        "fusion_smaller_rank",
-        "switch_one_rank",
-        "switch_out_of_row_below",
+        "switch_two_levels",
+        "switch_three_levels",
     ];
     for (which, name) in names.iter().enumerate() {
         let mut sorted = ranked[which].clone();
@@ -1380,11 +1399,11 @@ pub fn run() {
         print_rank(which, name, &sorted, count_of_words);
     }
     println!(
-        "COST|{compared} comparisons over {} positions|{} comparisons and {} operations per position, six passes over the vocabulary of {count_of_words}|{:.1} s|no division and no ratio in the loop|measured",
+        "COST|{compared} comparisons over {} positions|{} comparisons and {} operations per position, four passes over the vocabulary of {count_of_words}|{spent:.1} s|{} bytes of trigram table|no division and no ratio in the loop|measured",
         positions.len(),
-        3 * count_of_words,
-        6 * count_of_words,
-        spent
+        count_of_words,
+        4 * count_of_words,
+        trigrams.len() * 16
     );
 
 }
@@ -1580,6 +1599,35 @@ pub fn scaling() {
         spent
     );
 
+}
+
+/// Every three words in a row: the key of the two-word context, the word that follows it and how often,
+/// as one table sorted by key and word. The key packs the two context words the same way the bigram table
+/// packs its pair, so a row is the range of the table with that key and no second map is needed.
+fn trigram_table(words: &[String], index: &HashMap<&str, u32>) -> Vec<(u64, u32, u32)> {
+    let mut table: Vec<(u64, u32, u32)> = Vec::with_capacity(words.len().saturating_sub(2));
+    for window in words.windows(3) {
+        let first = index[window[0].as_str()] as u64;
+        let second = index[window[1].as_str()] as u64;
+        let third = index[window[2].as_str()];
+        table.push(((first << 32) | second, third, 1));
+    }
+    table.sort_unstable_by_key(|row| (row.0, row.1));
+    let mut merged: Vec<(u64, u32, u32)> = Vec::with_capacity(table.len());
+    for (key, word, count) in table {
+        match merged.last_mut() {
+            Some(last) if last.0 == key && last.1 == word => last.2 += count,
+            _ => merged.push((key, word, count)),
+        }
+    }
+    merged
+}
+
+/// The row of one two-word context: the range of the trigram table with that key, by binary search.
+fn trigram_row(table: &[(u64, u32, u32)], key: u64) -> &[(u64, u32, u32)] {
+    let start = table.partition_point(|row| row.0 < key);
+    let end = table.partition_point(|row| row.0 <= key);
+    &table[start..end]
 }
 
 /// The count model of a text: the vocabulary in the order of first appearance, the frequency of every
