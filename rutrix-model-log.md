@@ -331,8 +331,8 @@ number and the verdict. New experiments are appended here; this file is not repl
   numbers did not move: **4.1711 / 3.3911 / 2.8501 bits a character**, top-1 11,558 / 18,934 / 24,665, medians 5 / 3 / 2.
   The six numbers are cut out of the code's bits: the point takes the low nine, the dual the twelve above them plus their
   ones, **117 distinct points, 0 collisions**, and the round trip **23,900,000 in, 23,900,000 out, 0 differences**.
-- **Repo state:** `main` at `1bcd063` when this entry was written, which carries entries 50 to 106; entry 107's
-  patch is against it. Every experiment leaves as a patch against the main it was
+- **Repo state:** `main` at `2e49ebd` when this entry was written, which carries entries 50 to 107; entries 108 and
+  109's patch is against it. Every experiment leaves as a patch against the main it was
   measured on, and the tree is returned to it. No branches are kept.
 - **The log domain (entry 75): no table, no division, and the cost is speed.** `ln2` from `2·atanh(1/3)` in 6 terms
   (Q24 11,629,072, relative error 6.85e-7), `ln(1+y)` 160 terms at y=1 and 19 at y=1/2, the exp series 35 terms at -ln2,
@@ -3023,3 +3023,43 @@ that is given a key of the counts path without `COUNT=1` prints one line naming 
 that it answers at all, not that it answers well.
 **Checked.** Build, `cargo clippy --all-targets -- -D warnings` 0 errors, three tests, the default run, `COUNT=1`, the four
 requests above, and the warning with one key and with two.
+### 108. The counts path is gone, and the shared path is the only one
+Rule: the owner's decision - remove everything of the counts path from the tree: `COUNT`, the table and the counts, the tiers and
+the memory on disk, the discount, the depth, the merge, the escape, the window and every key they read. The shared path -
+attention, the matrix and the softmax - is the only one, and the log and the history stay as they are.
+**What was removed.** The packed table and its reader, the counts' depth and its laws, the two tiers and their inequality, the
+memory on disk with its packing and its clock, the discount, the merge, the escape, the window and the price of a day, the stream
+and the bench and the point and the tally and the symbol table, and the keys they read: `COUNT`, `DEPTHS`, `TABLE`, `DISCOUNT`,
+`IN_SAMPLE`, `MERGE`, `SHIFT`, `W`, `ATT`, `K`, `ORDER`, `MEMORY`, `NOW`, `CHARACTERS_A_DAY`, `WINDOW`, `STREAM`.
+**What stays.** The encoder and the point of a symbol, the attention over the context, the alphabet by the alphabet learned by the
+outer product, the softmax built by squaring, the run's numbers, `talk` and `agent`, the log and the history.
+**The size.** The file went from 4,301 lines to **731**: **3,570 lines removed**.
+**The numbers.** The default run: 13,150,015 positions, 117 by 117 weights, **109,512 bytes**, learned in **1.19 s**, **18.3120
+bits a character**, 10.1609 a byte, top-1 **10,048 of 55,483**, 157,432 positions a second.
+**The words.** `وقال إن` at SAY=40: forty spaces. `وقال إن hello` at SAY=40: forty spaces. `اقرأ /tmp/corpus/w100k24.txt` at
+SAY=40, after the rule read 100,002 bytes and kept 2,000 characters: forty spaces. `شغّل ls /tmp/corpus` at SAY=40, after 175
+bytes came back: forty spaces.
+**Checked.** Build, `cargo clippy --all-targets -- -D warnings` 0 errors, the three test lines ok, the default run and the four
+requests above; `COUNT=1` now changes nothing, because there is no counts path left to switch to.
+
+### 109. The rank three tensor, and its weights are points of the ring
+Rule: the owner asked for a tensor rather than a matrix - `W[i][j][k]`, learned by the triple product `x_i · x_j · y_k`, the
+prediction summed over `i` and `j` for every `k`, the row normalized once - and then for the weights to be points of the ring and
+every product a ring product, with the score taken from the representation itself.
+**What was built.** `W` is the alphabet cubed, every weight a point of `ℤ[ω]`, so two numbers a weight. `x` is the difference of a
+symbol's point from the state, which is a point too; the learning adds the ring product `x_i · x_j` to the point the symbol that
+came holds; and the score of a symbol is the ring's own inner product of that product against its weight, `a·conj(b)`, summed
+over `i` and `j`. `MATRIX=1` keeps the matrix the path grew from.
+**The numbers**, `slice24` (sha `e5059a34...`, 23,900,000 bytes, 117 symbols) and `w100k24` (sha `ed769325...`, 55,488
+characters), four symbols of context, learned from the first 1,000,000 characters because the whole corpus takes longer than the
+measurement window:
+- 1,000,000 characters learned in **17.07 s**; the weights are **117 by 117 by 117**, **25,625,808 bytes**.
+- the eval: **18.0645 bits a character**, 10.0236 a byte, top-1 **10,048 of 55,483**, **889 positions a second**.
+- the matrix of entry 106 on the whole corpus: 18.3120 bits a character, top-1 the same 10,048, 109,512 bytes, 157,432 positions
+  a second.
+- the counts, removed in entry 108: 2.7173 bits a character, top-1 27,038.
+**What the tensor bought.** 0.2475 of a bit a character over the matrix, with the same top-1 - and it costs 234 times the weights
+and a hundred and seventy seven times the time of a position. Learning the whole corpus at this rate would be about four
+minutes.
+**Checked.** Build, `cargo clippy --all-targets -- -D warnings` 0 errors, the three test lines, the run above, and the same run
+with `MATRIX=1` for the matrix.
