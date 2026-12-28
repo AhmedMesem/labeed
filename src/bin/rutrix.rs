@@ -1355,17 +1355,12 @@ fn word_char(c: char) -> bool {
 }
 
 /// The function words: the determiners, the pronouns, the prepositions and the copula. They carry
-/// no meaning a set of points can hold, so with FILTER_WORDS set they leave the text before
-/// anything counts them.
+/// no meaning a set of points can hold, so they leave the text before anything counts them. This
+/// is part of the model, not a setting: there is no run without it.
 const FUNCTION_WORDS: [&str; 18] = [
     "الذي", "التي", "الذين", "هذا", "هذه", "ذلك", "كان", "كانت", "إن", "أن", "ما", "من", "في",
     "على", "إلى", "هو", "هي", "و",
 ];
-
-fn filtering() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("FILTER_WORDS").is_ok())
-}
 
 /// Every word of the text, with nothing dropped.
 fn words_all(text: &[u8]) -> Vec<String> {
@@ -1391,9 +1386,6 @@ fn words_all(text: &[u8]) -> Vec<String> {
 /// The words the model sees: the same list with the function words dropped when the filter is on.
 pub fn words_of(text: &[u8]) -> Vec<String> {
     let all = words_all(text);
-    if !filtering() {
-        return all;
-    }
     all.into_iter()
         .filter(|w| !FUNCTION_WORDS.contains(&w.as_str()))
         .collect()
@@ -1620,7 +1612,7 @@ pub fn run() {
     };
     let train = encode(&corpus);
     let held = encode(&eval);
-    if filtering() {
+    {
         let all_train = words_all(&corpus).len();
         let all_held = words_all(&eval).len();
         println!(
@@ -1757,6 +1749,17 @@ pub fn run() {
                 total += w;
             }
             let target = held[at];
+            if at == window {
+                let lo = shares.iter().cloned().fold(f64::MAX, f64::min);
+                let hi = shares.iter().cloned().fold(0f64, f64::max);
+                let mean = total / shares.len() as f64;
+                println!(
+                    "SPREAD|{} candidates|s min {lo:.9}|s max {hi:.9}|s mean {mean:.9}|max over mean {:.4}|target s {:.9}|total {total:.6}|measured",
+                    shares.len(),
+                    hi / mean,
+                    shares[target]
+                );
+            }
             bits += -(shares[target] / total).log2();
             positions += 1;
             if shares
