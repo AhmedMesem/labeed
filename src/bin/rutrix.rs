@@ -19,6 +19,9 @@
 //!     CORPUS=/tmp/corpus/slice24.txt EVAL=/tmp/corpus/w100k24.txt ./target/release/rutrix inequalities
 //!     CORPUS=/tmp/corpus/slice24.txt EVAL=/tmp/corpus/w100k24.txt ./target/release/rutrix matrix
 //!     CORPUS=/tmp/corpus/slice24.txt EVAL=/tmp/corpus/w100k24.txt ./target/release/rutrix kn
+//!     CORPUS=/tmp/corpus/slice24.txt EVAL=/tmp/corpus/w100k24.txt ./target/release/rutrix chain
+//!     CORPUS=/tmp/corpus/slice24.txt EVAL=/tmp/corpus/w100k24.txt ./target/release/rutrix parts
+//!     CORPUS=/tmp/corpus/slice24.txt EVAL=/tmp/corpus/w100k24.txt ./target/release/rutrix blend
 //!     CORPUS=/tmp/corpus/slice24.txt ./target/release/rutrix roundtrip
 //!
 //! Every number printed here carries the slice it was measured on and the seed on the same line. The log
@@ -1505,6 +1508,473 @@ pub fn kneser_ney() {
     );
 }
 
+/// The blend of Kneser-Ney and the count-plus-prediction distribution, on a grid of the mixing weight, with the
+/// cross-entropy, the pick and the median at every point of the grid. The weight is fitted on the same 179
+/// positions, which is stated plainly: it is a measured number on this slice and not a number chosen by hand,
+/// and its honest cost is that it was fitted where it is measured.
+pub fn blend() {
+    let (corpus_path, corpus, eval_path, eval, seed) = texts();
+    println!(
+        "SETTINGS|corpus {corpus_path} sha {} {} bytes|eval {eval_path} sha {} {} bytes|seed {seed}|the vocabulary is every distinct word of the corpus|Kneser-Ney is the discounted count over the row's total plus the discount times the row's continuation count over the row's total times the continuation share of the column, with the discount the cells seen once over the cells seen once plus twice the cells seen twice|the second distribution is the count plus the prediction over twice the row's total times the corpus's words, the prediction being the row's total times the column's total over the corpus's words|the blend is lambda times the first plus one minus lambda times the second, and lambda runs over a grid of eighths from zero to one|every point of the grid is measured on the same 179 positions, and the weight is therefore fitted where it is measured, which is stated rather than hidden|the rank at each point is by the blended probability, ties by the vocabulary's index|no threshold and no constant is chosen by hand beyond the weight itself|sampled every {SAMPLE}th position from the first, the first position excluded, and only those whose true word is in the vocabulary|measured",
+        sha256(&corpus),
+        corpus.len(),
+        sha256(&eval),
+        eval.len()
+    );
+
+    let train_words = words_of(&corpus);
+    let held_words = words_of(&eval);
+    let model = count_model(&train_words);
+    let count_of_words = model.vocabulary.len();
+    let words_in_corpus = train_words.len() as u64;
+    let mut index: HashMap<&str, u32> = HashMap::new();
+    for (k, word) in model.vocabulary.iter().enumerate() {
+        index.insert(word.as_str(), k as u32);
+    }
+    let unknown = u32::MAX;
+    let index_of = |w: &str| -> u32 { index.get(w).copied().unwrap_or(unknown) };
+    let mut continuation: Vec<u64> = vec![0; count_of_words];
+    let mut column_total: Vec<u64> = vec![0; count_of_words];
+    let mut once = 0u64;
+    let mut twice = 0u64;
+    let mut cells = 0u64;
+    for row in &model.rows {
+        for (column, count) in row {
+            continuation[*column as usize] += 1;
+            column_total[*column as usize] += u64::from(*count);
+            cells += 1;
+            match count {
+                1 => once += 1,
+                2 => twice += 1,
+                _ => {}
+            }
+        }
+    }
+    let discount_denominator = (once + 2 * twice).max(1) as f64;
+    let discount = once as f64 / discount_denominator;
+
+    let mut positions: Vec<usize> = Vec::new();
+    for (at, word) in held_words.iter().enumerate() {
+        if at % SAMPLE == 0 && at > 0 && index.contains_key(word.as_str()) {
+            positions.push(at);
+        }
+    }
+    let mut counts: Vec<u32> = vec![0; count_of_words];
+    let mut kn: Vec<f64> = vec![0.0; count_of_words];
+    let mut pmi: Vec<f64> = vec![0.0; count_of_words];
+    let mut grid: Vec<(f64, f64, usize, Vec<u32>)> = Vec::new();
+    let started = std::time::Instant::now();
+    for &at in &positions {
+        let previous = index_of(&held_words[at - 1]);
+        let target = index[held_words[at].as_str()] as usize;
+        for value in counts.iter_mut() {
+            *value = 0;
+        }
+        let mut row_total = 0u64;
+        let mut row_continuation = 0u64;
+        if previous != unknown {
+            for (column, count) in &model.rows[previous as usize] {
+                counts[*column as usize] = *count;
+            }
+            row_total = u64::from(model.row_total[previous as usize]);
+            row_continuation = model.rows[previous as usize].len() as u64;
+        }
+        for (k, count) in counts.iter().enumerate() {
+            kn[k] = if row_total == 0 {
+                continuation[k] as f64 / cells as f64
+            } else {
+                (f64::from(*count) - discount).max(0.0) / row_total as f64
+                    + discount * row_continuation as f64 / row_total as f64 * continuation[k] as f64
+                        / cells as f64
+            };
+            pmi[k] = if row_total == 0 {
+                column_total[k] as f64 / words_in_corpus as f64
+            } else {
+                (u64::from(*count) * words_in_corpus + row_total * column_total[k]) as f64
+                    / (2 * row_total * words_in_corpus) as f64
+            };
+        }
+        if grid.is_empty() {
+            for step in 0..=8u32 {
+                grid.push((
+                    f64::from(step) / 8.0,
+                    0.0,
+                    0,
+                    Vec::with_capacity(positions.len()),
+                ));
+            }
+        }
+        for point in grid.iter_mut() {
+            let weight = point.0;
+            let probability = weight * kn[target] + (1.0 - weight) * pmi[target];
+            point.1 -= probability.log2();
+            let mut better = 0u32;
+            for k in 0..count_of_words {
+                let other = weight * kn[k] + (1.0 - weight) * pmi[k];
+                if other > probability || (other == probability && k < target) {
+                    better += 1;
+                }
+            }
+            point.3.push(better + 1);
+            if better == 0 {
+                point.2 += 1;
+            }
+        }
+    }
+    let spent = started.elapsed().as_secs_f64();
+    let n = positions.len() as f64;
+    let mut best = (f64::MAX, 0.0, 0usize, 0u32);
+    for point in &grid {
+        let entropy = point.1 / n;
+        let mut sorted = point.3.clone();
+        sorted.sort_unstable();
+        let median = sorted[sorted.len() / 2];
+        println!(
+            "BLEND|weight {:.4}|H {entropy:.4}|top-1 {} of 179|median rank {median}|measured",
+            point.0, point.2
+        );
+        if entropy < best.0 {
+            best = (entropy, point.0, point.2, median);
+        }
+    }
+    println!(
+        "BEST|the lowest cross-entropy on the grid is {:.4} bits at weight {:.4}, with top-1 {} of 179 and median rank {}|{spent:.1} s|measured",
+        best.0, best.1, best.2, best.3
+    );
+}
+
+/// The discount and the backoff, taken apart. Kneser-Ney is the count minus the discount, with the mass it
+/// removes given out by how many rows a word appears in. Two pieces are measured against it, both on the same
+/// positions: the same discount with the removed mass given out evenly instead of by appearance, which says
+/// whether the appearance weighting earns its keep, and appearance alone with no count at all, which says
+/// whether the count earns its keep.
+pub fn discount_parts() {
+    let (corpus_path, corpus, eval_path, eval, seed) = texts();
+    println!(
+        "SETTINGS|corpus {corpus_path} sha {} {} bytes|eval {eval_path} sha {} {} bytes|seed {seed}|the vocabulary is every distinct word of the corpus|the discount is the cells seen once over the cells seen once plus twice the cells seen twice|three distributions are measured: Kneser-Ney as before, the same discount with the removed mass given out evenly over the vocabulary, and appearance alone with the row's counts ignored|the rank at each is by the probability, ties by the vocabulary's index|no threshold and no constant is chosen by hand|sampled every {SAMPLE}th position from the first, the first position excluded, and only those whose true word is in the vocabulary|measured",
+        sha256(&corpus),
+        corpus.len(),
+        sha256(&eval),
+        eval.len()
+    );
+
+    let train_words = words_of(&corpus);
+    let held_words = words_of(&eval);
+    let model = count_model(&train_words);
+    let count_of_words = model.vocabulary.len();
+    let mut index: HashMap<&str, u32> = HashMap::new();
+    for (k, word) in model.vocabulary.iter().enumerate() {
+        index.insert(word.as_str(), k as u32);
+    }
+    let unknown = u32::MAX;
+    let index_of = |w: &str| -> u32 { index.get(w).copied().unwrap_or(unknown) };
+    let mut continuation: Vec<u64> = vec![0; count_of_words];
+    let mut once = 0u64;
+    let mut twice = 0u64;
+    let mut cells = 0u64;
+    for row in &model.rows {
+        for (column, count) in row {
+            continuation[*column as usize] += 1;
+            cells += 1;
+            match count {
+                1 => once += 1,
+                2 => twice += 1,
+                _ => {}
+            }
+        }
+    }
+    let discount = once as f64 / (once + 2 * twice).max(1) as f64;
+
+    let names = ["Kneser-Ney", "discount and even backoff", "appearance only"];
+    let mut entropies = [0.0f64; 3];
+    let mut picks = [0usize; 3];
+    let mut ranks: [Vec<u32>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+    let mut positions = 0usize;
+    let mut counts: Vec<u32> = vec![0; count_of_words];
+    let mut values: Vec<f64> = vec![0.0; count_of_words];
+    let started = std::time::Instant::now();
+    for (at, word) in held_words.iter().enumerate() {
+        if at % SAMPLE != 0 || at == 0 || !index.contains_key(word.as_str()) {
+            continue;
+        }
+        positions += 1;
+        let previous = index_of(&held_words[at - 1]);
+        let target = index[word.as_str()] as usize;
+        for value in counts.iter_mut() {
+            *value = 0;
+        }
+        let mut row_total = 0u64;
+        let mut row_continuation = 0u64;
+        if previous != unknown {
+            for (column, count) in &model.rows[previous as usize] {
+                counts[*column as usize] = *count;
+            }
+            row_total = u64::from(model.row_total[previous as usize]);
+            row_continuation = model.rows[previous as usize].len() as u64;
+        }
+        for variant in 0..3 {
+            for (k, count) in counts.iter().enumerate() {
+                values[k] = match variant {
+                    0 => {
+                        if row_total == 0 {
+                            continuation[k] as f64 / cells as f64
+                        } else {
+                            (f64::from(*count) - discount).max(0.0) / row_total as f64
+                                + discount * row_continuation as f64 / row_total as f64
+                                    * continuation[k] as f64
+                                    / cells as f64
+                        }
+                    }
+                    1 => {
+                        if row_total == 0 {
+                            1.0 / count_of_words as f64
+                        } else {
+                            (f64::from(*count) - discount).max(0.0) / row_total as f64
+                                + discount * row_continuation as f64 / row_total as f64
+                                    / count_of_words as f64
+                        }
+                    }
+                    _ => continuation[k] as f64 / cells as f64,
+                };
+            }
+            let probability = values[target];
+            entropies[variant] -= probability.log2();
+            let mut better = 0u32;
+            for (k, value) in values.iter().enumerate() {
+                if *value > probability || (*value == probability && k < target) {
+                    better += 1;
+                }
+            }
+            ranks[variant].push(better + 1);
+            if better == 0 {
+                picks[variant] += 1;
+            }
+        }
+    }
+    let spent = started.elapsed().as_secs_f64();
+    for variant in 0..3 {
+        ranks[variant].sort_unstable();
+        let median = ranks[variant][ranks[variant].len() / 2];
+        println!(
+            "PART|{}|H {:.4}|top-1 {} of {positions}|median rank {median}|measured",
+            names[variant],
+            entropies[variant] / positions as f64,
+            picks[variant]
+        );
+    }
+    println!("PARTS|{spent:.1} s|measured");
+}
+
+/// The Kneser-Ney chain with two words of context: the row for the two words, backing off into the row for the
+/// word just before. The two-word row is not the one-word row: its counts are smaller and its cells are fewer,
+/// so the distribution it carries is a different one, and the question here is whether that sharper distribution
+/// buys entropy. The appearance counts are the row's cells and the number of rows a word appears in, at each
+/// level, and the discount is measured at each level from its own cells.
+pub fn pair_chain() {
+    let (corpus_path, corpus, eval_path, eval, seed) = texts();
+    println!(
+        "SETTINGS|corpus {corpus_path} sha {} {} bytes|eval {eval_path} sha {} {} bytes|seed {seed}|the vocabulary is every distinct word of the corpus|level one is the row of the word before, level two is the row of the two words before|at each level the probability is the count minus that level's discount over the row's total, plus the discount times the row's cells over the row's total times the level below, and level one's level below is the appearance share of the word over the corpus's cells|the two-word discount is measured on the two-word cells|the rank is by the probability, ties by the vocabulary's index|no threshold and no constant is chosen by hand|sampled every {SAMPLE}th position from the first, the first position excluded, and only those whose true word is in the vocabulary|measured",
+        sha256(&corpus),
+        corpus.len(),
+        sha256(&eval),
+        eval.len()
+    );
+
+    let train_words = words_of(&corpus);
+    let held_words = words_of(&eval);
+    let model = count_model(&train_words);
+    let count_of_words = model.vocabulary.len();
+    let mut index: HashMap<&str, u32> = HashMap::new();
+    for (k, word) in model.vocabulary.iter().enumerate() {
+        index.insert(word.as_str(), k as u32);
+    }
+    let unknown = u32::MAX;
+    let index_of = |w: &str| -> u32 { index.get(w).copied().unwrap_or(unknown) };
+
+    let mut continuation: Vec<u64> = vec![0; count_of_words];
+    let mut once = 0u64;
+    let mut twice = 0u64;
+    let mut cells = 0u64;
+    for row in &model.rows {
+        for (column, count) in row {
+            continuation[*column as usize] += 1;
+            cells += 1;
+            match count {
+                1 => once += 1,
+                2 => twice += 1,
+                _ => {}
+            }
+        }
+    }
+    let first_discount = once as f64 / (once + 2 * twice).max(1) as f64;
+
+    let started = std::time::Instant::now();
+    let mut triples: Vec<(u32, u32, u32)> = Vec::new();
+    for at in 2..train_words.len() {
+        let u = index_of(&train_words[at - 2]);
+        let v = index_of(&train_words[at - 1]);
+        let w = index_of(&train_words[at]);
+        if u != unknown && v != unknown && w != unknown {
+            triples.push((u, v, w));
+        }
+    }
+    triples.sort_unstable();
+    let mut pair_rows: Vec<Vec<(u32, u32)>> = Vec::new();
+    let mut pair_index: HashMap<(u32, u32), u32> = HashMap::new();
+    let mut at = 0usize;
+    while at < triples.len() {
+        let (u, v, _) = triples[at];
+        let mut row: Vec<(u32, u32)> = Vec::new();
+        let mut cursor = at;
+        while cursor < triples.len() && triples[cursor].0 == u && triples[cursor].1 == v {
+            let column = triples[cursor].2;
+            match row.last_mut() {
+                Some((last, count)) if *last == column => *count += 1,
+                _ => row.push((column, 1)),
+            }
+            cursor += 1;
+        }
+        pair_index.insert((u, v), pair_rows.len() as u32);
+        pair_rows.push(row);
+        at = cursor;
+    }
+    let triples_kept = triples.len() as u64;
+    drop(triples);
+    let mut pair_continuation: Vec<u64> = vec![0; count_of_words];
+    let mut pair_once = 0u64;
+    let mut pair_twice = 0u64;
+    let mut pair_cells = 0u64;
+    for row in &pair_rows {
+        for (column, count) in row {
+            pair_continuation[*column as usize] += 1;
+            pair_cells += 1;
+            match count {
+                1 => pair_once += 1,
+                2 => pair_twice += 1,
+                _ => {}
+            }
+        }
+    }
+    let second_discount = pair_once as f64 / (pair_once + 2 * pair_twice).max(1) as f64;
+    println!(
+        "PAIRS|{} two-word rows|{pair_cells} non-zero cells from {triples_kept} positions|{pair_once} seen once and {pair_twice} seen twice|the two-word discount is {pair_once} over {} = {second_discount:.6}|the two-word continuation total is {pair_cells}|measured",
+        pair_rows.len(),
+        pair_once + 2 * pair_twice
+    );
+
+    let mut one: Vec<f64> = vec![0.0; count_of_words];
+    let mut two: Vec<f64> = vec![0.0; count_of_words];
+    let mut one_entropy = 0.0f64;
+    let mut two_entropy = 0.0f64;
+    let mut one_picks = 0usize;
+    let mut two_picks = 0usize;
+    let mut one_ranks: Vec<u32> = Vec::new();
+    let mut two_ranks: Vec<u32> = Vec::new();
+    let mut counts: Vec<u32> = vec![0; count_of_words];
+    let mut positions = 0usize;
+    let mut work = 0u64;
+    for at in 2..held_words.len() {
+        if at % SAMPLE != 0 || !index.contains_key(held_words[at].as_str()) {
+            continue;
+        }
+        positions += 1;
+        let u = index_of(&held_words[at - 2]);
+        let v = index_of(&held_words[at - 1]);
+        let target = index[held_words[at].as_str()] as usize;
+        for value in counts.iter_mut() {
+            *value = 0;
+        }
+        let mut row_total = 0u64;
+        let mut row_cells = 0u64;
+        if v != unknown {
+            for (column, count) in &model.rows[v as usize] {
+                counts[*column as usize] = *count;
+            }
+            row_total = u64::from(model.row_total[v as usize]);
+            row_cells = model.rows[v as usize].len() as u64;
+        }
+        for (k, count) in counts.iter().enumerate() {
+            one[k] = if row_total == 0 {
+                continuation[k] as f64 / cells as f64
+            } else {
+                (f64::from(*count) - first_discount).max(0.0) / row_total as f64
+                    + first_discount * row_cells as f64 / row_total as f64 * continuation[k] as f64
+                        / cells as f64
+            };
+        }
+        let mut pair_total = 0u64;
+        let mut pair_cell_count = 0u64;
+        for value in counts.iter_mut() {
+            *value = 0;
+        }
+        let pair_row = if u != unknown && v != unknown {
+            pair_index.get(&(u, v)).copied()
+        } else {
+            None
+        };
+        if let Some(row) = pair_row {
+            for (column, count) in &pair_rows[row as usize] {
+                counts[*column as usize] = *count;
+            }
+            pair_total = pair_rows[row as usize]
+                .iter()
+                .map(|(_, count)| u64::from(*count))
+                .sum();
+            pair_cell_count = pair_rows[row as usize].len() as u64;
+        }
+        for (k, count) in counts.iter().enumerate() {
+            two[k] = if pair_total == 0 {
+                one[k]
+            } else {
+                (f64::from(*count) - second_discount).max(0.0) / pair_total as f64
+                    + second_discount * pair_cell_count as f64 / pair_total as f64 * one[k]
+            };
+        }
+        work += row_cells + pair_cell_count + 2 * count_of_words as u64;
+        let one_probability = one[target];
+        let two_probability = two[target];
+        one_entropy -= one_probability.log2();
+        two_entropy -= two_probability.log2();
+        let mut one_better = 0u32;
+        let mut two_better = 0u32;
+        for (k, value) in one.iter().enumerate() {
+            if *value > one_probability || (*value == one_probability && k < target) {
+                one_better += 1;
+            }
+        }
+        for (k, value) in two.iter().enumerate() {
+            if *value > two_probability || (*value == two_probability && k < target) {
+                two_better += 1;
+            }
+        }
+        one_ranks.push(one_better + 1);
+        two_ranks.push(two_better + 1);
+        if one_better == 0 {
+            one_picks += 1;
+        }
+        if two_better == 0 {
+            two_picks += 1;
+        }
+    }
+    let spent = started.elapsed().as_secs_f64();
+    one_ranks.sort_unstable();
+    two_ranks.sort_unstable();
+    let one_median = one_ranks[one_ranks.len() / 2];
+    let two_median = two_ranks[two_ranks.len() / 2];
+    println!(
+        "CHAIN|one word of context|H {:.4}|top-1 {one_picks} of {positions}|median rank {one_median}|measured",
+        one_entropy / positions as f64
+    );
+    println!(
+        "CHAIN|two words of context|H {:.4}|top-1 {two_picks} of {positions}|median rank {two_median}|measured",
+        two_entropy / positions as f64
+    );
+    println!(
+        "COST|{} operations per position, counting the row's cells at each level and one pass over the vocabulary per level|{spent:.1} s|measured",
+        work / positions as u64
+    );
+}
+
 /// The encoder and the decoder together: every word of the corpus through the points and back, counted.
 pub fn roundtrip() {
     let (corpus_path, corpus, _, _, _) = texts();
@@ -1531,6 +2001,9 @@ fn main() {
         Some("inequalities") => model::inequalities(),
         Some("matrix") => model::matrix(),
         Some("kn") => model::kneser_ney(),
+        Some("chain") => model::pair_chain(),
+        Some("parts") => model::discount_parts(),
+        Some("blend") => model::blend(),
         Some("roundtrip") => model::roundtrip(),
         _ => model::run(),
     }
