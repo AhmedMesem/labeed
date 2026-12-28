@@ -32,7 +32,11 @@ number and the verdict. New experiments are appended here; this file is not repl
   17,546 against 1,342. The geometry is a worse tie-breaker than the vocabulary's own order of first
   appearance, even at the 27 positions where no candidate has a count at all (median 76,897 against
   14,253 there).
-- **Repo state:** `main` at `3f42292` when this entry was written; every experiment leaves as a patch
+- **The matrix (entry 24): the bigram in matrix form reproduces the control exactly; the square is
+  980,867,506 multiply-adds and is not built in full; the sum leaves 5 positions with no evidence
+  instead of the trigram's 123, but loses top-1 (7 against 21) and the median (1,560 against 1,342)
+  because the square's entries are on average 30,125.2 times the count's.**
+- **Repo state:** `main` at `b591472` when this entry was written; every experiment leaves as a patch
   against the main it was measured on, and the tree is returned to it. No branches are kept.
 
 ## Entries
@@ -291,3 +295,36 @@ the epsilon is worse than ordering by the vocabulary's own index, and at the 27 
 epsilon's median 76,897 is 62,644 ranks worse than the index's 14,253. The reason is that the index is
 not arbitrary: it is the order of first appearance in the corpus, so frequent words sit early, which
 is a real signal the geometry does not have.
+
+### 24. The transition matrix, and the square
+Rule: stated before measuring. M is the transition matrix over the corpus's whole vocabulary: `M[i][j]`
+is the number of times word `j` came after word `i`, kept sparse, one entry per pair the corpus holds.
+The context is one-hot, so `p = M x e(t-1)` is row `t-1` of M and `p = M^2 x e(t-2)` is row `t-2` of
+the square; the third shape is their plain sum with equal weight and no fallback anywhere. The
+candidates are ordered by `p`, the larger first, and a tie goes to the smaller vocabulary index. Same
+sample as entries 20 to 23: every 50th position from the first, the first position excluded, 179
+positions with the true word in the vocabulary, 22 more where it is not.
+Number: **M x e(t-1)** top-1 **21 of 179**, top-10 42, top-100 60, top-1000 87, mean rank **55,047.2**,
+median rank **1,342**, 27 of 179 positions with no evidence at all, which is **exactly the control of
+entries 22 and 23, number for number**: the bigram in matrix form is the bigram, and the build is
+right. **M^2 x e(t-2)** top-1 **3**, top-10 21, top-100 44, top-1000 77, mean rank **45,567.6**, median
+rank **2,182**, 21 positions with no evidence. **M x e(t-1) + M^2 x e(t-2)** top-1 **7**, top-10 27,
+top-100 52, top-1000 86, mean rank **42,083.3**, median rank **1,560**, **5 positions with no evidence
+at all against the trigram's 123**. M: 1,235,743 non-zero entries, 14,828,916 bytes at a u32 column
+with a u32 count, 0.4 s. The square: **not built in full**. Its build passed the cap of 25,000,000
+non-zero entries at row 1,440, with 25,010,496 entries and 34,299,086 multiply-adds spent in 1.1 s;
+the whole multiply is **980,867,506 multiply-adds**, counted without building it, so M^2 has at most
+980,867,506 non-zero entries (about 11.8 GB at 12 bytes an entry) and at least 25,010,496. The sample
+reads 142 distinct rows of M^2, 5,481,294 non-zero entries and 8,507,518 multiply-adds to build those
+rows, 0.45 s. Equal weight is not equal influence: at 149 of the 179 positions the largest entry of the
+M^2 row is larger than the largest entry of the M row, and over the 136 positions where both rows carry
+something the mean of the largest square entry over the largest M entry is **30,125.2**. Cost:
+193,513,857 comparisons over the 179 positions in 2.0 s.
+Verdict: the matrix form is exact and the square is the wrong shape. Variant 2 is 18 top-1 short of 21
+and 840 ranks worse at the median, better only in the mean (45,567.6 against 55,047.2). Variant 3 is 14
+top-1 short, 15 short at top-10, 8 short at top-100, 1 short at top-1000, and 218 ranks worse at the
+median, while being 12,963.9 better in the mean and leaving **5 empty positions against the trigram's
+123** and the count's 27. So the addition does carry the longer context where the trigram had nothing,
+and it pays for that by drowning the count: the square's entries are products of counts, 30,125.2 times
+the count's on average, so an equal-weight sum is the square with a little of M in it. The square is
+also 793 times the size of M in multiply-adds, so it is not a cheaper way to hold the same knowledge.
