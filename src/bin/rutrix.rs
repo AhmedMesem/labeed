@@ -1096,24 +1096,15 @@ mod model {
 //!     CORPUS=/tmp/corpus/slice24.txt EVAL=/tmp/corpus/w100k24.txt ./target/release/rutrix
 //!
 //! Every number printed here carries the slice it was measured on and the seed on the same line.
-use super::arithmetic::{add_dual, distance_dual, divide_by, scale_dual, DualPoint};
+use super::arithmetic::{add_dual, divide_by, scale_dual, DualPoint};
 use super::representation::{chamfer_dual, word_points};
 use std::collections::{HashMap, HashSet};
 
 /// The scale the weights are kept in: every weight is a whole number of `1 / SCALE`.
 const SCALE: i64 = 1_000;
 
-/// The random stream a run draws from: a seeded xorshift, so every draw can be reproduced from the
-/// seed alone.
-fn seeded(seed: u64) -> impl FnMut() -> f64 {
-    let mut state = seed | 1;
-    move || {
-        state ^= state << 13;
-        state ^= state >> 7;
-        state ^= state << 17;
-        (state >> 11) as f64 / (1u64 << 53) as f64
-    }
-}
+/// The sampling: every this many positions is scored against the whole vocabulary.
+const SAMPLE: usize = 50;
 
 /// The words of a text, in order, split on the spaces: the same words every measurement on this line
 /// has been taken on.
@@ -1242,168 +1233,180 @@ pub fn run() {
     }
 
     println!(
-        "SETTINGS|corpus {corpus_path} sha {} {} bytes|eval {eval_path} sha {} {} bytes|seed {seed}|the state is the ordered list of the words read so far, each the ordered list of its points|the baseline gives back the last word's points, and the two weighted shapes give back one point, the weighted mean of every stored point, divided by the sum of the weights|the lattice weight of a stored point is 1/(1+norm) from it to the context point, which is the last stored point, and the sharpened one is 1/(1+norm^2)|the epsilon weight of a stored point is 1/(1+the agreement distance), where the agreement distance is |e1-c1|+|e2-c2|+|e3-c3| on the e parts, the context being the last stored point|the score is the symmetric Chamfer distance from the output to each candidate's points|measured",
+        "SETTINGS|corpus {corpus_path} sha {} {} bytes|eval {eval_path} sha {} {} bytes|seed {seed}|the vocabulary is every distinct word of the corpus|the baseline gives back the last word's points and the epsilon shape gives one point, the weighted mean of every stored point divided by the sum of the weights, with the weight 1/(1+the mean agreement), where the agreement of a stored point with the whole context is the mean over every context point of |e1-c1|+|e2-c2|+|e3-c3| on the e parts, counted with how often each point is stored|every candidate in the vocabulary is scored at every sampled position, and the rank of the true word is counted|sampled every {SAMPLE}th position from the first|measured",
         sha256(&corpus),
         corpus.len(),
         sha256(&eval),
         eval.len()
     );
 
-    // the list: every point of every word read so far, grouped by the point with how many times it is
-    // stored, so the weighted mean costs one pass over the distinct points
+    // the vocabulary: every distinct word of the corpus, in the order it first appears
+    let mut seen: HashSet<&str> = HashSet::new();
+    let mut vocabulary: Vec<&str> = Vec::new();
+    for word in &train_words {
+        if seen.insert(word.as_str()) {
+            vocabulary.push(word.as_str());
+        }
+    }
+    let index: HashMap<&str, usize> = vocabulary
+        .iter()
+        .enumerate()
+        .map(|(i, w)| (*w, i))
+        .collect();
+    println!(
+        "VOCABULARY|{} distinct words in the corpus|chance for top-1 is 1 in {}|measured",
+        vocabulary.len(),
+        vocabulary.len()
+    );
+    // the point set of every candidate, worked out once
+    let started = std::time::Instant::now();
+    let candidates: Vec<Vec<DualPoint>> = vocabulary
+        .iter()
+        .map(|w| word_points(w.as_bytes()))
+        .collect();
+    let built = started.elapsed().as_secs_f64();
+    println!(
+        "PREPARED|{} candidate point sets built in {:.1} s|measured",
+        candidates.len(),
+        built
+    );
+
+    // the list, as the baseline stores it, and the stored points the epsilon weight reads
     let mut stored: HashMap<DualPoint, i64> = HashMap::new();
     let mut last: Vec<DualPoint> = Vec::new();
-    let mut context: Option<DualPoint> = None;
-    let corpus_chars: HashSet<char> = String::from_utf8_lossy(&corpus).chars().collect();
-    let mut draw = seeded(seed ^ 0x5EED_5EED);
     let mut scored = 0usize;
-    let mut redraws = 0usize;
-    let mut picked = [0usize; 4];
-    let mut ties = [0usize; 4];
-    let mut arabic = [0usize; 3];
-    let mut in_corpus = [0usize; 3];
-    let mut none = [0usize; 3];
-    let mut norms = 0u64;
+    let mut unranked = 0usize;
+    let mut ranks: [Vec<u32>; 2] = [Vec::new(), Vec::new()];
+    let mut compared = 0u64;
+    let mut agreements = 0u64;
     let mut positions = 0usize;
     let mut first_state = 0usize;
     let mut last_state = 0usize;
-    for word in &held_words {
+    for (at, word) in held_words.iter().enumerate() {
         if positions == 0 {
             first_state = stored.len();
         }
-        // the candidates: the true word and two drawn words, each the set of its points
-        let mut candidates: Vec<Vec<DualPoint>> = Vec::with_capacity(3);
-        for k in 0..3 {
-            if k == 0 {
-                candidates.push(word_points(word.as_bytes()));
-            } else {
-                let mut tries = 0;
-                loop {
-                    let at = (draw() * (train_words.len() - 1) as f64) as usize;
-                    let set = word_points(train_words[at].as_bytes());
-                    if set != candidates[0] {
-                        break candidates.push(set);
+        if at % SAMPLE == 0 {
+            if let Some(target) = index.get(word.as_str()) {
+                // the two outputs at this position
+                let mut outputs: [Option<Vec<DualPoint>>; 2] = [None, None];
+                if !last.is_empty() {
+                    outputs[0] = Some(last.clone());
+                }
+                if !stored.is_empty() {
+                    // the agreement of a stored point with the whole context: the mean, over every
+                    // context point counted with how often it is stored, of the epsilon distance. The
+                    // mean and not the sum, because the sum grows with the context and the same weight
+                    // would mean something different at every position; the mean keeps the scale
+                    // fixed, so a weight says the same thing at position ten and position ten thousand
+                    let context_count: i64 = stored.values().sum();
+                    let mut sum: DualPoint = (0, 0, 0, 0, 0, 0);
+                    let mut total = 0i64;
+                    for (point, count) in &stored {
+                        let mut agreed = 0i64;
+                        for (other, other_count) in &stored {
+                            let d = (point.3 - other.3).abs()
+                                + (point.4 - other.4).abs()
+                                + (point.5 - other.5).abs();
+                            agreed += other_count * d;
+                        }
+                        agreements += stored.len() as u64;
+                        let agreement = agreed / context_count.max(1);
+                        let weight = SCALE / (1 + agreement);
+                        let many = count * weight;
+                        if many == 0 {
+                            continue;
+                        }
+                        sum = add_dual(sum, scale_dual(*point, many));
+                        total += many;
                     }
-                    tries += 1;
-                    redraws += 1;
-                    if tries >= 16 {
-                        break candidates.push(set);
+                    if total > 0 {
+                        outputs[1] = Some(vec![divide_by(sum, total)]);
                     }
                 }
-            }
-        }
-        // the four outputs: the last word's points, and three weighted means of the stored points
-        let mut outputs: [Option<Vec<DualPoint>>; 4] = [None, None, None, None];
-        if !last.is_empty() {
-            outputs[0] = Some(last.clone());
-        }
-        if let Some(here) = context {
-            let mut sums = [(0i64, 0i64, 0i64, 0i64, 0i64, 0i64); 3];
-            let mut totals = [0i64; 3];
-            for (point, count) in &stored {
-                let norm = distance_dual(*point, here);
-                norms += 1;
-                let epsilon = (point.3 - here.3).abs() + (point.4 - here.4).abs() + (point.5 - here.5).abs();
-                let weight = [
-                    SCALE / (1 + norm as i64),
-                    SCALE / (1 + (norm as i64).saturating_mul(norm as i64)),
-                    SCALE / (1 + epsilon),
-                ];
-                for (f, w) in weight.iter().enumerate() {
-                    let many = count * w;
-                    if many == 0 {
+                for f in 0..2 {
+                    let Some(output) = &outputs[f] else {
                         continue;
+                    };
+                    let mut better = 0u32;
+                    let mut own = i128::MAX;
+                    for (k, candidate) in candidates.iter().enumerate() {
+                        let d = chamfer_dual(output, candidate);
+                        compared += 1;
+                        if k == *target {
+                            own = d;
+                        } else if d < own {
+                            better += 1;
+                        }
                     }
-                    sums[f] = add_dual(sums[f], scale_dual(*point, many));
-                    totals[f] += many;
+                    // a candidate that ties the true word does not come before it
+                    let mut rank = better + 1;
+                    for (k, candidate) in candidates.iter().enumerate() {
+                        if k == *target {
+                            continue;
+                        }
+                        if chamfer_dual(output, candidate) == own && k < *target {
+                            rank += 1;
+                        }
+                        compared += 1;
+                    }
+                    ranks[f].push(rank);
                 }
-            }
-            for f in 0..3 {
-                if totals[f] > 0 {
-                    outputs[f + 1] = Some(vec![divide_by(sums[f], totals[f])]);
-                } else {
-                    none[f] += 1;
-                }
-            }
-        } else {
-            for slot in none.iter_mut() {
-                *slot += 1;
+                scored += 1;
+            } else {
+                unranked += 1;
             }
         }
-        // the picks: the smallest chamfer distance from each output to a candidate's points
-        let mut best = [(i128::MAX, 0usize); 4];
-        let mut tied = [false; 4];
-        for f in 0..4 {
-            if let Some(output) = &outputs[f] {
-                if f > 0 {
-                    let value = output[0].0 as u32;
-                    if (0x0600..=0x06FF).contains(&value) {
-                        arabic[f - 1] += 1;
-                    }
-                    if char::from_u32(value).map(|c| corpus_chars.contains(&c)) == Some(true) {
-                        in_corpus[f - 1] += 1;
-                    }
-                }
-                for (k, candidate) in candidates.iter().enumerate() {
-                    let d = chamfer_dual(output, candidate);
-                    if d < best[f].0 {
-                        best[f] = (d, k);
-                        tied[f] = false;
-                    } else if d == best[f].0 {
-                        tied[f] = true;
-                    }
-                }
-            }
-        }
-        for f in 0..4 {
-            if tied[f] {
-                ties[f] += 1;
-            } else if best[f].1 == 0 {
-                picked[f] += 1;
-            }
-        }
-        scored += 1;
-        // the word is read: its points join the list in order and nothing is merged
         last = word_points_in_order(word.as_bytes());
         for point in &last {
             *stored.entry(*point).or_insert(0) += 1;
-            context = Some(*point);
         }
         positions += 1;
         last_state = stored.len();
     }
+    let spent = started.elapsed().as_secs_f64();
 
     println!(
         "STATE|the state holds {} distinct points at the first position and {} at the last|over {} positions|measured",
         first_state, last_state, positions
     );
-    let names = ["baseline", "lattice 1/(1+norm)", "lattice 1/(1+norm^2)", "epsilon"];
-    for f in 0..4 {
+    println!(
+        "SAMPLE|every {SAMPLE}th position from the first|{} positions scored|{} positions where the true word is not in the vocabulary at all|{} candidate scores per position per shape|measured",
+        scored,
+        unranked,
+        candidates.len()
+    );
+    let names = ["baseline", "epsilon"];
+    for f in 0..2 {
+        let mut sorted = ranks[f].clone();
+        sorted.sort_unstable();
+        let n = sorted.len().max(1);
+        let top = |k: u32| sorted.iter().filter(|r| **r <= k).count();
+        let mean = sorted.iter().map(|r| *r as f64).sum::<f64>() / n as f64;
+        let median = sorted[sorted.len() / 2];
         println!(
-            "PICK|{f}|{}|{} of {} picks are the true word|{:.4}|against the baseline 0.4055|a pick counts only when it is the strict smallest|{} of {} positions tie at the top|measured",
+            "RANK|{f}|{}|{} positions|top-1 {} of {}|top-10 {}|top-100 {}|top-1000 {}|mean rank {:.1}|median rank {}|chance 1 in {}|measured",
             names[f],
-            picked[f],
-            scored,
-            picked[f] as f64 / scored as f64,
-            ties[f],
-            scored
-        );
-    }
-    for f in 0..3 {
-        println!(
-            "DECODE|{f}|{}|{} of {} outputs land in the Arabic block|{} of {} are characters the corpus holds|{} of {} positions have no output at all|measured",
-            names[f + 1],
-            arabic[f],
-            scored,
-            in_corpus[f],
-            scored,
-            none[f],
-            scored
+            n,
+            top(1),
+            n,
+            top(10),
+            top(100),
+            top(1000),
+            mean,
+            median,
+            candidates.len()
         );
     }
     println!(
-        "COST|{} norms walked over {} positions|{} distinct points in the list at the end|{} draws landed on the true word and were redrawn|measured",
-        norms, scored, last_state, redraws
+        "COST|{} candidate scores and {} agreements over {} positions in {:.1} s including the {} point sets built in {:.1} s|{} distinct points in the list at the end|measured",
+        compared,
+        agreements,
+        scored,
+        spent,
+        candidates.len(),
+        built,
+        last_state
     );
 
 }
