@@ -3661,3 +3661,28 @@ against a mixture at 2.2084; the gap is 1.74 bits and more data does not close i
 Measured on this machine, `D=16`, one cycle, `CLIP=0.1`, 38 symbols, the teacher on: 30,000 positions in one sitting and 10,000 three times now write the **same file**, `679ffbbb`, with the same weights `dce4603e`, the same 4.0470 bits a symbol and the same last teacher weight 0.4618. Every piece named `CAP=30016`; without it the first piece fits the teacher on its own 10,016 positions and the pieces are a different experiment, which is a property of the design and not of the checkpoint.
 
 The file grows with the mixture and not with the weights: 61,080 bytes of weights alone, 394,105 with a mixture fitted on 30,000 positions (333,018 of it mixture), 1,366,368 with one fitted on 300,000 (1,305,283). At this alphabet that is about four bytes a position, so a ten-million-position text carries a state of roughly forty megabytes. The mixture stays inside the file.
+
+## 123 - every number before #192 is void, and why
+
+The prices this log recorded before PR #192 are not comparable with the ones after it, and they must not be quoted
+beside them. Two defects ran through them at once.
+
+**The counts path had no bigram.** The counts arm priced a window with `ranks[1]` never filled, so the highest rank
+the counts saw was a trigram where the model it was compared against read one longer, and the mixture's own price was
+the trigram's while it was described as the full backoff. A counts number from that arm is a different model's number.
+
+**The counts price was not normalised.** The mixture's mass summed to 1.299, not 1, so every price on that arm was
+optimistic by 0.38 bits a symbol. The defect made the counts look better than the model they were compared with by
+more than a third of a bit, which is the size of the effect being argued about.
+
+**And my own learning text carried the eval.** `/tmp/big.txt` was 2.0 MB assembled with the test file inside it, so a
+block trained on it had already read the positions it was priced on. The numbers from that file are memorisation, not
+generalisation, and they are void with the rest.
+
+What is safe to quote is what was measured after #192, on `/tmp/train.txt` (1,944,002 bytes, five files, the eval
+excluded) against `/downloads/arabic_test_clean-1e7336f0.txt`: counts order 5 at 3.1058 bits a symbol normalised
+(2.7282 raw), order 7 at 2.9228 (2.3217 raw), the block alone at 7.3689 after 30,000 steps, and the block with the
+mixture at 2.8987. Every one of those carries its `V` in bytes and its `J = H*N + 8*V` at a named `N`.
+
+The rule from here: a number is quoted with the file it was measured on, the `N` it was priced at, the arm and the
+knobs that produced it, and its `COUNTER` line. A number that cannot name those is not evidence.
