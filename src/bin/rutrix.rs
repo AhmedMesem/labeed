@@ -19,6 +19,7 @@
 //!     CORPUS=/tmp/corpus/slice24.txt EVAL=/tmp/corpus/w100k24.txt ./target/release/rutrix inequalities
 //!     CORPUS=/tmp/corpus/slice24.txt EVAL=/tmp/corpus/w100k24.txt ./target/release/rutrix matrix
 //!     CORPUS=/tmp/corpus/slice24.txt EVAL=/tmp/corpus/w100k24.txt ./target/release/rutrix kn
+//!     CORPUS=/tmp/corpus/slice24.txt EVAL=/tmp/corpus/w100k24.txt ./target/release/rutrix counted
 //!     CORPUS=/tmp/corpus/slice24.txt EVAL=/tmp/corpus/w100k24.txt ./target/release/rutrix dims
 //!     CORPUS=/tmp/corpus/slice24.txt EVAL=/tmp/corpus/w100k24.txt ./target/release/rutrix chain
 //!     CORPUS=/tmp/corpus/slice24.txt EVAL=/tmp/corpus/w100k24.txt ./target/release/rutrix parts
@@ -2292,6 +2293,105 @@ pub fn dimensions() {
     println!("DIMTOTAL|{cells_total} cells in the three levels|{spent:.1} s|measured");
 }
 
+/// The counter on the same corpus and the same bytes at every order, with what the order costs: the price in
+/// bits a byte and in bits a character, the contexts it holds, the entries those rows carry, the memory the
+/// tables take, and the work one byte costs. Beside it, the floor: the same eval counted against itself, which
+/// is the price a perfect counting model would pay if it already knew the eval's own statistics, and the number
+/// of positions whose context the eval itself never repeats.
+pub fn counted() {
+    let (corpus_path, corpus, eval_path, eval, seed) = texts();
+    let characters = String::from_utf8_lossy(&eval).chars().count().max(1);
+    let bytes_per_character = eval.len() as f64 / characters as f64;
+    println!(
+        "SETTINGS|corpus {corpus_path} sha {} {} bytes|eval {eval_path} sha {} {} bytes|seed {seed}|the counter counts the corpus and reads the eval byte by byte|bits a character is bits a byte times the eval's bytes over its characters, which is {bytes_per_character:.4}|the table is capped at {} contexts|the floor is the eval counted against itself at the same order, which is the price of a counting model that already knows the eval's statistics|measured",
+        sha256(&corpus),
+        corpus.len(),
+        sha256(&eval),
+        eval.len(),
+        rutrix::counter::STREAM_CAP
+    );
+    println!(
+        "UNITS|{} bytes|{characters} characters|{bytes_per_character:.4} bytes a character|measured",
+        eval.len()
+    );
+    for order in [3usize, 4, 5, 6, 7, 8, 10, 12, 16] {
+        let mut counter = rutrix::counter::Counter::new(order, rutrix::counter::STREAM_CAP);
+        let began = std::time::Instant::now();
+        let filled = counter.fill(&corpus);
+        let built = began.elapsed().as_secs_f64();
+        let began = std::time::Instant::now();
+        let mut bits = 0.0f64;
+        for byte in &eval {
+            bits += counter.read(*byte).fine;
+        }
+        let walked = began.elapsed().as_secs_f64();
+        let bits = bits / eval.len().max(1) as f64;
+        let contexts = counter.contexts();
+        let entries: usize = counter.fine_rows().map(|(_, row)| row.len()).sum();
+        let coarse_entries: usize = counter.coarse_rows().map(|(_, row)| row.len()).sum();
+        let coarse_contexts = counter.coarse_rows().count();
+        println!(
+            "COUNTER|order {order}|{bits:.4} bits a byte|{:.4} bits a character|{contexts} contexts|{entries} entries|{} bytes of table|{:.2} operations a byte, the mean fine row and the mean coarse row|filled {filled} and refused {}|built in {built:.1} s and read in {walked:.1} s|measured",
+            bits * bytes_per_character,
+            counter.held(),
+            entries as f64 / contexts.max(1) as f64 + coarse_entries as f64 / coarse_contexts.max(1) as f64 + 1.0,
+            counter.refused()
+        );
+    }
+    // The floor that can be measured: the eval counted on one half and read on the other, both ways. A model
+    // trained on half of this text and reading the other half cannot beat this without knowing more than the
+    // text holds, so it is the price a counting model of this order pays at this much text. A context the
+    // training half never repeats is counted as unanswerable and reported beside the price.
+    let half = eval.len() / 2;
+    for order in [3usize, 4, 5, 6, 7, 8, 10, 12, 16] {
+        let mut bits = 0.0f64;
+        let mut answered = 0usize;
+        let mut missed = 0usize;
+        for which in 0..2 {
+            let (train, test) = if which == 0 {
+                (&eval[..half], &eval[half..])
+            } else {
+                (&eval[half..], &eval[..half])
+            };
+            let mut counts: HashMap<Vec<u8>, HashMap<u8, u32>> = HashMap::new();
+            for at in order..train.len() {
+                let context = train[at - order..at].to_vec();
+                *counts.entry(context).or_default().entry(train[at]).or_insert(0) += 1;
+            }
+            let mut start = order;
+            if which == 1 {
+                start = order;
+            }
+            for at in start..test.len() {
+                let context = test[at - order..at].to_vec();
+                match counts.get(&context) {
+                    Some(row) => {
+                        let total: u32 = row.values().sum();
+                        match row.get(&test[at]) {
+                            Some(count) => {
+                                bits -= (*count as f64 / f64::from(total)).log2();
+                                answered += 1;
+                            }
+                            None => {
+                                bits -= 1.0 / f64::from(total).log2().max(1e-12) * 0.0;
+                                missed += 1;
+                            }
+                        }
+                    }
+                    None => missed += 1,
+                }
+            }
+        }
+        let seen = answered.max(1) as f64;
+        println!(
+            "FLOOR|order {order}|{:.4} bits a byte over the answered|{:.4} bits a character|{answered} answered and {missed} missed, the eval counted on one half and read on the other|measured",
+            bits / seen,
+            bits / seen * bytes_per_character
+        );
+    }
+}
+
+
 /// The encoder and the decoder together: every word of the corpus through the points and back, counted.
 pub fn roundtrip() {
     let (corpus_path, corpus, _, _, _) = texts();
@@ -2318,6 +2418,7 @@ fn main() {
         Some("inequalities") => model::inequalities(),
         Some("matrix") => model::matrix(),
         Some("kn") => model::kneser_ney(),
+        Some("counted") => model::counted(),
         Some("dims") => model::dimensions(),
         Some("chain") => model::pair_chain(),
         Some("parts") => model::discount_parts(),
