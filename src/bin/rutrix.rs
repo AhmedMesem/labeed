@@ -232,7 +232,10 @@ pub fn backoff_price(
     for rank in 2..=order {
         let table = &mut ranks[rank];
         for at in rank - 1..train.len() {
-            *table.entry(key(&train[at - rank + 1..at + 1])).or_insert(0) += 1;
+            // `at + 1 - rank` and not `at - rank + 1`: the first position of the loop is `rank - 1`, where `at - rank` is one
+            // below zero. Release wraps that and the `+ 1` lands on the right index, so the line read as working; a debug
+            // build, and this suite, panics on it.
+            *table.entry(key(&train[at + 1 - rank..at + 1])).or_insert(0) += 1;
         }
     }
     // **The component probabilities of one position**, the first rank that knows the context and every shorter one after it.
