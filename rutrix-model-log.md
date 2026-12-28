@@ -267,6 +267,11 @@ number and the verdict. New experiments are appended here; this file is not repl
   4.19, the discounted count gives **2.0232 at 32, 1.7936 at 40, 1.6893 at 48 and 1.8733 at 64**, at 48 operations a
   byte and 175,812,800 bytes of table at forty-eight. Against the counter's 1.5004 with 35,770,669 bytes: **the bit is
   0.1889 worse with 4.9 times the table**.
+- **The alphabet of the corpus (entry 59): 117 symbols, 117 points, and not one tie to break.** 117 rows, 3,362
+  non-zero cells of 13,689, the densest row 92 cells. The count against independence: **4.3566 bits a character =
+  2.4174 a byte**; the discounted count: **4.1711 and 2.3145**, top-1 11,558 of 55,486, median rank 5. The point built
+  out of the codes' bits loses no symbol, and **0 of 55,486 positions had a tie holding the true symbol**, so it
+  ordered nothing.
 - **Repo state:** `main` at `7b06f49` when this entry was written, which carries entries 50 to 57; entry 58's patch
   is against it. Every experiment leaves as a patch against the main it was
   measured on, and the tree is returned to it. No branches are kept.
@@ -1755,3 +1760,23 @@ to one cell each. **The counter still wins: 1.5004 with 35,770,669 bytes against
 better for 4.9 times less table and 4.8 times fewer operations. The reason is counted, not argued: a byte keeps its
 eight bits in one row, so the counts pile up eight times faster on the same data, and a row that has seen a million
 bytes can say what a row of bits seen once cannot.
+
+
+### 59. The alphabet of the corpus, and the point that had nothing to break
+Rule: stated before measuring. The symbols are the corpus's distinct characters, 117 of them; the rows are the symbols
+and the columns are the symbols after them. Two prices from inside the matrix: the count against what independence
+predicts, and the discounted count with the removed mass given back through the symbol's own share. Each symbol takes a
+point on the plane out of its own code's bits - the even bits are the value part, the odd bits the coefficient, and the
+number of one bits the epsilon part - and the point is used only to order candidates the count cannot separate: the
+closer to the context's point first, then the smaller epsilon, then the vocabulary's index. Nothing is written but the
+base two the bits are read in. Same slice, eval and seed; main `7b06f49`.
+Number: **117 symbols and 117 distinct points**, so the construction loses nothing. **117 rows, 3,362 non-zero cells of
+13,689**, the densest row holding **92** cells, the row of the space. The count against independence reads **4.3566
+bits a character and 2.4174 bits a byte**; the discounted count reads **4.1711 bits a character and 2.3145 bits a
+byte**, top-1 **11,558 of 55,486**, median rank **5**.
+Verdict: **the point is inert here, and the reason is exact.** **0 of 55,486 positions** had a tie block holding the
+true symbol, so the tie-breaker broke **0** of them: the count's probabilities with 117 symbols never come out exactly
+equal, so there is nothing for a tie-breaker to order. This is entry 23's finding about the epsilon and entry 53's about
+the geometry, from the third side: a tie-breaker can only matter where the count ties, and the count does not tie. The
+price itself is the worst of the three models measured so far - 2.3145 against the word model's 1.5277 and the
+counter's 1.5004 - because a row here holds one symbol of context and nothing more.

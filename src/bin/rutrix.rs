@@ -1651,6 +1651,206 @@ fn available_memory() -> u64 {
     }
 }
 
+/// The alphabet of the corpus as the model: 117 symbols, the count of each symbol after each symbol, and the point
+/// each symbol takes on the plane out of its own code's bits. The point is used only to order candidates the count
+/// cannot separate, and it is built from the bits and nothing else: the code's even bits are the value part, its odd
+/// bits are the coefficient, and the epsilon part is the number of one bits the code holds. Nothing here is a written
+/// number except the base two the bits are read in.
+pub fn alphabet() {
+    let (corpus_path, corpus, eval_path, eval, seed) = texts();
+    println!(
+        "SETTINGS|corpus {corpus_path} sha {} {} bytes|eval {eval_path} sha {} {} bytes|seed {seed}|the symbols are the distinct characters of the corpus|the rows are the symbols and the columns are the symbols after them|the price of a symbol is the count against what independence predicts, and the discounted count, both with the numbers taken from the matrix|the point of a symbol is built from its code's bits: the even bits are the value part, the odd bits are the coefficient, and the number of one bits is the epsilon part|the point only orders the candidates the count cannot separate|no number is written except the two the bits are read in|measured",
+        sha256(&corpus),
+        corpus.len(),
+        sha256(&eval),
+        eval.len()
+    );
+    let train: Vec<char> = String::from_utf8_lossy(&corpus).chars().collect();
+    let held: Vec<char> = String::from_utf8_lossy(&eval).chars().collect();
+    let mut codes: Vec<char> = Vec::new();
+    let mut index: HashMap<char, u32> = HashMap::new();
+    for character in &train {
+        if !index.contains_key(character) {
+            index.insert(*character, codes.len() as u32);
+            codes.push(*character);
+        }
+    }
+    let count_of_symbols = codes.len();
+    let point_of = |character: char| -> (i64, i64, i64) {
+        let code = character as u32;
+        let mut value = 0i64;
+        let mut coefficient = 0i64;
+        let mut bit = 0;
+        while bit < 21 {
+            let one = i64::from((code >> bit) & 1);
+            if bit % 2 == 0 {
+                value = value * 2 + one;
+            } else {
+                coefficient = coefficient * 2 + one;
+            }
+            bit += 1;
+        }
+        (value, coefficient, i64::from(code.count_ones()))
+    };
+    let points: Vec<(i64, i64, i64)> = codes.iter().map(|c| point_of(*c)).collect();
+    let mut distinct_points = points.clone();
+    distinct_points.sort_unstable();
+    distinct_points.dedup();
+    println!(
+        "ALPHA|{count_of_symbols} symbols|{} distinct points|measured",
+        distinct_points.len()
+    );
+    // The rows: symbol to symbol, counted.
+    let mut rows: Vec<Vec<(u32, u32)>> = vec![Vec::new(); count_of_symbols];
+    let mut previous: Option<u32> = None;
+    for character in &train {
+        let at = index[character];
+        if let Some(before) = previous {
+            let row = &mut rows[before as usize];
+            match row.iter_mut().find(|(column, _)| *column == at) {
+                Some((_, count)) => *count += 1,
+                None => row.push((at, 1)),
+            }
+        }
+        previous = Some(at);
+    }
+    let cells: usize = rows.iter().map(|row| row.len()).sum();
+    let densest = rows.iter().map(|row| row.len()).max().unwrap_or(0);
+    println!(
+        "MATRIX|{count_of_symbols} rows|{cells} non-zero cells of {}|the densest row holds {densest} cells|measured",
+        count_of_symbols * count_of_symbols
+    );
+    let totals: Vec<u64> = rows
+        .iter()
+        .map(|row| row.iter().map(|(_, count)| u64::from(*count)).sum())
+        .collect();
+    let symbols_total: u64 = totals.iter().sum();
+    let mut frequency: Vec<u64> = vec![0; count_of_symbols];
+    for row in &rows {
+        for (column, count) in row {
+            frequency[*column as usize] += u64::from(*count);
+        }
+    }
+    // The discount, from the matrix's own cells.
+    let mut once = 0u64;
+    let mut twice = 0u64;
+    for row in &rows {
+        for (_, count) in row {
+            match count {
+                1 => once += 1,
+                2 => twice += 1,
+                _ => {}
+            }
+        }
+    }
+    let discount = once as f64 / (once + 2 * twice).max(1) as f64;
+
+    let mut entropy_independence = 0.0f64;
+    let mut entropy_discounted = 0.0f64;
+    let mut picks = 0usize;
+    let mut ranks: Vec<u32> = Vec::new();
+    let mut tie_positions = 0usize;
+    let mut tie_broken = 0usize;
+    let mut measured = 0usize;
+    let mut values: Vec<f64> = vec![0.0; count_of_symbols];
+    for at in 1..held.len() {
+        let target = match index.get(&held[at]) {
+            Some(k) => *k as usize,
+            None => continue,
+        };
+        let context = match index.get(&held[at - 1]) {
+            Some(k) => *k as usize,
+            None => continue,
+        };
+        measured += 1;
+        let row = &rows[context];
+        let total = totals[context];
+        let in_row = row.iter().find(|(column, _)| *column as usize == target).map(|(_, count)| *count);
+        // The count against independence.
+        let independence = |count: u32, total: u64, symbol: usize| -> f64 {
+            let share = frequency[symbol] as f64 / symbols_total as f64;
+            if total == 0 {
+                share
+            } else {
+                (u64::from(count) * symbols_total + total * frequency[symbol]) as f64
+                    / (2 * total * symbols_total) as f64
+            }
+        };
+        // The discounted count, the removed mass given back through the symbol's own share.
+        let discounted = |count: u32, total: u64, symbol: usize, cells_of_row: u64| -> f64 {
+            let share = frequency[symbol] as f64 / symbols_total as f64;
+            if total == 0 {
+                share
+            } else {
+                (f64::from(count) - discount).max(0.0) / total as f64
+                    + discount * cells_of_row as f64 / total as f64 * share
+            }
+        };
+        let cells_of_row = row.len() as u64;
+        for (k, value) in values.iter_mut().enumerate() {
+            let count = row.iter().find(|(column, _)| *column as usize == k).map(|(_, count)| *count).unwrap_or(0);
+            *value = discounted(count, total, k, cells_of_row);
+        }
+        let probability = match in_row {
+            Some(count) => independence(count, total, target),
+            None => independence(0, total, target),
+        };
+        entropy_independence -= probability.log2();
+        let probability = values[target];
+        entropy_discounted -= probability.log2();
+        // The rank: the count first, then the point for the candidates the count cannot separate.
+        let mut better = 0u32;
+        let mut tied = 0u32;
+        let (value_of_target, coefficient_of_target, epsilon_of_target) = points[target];
+        let (value_of_context, coefficient_of_context, _) = points[context];
+        for (k, other) in values.iter().enumerate() {
+            if k == target {
+                continue;
+            }
+            if *other > probability {
+                better += 1;
+            } else if *other == probability {
+                tied += 1;
+                let distance = (points[k].0 - value_of_context).abs()
+                    + (points[k].1 - coefficient_of_context).abs();
+                let target_distance =
+                    (value_of_target - value_of_context).abs() + (coefficient_of_target - coefficient_of_context).abs();
+                if distance < target_distance
+                    || (distance == target_distance && points[k].2 < epsilon_of_target)
+                    || (distance == target_distance && points[k].2 == epsilon_of_target && k < target)
+                {
+                    better += 1;
+                    tie_broken += 1;
+                }
+            }
+        }
+        if tied > 0 {
+            tie_positions += 1;
+        }
+        ranks.push(better + 1);
+        if better == 0 {
+            picks += 1;
+        }
+    }
+    ranks.sort_unstable();
+    let characters = held.len() as f64;
+    let bytes = eval.len() as f64;
+    println!(
+        "PRICE|count against independence|{:.4} bits a character|{:.4} bits a byte|measured",
+        entropy_independence / measured as f64,
+        entropy_independence / measured as f64 * characters / bytes
+    );
+    println!(
+        "PRICE|discounted count with the point as the tie-breaker|{:.4} bits a character|{:.4} bits a byte|top-1 {picks} of {measured}|median rank {}|measured",
+        entropy_discounted / measured as f64,
+        entropy_discounted / measured as f64 * characters / bytes,
+        ranks[ranks.len() / 2]
+    );
+    println!(
+        "TIES|{tie_positions} of {measured} positions had a tie block holding the true symbol|the point broke {tie_broken} of them|measured"
+    );
+}
+
 /// The encoder and the decoder together: every word of the corpus through the points and back, counted.
 pub fn roundtrip() {
     let (corpus_path, corpus, _, _, _) = texts();
@@ -1675,6 +1875,7 @@ fn main() {
         Some("matrix") => model::matrix(),
         Some("kn") => model::kneser_ney(),
         Some("dims") => model::dimensions(),
+        Some("alphabet") => model::alphabet(),
         Some("bits") => model::bitmodel(),
         Some("full") => model::full(),
         Some("chain") => model::pair_chain(),
