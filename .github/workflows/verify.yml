@@ -5,13 +5,13 @@ name: verify
 # and on main, and nothing here is advisory - a red run is a tree that does not
 # build or does not pass, and there is no fourth job that could pass around it.
 #
-# No cache step, deliberately: the tree is one crate and three of its own
-# dependencies, a cold build is under two minutes, and a cache that goes stale is
-# a way for a green run to be about something other than the commit it names.
+# No cache step, deliberately: the tree is one crate with no dependencies, a cold
+# build is seconds, and a cache that goes stale is a way for a green run to be
+# about something other than the commit it names.
 #
-# Nothing here reads a corpus. The binaries under src/bin do - the counter, the
-# frontier, the model, the ladder - and they need /downloads, which is not in this
-# repository and is not on a runner. The suite does not: no test reads a file, an
+# Nothing here reads a corpus. The binaries under src/bin do - `rutrix` and its
+# `block` command - and they need a text on disk, which is not in this repository
+# and is not on a runner. The suite does not: no test reads a file, an
 # environment variable or a socket, so `cargo test` is the whole suite and not a
 # subset chosen to fit.
 
