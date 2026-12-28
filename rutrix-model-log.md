@@ -162,6 +162,14 @@ number and the verdict. New experiments are appended here; this file is not repl
   and the floor's 4/14/50/96, 19,155.6, 848. The trigram table costs **26,709,232 bytes** (1.8 times the
   bigram matrix) and 0.3 s to build, for nothing. A longer context can re-order what the shorter row
   already has; it cannot fill it.
+- **The magnitudes in the count regime (entry 42): the product wins the body and loses the head.** Inside
+  the row, candidates are ordered by the row probability times the corpus probability, which is count
+  times frequency as an integer. It changes the winner at **66** of 179 positions (36 inside the count
+  regime of 70), moving the true word toward it at **45** and away at **19**, and the true word becomes
+  the winner at 4 and stops at 6. Ranks: top-1 **20**, top-10 **46**, top-100 **70**, top-1000 **106**,
+  mean **16,017.6**, median **333** against the switch's 22/45/69/105, 16,055.2, 299 - better at top-10,
+  top-100, top-1000 and the mean, worse at top-1 by 2 and the median by 34 ranks. The switch stays the
+  rule; the product is a measured refinement.
 - **Repo state:** `main` at `4aae979` when this entry was written; every experiment leaves as a patch
   against the main it was measured on, and the tree is returned to it. No branches are kept.
 
@@ -1110,3 +1118,36 @@ second row adds no decision at all. What the feature costs is real: **26,709,232
 times** the bigram matrix's 14,828,916, and 0.3 s to build, for zero positions. What a longer context can
 do is **re-order** the words that are already in the shorter row, which is a different question from the
 one the switch asks - presence - and the answer to "add a level" on this data is no.
+
+### 42. The magnitudes inside the count regime: the row probability times the corpus probability
+Rule: stated before measuring. A rank throws magnitude away: rank 1 next to rank 2 reads the same whether
+the counts behind them are a thousand against one or two against one, and that ratio is real information.
+So inside the count regime the candidates are scored by the **product of their probability within the row
+and their probability in the corpus** - the count over the row total, times the frequency over the corpus
+words - and ordered by that product. Since the row total and the corpus size are the same for every
+candidate at a position, the order of the product is the order of **count times frequency**, which is one
+integer multiplication and no division. The product is **zero for a candidate that is not in the row**, so
+the switch of entry 40 still owns that regime and the backoff of entry 41 still runs behind it; this is a
+refinement inside one regime only, not a replacement. Ties are broken by the vocabulary's index. Same
+sample as entries 20 to 41: every 50th position from the first, 179 positions with the true word in the
+vocabulary.
+Number: the product changes the winner at **66 of the 179 positions**, **36** of them where the true word
+is in the row - the count regime of **70** - and the other 30 where the row exists but the true word is
+not in it. Of those 66, the true word's rank **moved toward it at 45** and **away at 19**; the true word
+**became the winner at 4** positions and **stopped being it at 6**. Ranks: **count** top-1 **21**,
+top-10 42, top-100 60, top-1000 87, mean **55,047.2**, median **1,342**. **Unigram floor** top-1 **4**,
+top-10 14, top-100 50, top-1000 **96**, mean **19,155.6**, median **848**. **Switch, two levels** top-1
+**22**, top-10 **45**, top-100 **69**, top-1000 **105**, mean **16,055.2**, median **299**. **Switch,
+three levels** the same numbers. **Product inside the count regime** top-1 **20**, top-10 **46**, top-100
+**70**, top-1000 **106**, mean **16,017.6**, median **333**. Cost: 129,009,238 comparisons over the 179
+positions, **720,722 comparisons and 2,162,166 operations per position** - six passes over the vocabulary
+- in 0.5 s, plus the trigram table's 26,709,232 bytes; no division and no ratio in the loop.
+Verdict: **the magnitudes are real information and they buy the body, not the head.** The product beats
+the switch at top-10 (**46 against 45**), top-100 (**70 against 69**), top-1000 (**106 against 105**) and
+the mean (**16,017.6 against 16,055.2**, 37.6 ranks better), and on those four it beats the count and the
+floor as well; it loses at top-1 by **2 positions** (20 against 22) and at the median by **34 ranks**
+(333 against 299). The flips say why: 45 of the 66 changed positions move the true word up, so the ratio
+is doing the work the user pointed at, but at the head the trade is a wash - the true word became the
+winner at 4 positions and stopped being it at 6, which is exactly 22 - 6 + 4 = 20. So the switch stays
+the rule and the product is recorded as a measured refinement: four of the six measures improve and the
+two headline measures, top-1 and the median, do not.
