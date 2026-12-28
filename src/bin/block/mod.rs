@@ -1,0 +1,1530 @@
+//! The block: one tensor in three dimensions, the two-dimensional slices and the five-dimensional
+//! extension it carries on the same points, the forward block built around them, and the backoff
+//! mixture turned into a loss instead of a starting point.
+//!
+//! The tensor is `T[c][i][j]`: the cell, the output row and the input row. A cell is one distance of
+//! the window, so cell `c` is the position `c` before the one being read and the third axis is the
+//! neighbourhood itself. One tensor carries every weight the three modes use:
+//!
+//! * a **2D slice** is one cell, `T[c][..][..]`, a matrix over the width. It is the determination
+//!   mode: one point of the neighbourhood, the nearest one.
+//! * the **3D form** is the tensor contracted with the window, `y_i = (1/K) sum_k sum_j T[c_k][i][j]
+//!   h[q-c_k]_j`. It is the home mode: every cell of the neighbourhood.
+//! * the **4D form** composes the tensor with itself, `F[c][i][l][c'] = sum_j T[c][i][j] T[c'][j][l]`:
+//!   four indices with the middle one summed, the second hop reading the first hop's vector.
+//! * the **5D form** keeps the middle index, `O[c][i][j][l][c'] = T[c][j][l] T[c'][i][j]`: five
+//!   indices, the middle one shared by the two appearances of the tensor and summed only where the
+//!   state picks it out, and not one weight that `T` did not already hold.
+//!
+//! The cycle runs 3D, 2D, 4D, 5D and back to 3D, and `MODE=n` runs one of them alone so each
+//! dimension's own contribution can be read without the others.
+//!
+//! The covering law sets the neighbourhoods and the ceiling of the fifth dimension. A neighbourhood of
+//! reach `r` and cell size `h` in `n` dimensions holds `(2r/h + 1)^n` cells, so at a fixed reach the
+//! count grows as `rho^-n`: reach one is 9 cells in 2D, 27 in 3D and 243 in 5D, which is why the fifth
+//! dimension is the relation search and the second is the determination. At a fixed weight budget `B`
+//! a tensor of order `n` over `D` points costs `D^n`, so the points per axis are `B^(1/n)`: at
+//! `B = 16384` that is 6.9 at order five and 5.0 at order six, under the six values the ring's turn
+//! needs to keep its six positions apart, so order five is the last one that still indexes the turn.
+//!
+//! The loss is the block's own cross-entropy plus the Kullback-Leibler divergence to the backoff
+//! mixture at a weight that falls to zero over the run. The mixture is a distribution over the same
+//! alphabet and it is a teacher here, not an initialisation: its own numbers are small, and a weight
+//! that starts at zero would leave the block with nothing to move.
+
+use std::collections::HashMap;
+
+use crate::model::sha256;
+
+/// The variance floor of the normalisation, so a constant row does not divide by zero.
+const EPS: f64 = 1e-5;
+/// The scale the deterministic starting weights are drawn at: small enough that the first price is
+/// the uniform price, large enough that the feed-forward's second matrix has a gradient.
+const SPARK: f64 = 0.05;
+/// The number of cell ranges the neighbourhood is cut into.
+const BANDS: usize = 4;
+/// The claims: every named constant here whose value is a choice.
+const CLAIMS: [&str; 6] = ["EPS", "SPARK", "BANDS", "ORDER", "SMOOTH", "DEFAULT_RATE"];
+/// The knobs: every environment key this path reads, the twenty-four `var` and `number` reads less the three that are
+/// claims with an override - `RATE`, `ORDER` and `SMOOTH` - which are counted among the claims and not twice. A key read
+/// without a line here, or a line for a key nothing reads, makes the counter's count a false claim.
+const KNOBS: [&str; 21] = [
+    "CORPUS", "EVAL", "SEED", "D", "HIDDEN", "WINDOW", "CYCLES", "SPLIT", "ORDINARY", "LAMBDA", "STEPS",
+    "SAMPLE", "CAP", "FORWARD", "KEPT", "CLIP", "MODE", "CUT", "EVAL_OUT", "PAIRS", "TRAIN_OUT",
+];
+/// The ranks of the backoff mixture the teacher is built from.
+const ORDER: usize = 5;
+/// The additive floor of the unigram rank.
+const SMOOTH: f64 = 0.5;
+/// The step the weights move by unless the environment names another.
+const DEFAULT_RATE: f64 = 0.01;
+
+/// One tensor, three axes, and the weights of the block around it.
+#[derive(Clone)]
+struct Net {
+    d: usize,
+    cells: usize,
+    hidden: usize,
+    alphabet: usize,
+    cycles: usize,
+    split: bool,
+    ordinary: bool,
+    /// One mode alone, for measuring what each dimension adds; `None` runs the whole cycle.
+    mode: Option<usize>,
+    /// The embedding, `alphabet by d`.
+    e: Vec<f64>,
+    /// The positional encoding, `window by d`: fixed by the ring's turn, not learned.
+    pe: Vec<f64>,
+    /// The feed-forward's two layers, `hidden by d` and `d by hidden`.
+    w1: Vec<f64>,
+    w2: Vec<f64>,
+    /// The value projection, `d by d`.
+    wo: Vec<f64>,
+    /// The head, `alphabet by d`.
+    head: Vec<f64>,
+    /// The normalisation's gain, `d`.
+    gain: Vec<f64>,
+    /// The tensor, `cells by d by d`: the only place the three modes get a weight.
+    t: Vec<f64>,
+    /// The ordinary attention's two projections, `d by d` each; empty on the inter-dimensional arm.
+    wq: Vec<f64>,
+    wk: Vec<f64>,
+}
+
+impl Net {
+    fn weights(&self) -> usize {
+        self.e.len()
+            + self.w1.len()
+            + self.w2.len()
+            + self.wo.len()
+            + self.head.len()
+            + self.gain.len()
+            + self.t.len()
+            + self.wq.len()
+            + self.wk.len()
+    }
+    fn nonzero(&self) -> usize {
+        [
+            &self.e, &self.w1, &self.w2, &self.wo, &self.head, &self.gain, &self.t, &self.wq,
+            &self.wk,
+        ]
+        .iter()
+        .map(|v| v.iter().filter(|w| **w != 0.0).count())
+        .sum()
+    }
+}
+
+/// The gradient of the loss against every weight, in the same shapes.
+struct Grads {
+    e: Vec<f64>,
+    w1: Vec<f64>,
+    w2: Vec<f64>,
+    wo: Vec<f64>,
+    head: Vec<f64>,
+    gain: Vec<f64>,
+    t: Vec<f64>,
+    wq: Vec<f64>,
+    wk: Vec<f64>,
+}
+
+impl Grads {
+    fn zeros(net: &Net) -> Grads {
+        Grads {
+            e: vec![0.0; net.e.len()],
+            w1: vec![0.0; net.w1.len()],
+            w2: vec![0.0; net.w2.len()],
+            wo: vec![0.0; net.wo.len()],
+            head: vec![0.0; net.head.len()],
+            gain: vec![0.0; net.gain.len()],
+            t: vec![0.0; net.t.len()],
+            wq: vec![0.0; net.wq.len()],
+            wk: vec![0.0; net.wk.len()],
+        }
+    }
+}
+
+/// Where a tap's vector came from, so the backward pass knows where its gradient goes.
+#[derive(Clone, Copy, PartialEq)]
+enum Source {
+    /// A row of the window, by distance.
+    Window(usize),
+    /// The state the cycle is building.
+    State,
+    /// The output of an earlier step of the same cycle, by its place in the step list.
+    Local(usize),
+}
+
+/// One convolution step: the cells it read, the vectors it read, where each came from, and what it
+/// wrote.
+struct Step {
+    cells: Vec<usize>,
+    rows: Vec<Vec<f64>>,
+    sources: Vec<Source>,
+    out: Vec<f64>,
+    /// Whether this step's output was added to the state. A hop that only feeds another step is not,
+    /// and the state's gradient must not reach it.
+    added: bool,
+    /// Whether the step multiplies its taps together instead of contracting the tensor with them.
+    product: bool,
+}
+
+impl Step {
+    fn new() -> Step {
+        Step {
+            cells: Vec::new(),
+            rows: Vec::new(),
+            sources: Vec::new(),
+            out: Vec::new(),
+            added: true,
+            product: false,
+        }
+    }
+    fn push(&mut self, cell: usize, row: &[f64], source: Source) {
+        self.cells.push(cell);
+        self.rows.push(row.to_vec());
+        self.sources.push(source);
+    }
+    fn len(&self) -> usize {
+        self.cells.len()
+    }
+}
+
+/// The four cell ranges: the second dimension's, the third's, the fourth's and the fifth's, each a
+/// quarter of the neighbourhood.
+fn ranges(cells: usize) -> [(usize, usize); BANDS] {
+    let first = (cells / 4).max(1);
+    let second = (cells / 2).max(first + 1).min(cells);
+    let third = (cells * 3 / 4).max(second + 1).min(cells);
+    [(0, first), (first, second), (second, third), (third, cells)]
+}
+
+/// The band a distance falls in: the nearest cell and the one before it are the second dimension's,
+/// the far quarter the fifth's, and the third and fourth share the middle.
+fn band_of(distance: usize, window: usize) -> usize {
+    if distance <= 1 {
+        0
+    } else if distance * 3 <= window {
+        1
+    } else if distance * 3 <= 2 * window {
+        2
+    } else {
+        3
+    }
+}
+
+/// The normalisation: the row's mean and spread taken out and the gain put back.
+fn norm_forward(x: &[f64], gain: &[f64]) -> (Vec<f64>, f64) {
+    let n = x.len() as f64;
+    let mean = x.iter().sum::<f64>() / n;
+    let var = x.iter().map(|v| (v - mean) * (v - mean)).sum::<f64>() / n;
+    let inv = 1.0 / (var + EPS).sqrt();
+    let z: Vec<f64> = x
+        .iter()
+        .zip(gain.iter())
+        .map(|(v, g)| g * (v - mean) * inv)
+        .collect();
+    (z, inv)
+}
+
+/// The normalisation backwards, into the input's gradient and the gain's. `z` is the row the
+/// forward pass returned, which is the gain already applied, so the row the spread was taken on is
+/// `z / gain` and every term below is written in that row and not in the gained one.
+fn norm_backward(dy: &[f64], z: &[f64], gain: &[f64], inv: f64, dx: &mut [f64], dgain: &mut [f64]) {
+    let n = dy.len() as f64;
+    let u: Vec<f64> = z
+        .iter()
+        .zip(gain.iter())
+        .map(|(z, g)| if *g == 0.0 { *z } else { z / g })
+        .collect();
+    let du: Vec<f64> = dy.iter().zip(gain.iter()).map(|(d, g)| d * g).collect();
+    for (dg, (ui, di)) in dgain.iter_mut().zip(u.iter().zip(dy.iter())) {
+        *dg += ui * di;
+    }
+    let mean = du.iter().sum::<f64>() / n;
+    let mean_u = du.iter().zip(u.iter()).map(|(d, ui)| d * ui).sum::<f64>() / n;
+    for (i, dx_i) in dx.iter_mut().enumerate() {
+        *dx_i += inv * (du[i] - mean - u[i] * mean_u);
+    }
+}
+
+/// The tensor contracted with its taps: `y_i = (1/K) sum_k sum_j T[c_k][i][j] v_k[j]`.
+fn conv_forward(net: &Net, step: &Step) -> Vec<f64> {
+    let d = net.d;
+    if step.product {
+        let mut y = step.rows[0].clone();
+        for row in &step.rows[1..] {
+            for (a, b) in y.iter_mut().zip(row.iter()) {
+                *a *= b;
+            }
+        }
+        return y;
+    }
+    let mut y = vec![0.0f64; d];
+    let scale = 1.0 / step.len().max(1) as f64;
+    for (k, row) in step.rows.iter().enumerate() {
+        let base = step.cells[k] * d * d;
+        for (i, out) in y.iter_mut().enumerate() {
+            let w = &net.t[base + i * d..base + i * d + d];
+            let sum: f64 = w.iter().zip(row.iter()).map(|(a, b)| a * b).sum();
+            *out += sum * scale;
+        }
+    }
+    y
+}
+
+/// The same step backwards: the tensor's gradient and one gradient per tap.
+fn conv_backward(net: &Net, step: &Step, dy: &[f64], dt: &mut [f64], dtaps: &mut [Vec<f64>]) {
+    let d = net.d;
+    if step.product {
+        for (k, tap) in dtaps.iter_mut().enumerate() {
+            let mut others = vec![1.0f64; d];
+            for (j, row) in step.rows.iter().enumerate() {
+                if j != k {
+                    for (a, b) in others.iter_mut().zip(row.iter()) {
+                        *a *= b;
+                    }
+                }
+            }
+            for (j, slot) in tap.iter_mut().enumerate() {
+                *slot += dy[j] * others[j];
+            }
+        }
+        return;
+    }
+    let scale = 1.0 / step.len().max(1) as f64;
+    for (k, row) in step.rows.iter().enumerate() {
+        let base = step.cells[k] * d * d;
+        let tap = &mut dtaps[k];
+        for (i, dyi) in dy.iter().enumerate() {
+            let moved = dyi * scale;
+            if moved == 0.0 {
+                continue;
+            }
+            for j in 0..d {
+                dt[base + i * d + j] += moved * row[j];
+                tap[j] += moved * net.t[base + i * d + j];
+            }
+        }
+    }
+}
+
+/// The state of one prediction, kept so the backward pass reads the numbers the forward wrote.
+struct Cache {
+    codes: Vec<u32>,
+    z: Vec<f64>,
+    inv: Vec<f64>,
+    alpha: Vec<f64>,
+    o: Vec<f64>,
+    ff: Vec<f64>,
+    ff_inv: f64,
+    u: Vec<f64>,
+    steps: Vec<Step>,
+    hn: Vec<f64>,
+    hn_inv: f64,
+    logits: Vec<f64>,
+}
+
+/// The nonlinearity: the hyperbolic tangent, whose derivative is one minus its own square.
+fn phi(x: f64) -> f64 {
+    x.tanh()
+}
+
+/// `M v`.
+fn mat_vec(m: &[f64], v: &[f64], d: usize) -> Vec<f64> {
+    let mut out = vec![0.0f64; d];
+    for (i, slot) in out.iter_mut().enumerate() {
+        let row = &m[i * d..i * d + d];
+        *slot = row.iter().zip(v.iter()).map(|(a, b)| a * b).sum();
+    }
+    out
+}
+
+/// `M^T v`.
+fn mat_tvec(m: &[f64], v: &[f64], d: usize) -> Vec<f64> {
+    let mut out = vec![0.0f64; d];
+    for (i, vi) in v.iter().enumerate() {
+        let row = &m[i * d..i * d + d];
+        for (slot, a) in out.iter_mut().zip(row.iter()) {
+            *slot += a * vi;
+        }
+    }
+    out
+}
+
+/// The slices of a band summed into one matrix, `M_b = sum_{c in b} T[c]`.
+fn band_matrix(net: &Net, from: usize, to: usize) -> Vec<f64> {
+    let d = net.d;
+    let mut m = vec![0.0f64; d * d];
+    for c in from..to {
+        let base = c * d * d;
+        for (cell, slot) in m.iter_mut().zip(net.t[base..base + d * d].iter()) {
+            *cell += *slot;
+        }
+    }
+    m
+}
+
+/// The cells a mode reads in the cycle: the shared arm's 3D and 5D modes read every cell, the split
+/// arm's read only their own third.
+fn mode_range(mode: usize, cells: usize, split: bool) -> (usize, usize) {
+    if !split {
+        return match mode {
+            0 => (0, 1),
+            _ => (0, cells),
+        };
+    }
+    ranges(cells)[mode]
+}
+
+/// The forward pass: the block over the window, the cycle on the last position, and the head.
+fn forward(net: &Net, codes: &[u32]) -> Cache {
+    let d = net.d;
+    let l = codes.len();
+    let mut x = vec![0.0f64; l * d];
+    let mut z = vec![0.0f64; l * d];
+    let mut inv = vec![0.0f64; l];
+    for (q, code) in codes.iter().enumerate() {
+        let e = &net.e[*code as usize * d..*code as usize * d + d];
+        let p = &net.pe[q * d..q * d + d];
+        let row = &mut x[q * d..q * d + d];
+        for (slot, (a, b)) in row.iter_mut().zip(e.iter().zip(p.iter())) {
+            *slot = a + b;
+        }
+        let (zi, iv) = norm_forward(row, &net.gain);
+        z[q * d..q * d + d].copy_from_slice(&zi);
+        inv[q] = iv;
+    }
+    let r = ranges(net.cells);
+    let bands = [
+        band_matrix(net, r[0].0, r[0].1),
+        band_matrix(net, r[1].0, r[1].1),
+        band_matrix(net, r[2].0, r[2].1),
+        band_matrix(net, r[3].0, r[3].1),
+    ];
+    let root = (d as f64).sqrt();
+    let mut alpha = vec![0.0f64; l * l];
+    let mut h = vec![0.0f64; l * d];
+    let mut o = vec![0.0f64; l * d];
+    for q in 0..l {
+        let gq = z[q * d..q * d + d].to_vec();
+        let mut scores = vec![0.0f64; q + 1];
+        if net.ordinary {
+            let qq = mat_vec(&net.wq, &gq, d);
+            for (r, score) in scores.iter_mut().enumerate() {
+                let kk = mat_vec(&net.wk, &z[r * d..r * d + d], d);
+                *score = qq.iter().zip(kk.iter()).map(|(a, b)| a * b).sum::<f64>() / root;
+            }
+        } else {
+            let turned: Vec<Vec<f64>> = bands.iter().map(|m| mat_tvec(m, &gq, d)).collect();
+            for (r, score) in scores.iter_mut().enumerate() {
+                let band = band_of(q - r, l);
+                *score = turned[band]
+                    .iter()
+                    .zip(z[r * d..r * d + d].iter())
+                    .map(|(a, b)| a * b)
+                    .sum::<f64>()
+                    / root;
+            }
+        }
+        let top = scores.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+        let mut total = 0.0f64;
+        for score in scores.iter_mut() {
+            *score = (*score - top).exp();
+            total += *score;
+        }
+        for (r, score) in scores.iter().enumerate() {
+            alpha[q * l + r] = *score / total;
+        }
+        for (r, weight) in alpha[q * l..q * l + q + 1].iter().enumerate() {
+            for (slot, g) in o[q * d..q * d + d].iter_mut().zip(z[r * d..r * d + d].iter()) {
+                *slot += weight * g;
+            }
+        }
+        let oo = o[q * d..q * d + d].to_vec();
+        let projected = mat_vec(&net.wo, &oo, d);
+        for (slot, (a, b)) in h[q * d..q * d + d]
+            .iter_mut()
+            .zip(x[q * d..q * d + d].iter().zip(projected.iter()))
+        {
+            *slot = a + b;
+        }
+    }
+    // The feed-forward at the position being read: two layers with the nonlinearity between them.
+    let last_in = h[(l - 1) * d..l * d].to_vec();
+    let (ff, ff_inv) = norm_forward(&last_in, &net.gain);
+    let mut u = vec![0.0f64; net.hidden];
+    for (k, slot) in u.iter_mut().enumerate() {
+        let row = &net.w1[k * d..k * d + d];
+        *slot = phi(row.iter().zip(ff.iter()).map(|(a, b)| a * b).sum());
+    }
+    let mut state = last_in.clone();
+    for (i, slot) in state.iter_mut().enumerate() {
+        let mut sum = 0.0f64;
+        for (k, uk) in u.iter().enumerate() {
+            sum += net.w2[i * net.hidden + k] * uk;
+        }
+        *slot += sum;
+    }
+    // **The cycle: 3D, 2D, 4D, 5D, and back to 3D.** Every step reads the one tensor. The 3D step
+    // contracts it with the window; the 2D step reads one cell of it as a matrix on the state itself;
+    // the 4D step composes it with itself, `F[c][i][l][c'] = sum_j T[c][i][j] T[c'][j][l]`, four
+    // indices with the middle one summed; the 5D step keeps the middle index, `O[c][i][j][l][c'] =
+    // T[c][j][l] T[c'][i][j]`, five indices, and applies it as a matrix the state picks out: the hop
+    // times the state, then the slice. The return to 3D reads the window again with the cell that is
+    // the state itself updated.
+    let mut steps: Vec<Step> = Vec::new();
+    for _ in 0..net.cycles {
+        let only = net.mode;
+        for mode in [1usize, 0, 2, 3, 1] {
+            if let Some(one) = only
+                && mode != one
+            {
+                continue;
+            }
+            let (from, to) = mode_range(mode, net.cells, net.split);
+            let back_to_three = mode == 1 && only.is_none() && steps.len() % 5 == 4;
+            match mode {
+                0 => {
+                    let held = state.clone();
+                    let mut two = Step::new();
+                    for c in from..to {
+                        two.push(c, &held, Source::State);
+                    }
+                    let y = conv_forward(net, &two);
+                    for (slot, b) in state.iter_mut().zip(y.iter()) {
+                        *slot += b;
+                    }
+                    two.out = y;
+                    steps.push(two);
+                }
+                2 => {
+                    let mut hop = Step::new();
+                    for c in from..to {
+                        if c < l {
+                            hop.push(c, &h[(l - 1 - c) * d..(l - 1 - c) * d + d], Source::Window(c));
+                        }
+                    }
+                    let mid = conv_forward(net, &hop);
+                    hop.out = mid.clone();
+                    hop.added = false;
+                    steps.push(hop);
+                    let at = steps.len() - 1;
+                    let mut four = Step::new();
+                    for c in from..to {
+                        four.push(c, &mid, Source::Local(at));
+                    }
+                    let y = conv_forward(net, &four);
+                    for (slot, b) in state.iter_mut().zip(y.iter()) {
+                        *slot += b;
+                    }
+                    four.out = y;
+                    steps.push(four);
+                }
+                3 => {
+                    let mut hop = Step::new();
+                    for c in from..to {
+                        if c < l {
+                            hop.push(c, &h[(l - 1 - c) * d..(l - 1 - c) * d + d], Source::Window(c));
+                        }
+                    }
+                    let mid = conv_forward(net, &hop);
+                    hop.out = mid.clone();
+                    hop.added = false;
+                    steps.push(hop);
+                    let at = steps.len() - 1;
+                    let held = state.clone();
+                    let mut mix = Step::new();
+                    mix.product = true;
+                    mix.push(0, &mid, Source::Local(at));
+                    mix.push(0, &held, Source::State);
+                    let product = conv_forward(net, &mix);
+                    mix.out = product.clone();
+                    mix.added = false;
+                    steps.push(mix);
+                    let at = steps.len() - 1;
+                    let mut five = Step::new();
+                    for c in from..to {
+                        five.push(c, &product, Source::Local(at));
+                    }
+                    let y = conv_forward(net, &five);
+                    for (slot, b) in state.iter_mut().zip(y.iter()) {
+                        *slot += b;
+                    }
+                    five.out = y;
+                    steps.push(five);
+                }
+                _ => {
+                    let held = state.clone();
+                    let mut three = Step::new();
+                    for c in from..to {
+                        if back_to_three && c == 0 {
+                            three.push(c, &held, Source::State);
+                        } else if c < l {
+                            three.push(c, &h[(l - 1 - c) * d..(l - 1 - c) * d + d], Source::Window(c));
+                        }
+                    }
+                    let y = conv_forward(net, &three);
+                    for (slot, b) in state.iter_mut().zip(y.iter()) {
+                        *slot += b;
+                    }
+                    three.out = y;
+                    steps.push(three);
+                }
+            }
+        }
+    }
+    let (hn, hn_inv) = norm_forward(&state, &net.gain);
+    let mut logits = vec![0.0f64; net.alphabet];
+    for (a, slot) in logits.iter_mut().enumerate() {
+        let row = &net.head[a * d..a * d + d];
+        *slot = row.iter().zip(hn.iter()).map(|(x, y)| x * y).sum();
+    }
+    Cache {
+        codes: codes.to_vec(),
+        z,
+        inv,
+        alpha,
+        o,
+        ff,
+        ff_inv,
+        u,
+        steps,
+        hn,
+        hn_inv,
+        logits,
+    }
+}
+
+/// The softmax of the logits.
+fn softmax(logits: &[f64]) -> Vec<f64> {
+    let top = logits.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+    let mut p: Vec<f64> = logits.iter().map(|z| (z - top).exp()).collect();
+    let total: f64 = p.iter().sum();
+    for v in p.iter_mut() {
+        *v /= total;
+    }
+    p
+}
+
+/// The loss and its gradient: the cross-entropy of the next symbol plus the divergence to the
+/// teacher at `lambda`, both read off the same logits.
+fn loss_and_grads(
+    net: &Net,
+    codes: &[u32],
+    target: usize,
+    teacher: &[f64],
+    lambda: f64,
+    kept: usize,
+) -> (f64, Grads) {
+    let d = net.d;
+    let l = codes.len();
+    let cache = forward(net, codes);
+    let p = softmax(&cache.logits);
+    let mut loss = -p[target].max(1e-30).ln();
+    let mut terms = vec![0.0f64; net.alphabet];
+    if lambda > 0.0 {
+        for (i, term) in terms.iter_mut().enumerate() {
+            let pi = p[i].max(1e-30);
+            *term = pi * (pi.ln() - teacher[i].max(1e-30).ln());
+            loss += lambda * *term;
+        }
+    }
+    let row: f64 = terms.iter().sum();
+    let mut dz = vec![0.0f64; net.alphabet];
+    for (i, slot) in dz.iter_mut().enumerate() {
+        let ce = p[i] - if i == target { 1.0 } else { 0.0 };
+        *slot = ce + lambda * (terms[i] - p[i] * row);
+    }
+    let mut g = Grads::zeros(net);
+    for (a, slot) in dz.iter().enumerate() {
+        for (gi, hn) in g.head[a * d..a * d + d].iter_mut().zip(cache.hn.iter()) {
+            *gi += slot * hn;
+        }
+    }
+    let mut dstate = mat_tvec(&net.head, &dz, d);
+    let mut dhn = vec![0.0f64; d];
+    norm_backward(&dstate, &cache.hn, &net.gain, cache.hn_inv, &mut dhn, &mut g.gain);
+    dstate = dhn;
+    // The cycle backwards, one step at a time.
+    let mut dstep: Vec<Vec<f64>> = vec![vec![0.0f64; d]; cache.steps.len()];
+    let mut dh = vec![0.0f64; l * d];
+    // **The cut.** The backward pass reads at most `kept` steps of the cycle, so the memory and the
+    // work of a step are bounded by that number and not by how many times the cycle was repeated: a
+    // step further back than `kept` is a constant to this prediction and carries no gradient.
+    for (back, t) in (0..cache.steps.len()).rev().enumerate() {
+        if back >= kept {
+            break;
+        }
+        let mut dy = if cache.steps[t].added {
+            dstate.clone()
+        } else {
+            vec![0.0f64; d]
+        };
+        for (slot, v) in dy.iter_mut().zip(dstep[t].iter()) {
+            *slot += v;
+        }
+        let mut dtaps = vec![vec![0.0f64; d]; cache.steps[t].len()];
+        conv_backward(net, &cache.steps[t], &dy, &mut g.t, &mut dtaps);
+        for (k, source) in cache.steps[t].sources.iter().enumerate() {
+            match source {
+                Source::Window(c) => {
+                    let at = (l - 1 - c) * d;
+                    for (j, v) in dtaps[k].iter().enumerate() {
+                        dh[at + j] += v;
+                    }
+                }
+                Source::State => {
+                    for (slot, v) in dstate.iter_mut().zip(dtaps[k].iter()) {
+                        *slot += v;
+                    }
+                }
+                Source::Local(u) => {
+                    for (slot, v) in dstep[*u].iter_mut().zip(dtaps[k].iter()) {
+                        *slot += v;
+                    }
+                }
+            }
+        }
+    }
+    // The feed-forward, from the state's gradient.
+    let mut dlast = dstate.clone();
+    for (k, uk) in cache.u.iter().enumerate() {
+        for (i, db) in dstate.iter().enumerate() {
+            g.w2[i * net.hidden + k] += db * uk;
+        }
+    }
+    let mut dpre = vec![0.0f64; net.hidden];
+    for (k, slot) in dpre.iter_mut().enumerate() {
+        let mut sum = 0.0f64;
+        for (i, db) in dstate.iter().enumerate() {
+            sum += db * net.w2[i * net.hidden + k];
+        }
+        *slot = sum * (1.0 - cache.u[k] * cache.u[k]);
+    }
+    let mut dff = vec![0.0f64; d];
+    for (k, dk) in dpre.iter().enumerate() {
+        for (i, f) in cache.ff.iter().enumerate() {
+            g.w1[k * d + i] += dk * f;
+            dff[i] += dk * net.w1[k * d + i];
+        }
+    }
+    norm_backward(&dff, &cache.ff, &net.gain, cache.ff_inv, &mut dlast, &mut g.gain);
+    // **The residual, added and not written over.** The cycle's first step reads the last row of the
+    // window at distance zero, so `dh` already holds a contribution there and the head's path adds
+    // to it instead of replacing it.
+    for (i, value) in dlast.iter().enumerate() {
+        dh[(l - 1) * d + i] += value;
+    }
+    // The block: attention, the value projection and the normalisation, position by position.
+    let root = (d as f64).sqrt();
+    let r = ranges(net.cells);
+    let bands = [
+        band_matrix(net, r[0].0, r[0].1),
+        band_matrix(net, r[1].0, r[1].1),
+        band_matrix(net, r[2].0, r[2].1),
+        band_matrix(net, r[3].0, r[3].1),
+    ];
+    let mut dzq = vec![0.0f64; l * d];
+    for q in 0..l {
+        let dq = dh[q * d..q * d + d].to_vec();
+        let oo = cache.o[q * d..q * d + d].to_vec();
+        for (i, di) in dq.iter().enumerate() {
+            for (j, oj) in oo.iter().enumerate() {
+                g.wo[i * d + j] += di * oj;
+            }
+        }
+        let doo = mat_tvec(&net.wo, &dq, d);
+        let mut dscore = vec![0.0f64; q + 1];
+        let mut mean = 0.0f64;
+        for (rr, slot) in dscore.iter_mut().enumerate() {
+            *slot = doo
+                .iter()
+                .zip(cache.z[rr * d..rr * d + d].iter())
+                .map(|(a, b)| a * b)
+                .sum();
+            mean += cache.alpha[q * l + rr] * *slot;
+        }
+        for (rr, slot) in dscore.iter_mut().enumerate() {
+            *slot = cache.alpha[q * l + rr] * (*slot - mean);
+        }
+        let gq = cache.z[q * d..q * d + d].to_vec();
+        if net.ordinary {
+            let qq = mat_vec(&net.wq, &gq, d);
+            let mut dqq = vec![0.0f64; d];
+            for (rr, ds) in dscore.iter().enumerate() {
+                if *ds == 0.0 {
+                    continue;
+                }
+                let gr = cache.z[rr * d..rr * d + d].to_vec();
+                let kk = mat_vec(&net.wk, &gr, d);
+                for (i, k) in kk.iter().enumerate() {
+                    dqq[i] += ds * k / root;
+                    for (j, gj) in gr.iter().enumerate() {
+                        g.wk[i * d + j] += ds * qq[i] * gj / root;
+                    }
+                }
+                // The query's own path: `score = (wq gq) . (wk gr) / root`, so the row being read
+                // takes `wk gr` and the row being attended to takes `wq gq`, each once over root.
+                for (j, slot) in dzq[q * d..q * d + d].iter_mut().enumerate() {
+                    let mut sum = 0.0f64;
+                    for (i, ki) in kk.iter().enumerate() {
+                        sum += ds * ki * net.wq[i * d + j] / root;
+                    }
+                    *slot += sum;
+                }
+                for (j, grj) in gr.iter().enumerate() {
+                    let mut sum = 0.0f64;
+                    for (i, qv) in qq.iter().enumerate() {
+                        sum += ds * qv * net.wk[i * d + j] / root;
+                    }
+                    dzq[rr * d + j] += sum;
+                    let _ = grj;
+                }
+            }
+            for (i, dqv) in dqq.iter().enumerate() {
+                for (j, gj) in gq.iter().enumerate() {
+                    g.wq[i * d + j] += dqv * gj;
+                }
+            }
+        } else {
+            for (rr, ds) in dscore.iter().enumerate() {
+                if *ds == 0.0 {
+                    continue;
+                }
+                let band = band_of(q - rr, l);
+                let gr = cache.z[rr * d..rr * d + d].to_vec();
+                for i in 0..d {
+                    for j in 0..d {
+                        let amount = ds * gq[i] * gr[j] / root;
+                        if amount != 0.0 {
+                            for c in r[band].0..r[band].1 {
+                                g.t[c * d * d + i * d + j] += amount;
+                            }
+                        }
+                    }
+                }
+                let mg = mat_vec(&bands[band], &gr, d);
+                for (i, slot) in dzq[q * d..q * d + d].iter_mut().enumerate() {
+                    *slot += ds * mg[i] / root;
+                }
+                let mtg = mat_tvec(&bands[band], &gq, d);
+                for (j, slot) in dzq[rr * d..rr * d + d].iter_mut().enumerate() {
+                    *slot += ds * mtg[j] / root;
+                }
+            }
+        }
+        for (rr, weight) in cache.alpha[q * l..q * l + q + 1].iter().enumerate() {
+            for (j, dj) in doo.iter().enumerate() {
+                dzq[rr * d + j] += weight * dj;
+            }
+        }
+    }
+    for q in 0..l {
+        // **The residual.** `h = x + wo o` puts the row's own gradient on `x` with weight one, and the
+        // normalisation's path is added to it: a row whose residual was dropped is a row the block
+        // never learned from.
+        let mut drow = dh[q * d..q * d + d].to_vec();
+        norm_backward(
+            &dzq[q * d..q * d + d],
+            &cache.z[q * d..q * d + d],
+            &net.gain,
+            cache.inv[q],
+            &mut drow,
+            &mut g.gain,
+        );
+        let code = cache.codes[q] as usize;
+        for (i, value) in drow.iter().enumerate() {
+            g.e[code * d + i] += value;
+        }
+    }
+    (loss, g)
+}
+
+/// The positional encoding: the ring's turn at each place of the window, its three numbers written
+/// across the width. Fixed, so it costs no weight and the first price is still the uniform one.
+fn positional(window: usize, d: usize) -> Vec<f64> {
+    let mut pe = vec![0.0f64; window * d];
+    for p in 0..window {
+        let (a, b) = match p % 6 {
+            0 => (1.0, 0.0),
+            1 => (0.0, -1.0),
+            2 => (-1.0, -1.0),
+            3 => (-1.0, 0.0),
+            4 => (0.0, 1.0),
+            _ => (1.0, 1.0),
+        };
+        let decay = 1.0 + (p as f64) / (window as f64);
+        for i in 0..d {
+            let value = match i % 3 {
+                0 => a,
+                1 => b,
+                _ => -a - b,
+            };
+            pe[p * d + i] = value / decay;
+        }
+    }
+    pe
+}
+
+/// A deterministic small pattern, so the first step of the feed-forward is not dead: at a zero first
+/// layer the nonlinearity is zero, the second layer's gradient is zero, and the block never starts.
+fn spark(seed: u64, at: usize) -> f64 {
+    let mut x = seed ^ (at as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    x ^= x >> 33;
+    x = x.wrapping_mul(0xFF51_AFD7_ED55_8CCD);
+    x ^= x >> 29;
+    if (x >> 11) & 1 == 0 { -SPARK } else { SPARK }
+}
+
+/// The backoff mixture the teacher is: the ranks and the floor the price path uses, as a whole
+/// distribution over the alphabet at one position.
+struct Backoff {
+    alphabet: usize,
+    order: usize,
+    smoothing: f64,
+    unigrams: Vec<u32>,
+    total: f64,
+    ranks: Vec<HashMap<u64, u32>>,
+    weights: Vec<f64>,
+    base: u64,
+}
+
+impl Backoff {
+    fn new(train: &[u32], alphabet: usize, order: usize, smoothing: f64, sample: usize) -> Backoff {
+        let base = (alphabet + 1) as u64;
+        let mut unigrams = vec![0u32; alphabet];
+        for code in train {
+            unigrams[*code as usize] += 1;
+        }
+        let key = |window: &[u32]| -> u64 {
+            let mut packed = 0u64;
+            for code in window {
+                packed = packed * base + *code as u64;
+            }
+            packed
+        };
+        let mut ranks: Vec<HashMap<u64, u32>> = vec![HashMap::new(); order + 1];
+        for rank in 2..=order {
+            for at in rank - 1..train.len() {
+                *ranks[rank]
+                    .entry(key(&train[at - rank + 1..at + 1]))
+                    .or_insert(0) += 1;
+            }
+        }
+        let mut backoff = Backoff {
+            alphabet,
+            order,
+            smoothing,
+            unigrams,
+            total: train.len() as f64,
+            ranks,
+            weights: vec![1.0 / order as f64; order],
+            base,
+        };
+        // The weights are fitted the way the price path fits them: the gradient of the mixture's own
+        // price, one step at a time, renormalised after each.
+        let mut fitting: Vec<(Vec<f64>, usize)> = Vec::new();
+        let mut at = order;
+        while at < train.len() && fitting.len() < sample {
+            fitting.push((backoff.components(train, at), train[at] as usize));
+            at += 200;
+        }
+        for _ in 0..60 {
+            let mut gradient = vec![0.0f64; order];
+            for (rows, target) in &fitting {
+                let mix: f64 = (0..order).map(|r| backoff.weights[r] * rows[r]).sum();
+                let mix = mix.max(1e-12);
+                for (r, grad) in gradient.iter_mut().enumerate() {
+                    *grad -= rows[r] / mix;
+                }
+                let _ = target;
+            }
+            for (r, weight) in backoff.weights.iter_mut().enumerate() {
+                *weight -= 0.02 * gradient[r] / fitting.len().max(1) as f64;
+                if *weight < 1e-9 {
+                    *weight = 1e-9;
+                }
+            }
+            let sum: f64 = backoff.weights.iter().sum();
+            for weight in backoff.weights.iter_mut() {
+                *weight /= sum;
+            }
+        }
+        backoff
+    }
+
+    /// The price of the symbol that came next at each rank: a whole distribution per rank, backed off
+    /// inside itself, so a context the corpus never showed falls to the rank below instead of zero.
+    fn components(&self, buffer: &[u32], at: usize) -> Vec<f64> {
+        let a = self.alphabet;
+        let target = buffer[at] as usize;
+        let mut out = Vec::with_capacity(self.order);
+        let mut carried = 0.0f64;
+        for rank in 1..=self.order {
+            if at + 1 < rank {
+                out.push(carried);
+                continue;
+            }
+            let price = if rank == 1 {
+                let denom = self.total + self.smoothing * a as f64;
+                (self.unigrams[target] as f64 + self.smoothing) / denom
+            } else {
+                let mut packed = 0u64;
+                for code in &buffer[at + 1 - rank..at] {
+                    packed = packed * self.base + *code as u64;
+                }
+                let context = self.ranks[rank - 1].get(&packed).copied().unwrap_or(0);
+                let cell = self.ranks[rank]
+                    .get(&(packed * self.base + target as u64))
+                    .copied()
+                    .unwrap_or(0);
+                if context > 0 && cell > 0 {
+                    cell as f64 / context as f64
+                } else {
+                    carried
+                }
+            };
+            out.push(price);
+            carried = price;
+        }
+        out
+    }
+
+    /// The mixture at one position, as a distribution over the whole alphabet.
+    fn distribution(&self, buffer: &[u32], at: usize) -> Vec<f64> {
+        let a = self.alphabet;
+        let mut mix = vec![0.0f64; a];
+        let mut carried = vec![0.0f64; a];
+        for rank in 1..=self.order {
+            let mut here = vec![0.0f64; a];
+            if at + 1 < rank {
+                continue;
+            }
+            if rank == 1 {
+                let denom = self.total + self.smoothing * a as f64;
+                for (s, slot) in here.iter_mut().enumerate() {
+                    *slot = (self.unigrams[s] as f64 + self.smoothing) / denom;
+                }
+            } else {
+                let mut packed = 0u64;
+                for code in &buffer[at + 1 - rank..at] {
+                    packed = packed * self.base + *code as u64;
+                }
+                let context = self.ranks[rank - 1].get(&packed).copied().unwrap_or(0);
+                if context > 0 {
+                    let denom = context as f64;
+                    for (s, slot) in here.iter_mut().enumerate() {
+                        let seen = self.ranks[rank]
+                            .get(&(packed * self.base + s as u64))
+                            .copied()
+                            .unwrap_or(0);
+                        *slot = if seen > 0 {
+                            seen as f64 / denom
+                        } else {
+                            carried[s]
+                        };
+                    }
+                } else {
+                    here.copy_from_slice(&carried);
+                }
+            }
+            for (slot, v) in mix.iter_mut().zip(here.iter()) {
+                *slot += self.weights[rank - 1] * v;
+            }
+            carried = here;
+        }
+        let mass: f64 = mix.iter().sum();
+        if mass > 0.0 {
+            for slot in mix.iter_mut() {
+                *slot /= mass;
+            }
+        }
+        mix
+    }
+}
+
+/// The alphabet of the training text and both texts in it: a symbol the training never showed is
+/// `None`, and a window that holds one is skipped rather than priced on a symbol the model cannot see.
+fn encode(train: &[u8], eval: &[u8]) -> (Vec<char>, Vec<u32>, Vec<Option<u32>>) {
+    let train_text: Vec<char> = String::from_utf8_lossy(train).chars().collect();
+    let eval_text: Vec<char> = String::from_utf8_lossy(eval).chars().collect();
+    let mut index: HashMap<char, u32> = HashMap::new();
+    let mut symbols: Vec<char> = Vec::new();
+    for character in &train_text {
+        if let std::collections::hash_map::Entry::Vacant(slot) = index.entry(*character) {
+            let next = symbols.len() as u32;
+            slot.insert(next);
+            symbols.push(*character);
+        }
+    }
+    let train_codes: Vec<u32> = train_text.iter().map(|c| index[c]).collect();
+    let eval_codes: Vec<Option<u32>> = eval_text.iter().map(|c| index.get(c).copied()).collect();
+    (symbols, train_codes, eval_codes)
+}
+
+/// The price of the eval's positions, every `sample`th of them, with the block as it stands: bits a
+/// symbol, the positions it was read on, the picks, and the seconds.
+fn price(net: &Net, codes: &[Option<u32>], sample: usize, window: usize) -> (f64, usize, usize, usize, f64) {
+    let began = std::time::Instant::now();
+    let mut bits = 0.0f64;
+    let mut measured = 0usize;
+    let mut picks = 0usize;
+    let mut skipped = 0usize;
+    let mut at = window;
+    while at + 1 < codes.len() {
+        let mut win: Vec<u32> = Vec::with_capacity(window);
+        let mut whole = true;
+        for code in &codes[at + 1 - window..=at] {
+            match code {
+                Some(code) => win.push(*code),
+                None => {
+                    whole = false;
+                    break;
+                }
+            }
+        }
+        if !whole {
+            skipped += 1;
+        } else if let Some(target) = codes[at + 1] {
+            let cache = forward(net, &win);
+            let p = softmax(&cache.logits);
+            bits += -p[target as usize].max(1e-30).log2();
+            measured += 1;
+            let mut better = 0usize;
+            for (symbol, chance) in p.iter().enumerate() {
+                if symbol != target as usize && *chance > p[target as usize] {
+                    better += 1;
+                }
+            }
+            if better == 0 {
+                picks += 1;
+            }
+        }
+        at += sample.max(1);
+    }
+    (bits, measured, picks, skipped, began.elapsed().as_secs_f64())
+}
+
+/// The corpus: the pairs file cut into the two texts the measurements run on. `CUT` pairs in a
+/// hundred go to the learning and the rest to the price, each pair's two sides on their own line, and
+/// the two files' shas are printed so a number measured on them names the text it was measured on.
+pub fn corpus() {
+    let pairs_path =
+        std::env::var("PAIRS").unwrap_or_else(|_| "/tmp/corpus/por.txt".to_string());
+    let train_out =
+        std::env::var("TRAIN_OUT").unwrap_or_else(|_| "/tmp/corpus/enpt_train.txt".to_string());
+    let eval_out =
+        std::env::var("EVAL_OUT").unwrap_or_else(|_| "/tmp/corpus/enpt_eval.txt".to_string());
+    let cut: usize = std::env::var("CUT")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(90)
+        .min(100);
+    let bytes = std::fs::read(&pairs_path).unwrap_or_else(|e| {
+        eprintln!("{pairs_path}: {e}");
+        std::process::exit(2);
+    });
+    let text = String::from_utf8_lossy(&bytes);
+    let mut pairs: Vec<(&str, &str)> = Vec::new();
+    for line in text.lines() {
+        let mut fields = line.split('\t');
+        if let (Some(english), Some(portuguese)) = (fields.next(), fields.next())
+            && !english.is_empty()
+            && !portuguese.is_empty()
+        {
+            pairs.push((english, portuguese));
+        }
+    }
+    let split = pairs.len() * cut / 100;
+    let mut train = String::new();
+    let mut eval = String::new();
+    for (at, (english, portuguese)) in pairs.iter().enumerate() {
+        let out = if at < split { &mut train } else { &mut eval };
+        out.push_str(english);
+        out.push('\n');
+        out.push_str(portuguese);
+        out.push('\n');
+    }
+    for (path, body) in [(&train_out, &train), (&eval_out, &eval)] {
+        if let Err(error) = std::fs::write(path, body.as_bytes()) {
+            eprintln!("{path}: {error}");
+            std::process::exit(2);
+        }
+    }
+    println!(
+        "CORPUS|{pairs_path} sha {} {} bytes|{} pairs|{cut} in a hundred to the learning, {} pairs, {} bytes, sha {}|the rest to the price, {} pairs, {} bytes, sha {}|measured",
+        sha256(&bytes),
+        bytes.len(),
+        pairs.len(),
+        split,
+        train.len(),
+        sha256(train.as_bytes()),
+        pairs.len() - split,
+        eval.len(),
+        sha256(eval.as_bytes())
+    );
+}
+
+/// The whole run: the settings, the price before any learning, the learning, and the price after.
+pub fn run() {
+    let corpus_path =
+        std::env::var("CORPUS").unwrap_or_else(|_| "/tmp/corpus/enpt_train.txt".to_string());
+    let eval_path = std::env::var("EVAL").unwrap_or_else(|_| "/tmp/corpus/enpt_eval.txt".to_string());
+    let number = |key: &str, fallback: usize| -> usize {
+        std::env::var(key)
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(fallback)
+    };
+    let seed: u64 = std::env::var("SEED")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(11);
+    let d = number("D", 32);
+    let window = number("WINDOW", 16);
+    let hidden = number("HIDDEN", 64);
+    let cycles = number("CYCLES", 1);
+    let split = std::env::var("SPLIT").is_ok();
+    let ordinary = std::env::var("ORDINARY").is_ok();
+    let forward_only = std::env::var("FORWARD").is_ok();
+    let rate: f64 = std::env::var("RATE")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(DEFAULT_RATE);
+    let lambda: f64 = std::env::var("LAMBDA")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0.5);
+    let steps = number("STEPS", 20000);
+    let sample = number("SAMPLE", 200);
+    let order = number("ORDER", ORDER).max(2);
+    let smoothing: f64 = std::env::var("SMOOTH")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(SMOOTH);
+    let cap = number("CAP", steps + window);
+    // **The cut.** How many steps of the cycle the backward pass reads, so a step's memory and work
+    // are bounded by this number and not by how many times the cycle is repeated.
+    let kept = number("KEPT", 8).max(1);
+    // **The clip.** The gradient's norm is cut at this value before the step, so one position cannot
+    // move the weights by more than the clip allows.
+    let clip: f64 = std::env::var("CLIP")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1.0);
+    // The ordinary arm pays for its two projections with two cells of the tensor, so the two arms
+    // carry the same number of weights to the last one.
+    let cells = if ordinary { window.saturating_sub(2).max(4) } else { window };
+    let corpus = std::fs::read(&corpus_path).unwrap_or_else(|e| {
+        eprintln!("{corpus_path}: {e}");
+        std::process::exit(2);
+    });
+    let eval = std::fs::read(&eval_path).unwrap_or_else(|e| {
+        eprintln!("{eval_path}: {e}");
+        std::process::exit(2);
+    });
+    let (symbols, train_codes, eval_codes) = encode(&corpus, &eval);
+    let alphabet = symbols.len();
+    let mut net = Net {
+        d,
+        cells,
+        hidden,
+        alphabet,
+        cycles: if forward_only { 0 } else { cycles },
+        split,
+        ordinary,
+        mode: std::env::var("MODE").ok().and_then(|v| v.parse().ok()),
+        e: vec![0.0f64; alphabet * d],
+        pe: positional(window, d),
+        w1: (0..hidden * d).map(|i| spark(seed, i)).collect(),
+        w2: vec![0.0f64; d * hidden],
+        wo: vec![0.0f64; d * d],
+        head: vec![0.0f64; alphabet * d],
+        gain: vec![1.0f64; d],
+        t: vec![0.0f64; cells * d * d],
+        wq: if ordinary { vec![0.0f64; d * d] } else { Vec::new() },
+        wk: if ordinary { vec![0.0f64; d * d] } else { Vec::new() },
+    };
+    for (code, symbol) in symbols.iter().enumerate() {
+        let (value, coefficient, _, dual, ones, _) = crate::representation::symbol_point(*symbol as u32);
+        for i in 0..d {
+            let scale = match i % 3 {
+                0 => 1.0,
+                1 => 0.5,
+                _ => 0.25,
+            };
+            net.e[code * d + i] = scale
+                * (value as f64 + coefficient as f64 * 0.5 + dual as f64 * 0.125 + ones as f64 * 0.0625)
+                / 512.0;
+        }
+    }
+    let weights = net.weights();
+    println!(
+        "SETTINGS|corpus {corpus_path} sha {} {} bytes|eval {eval_path} sha {} {} bytes|seed {seed}|width {d}|cells {cells}|hidden {hidden}|window {window}|cycles {}|one tensor|attention {}|backoff order {order} smoothing {smoothing}|rate {rate}|lambda {lambda}|steps {steps}|sample {sample}|cap {cap}|measured",
+        sha256(&corpus),
+        corpus.len(),
+        sha256(&eval),
+        eval.len(),
+        net.cycles,
+        if ordinary { "ordinary" } else { "inter-dimensional" }
+    );
+    let (init_bits, init_positions, _, _, init_seconds) = price(&net, &eval_codes, sample, window);
+    println!(
+        "INIT|bits per symbol {:.4}|log2({alphabet}) {:.4}|positions {init_positions}|seconds {init_seconds:.3}|the price before any training|measured",
+        init_bits / init_positions.max(1) as f64,
+        (alphabet as f64).log2()
+    );
+    let began = std::time::Instant::now();
+    let limit = cap.min(train_codes.len().saturating_sub(1));
+    let teacher = Backoff::new(&train_codes[..limit], alphabet, order, smoothing, 4000);
+    let mut done = 0usize;
+    let mut last_lambda = 0.0f64;
+    for step in 0..steps {
+        let at = window - 1 + step;
+        if at + 1 >= limit {
+            break;
+        }
+        let codes = &train_codes[at + 1 - window..=at];
+        let target = train_codes[at + 1] as usize;
+        let lambda_t = lambda * (1.0 - step as f64 / steps as f64);
+        let mix = teacher.distribution(&train_codes[..=at], at);
+        let (_, g) = loss_and_grads(&net, codes, target, &mix, lambda_t, kept);
+        last_lambda = lambda_t;
+        // The clip: the norm of the whole gradient, cut at `clip` before anything moves.
+        let mut norm = 0.0f64;
+        for field in [&g.e, &g.w1, &g.w2, &g.wo, &g.head, &g.gain, &g.t, &g.wq, &g.wk] {
+            norm += field.iter().map(|d| d * d).sum::<f64>();
+        }
+        let norm = norm.sqrt();
+        let shrink = if norm > clip { clip / norm } else { 1.0 };
+        let step_size = rate * shrink;
+        for (w, grad) in [
+            (&mut net.e, &g.e),
+            (&mut net.w1, &g.w1),
+            (&mut net.w2, &g.w2),
+            (&mut net.wo, &g.wo),
+            (&mut net.head, &g.head),
+            (&mut net.gain, &g.gain),
+            (&mut net.t, &g.t),
+            (&mut net.wq, &g.wq),
+            (&mut net.wk, &g.wk),
+        ] {
+            for (weight, d) in w.iter_mut().zip(grad.iter()) {
+                *weight -= step_size * d;
+            }
+        }
+        done += 1;
+    }
+    let trained = began.elapsed().as_secs_f64();
+    let (bits, measured, picks, skipped, seconds) = price(&net, &eval_codes, sample, window);
+    let per = bits / measured.max(1) as f64;
+    let uniform = (alphabet as f64).log2();
+    let knowledge = (uniform - per) * measured as f64;
+    let tensor_mean = if net.t.is_empty() {
+        0.0
+    } else {
+        net.t.iter().map(|w| w.abs()).sum::<f64>() / net.t.len() as f64
+    };
+    println!(
+        "BLOCK|bits per symbol {per:.4}|top-1 {picks} of {measured}|positions {measured} skipped {skipped}|seconds {seconds:.3}|weights {weights}|tensor {} cells {cells} mean |w| {tensor_mean:.6}|last lambda {last_lambda:.4}|measured",
+        net.t.len()
+    );
+    println!(
+        "TRAIN|{done} positions|{trained:.3} s|{} positions a second|rate {rate}|measured",
+        (done as f64 / trained.max(1e-9)) as u64
+    );
+    println!(
+        "COUNTER|alphabet {alphabet}|free variables {}|named constants {}|env knobs {}|steps {done}|positions {measured}|bits per symbol {per:.4}|log2({alphabet}) {uniform:.4}|knowledge {knowledge:.0}|knowledge per 1000 variables {:.4}",
+        net.nonzero(),
+        CLAIMS.len(),
+        KNOBS.len(),
+        knowledge / (net.nonzero().max(1) as f64 / 1000.0)
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A network small enough to differentiate by hand and varied enough that the loss moves with
+    /// every weight: a head whose rows differ, and a first layer whose rows differ, because a head
+    /// with equal rows makes the price uniform whatever the rest does, and then the derivative is zero
+    /// everywhere and a test that compares it to itself passes on any code.
+    fn tiny(ordinary: bool) -> Net {
+        let d = 4;
+        let cells = 4;
+        let hidden = 3;
+        let alphabet = 3;
+        let window = 4;
+        Net {
+            d,
+            cells,
+            hidden,
+            alphabet,
+            cycles: 1,
+            split: false,
+            ordinary,
+            mode: None,
+            e: (0..alphabet * d)
+                .map(|i| 0.31 * ((i % 5) as f64 - 2.0) + 0.07 * (i as f64))
+                .collect(),
+            pe: positional(window, d),
+            w1: (0..hidden * d)
+                .map(|i| 0.23 * ((i % 3) as f64 - 1.0) + 0.05 * (i as f64))
+                .collect(),
+            w2: (0..d * hidden)
+                .map(|i| 0.17 * ((i % 2) as f64 * 2.0 - 1.0) + 0.03 * (i as f64))
+                .collect(),
+            wo: (0..d * d)
+                .map(|i| 0.11 * ((i % 5) as f64 - 2.0) + 0.02 * (i as f64))
+                .collect(),
+            head: (0..alphabet * d)
+                .map(|i| 0.19 * ((i % 7) as f64 - 3.0) + 0.13 * (i as f64))
+                .collect(),
+            gain: (0..d).map(|i| 0.9 + 0.1 * i as f64).collect(),
+            t: (0..cells * d * d)
+                .map(|i| 0.07 * ((i % 11) as f64 - 5.0) + 0.01 * (i as f64))
+                .collect(),
+            wq: if ordinary {
+                (0..d * d).map(|i| 0.09 * ((i % 5) as f64 - 2.0)).collect()
+            } else {
+                Vec::new()
+            },
+            wk: if ordinary {
+                (0..d * d).map(|i| 0.13 * ((i % 3) as f64 - 1.0)).collect()
+            } else {
+                Vec::new()
+            },
+        }
+    }
+
+    fn loss_of(net: &Net) -> f64 {
+        let codes = [0u32, 1, 2, 0];
+        let teacher = [0.5, 0.3, 0.2];
+        let (loss, _) = loss_and_grads(net, &codes, 1, &teacher, 0.3, usize::MAX);
+        loss
+    }
+
+    /// The numeric gradient of one field against the analytic one, with the length of both printed and
+    /// a zero length treated as a failure: a comparison of zero with zero is not a test.
+    fn probe<F>(net: &Net, name: &str, analytic: &[f64], mut touch: F) -> f64
+    where
+        F: FnMut(&mut Net, usize, f64),
+    {
+        let h = 1e-6;
+        let mut worst = 0.0f64;
+        let mut numeric_norm = 0.0f64;
+        let mut analytic_norm = 0.0f64;
+        for (i, slot) in analytic.iter().enumerate() {
+            let mut up = net.clone();
+            touch(&mut up, i, h);
+            let mut down = net.clone();
+            touch(&mut down, i, -h);
+            let numeric = (loss_of(&up) - loss_of(&down)) / (2.0 * h);
+            numeric_norm += numeric * numeric;
+            analytic_norm += slot * slot;
+            let gap = (numeric - slot).abs() / (1.0 + numeric.abs());
+            if gap > worst {
+                worst = gap;
+            }
+        }
+        let numeric_norm = numeric_norm.sqrt();
+        let analytic_norm = analytic_norm.sqrt();
+        println!(
+            "PROBE|{name}|numeric norm {numeric_norm:.6}|analytic norm {analytic_norm:.6}|worst gap {worst:.3e}"
+        );
+        assert!(
+            numeric_norm > 1e-3,
+            "{name}: the numeric gradient is {numeric_norm}, and a gradient of zero is a loss that does not move"
+        );
+        assert!(
+            analytic_norm > 1e-3,
+            "{name}: the analytic gradient is {analytic_norm}, and a gradient of zero is a loss that does not move"
+        );
+        worst
+    }
+
+    fn check_arm(ordinary: bool) {
+        let net = tiny(ordinary);
+        let codes = [0u32, 1, 2, 0];
+        let teacher = [0.5, 0.3, 0.2];
+        let (_, g) = loss_and_grads(&net, &codes, 1, &teacher, 0.3, usize::MAX);
+        let mut worst: f64 = 0.0;
+        worst = worst.max(probe(&net, "e", &g.e, |n, i, d| n.e[i] += d));
+        worst = worst.max(probe(&net, "w1", &g.w1, |n, i, d| n.w1[i] += d));
+        worst = worst.max(probe(&net, "w2", &g.w2, |n, i, d| n.w2[i] += d));
+        worst = worst.max(probe(&net, "wo", &g.wo, |n, i, d| n.wo[i] += d));
+        worst = worst.max(probe(&net, "head", &g.head, |n, i, d| n.head[i] += d));
+        worst = worst.max(probe(&net, "gain", &g.gain, |n, i, d| n.gain[i] += d));
+        worst = worst.max(probe(&net, "tensor", &g.t, |n, i, d| n.t[i] += d));
+        if ordinary {
+            worst = worst.max(probe(&net, "wq", &g.wq, |n, i, d| n.wq[i] += d));
+            worst = worst.max(probe(&net, "wk", &g.wk, |n, i, d| n.wk[i] += d));
+        }
+        assert!(worst < 1e-5, "the worst relative gap is {worst:.3e}");
+    }
+
+    /// The derivative of the loss against every weight, on the arm the tensor carries the attention
+    /// of, and on the arm with the ordinary projections.
+    #[test]
+    fn the_gradient_is_the_derivative_of_the_loss() {
+        check_arm(false);
+        check_arm(true);
+    }
+
+    /// The same check with the cycle switched off, so the tensor's path through the attention alone is
+    /// differentiated on its own.
+    #[test]
+    fn the_gradient_holds_with_no_cycle() {
+        let mut net = tiny(false);
+        net.cycles = 0;
+        let codes = [0u32, 1, 2, 0];
+        let teacher = [0.5, 0.3, 0.2];
+        let (_, g) = loss_and_grads(&net, &codes, 1, &teacher, 0.3, usize::MAX);
+        let worst = probe(&net, "tensor no cycle", &g.t, |n, i, d| n.t[i] += d);
+        assert!(worst < 1e-5, "the worst relative gap is {worst:.3e}");
+        let worst = probe(&net, "e no cycle", &g.e, |n, i, d| n.e[i] += d);
+        assert!(worst < 1e-5, "the worst relative gap is {worst:.3e}");
+        let worst = probe(&net, "wo no cycle", &g.wo, |n, i, d| n.wo[i] += d);
+        assert!(worst < 1e-5, "the worst relative gap is {worst:.3e}");
+        let worst = probe(&net, "gain no cycle", &g.gain, |n, i, d| n.gain[i] += d);
+        assert!(worst < 1e-5, "the worst relative gap is {worst:.3e}");
+    }
+
+    /// Each mode on its own, because the fourth and the fifth are the ones the product step and the
+    /// composition carry, and a mode that is never differentiated is a mode that is not known to work.
+    #[test]
+    fn the_gradient_holds_for_each_mode_alone() {
+        for mode in [0usize, 1, 2, 3] {
+            let mut net = tiny(false);
+            net.mode = Some(mode);
+            let codes = [0u32, 1, 2, 0];
+            let teacher = [0.5, 0.3, 0.2];
+            let (_, g) = loss_and_grads(&net, &codes, 1, &teacher, 0.3, usize::MAX);
+            let name = format!("tensor mode {mode} alone");
+            let worst = probe(&net, &name, &g.t, |n, i, d| n.t[i] += d);
+            assert!(worst < 1e-5, "mode {mode}: the worst relative gap is {worst:.3e}");
+            let name = format!("e mode {mode} alone");
+            let worst = probe(&net, &name, &g.e, |n, i, d| n.e[i] += d);
+            assert!(worst < 1e-5, "mode {mode}: the worst relative gap is {worst:.3e}");
+        }
+    }
+
+    /// The price before any learning is the uniform price exactly, which is what the first line of
+    /// every run has to print.
+    #[test]
+    fn the_price_starts_at_the_uniform_price() {
+        let mut net = tiny(false);
+        for w in [&mut net.w1, &mut net.w2, &mut net.wo, &mut net.head, &mut net.t] {
+            for v in w.iter_mut() {
+                *v = 0.0;
+            }
+        }
+        let codes = [0u32, 1, 2, 0];
+        let cache = forward(&net, &codes);
+        let p = softmax(&cache.logits);
+        for chance in p.iter() {
+            assert!((chance - 1.0 / 3.0).abs() < 1e-12, "every symbol starts at one third");
+        }
+    }
+}

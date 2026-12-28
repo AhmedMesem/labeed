@@ -3451,3 +3451,96 @@ row by 0.3483 bits and the floor did not touch it.
 
 **Checked.** Build, `cargo clippy --all-targets -- -D warnings` 0 errors, `cargo test --release`, and the four runs above:
 plain and unseen files, each at the character level and at the byte level, on the binary before and after.
+
+## 120 - the block: one tensor in three dimensions, the backoff as a loss, and five comparisons at one budget
+
+**The shape.** `block` is a new command in the binary and `src/bin/block/mod.rs` its file. The parameters are one
+tensor `T[c][i][j]` of `cells by width by width` and the block around it: an embedding, a positional encoding that is
+the ring's turn written into the width and costs no weight, an attention whose score is the tensor's own slices, a
+value projection, two feed-forward layers with a hyperbolic tangent between them, a residual and a normalisation at
+each of the three, a head, and the cycle. The three modes read that one tensor: the **2D slice** is one cell,
+`T[c][..][..]`, a matrix, and it is the determination mode; the **3D form** contracts the tensor with the window,
+`y_i = (1/K) sum_k sum_j T[c_k][i][j] h[q-c_k]_j`, and it is the home mode; the **5D extension** composes the tensor
+with itself, `F[i][j][c][l][c'] = T[c][i][j] T[c'][j][l]` with `j` summed, five indices and not one weight the tensor
+did not already hold. A cycle is 3D, 2D, 5D and back to 3D, and repeating it is deeper thinking over the same weights,
+so zero, one and three cycles carry the same 28,960 weights to the last one. Depth is ordinary deepening and not a
+dimension: the fifth dimension is a wider relation on the same points, never a fourth axis of layers.
+
+**The ceiling of the fifth dimension, from the covering law.** A neighbourhood of reach `r` and cell size `h` in `n`
+dimensions holds `(2r/h + 1)^n` cells, so at a fixed reach the count grows as `rho^-n`: reach one is 9 cells in 2D, 27
+in 3D and 243 in 5D, which is why the second dimension determines and the fifth searches relations. At a fixed weight
+budget `B` a tensor of order `n` over `D` points costs `D^n`, so the points per axis are `B^(1/n)`: at the run's
+`B = 16,384` that is **6.9** at order five and **5.0** at order six, and the ring's turn needs six values on the axis to
+keep the six positions of a context apart. Order five is therefore the last one that still indexes the turn, and it is
+the ceiling the run uses and not a preference.
+
+**The loss.** The block's own cross-entropy plus the Kullback-Leibler divergence to the backoff mixture at a weight
+that falls linearly to zero over the run. The mixture is the ranks and the floor of the price path, fitted the same
+way, and it is a teacher here and not an initialisation: its own numbers are small, and a weight of zero would leave
+the block with nothing to move. The derivative of the divergence against the logits is `p (ln p - ln q)` less the
+row's own mean, so the two terms step through one softmax.
+
+**The corpus, and the command that cuts it.** `rutrix corpus` reads the pairs file and writes the two texts, `CUT`
+pairs in a hundred to the learning and the rest to the price, each pair's two sides on their own line. The text is
+Tatoeba English-Portuguese, `por.txt` sha `8f6ccaf1f12d26d8c36ebac3b606d05a79831fdf6ae87fced9bab77fa58e8563`,
+28,836,971 bytes, **197,147 pairs**; at 90 in a hundred the learning text is 177,432 pairs, **10,556,329 bytes**, sha
+`561399f986d3e77e45fdb356d16b0fe147b1d02c14b67225c6eaf8d0b0939828`, and the price text is 19,715 pairs, **2,224,430
+bytes**, sha `5ad7ee6202e0cf0b1ca2e576bbfa097b3768169897d0a84ccdb18bf6d06f0244`. The Duolingo en_pt of the brief is not
+on this network: the Harvard Dataverse DOI `10.7910/DVN/38OJR6` answers **403** from Akamai on every route tried
+(`api/access/datafile`, `api/datasets`, `doi.org`, and the fetch tool), and the HuggingFace mirror of it is a loader
+that points back at the same Dataverse. So the fallback the brief named is the corpus here and the Duolingo numbers
+are not measured.
+
+**The numbers, one budget, three seeds.** Every run: 40,000 positions of the learning text, `SAMPLE=100` over the
+price text, **21,929 positions** priced, rate 0.01, `INIT` **6.8580** = `log2(116)` on every arm, 28,960 weights on
+every arm. Zero cycles reads **4.5488, 4.4511, 4.5717** bits a symbol, mean **4.5239**; one cycle **4.5013, 4.4896,
+4.3794**, mean **4.4568**; three cycles **4.4003, 4.4234, 4.4856**, mean **4.4364**. One tensor with three
+neighbourhoods against three separate tensors, one cycle: the split arm reads **4.3454, 4.5557, 4.2561**, mean
+**4.3857**. Ordinary attention against the tensor's own: ordinary reads **4.6882, 5.2923, 5.4654**, mean **5.1486**.
+The divergence at `LAMBDA=0.5` falling to zero against no divergence at all: no divergence reads **4.6139, 4.2574,
+4.2898**, mean **4.3870**.
+
+**What the numbers say.** The cycle pays: one cycle is **0.067** bits better than none and three cycles **0.088**, and
+the direction is the same in two of the three seeds at each step. The split tensor is **0.071** better than the shared
+one. Ordinary attention loses by **0.690**, which is the only one of these gaps larger than the spread of the seeds
+(0.02 to 0.12 bits on a single arm), so it is the one verdict this run settles. The divergence is **0.070** worse on
+the mean at this length, which is inside that spread: it is built, it steps, and it has not earned its place yet on
+40,000 positions.
+
+**The cost, on one thread.** 1,262 to 1,298 positions a second with one cycle, 1,022 to 1,031 with three, 1,967 to
+1,972 for the split arm, 2,082 to 2,089 for ordinary attention and 6,608 to 6,735 with no cycle; the price over the
+21,929 positions takes 1.15 s with one cycle against 0.65 s with none. The tensor is alive and not a decoration: its
+mean absolute weight is **0.0204** after one cycle's 40,000 positions against **0.0145** with none.
+
+**Checked.** `cargo build --release`, `cargo clippy --all-targets -- -D warnings` 0 errors and no `#[allow(`, and
+`cargo test --release`: three tests, one of them the gradient against the derivative by central differences on all
+seven parameter groups at 1e-5, one of them the first price being the uniform price exactly, and `rutrix corpus`
+reproducing both shas above from `por.txt` byte for byte.
+
+**Still open.** The Duolingo en_pt download; a longer run than 40,000 positions, since the arms are still moving at
+the end of it; more seeds than three, because two of the five comparisons sit inside the spread; and the divergence's
+weight, which this run does not choose.
+
+**The cut, the clip, and two loops.** The backward pass now reads at most `KEPT` steps of the cycle (eight by
+default), so a prediction's memory and work are bounded by that number and not by how many times the cycle is
+repeated: a step further back than `KEPT` is a constant to that prediction and carries no gradient. The gradient's
+whole norm is cut at `CLIP` (one by default) before the step. On seed 11 the clip never fired: one cycle with the cut
+and the clip reads **4.5013**, the same number as without them, so the gradient's norm stayed under one on this text.
+Two full loops read **4.2682** on the same seed against one loop's 4.5013 and three loops' 4.4003, which is the
+direction the search on loops found: two is the arm to measure next, and one seed is not the measurement.
+
+**Void, and why.** Every block number above this paragraph is void. The gradient the block was trained with was wrong in
+three places: the residual `h = x + wo o` was never differentiated against `x`, the last row's gradient was written over
+the cycle's own contribution instead of added to it, and the ordinary attention's query path was missing while its
+projection was divided by the square root twice. The gradient check passed because the tiny network it used had a head
+whose rows were equal, so the price was uniform whatever the weights did, the loss did not move, and the test compared
+zero with zero. The test now prints the length of both gradients, treats a zero as a failure, and uses a network whose
+head rows differ; on it the analytic gradient matches central differences to 6e-10 on every field, on both attention
+arms, with the cycle off, and with each mode alone. The numbers are to be measured again on the corrected gradient.
+
+**The fourth dimension.** The cycle is 3D, 2D, 4D, 5D and back to 3D. The fourth dimension is the tensor composed with
+itself, `F[c][i][l][c'] = sum_j T[c][i][j] T[c'][j][l]`: four indices, the middle one summed, the second hop reading the
+first hop's vector. The fifth keeps the middle index, `O[c][i][j][l][c'] = T[c][j][l] T[c'][i][j]`: five indices, the
+middle one shared by the two appearances of the tensor and summed only where the state picks it out, so the fifth
+dimension is the hop times the state read through a slice, and not one weight the tensor did not already hold.
+`MODE=n` runs one mode alone, which is how each dimension's own contribution is read.
