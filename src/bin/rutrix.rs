@@ -1070,13 +1070,14 @@ pub fn run() {
 }
 
 mod model {
-//! The next word here comes out of a matrix product.
+//! The transition matrix over a finite field: its rank, and the prediction the field arithmetic makes.
 //!
 //! M is the transition matrix over the corpus's whole vocabulary: `M[i][j]` is the number of times
-//! word `j` came after word `i`, kept sparse, one entry per pair the corpus holds. The context is
-//! one-hot, so `p = M x e(t-1)` is row `t-1` of M, `p = M^2 x e(t-2)` is row `t-2` of the square,
-//! and the third shape is their plain sum with equal weight and no fallback. The candidates are
-//! ordered by `p`, the larger first, and a tie goes to the smaller vocabulary index.
+//! word `j` came after word `i`, kept sparse. Its rank is measured over GF(2) and over GF(7) on the
+//! square submatrix of the N most frequent words, at three sizes, by Gaussian elimination; the null
+//! space dimension is `N - rank`. Prediction reads row `t-1` of M modulo the field's prime and orders
+//! the candidates by that residue; over GF(2) the matvec gives a parity set instead of an order, so
+//! the set is reported and then ordered by the count itself.
 //!
 //!     CORPUS=/tmp/corpus/slice24.txt EVAL=/tmp/corpus/w100k24.txt ./target/release/rutrix
 //!
@@ -1086,8 +1087,99 @@ use std::collections::HashMap;
 /// The sampling: every this many positions is scored against the whole vocabulary.
 const SAMPLE: usize = 50;
 
-/// The most non-zero entries the square is allowed to reach before the build stops.
-const SQUARE_CAP: usize = 25_000_000;
+/// The sizes of the square submatrix whose rank is measured over each field.
+const RANK_SIZES: [usize; 3] = [500, 1_000, 2_000];
+
+/// The rank of a matrix over GF(2), one row a bitset, by elimination: for each column a row with a
+/// one in it is brought up and added to every other row that has one there.
+fn rank_binary(mut rows: Vec<Vec<u64>>, size: usize) -> usize {
+    let words = size.div_ceil(64);
+    let mut rank = 0;
+    for column in 0..size {
+        let mask = 1u64 << (column % 64);
+        let word = column / 64;
+        let mut pivot = None;
+        for row in rank..size {
+            if rows[row][word] & mask != 0 {
+                pivot = Some(row);
+                break;
+            }
+        }
+        let Some(found) = pivot else { continue };
+        rows.swap(rank, found);
+        for row in 0..size {
+            if row != rank && rows[row][word] & mask != 0 {
+                for w in 0..words {
+                    let taken = rows[rank][w];
+                    rows[row][w] ^= taken;
+                }
+            }
+        }
+        rank += 1;
+        if rank == size {
+            break;
+        }
+    }
+    rank
+}
+
+/// The rank of a matrix over GF(p), one row a byte, by elimination: the pivot row is scaled by the
+/// inverse of its pivot, and every other row with something in that column has the pivot row taken
+/// from it as many times as that column asks for.
+fn rank_prime(mut rows: Vec<Vec<u8>>, size: usize, prime: u8) -> usize {
+    let p = prime as usize;
+    let mut times = vec![vec![0u8; p]; p];
+    for a in 0..p {
+        for b in 0..p {
+            times[a][b] = ((a * b) % p) as u8;
+        }
+    }
+    let mut inverse = vec![0u8; p];
+    for a in 1..p {
+        for b in 1..p {
+            if (a * b) % p == 1 {
+                inverse[a] = b as u8;
+            }
+        }
+    }
+    let mut rank = 0;
+    for column in 0..size {
+        let mut pivot = None;
+        for row in rank..size {
+            if rows[row][column] != 0 {
+                pivot = Some(row);
+                break;
+            }
+        }
+        let Some(found) = pivot else { continue };
+        rows.swap(rank, found);
+        let scale = inverse[rows[rank][column] as usize];
+        if scale != 1 {
+            for c in column..size {
+                rows[rank][c] = times[rows[rank][c] as usize][scale as usize];
+            }
+        }
+        for row in 0..size {
+            if row == rank {
+                continue;
+            }
+            let factor = rows[row][column];
+            if factor == 0 {
+                continue;
+            }
+            for c in column..size {
+                let taken = times[factor as usize][rows[rank][c] as usize];
+                let value = rows[row][c] + prime - taken;
+                rows[row][c] = if value >= prime { value - prime } else { value };
+            }
+        }
+        rank += 1;
+        if rank == size {
+            break;
+        }
+    }
+    rank
+}
 
 /// The words of a text, in order, split on the spaces: the same words every measurement on this line
 /// has been taken on.
@@ -1200,14 +1292,14 @@ pub fn run() {
     }
 
     println!(
-        "SETTINGS|corpus {corpus_path} sha {} {} bytes|eval {eval_path} sha {} {} bytes|seed {seed}|the vocabulary is every distinct word of the corpus|M is the transition matrix, M[i][j] the number of times word j came after word i in the corpus, kept sparse, one entry per pair the corpus holds|the context is one-hot, so p = M x e(t-1) is row t-1 of M and p = M^2 x e(t-2) is row t-2 of M times itself, and the third variant is their plain sum with equal weight and no fallback anywhere|the candidates are ordered by p, the larger first, and a tie goes to the smaller vocabulary index|sampled every {SAMPLE}th position from the first, the first position excluded|measured",
+        "SETTINGS|corpus {corpus_path} sha {} {} bytes|eval {eval_path} sha {} {} bytes|seed {seed}|the vocabulary is every distinct word of the corpus|M is the transition matrix, M[i][j] the number of times word j came after word i in the corpus, kept sparse|the rank is the rank of the square submatrix over the N most frequent words, over GF(2) and over GF(7), by Gaussian elimination|the field prediction reads row t-1 of M mod the field's prime and orders the candidates by that residue, the larger first, a tie going to the smaller vocabulary index|the parity prediction keeps the candidates whose count is odd, reports how many there are and whether the true word is among them, and orders that set by the count itself|the control is the count alone with the vocabulary's index breaking its ties|sampled every {SAMPLE}th position from the first, the first position excluded|measured",
         sha256(&corpus),
         corpus.len(),
         sha256(&eval),
         eval.len()
     );
 
-    // the vocabulary: every distinct word of the corpus, with its index
+    // the vocabulary: every distinct word of the corpus, with its index, and how often it appears
     let mut index: HashMap<&str, u32> = HashMap::new();
     let mut vocabulary: Vec<&str> = Vec::new();
     for word in &train_words {
@@ -1219,12 +1311,18 @@ pub fn run() {
     let unknown = u32::MAX;
     let index_of = |w: &str| -> u32 { index.get(w).copied().unwrap_or(unknown) };
     let count_of_words = vocabulary.len();
+    let mut frequency: Vec<u32> = vec![0; count_of_words];
+    for word in &train_words {
+        let at = index_of(word);
+        if at != unknown {
+            frequency[at as usize] += 1;
+        }
+    }
     println!(
         "VOCABULARY|{count_of_words} distinct words in the corpus|chance for top-1 is 1 in {count_of_words}|measured"
     );
 
-    // M, the transition matrix: one entry for every pair the corpus holds, in the row of the word
-    // that came first
+    // M, the transition matrix, one entry for every pair the corpus holds
     let started = std::time::Instant::now();
     let mut pairs: HashMap<u64, u32> = HashMap::new();
     for pair in train_words.windows(2) {
@@ -1244,186 +1342,118 @@ pub fn run() {
         built
     );
 
-    // M squared: row i of M^2 is the sum over the j in row i of row j of M, each edge weighted by the
-    // count it carries, which is the two-step count. The build stops at the cap rather than letting
-    // the square run away, and then nothing that needs it is measured.
-    // the exact cost of the whole multiply, counted without building it: every pair (i, j) of M
-    // touches every entry of row j
-    let mut total_multiply_adds = 0u64;
-    for row in &rows {
-        for (j, _) in row {
-            total_multiply_adds += rows[*j as usize].len() as u64;
+    // the rank of the submatrix over the N most frequent words, over each field
+    let mut order: Vec<u32> = (0..count_of_words as u32).collect();
+    order.sort_by(|a, b| {
+        frequency[*b as usize]
+            .cmp(&frequency[*a as usize])
+            .then(a.cmp(b))
+    });
+    let mut rank_seconds = 0f64;
+    for size in RANK_SIZES {
+        let chosen = &order[..size];
+        let mut local: Vec<usize> = vec![usize::MAX; count_of_words];
+        for (at, word) in chosen.iter().enumerate() {
+            local[*word as usize] = at;
         }
-    }
-    let square_started = std::time::Instant::now();
-    let mut square: Vec<Vec<(u32, u64)>> = vec![Vec::new(); count_of_words];
-    let mut square_entries = 0usize;
-    let mut multiply_adds = 0u64;
-    let mut stopped_at = 0usize;
-    for i in 0..count_of_words {
-        if rows[i].is_empty() {
-            continue;
-        }
-        let mut row: HashMap<u32, u64> = HashMap::new();
-        for (j, count) in &rows[i] {
-            for (k, other) in &rows[*j as usize] {
-                *row.entry(*k).or_insert(0) += (*count as u64) * (*other as u64);
-                multiply_adds += 1;
-            }
-        }
-        square_entries += row.len();
-        if square_entries > SQUARE_CAP {
-            stopped_at = i;
-            break;
-        }
-        square[i] = row.into_iter().collect();
-    }
-    let built_square = square_started.elapsed().as_secs_f64();
-    let full_square = stopped_at == 0;
-    if full_square {
-        println!(
-            "SQUARE|{square_entries} non-zero entries in M^2|{multiply_adds} multiply-adds to build it|{} bytes at a u32 column with a u64 value|built in {:.1} s|measured",
-            square_entries * 12,
-            built_square
-        );
-    } else {
-        println!(
-            "SQUARE|the square is not built in full|the build passed the cap of {SQUARE_CAP} non-zero entries at row {stopped_at}, with {square_entries} entries and {multiply_adds} multiply-adds spent|the whole multiply is {total_multiply_adds} multiply-adds, counted without building it, so M^2 has at most {total_multiply_adds} non-zero entries and at least {square_entries}|{:.1} s|measured",
-            built_square
-        );
-    }
-
-    // the rows of M^2 the sample actually reads, built one at a time when the square as a whole is
-    // too big to keep: row w is the sum over the j in row w of row j, so a row costs only the
-    // multiply-adds its own edges reach
-    let rows_started = std::time::Instant::now();
-    let mut square_rows: HashMap<u32, Vec<(u32, u64)>> = HashMap::new();
-    if !full_square {
-        square.clear();
-        square.shrink_to_fit();
-        let mut needed: Vec<u32> = Vec::new();
-        for (at, word) in held_words.iter().enumerate() {
-            if at % SAMPLE == 0 && at > 0 && index.contains_key(word.as_str()) {
-                let before = index_of(&held_words[at - 2]);
-                if before != unknown && !needed.contains(&before) {
-                    needed.push(before);
+        let words = size.div_ceil(64);
+        let mut binary: Vec<Vec<u64>> = vec![vec![0u64; words]; size];
+        let mut seven: Vec<Vec<u8>> = vec![vec![0u8; size]; size];
+        let mut nonzero = 0usize;
+        for (at, word) in chosen.iter().enumerate() {
+            for (column, count) in &rows[*word as usize] {
+                let there = local[*column as usize];
+                if there != usize::MAX {
+                    nonzero += 1;
+                    if count % 2 == 1 {
+                        binary[at][there / 64] |= 1u64 << (there % 64);
+                    }
+                    seven[at][there] = (count % 7) as u8;
                 }
             }
         }
-        let mut row_entries = 0usize;
-        let mut row_adds = 0u64;
-        for w in &needed {
-            let mut row: HashMap<u32, u64> = HashMap::new();
-            for (j, count) in &rows[*w as usize] {
-                for (k, other) in &rows[*j as usize] {
-                    *row.entry(*k).or_insert(0) += (*count as u64) * (*other as u64);
-                    row_adds += 1;
-                }
-            }
-            row_entries += row.len();
-            square_rows.insert(*w, row.into_iter().collect());
-        }
+        let field_started = std::time::Instant::now();
+        let rank_binary_value = rank_binary(binary, size);
+        let binary_seconds = field_started.elapsed().as_secs_f64();
+        let field_started = std::time::Instant::now();
+        let rank_seven_value = rank_prime(seven, size, 7);
+        let seven_seconds = field_started.elapsed().as_secs_f64();
+        rank_seconds += binary_seconds + seven_seconds;
         println!(
-            "ROWS|the sample reads {} distinct rows of M^2|{row_entries} non-zero entries over those rows|{row_adds} multiply-adds to build them|built in {:.1} s|measured",
-            needed.len(),
-            rows_started.elapsed().as_secs_f64()
+            "RANK_GF2|N {size}|rank {rank_binary_value}|nullity {}|{nonzero} non-zero entries in the submatrix|the least frequent word in it appears {} times|{binary_seconds:.2} s|measured",
+            size - rank_binary_value,
+            frequency[chosen[size - 1] as usize]
+        );
+        println!(
+            "RANK_GF7|N {size}|rank {rank_seven_value}|nullity {}|{nonzero} non-zero entries in the submatrix|the least frequent word in it appears {} times|{seven_seconds:.2} s|measured",
+            size - rank_seven_value,
+            frequency[chosen[size - 1] as usize]
         );
     }
 
-    let mut ranks: [Vec<u32>; 3] = [Vec::new(), Vec::new(), Vec::new()];
-    let mut empty = [0usize; 3];
-    let mut empty_previous = 0usize;
-    let mut square_larger = 0usize;
-    let mut ratio_sum = 0f64;
-    let mut ratio_count = 0usize;
-    let mut gained_from_square = 0usize;
-    let mut dense_m: Vec<u64> = vec![0; count_of_words];
-    let mut dense_square: Vec<u64> = vec![0; count_of_words];
-    let mut dense_sum: Vec<u64> = vec![0; count_of_words];
+    let mut counts: Vec<u32> = vec![0; count_of_words];
+    let mut control: Vec<u32> = Vec::new();
+    let mut control_inside: Vec<u32> = Vec::new();
+    let mut residue: Vec<u32> = Vec::new();
+    let mut parity: Vec<u32> = Vec::new();
+    let mut empty_residue = 0usize;
+    let mut inside = 0usize;
+    let mut set_total = 0u64;
     let mut scored = 0usize;
     let mut unranked = 0usize;
     let mut compared = 0u64;
+    let prediction_started = std::time::Instant::now();
     for (at, word) in held_words.iter().enumerate() {
         if at % SAMPLE == 0 && at > 0 {
             match index.get(word.as_str()) {
                 Some(target) => {
                     let target = *target as usize;
                     let previous = index_of(&held_words[at - 1]);
-                    let before = index_of(&held_words[at - 2]);
-                    for value in dense_m.iter_mut() {
+                    for value in counts.iter_mut() {
                         *value = 0;
                     }
                     if previous != unknown {
                         for (column, count) in &rows[previous as usize] {
-                            dense_m[*column as usize] = *count as u64;
+                            counts[*column as usize] = *count;
                         }
                     }
-                    for value in dense_square.iter_mut() {
-                        *value = 0;
-                    }
-                    let square_row: Option<&Vec<(u32, u64)>> = if full_square {
-                        if before == unknown {
-                            None
-                        } else {
-                            Some(&square[before as usize])
-                        }
-                    } else {
-                        square_rows.get(&before)
-                    };
-                    if let Some(row) = square_row {
-                        for (column, count) in row {
-                            dense_square[*column as usize] = *count;
-                        }
-                    }
-                    let mut max_m = 0u64;
-                    let mut max_square = 0u64;
-                    let own = [dense_m[target], dense_square[target], 0];
+                    let c_true = counts[target];
+                    let r_true = c_true % 7;
                     let mut better = [0u32; 3];
-                    let mut any = [false; 3];
+                    let mut odd = 0u32;
+                    let mut any_residue = false;
                     for k in 0..count_of_words {
-                        dense_sum[k] = dense_m[k] + dense_square[k];
-                        if dense_m[k] > 0 {
-                            any[0] = true;
+                        let c = counts[k];
+                        let r = c % 7;
+                        if r != 0 {
+                            any_residue = true;
                         }
-                        if dense_m[k] > max_m {
-                            max_m = dense_m[k];
+                        let is_odd = c % 2 == 1;
+                        if is_odd {
+                            odd += 1;
                         }
-                        if dense_square[k] > max_square {
-                            max_square = dense_square[k];
+                        let ahead = c > c_true || (c == c_true && k < target);
+                        if ahead {
+                            better[0] += 1;
                         }
-                        if dense_square[k] > 0 {
-                            any[1] = true;
+                        if r > r_true || (r == r_true && k < target) {
+                            better[1] += 1;
                         }
-                        if dense_sum[k] > 0 {
-                            any[2] = true;
+                        if is_odd && ahead {
+                            better[2] += 1;
                         }
-                        let values = [dense_m[k], dense_square[k], dense_sum[k]];
-                        let owns = [own[0], own[1], own[0] + own[1]];
-                        for f in 0..3 {
-                            if values[f] > owns[f] || (values[f] == owns[f] && k < target) {
-                                better[f] += 1;
-                            }
-                        }
-                        compared += 3;
+                        compared += 1;
                     }
-                    for f in 0..3 {
-                        ranks[f].push(better[f] + 1);
-                        if !any[f] {
-                            empty[f] += 1;
-                        }
+                    set_total += odd as u64;
+                    control.push(better[0] + 1);
+                    residue.push(better[1] + 1);
+                    if !any_residue {
+                        empty_residue += 1;
                     }
-                    if !any[0] {
-                        empty_previous += 1;
-                        if any[1] {
-                            gained_from_square += 1;
-                        }
-                    }
-                    if max_square > max_m {
-                        square_larger += 1;
-                    }
-                    if max_m > 0 && max_square > 0 {
-                        ratio_sum += max_square as f64 / max_m as f64;
-                        ratio_count += 1;
+                    if c_true % 2 == 1 {
+                        inside += 1;
+                        parity.push(better[2] + 1);
+                        control_inside.push(better[0] + 1);
                     }
                     scored += 1;
                 }
@@ -1431,7 +1461,7 @@ pub fn run() {
             }
         }
     }
-    let spent = started.elapsed().as_secs_f64();
+    let prediction_seconds = prediction_started.elapsed().as_secs_f64();
 
     println!(
         "SAMPLE|every {SAMPLE}th position from the first, the first position excluded because it has no word before it|{} positions scored|{} positions where the true word is not in the vocabulary at all|{} words in the vocabulary|measured",
@@ -1439,22 +1469,15 @@ pub fn run() {
         unranked,
         count_of_words
     );
-    let names = [
-        "M_x_e_previous",
-        "M_squared_x_e_before",
-        "M_x_e_previous_plus_M_squared_x_e_before",
-    ];
-    for f in 0..3 {
-        let mut sorted = ranks[f].clone();
+    let show = |name: &str, ranks_of: &Vec<u32>, note: &str| {
+        let mut sorted = ranks_of.clone();
         sorted.sort_unstable();
         let n = sorted.len().max(1);
         let top = |k: u32| sorted.iter().filter(|r| **r <= k).count();
         let mean = sorted.iter().map(|r| *r as f64).sum::<f64>() / n as f64;
         let median = sorted[sorted.len() / 2];
         println!(
-            "RANK|{f}|{}|{} positions|top-1 {} of {}|top-10 {}|top-100 {}|top-1000 {}|mean rank {:.1}|median rank {}|{} of {} positions have no evidence at all|chance 1 in {}|measured",
-            names[f],
-            n,
+            "RANK|{name}|{note}|{n} positions|top-1 {} of {}|top-10 {}|top-100 {}|top-1000 {}|mean rank {:.1}|median rank {}|chance 1 in {}|measured",
             top(1),
             n,
             top(10),
@@ -1462,28 +1485,39 @@ pub fn run() {
             top(1000),
             mean,
             median,
-            empty[f],
-            n,
             count_of_words
         );
-    }
-    println!(
-        "SCALE|at {square_larger} of {scored} positions the largest entry of the M^2 row is larger than the largest entry of the M row|over the {ratio_count} positions where both rows carry something the mean of the largest square entry over the largest M entry is {:.1}|measured",
-        if ratio_count > 0 {
-            ratio_sum / ratio_count as f64
-        } else {
-            0.0
-        }
+    };
+    show(
+        "count_control",
+        &control,
+        "the count alone, the vocabulary's index breaking its ties",
+    );
+    show(
+        "gf7_residue",
+        &residue,
+        "the count mod 7, the larger residue first",
     );
     println!(
-        "EVIDENCE|the row of M is empty at {empty_previous} positions|of those, the square gives the position evidence at {gained_from_square}|measured"
+        "GF7|{empty_residue} of {scored} positions have every residue zero, so the residue orders nothing there|measured"
     );
     println!(
-        "COST|{compared} comparisons over {scored} positions in {:.1} s including {} s to build M, {} s to build the square up to the cap, and {} s for the rows the sample reads|measured",
-        spent,
-        built,
-        built_square,
-        rows_started.elapsed().as_secs_f64()
+        "GF2|the parity set holds {:.1} candidates on average|the true word is inside it at {inside} of {scored} positions|measured",
+        set_total as f64 / scored.max(1) as f64
+    );
+    show(
+        "gf2_parity_then_count",
+        &parity,
+        "the odd-count candidates only, ordered by the count",
+    );
+    show(
+        "count_control_same_positions",
+        &control_inside,
+        "the count alone over the same positions, where the true word's count is odd",
+    );
+    println!(
+        "COST|{compared} comparisons over {scored} positions in {:.1} s|the two rank curves took {rank_seconds:.1} s|M built in {:.1} s|measured",
+        prediction_seconds, built
     );
 
 }
