@@ -229,7 +229,9 @@ impl Model {
         let scale = 1.0 / (d as f64).sqrt();
         let mut block = Vec::new();
         for l in 0..layers {
-            let salt = 10 + l as u64;
+            // Six salts a layer, spaced by eight: at one a layer, `layer[l + 1].wq` is `layer[l].wk` and the two layers
+            // are the same layer with the names moved.
+            let salt = 10 + l as u64 * 8;
             block.push(Layer {
                 wq: (0..d * d).map(|i| spark(seed, salt, i) * scale).collect(),
                 wk: (0..d * d).map(|i| spark(seed, salt + 1, i) * scale).collect(),
@@ -825,6 +827,19 @@ fn generate(model: &Model, prompt: &[u32], count: usize, temperature: f64, seed:
     out
 }
 
+/// The name of a field by the index `Grads::fields` gives it: four at the top and twelve a layer.
+fn field_name(index: usize) -> String {
+    const TOP: [&str; 4] = ["emb", "head", "gf", "bf"];
+    const LAYER: [&str; 12] = [
+        "wq", "wk", "wv", "wo", "g1", "b1", "w1", "c1", "w2", "c2", "g2", "b2",
+    ];
+    if index < TOP.len() {
+        TOP[index].to_string()
+    } else {
+        format!("layer{} {}", (index - TOP.len()) / LAYER.len(), LAYER[(index - TOP.len()) % LAYER.len()])
+    }
+}
+
 fn clone_model(model: &Model) -> Model {
     Model {
         d: model.d,
@@ -894,15 +909,9 @@ fn touch(model: &mut Model, index: usize, at: usize, by: f64) {
 fn gradient_check(model: &Model, codes: &[u32]) {
     let (base, _, g) = loss_and_grads(model, codes);
     let h = 1e-6f64;
-    let names = [
-        "emb", "head", "gf", "bf", "wq", "wk", "wv", "wo", "g1", "b1", "w1", "c1", "w2", "c2", "g2", "b2",
-    ];
     let analytic = g.fields();
-    for (index, name) in names.iter().enumerate() {
-        if index >= analytic.len() {
-            break;
-        }
-        let grad = analytic[index];
+    for (index, grad) in analytic.iter().enumerate() {
+        let name = field_name(index);
         let mut numeric_sq = 0.0f64;
         let mut analytic_sq = 0.0f64;
         let mut worst = 0.0f64;
@@ -922,10 +931,14 @@ fn gradient_check(model: &Model, codes: &[u32]) {
             }
         }
         println!(
-            "PROBE|{name}|weights {}|numeric norm {:.6e}|analytic norm {:.6e}|worst gap {worst:.3e}|the analytic gradient against the numeric one on the same window|measured",
+            "PROBE|{name}|weights {}|numeric norm {:.6e}|analytic norm {:.6e}|worst element gap {worst:.3e}|every element against its own numeric derivative|measured",
             grad.len(),
             numeric_sq.sqrt(),
             analytic_sq.sqrt()
+        );
+        assert!(
+            worst < 1e-5,
+            "{name}: the worst element is off by {worst:.3e}, and a group is only as right as its worst element"
         );
     }
     println!("PROBE|loss {base:.9}|measured");
@@ -1127,10 +1140,13 @@ mod tests {
         println!("TEST|loss {loss:.6} bits on {counted} positions|weights {}|measured", model.weights());
         assert!(counted == 8, "the window prices {counted} positions");
         let h = 1e-6f64;
-        for (index, name) in ["emb", "head", "gf", "wq", "wk", "wv", "wo", "w1", "w2", "g1", "g2"].iter().enumerate() {
-            let grad = g.fields()[index];
+        let analytic = g.fields();
+        for (index, grad) in analytic.iter().enumerate() {
+            let name = field_name(index);
             let mut numeric_sq = 0.0f64;
             let mut analytic_sq = 0.0f64;
+            let mut worst = 0.0f64;
+            let mut worst_at = 0usize;
             for (i, slot) in grad.iter().enumerate() {
                 let mut up = clone_model(&model);
                 let mut down = clone_model(&model);
@@ -1139,17 +1155,26 @@ mod tests {
                 let numeric = (loss_and_grads(&up, codes).0 - loss_and_grads(&down, codes).0) / (2.0 * h);
                 numeric_sq += numeric * numeric;
                 analytic_sq += slot * slot;
+                let gap = (numeric - slot).abs() / (1.0 + numeric.abs());
+                if gap > worst {
+                    worst = gap;
+                    worst_at = i;
+                }
             }
-            let numeric = numeric_sq.sqrt();
-            let analytic = analytic_sq.sqrt();
-            println!("TEST|{name}|numeric {numeric:.6e}|analytic {analytic:.6e}|measured");
-            assert!(
-                numeric > 1e-6,
-                "{name}: the numeric gradient is {numeric}, and a gradient of zero is a loss that does not move"
+            println!(
+                "TEST|{name}|weights {}|numeric norm {:.6e}|analytic norm {:.6e}|worst element {worst_at} gap {worst:.3e}|measured",
+                grad.len(),
+                numeric_sq.sqrt(),
+                analytic_sq.sqrt()
             );
             assert!(
-                (numeric - analytic).abs() / (1.0 + numeric) < 1e-5,
-                "{name}: numeric {numeric} against analytic {analytic}"
+                numeric_sq.sqrt() > 1e-6,
+                "{name}: the numeric gradient is {}, and a gradient of zero is a loss that does not move",
+                numeric_sq.sqrt()
+            );
+            assert!(
+                worst < 1e-5,
+                "{name}: element {worst_at} is off by {worst:.3e}, and a group is only as right as its worst element"
             );
         }
     }
