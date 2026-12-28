@@ -785,8 +785,33 @@ fn weights_of(corpus: &[u8], depth: usize) -> Weights {
     }
 }
 
+/// **The rank of a set of rows.** Gram-Schmidt over the rows as they come, counting the ones that add a direction the
+/// earlier ones did not span: the number is how many numbers the rows actually carry, and it is the measurement that says
+/// whether a path's scores are a function of two coordinates or of the whole alphabet.
+fn rank_of(rows: &[Vec<f64>]) -> usize {
+    let mut basis: Vec<Vec<f64>> = Vec::new();
+    for row in rows {
+        let mut work = row.clone();
+        for axis in &basis {
+            let dot: f64 = work.iter().zip(axis.iter()).map(|(a, b)| a * b).sum();
+            for (value, b) in work.iter_mut().zip(axis.iter()) {
+                *value -= dot * b;
+            }
+        }
+        let length: f64 = work.iter().map(|v| v * v).sum::<f64>().sqrt();
+        let scale: f64 = row.iter().map(|v| v * v).sum::<f64>().sqrt().max(1e-30);
+        if length > 1e-7 * scale {
+            basis.push(work.iter().map(|v| v / length).collect());
+        }
+    }
+    basis.len()
+}
+
 /// **The speaker of the second path.** The prompt is read into the state, and then one symbol at a time the state is the
 /// attention over the last positions, the row is `W·x`, and the symbol said is the one the row puts highest.
+/// `METRICS=1` prints what the path's own numbers are - the state's length against the points', the spread of the scores,
+/// how many rows have a single live symbol, and the rank of the score vectors - so the path's limits are read off a run
+/// and not off a reconstruction of it.
 fn say_with_weights(weights: &Weights, prompt: &str, say: usize, depth: usize) -> String {
     let alphabet = weights.symbols.len();
     let mut held: Vec<Option<u32>> = prompt
@@ -796,6 +821,12 @@ fn say_with_weights(weights: &Weights, prompt: &str, say: usize, depth: usize) -
     let mut closeness = vec![0.0f64; alphabet];
     let mut scores = vec![0.0f64; alphabet];
     let mut said = String::new();
+    let metrics = std::env::var("METRICS").is_ok();
+    let mut spread_sum = 0.0f64;
+    let mut state_sum = 0.0f64;
+    let mut one_live = 0usize;
+    let mut steps = 0usize;
+    let mut samples: Vec<Vec<f64>> = Vec::new();
     for _ in 0..say {
         let end = held.len();
         let state = attention_state(&weights.points, &held, end, depth);
@@ -816,8 +847,37 @@ fn say_with_weights(weights: &Weights, prompt: &str, say: usize, depth: usize) -
                 best = symbol;
             }
         }
+        if metrics {
+            let top = most;
+            let low = scores.iter().cloned().fold(f64::INFINITY, f64::min);
+            spread_sum += top - low;
+            state_sum += (state.0 * state.0 - state.0 * state.1 + state.1 * state.1).max(0.0).sqrt();
+            let live = scores.iter().filter(|score| (*score - top).exp() > 0.0).count();
+            if live <= 1 {
+                one_live += 1;
+            }
+            steps += 1;
+            if samples.len() < 64 {
+                samples.push(scores.clone());
+            }
+        }
         said.push(weights.symbols[best]);
         held.push(Some(best as u32));
+    }
+    if metrics && steps > 0 {
+        let point_length: f64 = weights
+            .points
+            .iter()
+            .map(|p| (p.0 * p.0 - p.0 * p.1 + p.1 * p.1).max(0.0).sqrt())
+            .sum::<f64>()
+            / weights.points.len().max(1) as f64;
+        println!(
+            "METRICS|state length {:.4}|point length {point_length:.4}|score spread {:.4e}|rows with one live symbol {one_live} of {steps}|rank of the scores {} of {}|measured",
+            state_sum / steps as f64,
+            spread_sum / steps as f64,
+            rank_of(&samples),
+            alphabet
+        );
     }
     said
 }
