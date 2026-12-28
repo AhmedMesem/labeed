@@ -45,14 +45,14 @@ const SPARK: f64 = 0.05;
 const BANDS: usize = 4;
 /// The claims: every named constant here whose value is a choice.
 const CLAIMS: [&str; 6] = ["EPS", "SPARK", "BANDS", "ORDER", "SMOOTH", "DEFAULT_RATE"];
-/// The knobs: every environment key this path reads, the thirty-seven reads less the three that are claims with an
+/// The knobs: every environment key this path reads, the thirty-eight reads less the three that are claims with an
 /// override - `RATE`, `ORDER` and `SMOOTH` - which are counted among the claims and not twice. A key read without a line
 /// here, or a line for a key nothing reads, makes the counter's count a false claim.
-const KNOBS: [&str; 34] = [
+const KNOBS: [&str; 35] = [
     "CORPUS", "EVAL", "SEED", "D", "HIDDEN", "WINDOW", "CYCLES", "SPLIT", "ORDINARY", "LAMBDA", "STEPS",
     "SAMPLE", "CAP", "FORWARD", "KEPT", "CLIP", "MODE", "CUT", "EVAL_OUT", "PAIRS", "TRAIN_OUT", "SQUASH",
     "SCHEDULE", "NORM", "WARM", "FLOOR", "EVAL_EVERY", "NORMSTATE", "DECAY", "SAVE", "LOAD", "PRIOR",
-    "TEACHER_IN", "TEACHER_OUT",
+    "TEACHER_IN", "TEACHER_OUT", "EVAL_POSITIONS",
 ];
 /// The ranks of the backoff mixture the teacher is built from.
 const ORDER: usize = 5;
@@ -1733,10 +1733,16 @@ pub fn run() {
     // word it does not know, and the window around it is skipped by the price.
     let eval_flat: Vec<u32> = eval_codes.iter().map(|code| code.unwrap_or(0)).collect();
     let prior_on = !std::env::var("PRIOR").is_ok_and(|v| v == "0");
+    // **One stride for every eval line.** `INIT`, the curve, `TEACHER`, `REFERENCE` and the final price read the same
+    // positions at the same stride, so a curve is the same measurement as the number it is compared with: a curve priced
+    // on the first five hundred positions and a final number on sixty-eight spread over the file are two measurements,
+    // and their difference is not the training.
+    let eval_positions = number("EVAL_POSITIONS", 5000).max(2);
+    let stride = (eval_codes.len() / eval_positions).max(1);
     let (init_bits, init_positions, _, _, init_seconds) = if prior_on {
-        price(&net, &eval_codes, &eval_flat, &teacher, sample, window)
+        price(&net, &eval_codes, &eval_flat, &teacher, stride, window)
     } else {
-        price_without_prior(&net, &eval_codes, sample, window)
+        price_without_prior(&net, &eval_codes, stride, window)
     };
     println!(
         "INIT|bits per symbol {:.4}|log2({alphabet}) {:.4}|positions {init_positions}|seconds {init_seconds:.3}|weights sha {}|the price before any training|measured",
@@ -1859,9 +1865,8 @@ pub fn run() {
         // The curve, not a point: the price at this step on a fixed slice of the eval, so a run says where the walk
         // turned instead of leaving it to be found by re-running with a different `STEPS`.
         if eval_every > 0 && done.is_multiple_of(eval_every) {
-            let slice = (window + 8 * 512).min(eval_codes.len());
             let (curve_bits, curve_positions, _, _, _) =
-                price(&net, &eval_codes[..slice], &eval_flat[..slice], &teacher, 8, window);
+                price(&net, &eval_codes, &eval_flat, &teacher, stride, window);
             println!(
                 "AT|step {done}|bits per symbol {:.4}|positions {curve_positions}|measured",
                 curve_bits / curve_positions.max(1) as f64
@@ -1913,9 +1918,9 @@ pub fn run() {
         }
     }
     let (bits, measured, picks, skipped, seconds) = if prior_on {
-        price(&net, &eval_codes, &eval_flat, &teacher, sample, window)
+        price(&net, &eval_codes, &eval_flat, &teacher, stride, window)
     } else {
-        price_without_prior(&net, &eval_codes, sample, window)
+        price_without_prior(&net, &eval_codes, stride, window)
     };
     let per = bits / measured.max(1) as f64;
     // **The same price on the text it learned.** One number on the eval cannot tell learning from memorising: a block that
@@ -1986,7 +1991,7 @@ pub fn run() {
     // building; the teacher alone is the weaker of the two, because it is fitted on the first `cap` symbols and the block
     // trains on those same symbols.
     let (teacher_bits, teacher_positions, teacher_picks) =
-        teacher_price(&teacher, &eval_codes, sample, window);
+        teacher_price(&teacher, &eval_codes, stride, window);
     println!(
         "TEACHER|bits per symbol {:.4}|top-1 {teacher_picks} of {teacher_positions}|positions {teacher_positions}|the mixture the block is trained against, fitted on the whole learning text|measured",
         teacher_bits / teacher_positions.max(1) as f64
@@ -1999,7 +2004,7 @@ pub fn run() {
         4000,
     );
     let (reference_bits, reference_positions, reference_picks) =
-        teacher_price(&reference, &eval_codes, sample, window);
+        teacher_price(&reference, &eval_codes, stride, window);
     println!(
         "REFERENCE|bits per symbol {:.4}|top-1 {reference_picks} of {reference_positions}|positions {reference_positions}|the same mixture fitted on the whole learning text, the number the block has to beat|measured",
         reference_bits / reference_positions.max(1) as f64
