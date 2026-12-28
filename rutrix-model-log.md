@@ -275,8 +275,58 @@ number and the verdict. New experiments are appended here; this file is not repl
 - **The round trip on the whole corpus (entry 60): nothing lost.** 117 symbols discovered from 13,150,019
   characters, **2,249,249 characters carrying a combining mark** (17.10 per cent), and the corpus through the encoder
   and back: **23,900,000 bytes in, 23,900,000 bytes out, 0 differences**, 0 points without a character, 0.6 s.
-- **Repo state:** `main` at `f28370f` when this entry was written, which carries entries 50 to 59; entry 60's patch
-  is against it. Every experiment leaves as a patch against the main it was
+- **The stack of contexts on the symbol (entry 61): every level makes it worse, and the escapes are the bill.** Order
+  1: **4.1711 bits a character, 2.3145 a byte**; 2: 6.5131 / 3.6140; 3: 6.9556 / 3.8595; 4: **7.6009 / 4.2176**. At order
+  4 the escapes alone are **157,914 bits, 2.85 bits a character**, and a hit at level 2 costs 5.68 bits against level
+  1's 3.90. The best the stack reaches is the one-level 4.1711, against the counter's 1.5004 a byte (2.7045 a
+  character at 1.8022 bytes a character).
+- **The tree after the cut (entry 62): 772 lines, and the encoder, the heart and the decoder.** 2,081 lines before,
+  772 after, 1,309 deleted: `matrix`, `kn`, `dims`, `chain`, `full`, `bits`, `alphabet`, the old `roundtrip` and the
+  old default `run` are gone with their helpers. Two commands are left, `symbols_roundtrip` and `stack`, and the round
+  trip through the encoder and the decoder that stay still reads **23,900,000 bytes in, 23,900,000 out, 0 differences**.
+- **The depth priced by the discount (entry 63): every level down to four pays, and four is the end.** Bits a
+  character / a byte: depth 1 4.1711 / 2.3145; 2 3.3911 / 1.8817; 3 2.8508 / 1.5818; **4 2.7213 / 1.5100**; 5 2.8591 /
+  1.5865. Table 21,373,344 bytes at four against the counter's 35,770,669. On J = H·N + 8·V over 100,000 bytes:
+  **171,137,752** against the counter's 286,315,392. The escape ratio n_d/n_t against n_d/(2·n_t) is worth 0.18 and
+  0.40 bits a character at depths two and three, and neither comes near the discount.
+- **The model is the depth, and the tail is where the last bits sit (entry 64).** `depth` is the default command and
+  the only model in the tree: `stack` and `alphabet` are out and the binary is **509 lines**. The ten worst positions at
+  depth 4 cost **199.3 bits of 150,987.7**, 0.13 per cent, and all ten are symbols their row never held - `]`, `[`,
+  `*`, `!`, `/` - with the row's discount giving them only a thin share of its backoff. The gap to the counter is
+  **947.7 bits** (0.0171 bits a character, 0.0095 a byte), and the ten worst are 21 per cent of it; pricing them at the
+  counter's average would save 172.3 bits, **18.2 per cent**, so 81.8 per cent of the gap is spread over the body.
+- **The stream (entry 65): one pass, predict then update, and the state is the model.** On the eval: order 1 3.9611
+  bits a character / 2.1979 a byte with 18,468 bytes of state, order 2 3.6976 / 2.0517 with 240,748, order 4 **3.6305 /
+  2.0145 with 1,839,008**. On the corpus, order 4: **2.5600 bits a character, 1.4086 a byte, 33,664,419.9 bits, state
+  65,771,260 bytes** (5.00 bytes a symbol), 13,150,019 symbols, 117 discovered, 6.7 s.
+- **SIMD on the batch jobs (entry 66): one kernel wins, one barely, one loses, the pass does not move.** AVX2 and
+  AVX-512 by run time detection, no crates, plain fallback, and every number identical. The values of a row and the top
+  one: **1.738 -> 1.338 ns a value, 1.30 times**. The sum of a batch: 0.2 -> 0.1 ns, 1.20 times. The histogram at 117
+  bins: **1.3 -> 23.9 ns a symbol, 0.06 times, slower**. End to end the depth command is 2.906 s plain against 2.915 s
+  vectorised, with 4.1711 / 3.3911 / 2.8508 / 2.7213 bits a character unchanged.
+- **The rows as a direct array (entry 67): 2.04 times at depth three, and the memory goes the other way.** Same numbers
+  at every depth, exactly: 4.1711 / 3.3911 / 2.8501 / 2.7173 bits a character. Positions a second, array against hash:
+  **906,496 against 561,816 at one (1.61 times), 765,925 against 427,203 at two (1.79), 802,582 against 394,086 at
+  three (2.04)**, and depth four keeps the hash because its array needs **2,998,219,536 bytes**. Memory, array against
+  hash: 42,216 against 42,684, 842,796 against 691,012, **29,610,744 against 5,024,556**. Two bugs found and fixed on
+  the way, and the depth numbers corrected: **depth 3 is 2.8501 not 2.8508, and depth 4 is 2.7173 not 2.7213**. On J,
+  depth three by the hash is the best: **40,354,598 against depth four's 160,511,036**.
+- **The compact index (entry 68): the array's speed at the hash's memory.** Same numbers exactly, 4.1711 / 3.3911 /
+  2.8501 / 2.7173 bits a character. Memory compact against hash: 41,772 against 42,684, 665,940 against 691,012,
+  **4,821,436 against 5,024,556**, and depth four **42,275,980 against 20,045,032**. Speed compact against hash:
+  **910,978 against 602,208 (1.51 times), 780,547 against 440,068 (1.77), 810,653 against 396,487 (2.04), and depth
+  four 862,902 against 266,279 (3.24)**. On J, depth three compact is **38,729,638**.
+- **Six numbers for a symbol (entry 69): the point and its dual, 117 distinct, nothing lost.** 117 symbols give **117
+  distinct six number points and 0 collisions**, both triples summing to zero on every one; the corpus round trip is
+  **23,900,000 bytes in, 23,900,000 out, 0 differences**, and the model at depth three is unchanged at **2.8501 bits a
+  character and 1.5815 a byte**, because the point is not in the price path.
+- **The point in the price (entry 70): the data picks weight zero.** The count's distribution mixed with the distance
+  between the candidate's point and the point of the symbol before, the weight fitted on the corpus: 2.5181 at 0,
+  2.6550 at 1/8, 2.8216 at 1/4, 3.0201 at 3/8, 3.2609 at 1/2, 3.5643 at 5/8, 3.9729 at 3/4, 4.6054 at 7/8, 6.3768 at 1.
+  The least is the endpoint, **weight 0**, and the eval then reads the model's own **2.8501 bits a character and 1.5815 a
+  byte**. The point stays a tie-breaker and nothing more.
+- **Repo state:** `main` at `dbc915d5` when this entry was written, which carries entries 50 to 60; entries 61 to 70's
+  patch is against it. Every experiment leaves as a patch against the main it was
   measured on, and the tree is returned to it. No branches are kept.
 
 ### 51. The blend, the discount and the backoff, and two words of context
@@ -1799,3 +1849,223 @@ and not written down, the points are built out of the codes' own bits, and 23,90
 nothing the counts in entries 53 to 59 were measured on is lost in the representation. The marks: 2,415,497 diacritic
 occurrences sit on 2,249,249 letters, so **166,248 marks sit second on a letter already marked** - the composite symbol
 is a letter and its marks, and it is 17.10 per cent of the corpus's characters.
+
+### 61. The stack of contexts on the symbol: deeper is worse, and the escape bill is why
+Rule: stated before measuring. Rows for every context length from one symbol to four, counted in one pass; the longest
+row that holds the context is the one used; a row prices its own symbols by their counts and escapes with its own
+distinct symbols over twice its own total, `n_d/(2·n_t)`, which is the escape the user named; the escaped mass goes to
+the next shorter row and level zero is the symbol's own frequency. With exclusion the symbols a longer row already saw
+are taken out of the shorter row before it is priced. Every count and every comparison is an integer and a rank is
+never a ratio; the price of a position is the sum of the levels' own logarithms, one logarithm a level, which is the
+measurement and not the scoring. Same slice, eval and seed; main `dbc915d5`.
+Number: the levels, as rows, cells and bytes - 1 symbol of context: **117 rows, 3,362 cells, 42,684 bytes**; 2:
+3,362 rows, 51,981 cells, 691,012 bytes; 3: 51,981 rows, 332,078 cells, 5,024,556 bytes; 4: 332,078 rows, 1,116,956
+cells, 20,045,032 bytes. The price without exclusion - order 1: **4.1711 bits a character, 2.3145 a byte**, top-1
+11,558 of 55,486, median rank 5; order 2: **6.5131 / 3.6140**, top-1 8,943, median 8; order 3: **6.9556 / 3.8595**,
+top-1 10,543, median 6; order 4: **7.6009 / 4.2176**, top-1 11,253, median 6. With exclusion - order 2: 6.3053 /
+3.4987; order 3: 6.9218 / 3.8408; order 4: **7.7580 / 4.3048**, the same top-1 and the same median. Where the bits go at
+order 4: the hits are 263,809 bits and the escapes **157,914 bits, 2.85 bits a character**; the hits by the level that
+made them are 38,790.6 at level 1, 98,939.7 at level 2, 95,044.9 at level 3 and 31,033.8 at level 4, and the escape
+bill is 46,223.9, 59,264.2 and 52,426.3 at levels 2, 3 and 4. Level zero priced nothing: every position found a row.
+Verdict: **every level added makes the price worse, and the escape bill is the reason.** The one-level stack
+reproduces entry 59 exactly - 4.1711 a character, 2.3145 a byte, top-1 11,558, median 5 - so the machinery is the
+same model at one level and the difference is the levels. Adding a level buys cheaper hits only where the row is
+sharp, and here a deeper row is almost all singletons, so the escape takes half the row's mass away from its counts
+(a hit at level 2 costs 5.68 bits against level 1's 3.90) and every position that misses at a level pays for the
+escape before it can reach the row that holds it. **The best the stack reaches is 4.1711 bits a character, and the
+counter's 1.5004 bits a byte is 2.7045 a character at this eval's 1.8022 bytes a character, so the stack is 1.47 bits
+a character above it.** One eval character of 55,488 is outside the corpus's alphabet and is not priced.
+
+### 62. The tree after the cut: 772 lines, and the encoder, the heart and the decoder
+Rule: the user's order - the old out, and the three parts kept. Removed with their helpers: `matrix`, `kn`, `dims`,
+`chain`, `full`, `bits`, the old word `roundtrip`, and the old default `run` with the two-regime word
+model behind it; and with them `level_contract`, `print_rank`, `count_model`, `Counts`, `available_memory`,
+`two_regime_rank` with its test, `SAMPLE`, `words_of`, and the word-level encoder and decoder `point_of_char`,
+`word_points`, `decode_word` and `DualPoint`. What stays is the symbol encoder `symbol_point`, the symbol decoder
+`symbol_of_point`, the heart `symbol_stack`, the round trip `symbol_roundtrip`, and `texts` and `sha256` that every
+number carries.
+Number: **2,081 lines before, 772 after, 1,309 deleted**; `src/lib.rs` 2. Two commands are left,
+`symbols_roundtrip` and `stack`, and an unknown command prints them and exits. The round trip now runs through the
+encoder and the decoder that stay, and still reads **23,900,000 bytes in, 23,900,000 bytes out, 0 differences, the
+first at none, 0 points had no character**, in 0.5 s; the stack's numbers did not move: order 4 is 7.6009 bits a
+character and 4.2176 a byte, with and without exclusion as entry 61 has them. Build clean, `clippy -D warnings` clean
+on all targets, one test green - a symbol comes back from its own point, with the epsilon counting the one bits.
+Verdict: **the tree is the three parts and nothing else, and every number the log carries still prints.** Nothing that
+the log measured was deleted from the log: the word model's numbers stay in entries 1 to 57 as the reference they were
+declared to be.
+
+### 63. The depth priced by the discount, and the escape ratio: depth four is the best at 2.7213 bits a character
+Rule: stated before measuring. The rows are the ones entry 61 built, but each depth is priced **alone** and not as a
+stack: by entry 59's rule, the discounted count on that depth's own cells, the discount measured on those cells, the
+removed mass given back through the symbol's own share, and a context no row holds falls to the symbol's share. Then,
+separately, entry 61's stack with the escape ratio changed from `n_d/(2·n_t)` to `n_d/n_t`, at depths two and three,
+with and without exclusion. Same slice, eval and seed; main `dbc915d5`.
+Number: each depth alone, by the discount, as bits a character, bits a byte, top-1, median and table - depth 1:
+**4.1711 / 2.3145**, top-1 11,558 of 55,486, median 5, 43,152 bytes; depth 2: **3.3911 / 1.8817**, top-1 18,934,
+median 3, 704,460 bytes; depth 3: **2.8508 / 1.5818**, top-1 24,664, median 2, 5,232,480 bytes; depth 4: **2.7213 /
+1.5100**, top-1 27,025, median 2, 21,373,344 bytes; depth 5: **2.8591 / 1.5865**, top-1 27,611, median 2, 55,484,028
+bytes. The discounts those depths measured are 0.4809, 0.5014, 0.5521, 0.6047 and 0.6669, and the positions that fell
+back to the symbol's share are 0, 0, 38, 451 and 2,499. The escape ratio, without exclusion and with it - `n_d/(2·n_t)`:
+6.5131 / 3.6140 and 6.9556 / 3.8595 at depths two and three, 6.3053 and 6.9218 with exclusion; `n_d/n_t`: **6.3354 /
+3.5154** and **6.5598 / 3.6399**, 6.1276 and 6.5260 with exclusion.
+Verdict: **the depth pays when it is priced by the discount and not by an escape.** Every level from one to four lowers
+the price - 4.1711, 3.3911, 2.8508, 2.7213 bits a character - and depth five turns back up at 2.8591, so four symbols
+of context is where this corpus stops paying: 1,116,956 cells over 332,078 rows, 21,373,344 bytes, and 451 positions
+that fall back. The escape ratio is not the fix: halving the escape's denominator is worth 0.18 bits a character at
+depth two and 0.40 at depth three, and both stay far above the discount's 3.3911 and 2.8508. **Depth four by the
+discount reads 2.7213 bits a character and 1.5100 bits a byte against the counter's 1.5004 a byte, which is 2.7045 a
+character: 0.0096 bits a byte above the counter, on a table of 21,373,344 bytes against the counter's 35,770,669.**
+On the objective, J = H·N + 8·V over the eval's 100,000 bytes: 1.5100 × 100,000 + 8 × 21,373,344 = **171,137,752**
+against the counter's 1.5004 × 100,000 + 8 × 35,770,669 = **286,315,392**.
+
+### 64. The model is the depth, and the last bits are in the tail
+Rule: stated before measuring. The user's order - `depth` is the model in the tree and `stack` is out once its numbers
+were recorded in entry 61 - and then the question of where the counter's lead comes from, answered by printing the ten
+most expensive positions at depth 4 and what each one is: the symbol, whether its row held it, how often the row was
+seen, how many distinct symbols the row holds, and how often the symbol appears in the corpus. The same slice, eval and
+seed; main `dbc915d5`.
+Number: the tree is **509 lines** (934 before this entry): `depth` is the default command and the only model,
+`symbols_roundtrip` beside it, and `stack` and `alphabet` are out with their helpers. At depth 4 the eval's whole price
+is **150,987.7 bits** over 55,483 positions, and the ten worst are **199.3 bits**, 0.13 per cent of it:
+position 20618 the symbol `]` at 21.6257 bits, its row seen 2,641 times with 50 distinct symbols and the count 0;
+23448 `]` 20.9831, row 203, 6 distinct, count 0; 1204 `!` 20.2673, row 1,633, 21 distinct, count 0; 22638 `/` 19.9775,
+row 1,179, 3 distinct, count 0; 36076 `[` 19.8905, row 608, 38 distinct, count 0; 15230 `!` 19.5733, row 721, 15
+distinct, count 0; 17894 `]` 19.3036, row 169, 16 distinct, count 0; 35475 `]` 19.2950, row 126, 12 distinct, count 0;
+17845 `[` 19.1740, row 370, 38 distinct, count 0; 37059 `]` 19.1695, row 77, 8 distinct, count 0. **69 positions cost
+more than 16 bits, none more than 24.** The same tail at the other depths: 180.0 bits at depth 1, 242.1 at depth 2,
+221.5 at depth 3, 199.3 at depth 4.
+Verdict: **the ten worst are one kind of position, and they are not where the lead is.** Every one of them is a symbol
+its own row never held - the count is 0 in all ten - and every one is punctuation or a rare mark: `]` appears 355 times
+in the corpus, `[` 358, `!` 1,340, `*` 1,055, `/` 8,279. The discounted backoff gives such a symbol only
+`d · D / T` of its own share, and a row with 50 distinct symbols over 2,641 sightings gives it very little, so the
+position pays 19 to 22 bits where the average is 2.72. The gap to the counter on the same bytes is **947.7 bits**
+(0.0171 bits a character, 0.0095 a byte); the ten worst are 21.0 per cent of it, and pricing them at the counter's own
+average of 2.7043 bits would save 172.3 bits, **18.2 per cent of the gap. The other 81.8 per cent is not in a tail of
+bad positions: it is spread over the body of the eval**, so the next step is not a repair of ten positions but a change
+that moves the ordinary position, and that is the user's decision to make.
+
+### 65. The model as a stream: one pass, predict then update
+Rule: stated before measuring, and it is the user's: no tables and no held out part. One pass over the text in order;
+at every symbol the price comes from the state built from the symbols before it, and only then does the state take the
+symbol in - predict then update, never the other way. The state is the rows of the one to four symbols before plus the
+symbol's own count, built as the text is read; a row prices a symbol by the discounted count on its own cells, the
+discount measured on those cells, and the removed mass given back through the symbol's own share; a symbol the state has
+never seen is priced by the distinct symbols over the total spread over the distinct symbols it has, which is one over
+the total. The size of the state is its keys and its counts, reported at the four quarters of the text and at the end.
+Same slice and eval; main `dbc915d5`.
+Number: the eval (100,000 bytes, 55,488 symbols, sha `ed769325…`) - order 1: **3.9611 bits a character, 2.1979 a byte**,
+state 18,468 bytes, 0.33 bytes a symbol; order 2: **3.6976 / 2.0517**, state 240,748 bytes, 4.34 a symbol; order 4:
+**3.6305 / 2.0145**, state 1,839,008 bytes, 33.14 a symbol, 73 symbols discovered. The state at the four quarters at
+order 4: 657,824 bytes after 13,872 symbols, 1,207,100 after 27,744, 1,581,344 after 41,616, 1,839,008 after 55,488.
+The corpus (23,900,000 bytes, 13,150,019 symbols, sha `e5059a34…`), order 4, in one pass: **2.5600 bits a character,
+1.4086 bits a byte, 33,664,419.9 bits**, state at the end **65,771,260 bytes, 5.00 bytes a symbol**, 1,206,992 rows and
+3,469,285 cells, **117 symbols discovered**, in 6.7 seconds. Its growth: 18,001,492 bytes after 3,287,504 symbols,
+28,749,264 after 6,575,009, 47,588,280 after 9,862,514, 65,771,260 after 13,150,019.
+Verdict: **the stream is a real model and it pays for what it does not know yet.** On the eval it reads 2.0145 bits a
+byte where the depth trained on the whole corpus read 1.5100, and its state there is 1,839,008 bytes against that
+model's 21,373,344 - the stream is 0.5045 bits a byte worse on a twelfth of the memory. On the corpus itself the one
+pass reads **2.5600 bits a character and 1.4086 a byte** with the state at 5.00 bytes a symbol, and the state's growth
+is close to linear in the symbols read, which is the price of never forgetting: the rows only ever grow. On the
+objective, J = H·N + 8·V over the corpus: 1.4086 × 23,900,000 + 8 × 65,771,260 = **559,834,500**.
+
+### 66. SIMD on the four batch jobs: one wins, one barely, one loses, and the pass does not move
+Rule: stated before measuring, and it is the user's: AVX2 and AVX-512 from `std::arch` with no crate, detected at run
+time by the standard library's own `is_x86_feature_detected`, a plain fallback that always exists, and no panic
+anywhere. Four jobs were vectorised - the values of a batch of candidates, the histogram of a batch of symbols, the sum
+of a batch of counts, and the top one of a batch - and the median stays the plain sort, because a median is an order
+and an order is not four lanes of arithmetic. Every kernel is checked against the plain one before it is timed, and the
+numbers of the model are checked against the numbers before the change. Same slice, eval and seed; main `dbc915d5`.
+Number: the machine is a Xeon 6975P-C and its level is **avx512f**. On the corpus's own data - the histogram of
+**13,150,019 symbols**: plain **1.3 ns a symbol**, vectorised **23.9**, **0.06 times**, the same counts `true`; the sum
+of 13,150,019 counts: plain 0.2 ns, vectorised 0.1, **1.20 times**, the same sum `true`; the values of a row and the
+top one, **13,689,000 values**: plain **1.738 ns a value**, vectorised **1.338**, **1.30 times**, the same top one
+`true`. End to end, the depth command with the vectorised values is **2.915 s** and with the plain ones **2.906 s**, and
+every number is identical: 4.1711, 3.3911, 2.8508, 2.7213 bits a character and 2.3145, 1.8817, 1.5818, 1.5100 a byte,
+top-1 11,558, 18,934, 24,664 and 27,025.
+Verdict: **the values kernel is worth 1.30 times, the sum 1.20, the histogram is 16 times slower, and the pass itself
+does not move.** The histogram loses because an alphabet of 117 symbols means 117 passes over the batch, and a pass per
+bin costs more than one pass per symbol - it is the wrong shape for the vector, and it is reported as the loss it is,
+not as a win. The pass does not move because it is bound by the hash lookups the state needs at every symbol, which the
+user named in advance and which no lane helps: the depth command reads 55,483 positions in 2.91 s, **19,034 positions a
+second**, and the stream reads 13,150,019 symbols in 6.7 s, **1,962,690 symbols a second**, either way. In the kernel's
+own units the values go from **575,000,000 to 747,000,000 a second**.
+
+### 67. The rows as a direct array: 2.04 times at depth three, and the memory goes the other way
+Rule: stated before measuring, and it is the user's: the alphabet is 117, so a context is a number in base 117 and the
+rows can be indexed by it instead of hashed. Depth one is 117 contexts, two is 13,689, three is 1,602,613 and four is
+187,505,721. The rows of the depths that fit are a direct array indexed by the context, with the cells of the whole depth
+in one sorted run searched by key; a depth whose array needs more room than the machine has keeps the hash. Each depth is
+priced alone, by the discounted count on its own cells, and the numbers are compared with the hash's before the speed is
+read. Same slice, eval and seed; main `dbc915d5`.
+Number: the numbers are identical at every depth, array against hash - **4.1711, 3.3911, 2.8501, 2.7173 bits a
+character** and 2.3145, 1.8817, 1.5815, 1.5078 a byte, top-1 11,558, 18,934, 24,665 and 27,038, medians 5, 3, 2 and 2.
+Positions a second, array against hash: depth 1 **906,496 against 561,816**, 1.61 times; depth 2 **765,925 against
+427,203**, 1.79; depth 3 **802,582 against 394,086**, 2.04; depth 4 **287,693 against 276,988**, 1.04, and both are the
+hash. Build seconds, array against hash: 0.18 against 0.28, 0.21 against 0.30, 0.24 against 0.47. Memory, array against
+hash: 42,216 against 42,684 at one, 842,796 against 691,012 at two, **29,610,744 against 5,024,556** at three. Depth
+four's array would need 187,505,721 contexts at sixteen bytes each, **2,998,219,536 bytes**, more than the machine has,
+so it keeps the hash at 20,045,032 bytes.
+Verdict: **the array is 1.6 to 2.0 times faster and costs up to six times the memory, and depth four cannot have it.**
+Two bugs were found while wiring it, and both are reported as corrections. First, the eval's context was packed with the
+newest symbol first while the build packed the oldest first, which is why the first array run read 6.8076 bits a
+character at depth two; with one order on both sides the numbers agree exactly. Second, the old fallback walked the
+shorter contexts through a table keyed by the full depth, so a shorter context could only ever match by the accident of
+packing; removing it corrects **depth 3 from 2.8508 to 2.8501** (top-1 24,664 to 24,665) and **depth 4 from 2.7213 to
+2.7173** (top-1 27,025 to 27,038). On the objective, J = H·N + 8·V over the eval's 100,000 bytes: depth 3 by the hash is
+1.5815 × 100,000 + 8 × 5,024,556 = **40,354,598**, against depth 4's 1.5078 × 100,000 + 8 × 20,045,032 =
+**160,511,036** - **the fourth level buys 0.0737 bits a byte for four times the table, and J says it is not worth it.**
+
+### 68. The compact index: the array's speed at the hash's memory
+Rule: stated before measuring, and it is the user's: the array reserved a row for every context the alphabet allows -
+1,602,613 at depth three - while only 51,981 of them ever appeared. So the rows are held only for the contexts that
+appeared: a bit for every context that showed up, a cumulative count every five hundred and twelve bits, and a short
+index computed from the bit's block plus the bits set before it. The lookup is a bit test, a popcount and a read, with
+no hashing anywhere. Same slice, eval and seed; main `dbc915d5`.
+Number: the numbers are identical at every depth, compact against hash - **4.1711, 3.3911, 2.8501 and 2.7173 bits a
+character**, top-1 11,558, 18,934, 24,665 and 27,038. Memory, compact against hash: **41,772 against 42,684** at one,
+**665,940 against 691,012** at two, **4,821,436 against 5,024,556** at three, and at four **42,275,980 against
+20,045,032**. Positions a second, compact against hash: **910,978 against 602,208** at one (1.51 times), **780,547
+against 440,068** at two (1.77), **810,653 against 396,487** at three (2.04), and at four **862,902 against 266,279**
+(3.24 times). Build seconds, compact against hash: 0.18 against 0.27, 0.22 against 0.30, 0.24 against 0.46, and at four
+0.31 against 0.90.
+Verdict: **the compact index keeps the array's speed and pays the hash's memory, and it makes depth four usable.** At
+depth three it is 2.04 times faster than the hash and 4,821,436 bytes against 5,024,556 - smaller as well as faster,
+because the bitmap and the block counts are smaller than the hash's per entry overhead. At depth four the compact index
+costs 42,275,980 bytes, 2.1 times the hash, and reads 3.24 times as fast, which is the first time depth four is fast
+enough to use. On J = H·N + 8·V over the eval's 100,000 bytes, depth three compact is 1.5815 × 100,000 + 8 × 4,821,436
+= **38,729,638**, against the hash's 40,354,598.
+
+### 69. Six numbers for a symbol: the point and its dual, 117 distinct, nothing lost
+Rule: stated before measuring, and it is the user's correction to the representation: a symbol is six numbers, not three.
+The point is `(a, b, c)` with `a + b + c = 0` and the dual is `(a', b', c')` with the same. The code's bits are split
+between them - the even bits of the low twelve are the point's value part, the odd bits of the low twelve its
+coefficient, the next five the dual's value part and the last five the dual's coefficient - and the third number of each
+triple is the negative of the other two, so every one of the six is a bit of the code and nothing is written but the base
+two the bits are read in. Same slice, eval and seed; main `dbc915d5`.
+Number: **117 symbols give 117 distinct six number points and 0 collisions**, and both triples sum to zero on every one
+of them. The corpus through the encoder and back: **23,900,000 bytes in, 23,900,000 bytes out, 0 differences, the first
+at none, 0 points had no character**, in 1.5 s. The model at depth three with the new representation: **2.8501 bits a
+character, 1.5815 a byte**, top-1 24,665 of 55,484, median rank 2 - the same numbers as before the change.
+Verdict: **the representation carries each symbol twice over and loses nothing.** The bits are covered exactly once
+between the two triples, so the map is injective by construction and the 117 symbols stay 117, and the decoder reads the
+four free numbers back into the code and the code into the character with no table and no written number. The price does
+not move because the point is not in the price path: it orders the candidates the count cannot separate, and entry 59
+measured that there are none to order.
+
+### 70. The point in the price: the data picks weight zero
+Rule: stated before measuring, and it is the measurement the user asked for in case the point should enter the price. At
+depth three the count's distribution is mixed with the distribution of the distance between the candidate's point and the
+point of the symbol before - the two free numbers of the point and the two of its dual, added as they are - and the
+weight is fitted on every eighth position of the corpus over a grid of eighths and then used unchanged on the eval.
+Nothing here is the default; the default stays `depth` without the point. Same slice, eval and seed; main `dbc915d5`.
+Number: the corpus's own price over the grid - weight 0: **2.5181 bits a character**; 1/8: 2.6550; 1/4: 2.8216; 3/8:
+3.0201; 1/2: 3.2609; 5/8: 3.5643; 3/4: 3.9729; 7/8: 4.6054; 1: **6.3768** - on 1,643,752 positions. The least is the
+endpoint, **weight 0**, so the eval is priced at zero and reads **2.8501 bits a character, 1.5815 a byte**, top-1 24,665
+of 55,484, median rank 2 - the model's own numbers, unchanged. The distances: **13,150,018 measured on the corpus, the
+furthest two points 109 apart, 76,477 of them zero**.
+Verdict: **the point does not belong in the price, and the data says so at every weight but zero.** Mixing the distance
+in makes the corpus's own price worse at every step - 2.5181, 2.6550, 2.8216, 3.0201, 3.2609, 3.5643, 3.9729, 4.6054,
+6.3768 - and the fitted weight is the grid's endpoint, which is the model without it. The reason is in the distance
+itself: only 76,477 of 13,150,018 steps are at distance zero, so the distance is nearly the same for every candidate and
+carries almost no information about which symbol comes next; what it does carry, the count already has. The point stays
+what entry 59 made it: the tie-breaker for candidates the count cannot separate, and there are none.
