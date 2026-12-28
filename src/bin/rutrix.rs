@@ -1386,7 +1386,20 @@ pub fn talk() {
     if std::io::Read::read_to_string(&mut std::io::stdin(), &mut prompt).is_err() {
         return;
     }
-    println!("SAID|{}", speak(&prompt, order, say, now_seconds()));
+    // The run's default is the second path - attention, the matrix and the softmax - and COUNT=1 brings the counts back.
+    if std::env::var("COUNT").is_ok() {
+        println!("SAID|{}", speak(&prompt, order, say, now_seconds()));
+    } else {
+        let depth = DEFAULT_DEPTH;
+        let weights = weights_of(&corpus, depth);
+        println!(
+            "PATH|attention, the matrix and the softmax|{} symbols|{} by {} weights|measured",
+            weights.symbols.len(),
+            weights.symbols.len(),
+            weights.symbols.len()
+        );
+        println!("SAID|{}", say_with_weights(&weights, &prompt, say, depth));
+    }
 }
 
 /// The agent loop: a request on stdin, an action chosen by rules and not by training, the action's result put back into the
@@ -1492,19 +1505,167 @@ pub fn agent() {
         println!("STEP|1|no rule found an action in the request|the model replies on its own");
     }
     context.push_str("\nقال: ");
-    let reply = speak(&context, order, say, oldest);
+    let reply = if std::env::var("COUNT").is_ok() {
+        speak(&context, order, say, oldest)
+    } else {
+        let depth = DEFAULT_DEPTH;
+        let weights = weights_of(&corpus, depth);
+        println!(
+            "PATH|attention, the matrix and the softmax|{} symbols|{} by {} weights|measured",
+            weights.symbols.len(),
+            weights.symbols.len(),
+            weights.symbols.len()
+        );
+        say_with_weights(&weights, &context, say, depth)
+    };
     println!("SAID|{reply}");
 }
-/// **The second path: a weight matrix learned by multiplication alone.** The owner asked for a matrix beside the counts and
-/// then narrowed it: no descent and no exponential, the learning is the outer product `W += x·y` at every position, where `x`
-/// is the point of the context and `y` the point of the symbol that came next, both of them points of the ring and neither of
-/// them a one-hot. The prediction is `W·x`, and the row is normalized once. So the whole of the second path is four integers,
-/// and everything it knows is a sum of products.
+/// The weights of the second path, and the alphabet they are written in.
+struct Weights {
+    index: HashMap<char, u32>,
+    symbols: Vec<char>,
+    points: Vec<(f64, f64)>,
+    matrix: Vec<f64>,
+}
+
+/// The closeness of a point to the state, by `a² - a·b + b²` on the difference.
+fn closeness_of(point: (f64, f64), state: (f64, f64)) -> f64 {
+    let value = point.0 - state.0;
+    let coefficient = point.1 - state.1;
+    -(value * value - value * coefficient + coefficient * coefficient)
+}
+
+/// **The state of a context: the attention over its positions, and the weighted sum of their points.** Every position gets a
+/// weight by its closeness to the point of the whole context, the weights are divided so they come to one, and the state is the
+/// weighted sum of the points. A context that is not whole has no state.
+fn attention_state(points: &[(f64, f64)], held: &[Option<u32>], end: usize, depth: usize) -> Option<(f64, f64)> {
+    let mut centre = (0.0f64, 0.0f64);
+    for back in 1..=depth {
+        let code = held[end - back]?;
+        let point = points[code as usize];
+        centre = (centre.0 + point.0, centre.1 + point.1);
+    }
+    let mut weights = vec![0.0f64; depth];
+    let mut low = f64::INFINITY;
+    for back in 1..=depth {
+        let code = held[end - back]?;
+        let span = -closeness_of(points[code as usize], centre);
+        weights[back - 1] = span;
+        low = low.min(span);
+    }
+    let mut total = 0.0f64;
+    for weight in weights.iter_mut() {
+        *weight = *weight - low + 1.0;
+        total += *weight;
+    }
+    let mut state = (0.0f64, 0.0f64);
+    for back in 1..=depth {
+        let code = held[end - back]?;
+        let point = points[code as usize];
+        let weight = weights[back - 1] / total;
+        state = (state.0 + weight * point.0, state.1 + weight * point.1);
+    }
+    Some(state)
+}
+
+/// The alphabet of a text, its symbols' points, and the matrix learned on it by the outer product.
+fn weights_of(corpus: &[u8], depth: usize) -> Weights {
+    let text: Vec<char> = String::from_utf8_lossy(corpus).chars().collect();
+    let mut index: HashMap<char, u32> = HashMap::new();
+    let mut symbols: Vec<char> = Vec::new();
+    for character in &text {
+        if let std::collections::hash_map::Entry::Vacant(slot) = index.entry(*character) {
+            let next = symbols.len() as u32;
+            slot.insert(next);
+            symbols.push(*character);
+        }
+    }
+    let alphabet = symbols.len();
+    let points: Vec<(f64, f64)> = (0..alphabet as u32)
+        .map(|code| {
+            let (value, coefficient) = point_of(code);
+            (value as f64, coefficient as f64)
+        })
+        .collect();
+    let held: Vec<Option<u32>> = text.iter().map(|c| index.get(c).copied()).collect();
+    let mut matrix = vec![0.0f64; alphabet * alphabet];
+    let mut closeness = vec![0.0f64; alphabet];
+    for at in depth..held.len() {
+        let state = match attention_state(&points, &held, at, depth) {
+            Some(state) => state,
+            None => continue,
+        };
+        for (symbol, point) in points.iter().enumerate() {
+            closeness[symbol] = closeness_of(*point, state);
+        }
+        let next = held[at].expect("the text's own symbol") as usize;
+        let row = &mut matrix[next * alphabet..next * alphabet + alphabet];
+        for (weight, value) in row.iter_mut().zip(closeness.iter()) {
+            *weight += *value;
+        }
+    }
+    Weights {
+        index,
+        symbols,
+        points,
+        matrix,
+    }
+}
+
+/// **The speaker of the second path.** The prompt is read into the state, and then one symbol at a time the state is the
+/// attention over the last positions, the row is `W·x`, and the symbol said is the one the row puts highest.
+fn say_with_weights(weights: &Weights, prompt: &str, say: usize, depth: usize) -> String {
+    let alphabet = weights.symbols.len();
+    let mut held: Vec<Option<u32>> = prompt
+        .chars()
+        .map(|character| weights.index.get(&character).copied())
+        .collect();
+    let mut closeness = vec![0.0f64; alphabet];
+    let mut scores = vec![0.0f64; alphabet];
+    let mut said = String::new();
+    for _ in 0..say {
+        if held.len() < depth {
+            break;
+        }
+        let end = held.len();
+        let state = match attention_state(&weights.points, &held, end, depth) {
+            Some(state) => state,
+            None => break,
+        };
+        for (symbol, point) in weights.points.iter().enumerate() {
+            closeness[symbol] = closeness_of(*point, state);
+        }
+        let mut best = 0usize;
+        let mut most = f64::NEG_INFINITY;
+        for symbol in 0..alphabet {
+            let row = &weights.matrix[symbol * alphabet..symbol * alphabet + alphabet];
+            let mut score = 0.0f64;
+            for (weight, value) in row.iter().zip(closeness.iter()) {
+                score += *weight * *value;
+            }
+            scores[symbol] = score;
+            if score > most {
+                most = score;
+                best = symbol;
+            }
+        }
+        said.push(weights.symbols[best]);
+        held.push(Some(best as u32));
+    }
+    said
+}
+
+/// **The second path: attention, a matrix and a softmax, together.** The owner asked for the three of them in one path. Every
+/// position of the context gets a weight - its closeness to the point of the whole context, by `a² - a·b + b²` - and the
+/// weights are divided so they come to one; the state is the weighted sum of the positions' points; `x` is the closeness of
+/// every symbol to that state; `W` is the alphabet by the alphabet, learned by the outer product `W += y·x` at every position
+/// with `y` the row of the symbol that came next; and the output is `W·x` under the model's own softmax. The learning has no
+/// descent and no exponential in it; the price has one, built by squaring, from no table and no library.
 pub fn learn() {
     let (corpus_path, corpus, eval_path, eval, seed) = texts();
     let depth = DEFAULT_DEPTH;
     println!(
-        "SETTINGS|corpus {corpus_path} sha {} {} bytes|eval {eval_path} sha {} {} bytes|seed {seed}|{depth} symbols of context, the run's default|a matrix of the ring learned by the outer product of the context's point and the next symbol's point, W += x·y at every position, the prediction W·x, and the row normalized once|no descent and no exponential anywhere in this path|measured",
+        "SETTINGS|corpus {corpus_path} sha {} {} bytes|eval {eval_path} sha {} {} bytes|seed {seed}|{depth} symbols of context, the run's default|every position of the context gets an attention weight by its closeness to the context's point, the weights are divided to come to one, the state is the weighted sum of the positions' points, x is the closeness of every symbol to the state, W is the alphabet by the alphabet learned by W += y·x with y the row of the next symbol, and the output W·x is taken under the model's own softmax|the learning is the outer product and no descent, and the price is the model's own exponential, built by squaring, which is the only exponential in this path|measured",
         sha256(&corpus),
         corpus.len(),
         sha256(&eval),
@@ -1522,101 +1683,131 @@ pub fn learn() {
         }
     }
     let alphabet = symbols.len();
+    let plain = std::env::var("PLAIN").is_ok();
     let train: Vec<u32> = train_text.iter().map(|c| index[c]).collect();
     let held: Vec<Option<u32>> = held_text.iter().map(|c| index.get(c).copied()).collect();
-    let points: Vec<(i128, i128)> = (0..alphabet as u32)
+    let points: Vec<(f64, f64)> = (0..alphabet as u32)
         .map(|code| {
             let (value, coefficient) = point_of(code);
-            (i128::from(value), i128::from(coefficient))
+            (value as f64, coefficient as f64)
         })
         .collect();
-    let began = std::time::Instant::now();
-    // The learning: the outer product of the two points, added for every position of the corpus.
-    let mut matrix = [[0i128; 2]; 2];
-    for at in depth..train.len() {
-        let mut x = (0i128, 0i128);
+    let distance = |first: (f64, f64), second: (f64, f64)| -> f64 {
+        let value = first.0 - second.0;
+        let coefficient = first.1 - second.1;
+        value * value - value * coefficient + coefficient * coefficient
+    };
+    // The attention and the state, for the context that ends at `end`.
+    let attend = |end: usize, codes: &[Option<u32>]| -> Option<(f64, f64)> {
+        let mut centre = (0.0f64, 0.0f64);
         for back in 1..=depth {
-            let point = points[train[at - back] as usize];
-            x = (x.0 + point.0, x.1 + point.1);
+            let code = codes[end - back]?;
+            let point = points[code as usize];
+            centre = (centre.0 + point.0, centre.1 + point.1);
         }
-        let y = points[train[at] as usize];
-        matrix[0][0] += x.0 * y.0;
-        matrix[0][1] += x.0 * y.1;
-        matrix[1][0] += x.1 * y.0;
-        matrix[1][1] += x.1 * y.1;
+        let mut weights = vec![0.0f64; depth];
+        let mut low = f64::INFINITY;
+        for back in 1..=depth {
+            let code = codes[end - back]?;
+            let span = distance(points[code as usize], centre);
+            weights[back - 1] = span;
+            low = low.min(span);
+        }
+        let mut total = 0.0f64;
+        for weight in weights.iter_mut() {
+            *weight = *weight - low + 1.0;
+            total += *weight;
+        }
+        let mut state = (0.0f64, 0.0f64);
+        for back in 1..=depth {
+            let code = codes[end - back]?;
+            let point = points[code as usize];
+            let weight = weights[back - 1] / total;
+            state = (state.0 + weight * point.0, state.1 + weight * point.1);
+        }
+        Some(state)
+    };
+    let mut closeness = vec![0.0f64; alphabet];
+    let train_codes: Vec<Option<u32>> = train.iter().map(|code| Some(*code)).collect();
+    let began = std::time::Instant::now();
+    let mut matrix = vec![0.0f64; alphabet * alphabet];
+    for (at, next) in train.iter().enumerate().skip(depth) {
+        let state = attend(at, &train_codes).expect("the training context is whole");
+        for (symbol, point) in points.iter().enumerate() {
+            closeness[symbol] = -distance(*point, state);
+        }
+        let next = *next as usize;
+        let row = &mut matrix[next * alphabet..next * alphabet + alphabet];
+        for (weight, value) in row.iter_mut().zip(closeness.iter()) {
+            *weight += *value;
+        }
     }
     let learned = began.elapsed().as_secs_f64();
     println!(
-        "MATRIX|{} positions|the matrix {} {} {} {}|{learned:.2} s to learn|measured",
+        "MATRIX|{} positions|{alphabet} by {alphabet} weights|{} bytes|{learned:.2} s to learn|measured",
         train.len() - depth,
-        matrix[0][0],
-        matrix[0][1],
-        matrix[1][0],
-        matrix[1][1]
+        matrix.len() * std::mem::size_of::<f64>()
     );
-    // The judge: the same eval, priced by W·x and the row normalized once.
+    // The judge: the same eval, the attention and the state, W·x, and the row normalized once.
     let began = std::time::Instant::now();
     let mut bits = 0.0f64;
     let mut picks = 0usize;
     let mut measured = 0usize;
-    let mut scores: Vec<i128> = vec![0; alphabet];
+    let mut scores = vec![0.0f64; alphabet];
     for at in depth..held.len() {
         let target = match held[at] {
             Some(code) => code as usize,
             None => continue,
         };
-        let mut complete = true;
-        let mut x = (0i128, 0i128);
-        for back in 1..=depth {
-            match held[at - back] {
-                Some(code) => {
-                    let point = points[code as usize];
-                    x = (x.0 + point.0, x.1 + point.1);
-                }
-                None => {
-                    complete = false;
-                    break;
-                }
-            }
-        }
-        if !complete {
-            continue;
-        }
+        let state = match attend(at, &held) {
+            Some(state) => state,
+            None => continue,
+        };
         measured += 1;
-        let predicted = (
-            matrix[0][0] * x.0 + matrix[0][1] * x.1,
-            matrix[1][0] * x.0 + matrix[1][1] * x.1,
-        );
-        let mut top = i128::MIN;
-        let mut low = i128::MAX;
         for (symbol, point) in points.iter().enumerate() {
-            let score = predicted.0 * point.0 + predicted.1 * point.1;
+            closeness[symbol] = -distance(*point, state);
+        }
+        let mut top = f64::NEG_INFINITY;
+        let mut low = f64::INFINITY;
+        for symbol in 0..alphabet {
+            let row = &matrix[symbol * alphabet..symbol * alphabet + alphabet];
+            let mut score = 0.0f64;
+            for (weight, value) in row.iter().zip(closeness.iter()) {
+                score += *weight * *value;
+            }
             scores[symbol] = score;
             top = top.max(score);
             low = low.min(score);
         }
-        // The row's softmax: the model's own exponential, built by squaring and no library, over the scores scaled so the
-        // whole row is about thirty two nats wide, and then divided once.
-        let width = (top - low).max(1);
-        let scale = (width / 32).max(1);
-        let mut total = 0u128;
-        let mut chosen = 0u128;
-        for (symbol, score) in scores.iter().enumerate() {
-            let exponent = ((*score - top) / scale) as i64;
-            let raised = exp_scaled(exponent, 10, 40);
-            total += raised;
-            if symbol == target {
-                chosen = raised;
+        let cost = if plain {
+            let mut total = 0.0f64;
+            for score in scores.iter_mut() {
+                *score = *score - low + 1.0;
+                total += *score;
             }
-        }
-        let cost = if chosen > 0 && total > 0 {
-            (total as f64).log2() - (chosen as f64).log2()
+            (total.log2()) - scores[target].log2()
         } else {
-            (alphabet as f64).log2()
+            let width = (top - low).max(1.0);
+            let scale = width / 32.0;
+            let mut total = 0u128;
+            let mut chosen = 0u128;
+            for (symbol, score) in scores.iter().enumerate() {
+                let exponent = ((*score - top) / scale) as i64;
+                let raised = exp_scaled(exponent, 10, 40);
+                total += raised;
+                if symbol == target {
+                    chosen = raised;
+                }
+            }
+            if chosen > 0 && total > 0 {
+                (total as f64).log2() - (chosen as f64).log2()
+            } else {
+                (alphabet as f64).log2()
+            }
         };
         bits += cost;
-        let mut better = 0u32;
         let reached = scores[target];
+        let mut better = 0u32;
         for (symbol, score) in scores.iter().enumerate() {
             if symbol != target && (*score > reached || (*score == reached && symbol < target)) {
                 better += 1;
@@ -1630,10 +1821,11 @@ pub fn learn() {
     let characters = held.len() as f64;
     let bytes = eval.len() as f64;
     println!(
-        "LEARN|a matrix of four numbers|{alphabet} symbols|{:.4} bits a character|{:.4} bits a byte|top-1 {picks} of {measured}|{} bytes of weights|{} positions a second|measured",
+        "LEARN|{alphabet} by {alphabet} weights|{}|{:.4} bits a character|{:.4} bits a byte|top-1 {picks} of {measured}|{} bytes of weights|{} positions a second|measured",
+        if plain { "the row divided once" } else { "the model's own softmax" },
         bits / measured.max(1) as f64,
         bits / measured.max(1) as f64 * characters / bytes,
-        std::mem::size_of_val(&matrix),
+        matrix.len() * std::mem::size_of::<f64>(),
         (measured as f64 / priced.max(TINY)) as u64
     );
 }
@@ -4016,7 +4208,13 @@ fn main() {
         Some("powers") => model::powers(),
         Some("memory") => model::memory_tiers(),
         Some("symbols_roundtrip") => model::symbol_roundtrip(),
-        _ => model::symbols_depth(),
+        _ => {
+            if std::env::var("COUNT").is_ok() {
+                model::symbols_depth()
+            } else {
+                model::learn()
+            }
+        }
     }
 }
 
