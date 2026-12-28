@@ -3735,3 +3735,24 @@ tensor, not in the attention, not in the head. Raising the factor raises the num
 direction.
 
 Nothing here was changed: the representation of a symbol is the user's decision.
+
+## 126 - the cell's own weight, the cut that covered half the cycle, and the second measure before the head
+
+**The cell's weight is learned.** `conv_forward` divided by the number of cells the step read, so a cell was worth
+`1/K` because of how wide its band is and not because of the text: the four- and five-dimensional steps read more
+cells and added 0.2% and 0.05% of the state. Each cell now carries its own weight, started at one over its band's
+width so the first step is the one the division gave, with its gradient the contraction before the weight scaled it.
+`UNIT`, which re-measured every step to one length, is gone: it made the five steps equal by hiding the count instead
+of pricing it.
+
+**The cut covered half the cycle.** A cycle is five steps and `KEPT` defaulted to 8, so a two-cycle run cut the
+backward inside the second cycle and trained half a block while pricing all of it. The cut now covers every cycle.
+
+**The measure before the head stays.** Reading the state as it stands was the candidate. On 2,191 positions in 4,000
+steps: 8.0131 before training and 8.3926 after with the measure left out, against 8.0805 and 7.8905 with it. Leaving
+it out does not free the state's magnitude, it lets the head read a vector that grows with `INJECT` and the price ends
+worse than uniform. `PREHEAD=1` keeps the arm that leaves it out.
+
+**What the block buys, on the clean eval.** 6,786 positions, 4,000 steps, `EMB=4`, `INJECT=1`, one cycle: 8.0804
+before training and **7.6057** after, so the block moves the price 0.47 bits. The states of a hundred windows are
+0.5480 apart and one changed symbol moves the logits 1.0831.
