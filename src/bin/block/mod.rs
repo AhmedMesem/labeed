@@ -91,6 +91,11 @@ struct Net {
     wo: Vec<f64>,
     /// The head, `alphabet by d`.
     head: Vec<f64>,
+    /// **The symbol's own way to the logits.** Everything the block knows travels from the row through the state and out
+    /// of the head, and how often a symbol occurs is not something sixteen numbers carry well. These
+    /// numbers put the symbol at the position straight onto its logit: one learned number a symbol, starting at zero and
+    /// moved only by the gradient, so it is a bias and not a table of counts.
+    bias: Vec<f64>,
     /// The normalisation's gain, `d`.
     gain: Vec<f64>,
     /// **What one cell of the tensor is worth.** The contraction divided by the number of cells the step read, so a
@@ -129,6 +134,7 @@ impl Net {
             + self.gain.len()
             + self.t.len()
             + self.wq.len()
+            + self.bias.len()
             + self.wcell.len()
             + self.wk.len()
     }
@@ -137,8 +143,8 @@ impl Net {
     fn fingerprint(&self) -> String {
         let mut bytes = Vec::new();
         for field in [
-            &self.e, &self.w1, &self.w2, &self.wo, &self.head, &self.gain, &self.wcell, &self.t,
-            &self.wq, &self.wk,
+            &self.e, &self.w1, &self.w2, &self.wo, &self.head, &self.bias, &self.gain, &self.wcell,
+            &self.t, &self.wq, &self.wk,
         ] {
             for w in field {
                 bytes.extend_from_slice(&w.to_le_bytes());
@@ -150,8 +156,8 @@ impl Net {
     fn flat(&self) -> Vec<f64> {
         let mut out = Vec::new();
         for field in [
-            &self.e, &self.w1, &self.w2, &self.wo, &self.head, &self.gain, &self.wcell, &self.t,
-            &self.wq, &self.wk,
+            &self.e, &self.w1, &self.w2, &self.wo, &self.head, &self.bias, &self.gain, &self.wcell,
+            &self.t, &self.wq, &self.wk,
         ] {
             out.extend_from_slice(field);
         }
@@ -173,6 +179,7 @@ impl Net {
             &mut self.w2,
             &mut self.wo,
             &mut self.head,
+            &mut self.bias,
             &mut self.gain,
             &mut self.wcell,
             &mut self.t,
@@ -187,8 +194,8 @@ impl Net {
     }
     fn nonzero(&self) -> usize {
         [
-            &self.e, &self.w1, &self.w2, &self.wo, &self.head, &self.gain, &self.wcell, &self.t,
-            &self.wq, &self.wk,
+            &self.e, &self.w1, &self.w2, &self.wo, &self.head, &self.bias, &self.gain, &self.wcell,
+            &self.t, &self.wq, &self.wk,
         ]
         .iter()
         .map(|v| v.iter().filter(|w| **w != 0.0).count())
@@ -203,6 +210,7 @@ struct Grads {
     w2: Vec<f64>,
     wo: Vec<f64>,
     head: Vec<f64>,
+    bias: Vec<f64>,
     gain: Vec<f64>,
     wcell: Vec<f64>,
     t: Vec<f64>,
@@ -220,6 +228,7 @@ impl Grads {
             (&mut self.w2, &other.w2),
             (&mut self.wo, &other.wo),
             (&mut self.head, &other.head),
+            (&mut self.bias, &other.bias),
             (&mut self.gain, &other.gain),
             (&mut self.wcell, &other.wcell),
             (&mut self.t, &other.t),
@@ -239,6 +248,7 @@ impl Grads {
             w2: vec![0.0; net.w2.len()],
             wo: vec![0.0; net.wo.len()],
             head: vec![0.0; net.head.len()],
+            bias: vec![0.0; net.bias.len()],
             gain: vec![0.0; net.gain.len()],
             wcell: vec![0.0; net.wcell.len()],
             t: vec![0.0; net.t.len()],
@@ -947,6 +957,13 @@ fn forward(net: &Net, codes: &[u32], prior: Option<&[f64]>) -> Cache {
             *slot += q[a].max(1e-30).ln();
         }
     }
+    // **The symbol's own way out.** Two coefficients, one for the symbol just read and one for every other symbol, added
+    // to the logits without passing through the state. A count of how often a symbol occurs is the cheapest thing a
+    // model can know and the block has no way to carry it: the state is sixteen numbers and the count lives in the
+    // symbol. This is not a table of counts - it is one number for the symbol at the position and one for the rest.
+    for (symbol, slot) in logits.iter_mut().enumerate() {
+        *slot += net.bias[symbol];
+    }
     if tracing() {
         let top = logits.iter().cloned().fold(f64::MIN, f64::max);
         let bottom = logits.iter().cloned().fold(f64::MAX, f64::min);
@@ -1029,6 +1046,11 @@ fn loss_and_grads(
         *slot = ce + lambda * (terms[i] - p[i] * row);
     }
     let mut g = Grads::zeros(net);
+    // The two direct coefficients move the logits before the softmax, so their gradient is the loss's own gradient there:
+    // the symbol just read takes one, every other symbol the other.
+    for (symbol, slot) in dz.iter().enumerate() {
+        g.bias[symbol] += slot;
+    }
     for (a, slot) in dz.iter().enumerate() {
         for (gi, hn) in g.head[a * d..a * d + d].iter_mut().zip(cache.hn.iter()) {
             *gi += slot * hn;
@@ -2054,6 +2076,7 @@ pub fn run() {
         // a softmax over the alphabet sums to zero and every row was the same vector. `HEAD_SPREAD` is what the exact rule
         // costs: each row carries its own offset at that scale, `INIT` is `log2(alphabet)` to a thousandth, and the
         // derivative through the head is real from the first step.
+        bias: vec![0.0; alphabet],
         head: (0..alphabet * d)
             .map(|i| head_scale * (spark(seed, 4, i % d) + spread * spark(seed, 7, i)))
             .collect(),
@@ -2340,6 +2363,7 @@ pub fn run() {
                 ("w2", &g.w2),
                 ("wo", &g.wo),
                 ("head", &g.head),
+                ("bias", &g.bias),
                 ("gain", &g.gain),
                 ("t", &g.t),
                 ("wq", &g.wq),
@@ -2356,7 +2380,7 @@ pub fn run() {
         }
         // The clip: the norm of the whole gradient, cut at `clip` before anything moves.
         let mut norm = 0.0f64;
-        for field in [&g.e, &g.w1, &g.w2, &g.wo, &g.head, &g.gain, &g.wcell, &g.t, &g.wq, &g.wk] {
+        for field in [&g.e, &g.w1, &g.w2, &g.wo, &g.head, &g.bias, &g.gain, &g.wcell, &g.t, &g.wq, &g.wk] {
             norm += field.iter().map(|d| d * d).sum::<f64>();
         }
         let norm = norm.sqrt();
@@ -2386,6 +2410,7 @@ pub fn run() {
             (&mut net.w2, &g.w2),
             (&mut net.wo, &g.wo),
             (&mut net.head, &g.head),
+            (&mut net.bias, &g.bias),
             (&mut net.gain, &g.gain),
             (&mut net.wcell, &g.wcell),
             (&mut net.t, &g.t),
@@ -2596,6 +2621,7 @@ mod tests {
             wo: (0..d * d)
                 .map(|i| 0.11 * ((i % 5) as f64 - 2.0) + 0.02 * (i as f64))
                 .collect(),
+            bias: vec![0.0; alphabet],
             head: (0..alphabet * d)
                 .map(|i| 0.19 * ((i % 7) as f64 - 3.0) + 0.13 * (i as f64))
                 .collect(),
