@@ -51,15 +51,15 @@ const HEAD_SPREAD: f64 = 1.0;
 const BANDS: usize = 4;
 /// The claims: every named constant here whose value is a choice.
 const CLAIMS: [&str; 6] = ["EPS", "SPARK", "BANDS", "ORDER", "SMOOTH", "DEFAULT_RATE"];
-/// The knobs: every environment key this path reads, the forty-six reads less the three that are claims with an
+/// The knobs: every environment key this path reads, the forty-seven reads less the three that are claims with an
 /// override - `RATE`, `ORDER` and `SMOOTH` - which are counted among the claims and not twice. A key read without a line
 /// here, or a line for a key nothing reads, makes the counter's count a false claim.
-const KNOBS: [&str; 46] = [
+const KNOBS: [&str; 47] = [
     "CORPUS", "EVAL", "SEED", "D", "HIDDEN", "WINDOW", "CYCLES", "SPLIT", "ORDINARY", "LAMBDA", "STEPS",
     "SAMPLE", "CAP", "FORWARD", "KEPT", "CLIP", "MODE", "CUT", "EVAL_OUT", "PAIRS", "TRAIN_OUT", "SQUASH",
     "SCHEDULE", "NORM", "WARM", "FLOOR", "EVAL_EVERY", "NORMSTATE", "DECAY", "SAVE", "LOAD", "PRIOR",
     "TEACHER_IN", "TEACHER_OUT", "EVAL_POSITIONS", "HEAD_SPREAD", "WRAP", "HEAD_SCALE", "STATE_PROBE", "INJECT",
-    "PREHEAD", "EMB", "METRICS", "EVEN", "BRANCH", "BATCH",
+    "PREHEAD", "EMB", "METRICS", "EVEN", "BRANCH", "BATCH", "CLEAN",
 ];
 /// The ranks of the backoff mixture the teacher is built from.
 const ORDER: usize = 5;
@@ -521,6 +521,22 @@ fn mode_range(mode: usize, cells: usize, split: bool) -> (usize, usize) {
 fn tracing() -> bool {
     static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *TRACE.get_or_init(|| std::env::var("METRICS").is_ok())
+}
+
+/// **The windows the learning text already contains.** A held-out text is not a clean ground at the window level: a
+/// common five- or sixteen-symbol window recurs in any text of a million symbols, and a position whose window was read
+/// during learning is a position the model has seen. `CLEAN=1` prices only the positions whose window is absent from
+/// the learning text, and the price line says how many were left out.
+static CLEAN_WINDOWS: std::sync::OnceLock<std::collections::HashSet<u64>> = std::sync::OnceLock::new();
+
+/// A window as one number, so the check is a lookup and not a comparison.
+fn window_hash(win: &[u32]) -> u64 {
+    let mut h = 1469598103934665603u64;
+    for code in win {
+        h ^= u64::from(*code).wrapping_add(0x9e3779b97f4a7c15);
+        h = h.wrapping_mul(1099511628211);
+    }
+    h
 }
 
 /// Whether the input row is built from two parts re-measured to one length each. Read once, so the backward reads the
@@ -1885,7 +1901,7 @@ fn price_without_prior(
                 }
             }
         }
-        if !whole {
+        if !whole || CLEAN_WINDOWS.get().is_some_and(|seen| seen.contains(&window_hash(&win))) {
             skipped += 1;
         } else if let Some(target) = codes[at + 1] {
             let cache = forward(net, &win, None);
@@ -2138,6 +2154,18 @@ pub fn run() {
     // **The cap counts the positions the run will read.** A step reads `batch` positions now, so the walk's reach is
     // `steps * batch` and not `steps`: with a batch of sixty-four the old count stopped the walk after a sixty-fourth of
     // the steps it said it would take, and the line printed the steps it asked for.
+    // **The ground, cleaned at the window the model reads.** Built once from the learning text, so a price can say how
+    // many of its positions are windows the model never saw.
+    if std::env::var("CLEAN").is_ok() {
+        let mut seen = std::collections::HashSet::new();
+        if train_codes.len() >= window {
+            for start in 0..=train_codes.len() - window {
+                let win: Vec<u32> = train_codes[start..start + window].to_vec();
+                seen.insert(window_hash(&win));
+            }
+        }
+        let _ = CLEAN_WINDOWS.set(seen);
+    }
     let cap = if cap_setting == 0 {
         already + steps * batch + window
     } else {
