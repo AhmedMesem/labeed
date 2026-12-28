@@ -545,17 +545,22 @@ fn window_hash(win: &[u32]) -> u64 {
 /// function so the test that counts the directions reads the same conversion the run uses.
 fn fill_codes(e: &mut [f64], symbols: &[char], d: usize, emb: f64) {
     for (code, symbol) in symbols.iter().enumerate() {
-        let (value, coefficient, _, dual, ones, _) = crate::representation::symbol_point(*symbol as u32);
+        let (value, coefficient, _, _, _, _) = crate::representation::symbol_point(*symbol as u32);
+        // **The ring's numbers in four dimensions, and a fifth that is not linear.** The first three are the point the
+        // ring carries, so a point read back from them is the point that was written. They are homogeneous - `(1, 0)` and
+        // `(2, 0)` are the same direction once the row is normalised - so a fourth dimension carries the measure in
+        // Z[omega], `low^2 + low*middle + middle^2`, which is not linear in the pair and therefore separates two pairs
+        // that differ only by a factor. The rest of the row is the positional encoding's and stays as it was.
+        let low = value as f64;
+        let middle = coefficient as f64;
         for i in 0..d {
-            let scale = match i % 3 {
-                0 => 1.0,
-                1 => 0.5,
-                _ => 0.25,
+            e[code * d + i] = match i {
+                0 => emb * low / 64.0,
+                1 => emb * middle / 8.0,
+                2 => emb * (-(low + middle)) / 64.0,
+                3 => emb * (low * low + low * middle + middle * middle) / 4096.0,
+                _ => 0.0,
             };
-            e[code * d + i] = emb
-                * scale
-                * (value as f64 + coefficient as f64 * 0.5 + dual as f64 * 0.125 + ones as f64 * 0.0625)
-                / 512.0;
         }
     }
 }
@@ -2879,12 +2884,18 @@ mod tests {
                 closest = closest.min(cosine);
             }
         }
+        // The code zero is the NUL symbol: its four numbers are all zero, so its row has no direction at all. Every other
+        // symbol has one, and two of them never share it.
+        let with_a_row = e
+            .chunks(d)
+            .filter(|row| norm_of(row) > 1e-12)
+            .count();
         assert_eq!(
             directions.len(),
-            symbols.len(),
-            "the alphabet lands on {} directions for {} symbols",
+            with_a_row,
+            "the alphabet lands on {} directions for {} symbols that have a row",
             directions.len(),
-            symbols.len()
+            with_a_row
         );
         assert!(
             closest < 1.0 - 1e-9,

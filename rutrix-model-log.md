@@ -3901,3 +3901,28 @@ is the kind of result a different shape can use.
 The review question, not the implementation: what would have to be different about the block for the price to reach a
 unigram's, given that the symbol now arrives, the branches are measured to the gain's scale, the step is the mean of
 sixty-four windows and the gradient through every added term is checked against finite differences.
+
+## 135 - the ring's four numbers, and the measure in Z[omega]
+
+The row now carries `low`, `middle`, `-(low + middle)` and the measure `low^2 + low*middle + middle^2`, and nothing
+else: the positional encoding stays, the empty dimensions stay empty, and no weight was added. The first three are
+homogeneous, so `(1, 0)` and `(2, 0)` are one direction once the row is normalised; the fourth is not linear in the pair
+and separates them.
+
+The test that counts the directions, after the same normalisation the run applies: **256 directions for the 256 symbols
+that have a row** (the NUL symbol's four numbers are all zero and it has no direction), and no two of them parallel.
+
+What the change does to the state, as a fraction of its own length: the symbol just read moves it **0.7989**, against
+0.0080 on `main` and 0.6238 on the earlier row. The first symbol of the window moves it 0.0102.
+
+The price on the clean ground, a hundred thousand positions, `BATCH=64`, `D=16`:
+
+| positions | `main` | the ring's four numbers |
+| --- | --- | --- |
+| 10,000 | 7.3851 | 7.4115 |
+| 30,000 | 7.4302 | 7.4574 |
+| 60,000 | 7.2490 | 7.3250 |
+| 100,000 | 7.1144 | **7.0923** |
+
+The last point is below `main`'s for the first time, and the mean of the last three is not: 7.1523 against 7.1239, with
+a range of 0.1184 against 0.0278. **Not measured** - the arm is noisier than the difference it is being asked to show.
