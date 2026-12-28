@@ -347,6 +347,9 @@ struct Cache {
     steps: Vec<Step>,
     hn: Vec<f64>,
     hn_inv: f64,
+    /// The state's normalisation between two cycles: how many steps were recorded before it, the row it produced and the
+    /// inverse spread it took, so the backward pass goes through it instead of treating it as the identity.
+    norms: Vec<(usize, Vec<f64>, f64)>,
     logits: Vec<f64>,
     /// The distance the state moved across each cycle, so a run says whether the repetition is settling, drifting or
     /// exploding instead of leaving it to be inferred from the price.
@@ -503,6 +506,7 @@ fn forward(net: &Net, codes: &[u32]) -> Cache {
     // the state itself updated.
     let mut steps: Vec<Step> = Vec::new();
     let mut drift: Vec<f64> = Vec::new();
+    let mut norms: Vec<(usize, Vec<f64>, f64)> = Vec::new();
     for _ in 0..net.cycles {
         let before = state.clone();
         let only = net.mode;
@@ -614,7 +618,8 @@ fn forward(net: &Net, codes: &[u32]) -> Cache {
         // The state's own scale put back between two cycles, with the gain the block already holds, so it costs no
         // weight: the squashing function bounded the value and lost; a scale does not bound anything, it re-measures.
         if net.norm_state {
-            let (scaled, _) = norm_forward(&state, &net.gain);
+            let (scaled, inv) = norm_forward(&state, &net.gain);
+            norms.push((steps.len(), scaled.clone(), inv));
             state.copy_from_slice(&scaled);
         }
         // The one nonlinearity inside the cycle, and the only thing that can make two cycles a different function from
@@ -643,6 +648,7 @@ fn forward(net: &Net, codes: &[u32]) -> Cache {
         steps,
         hn,
         hn_inv,
+        norms,
         logits,
         drift,
     }
@@ -704,9 +710,20 @@ fn loss_and_grads(
     // **The cut.** The backward pass reads at most `kept` steps of the cycle, so the memory and the
     // work of a step are bounded by that number and not by how many times the cycle was repeated: a
     // step further back than `kept` is a constant to this prediction and carries no gradient.
+    let mut norm_at = cache.norms.len();
     for (back, t) in (0..cache.steps.len()).rev().enumerate() {
         if back >= kept {
             break;
+        }
+        // The normalisation between two cycles is not the identity, so the gradient that arrives at the row it produced
+        // is taken back through it: into the state before it and into the `gain` it used. Leaving it out would make the
+        // analytic gradient the derivative of a different function than the one the forward pass computes.
+        while norm_at > 0 && cache.norms[norm_at - 1].0 == t + 1 {
+            let (_, z, inv) = &cache.norms[norm_at - 1];
+            let mut through = vec![0.0f64; d];
+            norm_backward(&dstate, z, &net.gain, *inv, &mut through, &mut g.gain);
+            dstate = through;
+            norm_at -= 1;
         }
         let mut dy = if cache.steps[t].added {
             dstate.clone()
@@ -1728,21 +1745,26 @@ mod tests {
     }
 
     fn check_arm(ordinary: bool) {
-        let net = tiny(ordinary);
+        check_net(&tiny(ordinary), ordinary);
+    }
+
+    /// The same probe on a net the caller built, so an arm with a cycle count or a normalisation the default does not
+    /// carry is differentiated as it stands.
+    fn check_net(net: &Net, ordinary: bool) {
         let codes = [0u32, 1, 2, 0];
         let teacher = [0.5, 0.3, 0.2];
-        let (_, g) = loss_and_grads(&net, &codes, 1, &teacher, 0.3, usize::MAX);
+        let (_, g) = loss_and_grads(net, &codes, 1, &teacher, 0.3, usize::MAX);
         let mut worst: f64 = 0.0;
-        worst = worst.max(probe(&net, "e", &g.e, |n, i, d| n.e[i] += d));
-        worst = worst.max(probe(&net, "w1", &g.w1, |n, i, d| n.w1[i] += d));
-        worst = worst.max(probe(&net, "w2", &g.w2, |n, i, d| n.w2[i] += d));
-        worst = worst.max(probe(&net, "wo", &g.wo, |n, i, d| n.wo[i] += d));
-        worst = worst.max(probe(&net, "head", &g.head, |n, i, d| n.head[i] += d));
-        worst = worst.max(probe(&net, "gain", &g.gain, |n, i, d| n.gain[i] += d));
-        worst = worst.max(probe(&net, "tensor", &g.t, |n, i, d| n.t[i] += d));
+        worst = worst.max(probe(net, "e", &g.e, |n, i, d| n.e[i] += d));
+        worst = worst.max(probe(net, "w1", &g.w1, |n, i, d| n.w1[i] += d));
+        worst = worst.max(probe(net, "w2", &g.w2, |n, i, d| n.w2[i] += d));
+        worst = worst.max(probe(net, "wo", &g.wo, |n, i, d| n.wo[i] += d));
+        worst = worst.max(probe(net, "head", &g.head, |n, i, d| n.head[i] += d));
+        worst = worst.max(probe(net, "gain", &g.gain, |n, i, d| n.gain[i] += d));
+        worst = worst.max(probe(net, "tensor", &g.t, |n, i, d| n.t[i] += d));
         if ordinary {
-            worst = worst.max(probe(&net, "wq", &g.wq, |n, i, d| n.wq[i] += d));
-            worst = worst.max(probe(&net, "wk", &g.wk, |n, i, d| n.wk[i] += d));
+            worst = worst.max(probe(net, "wq", &g.wq, |n, i, d| n.wq[i] += d));
+            worst = worst.max(probe(net, "wk", &g.wk, |n, i, d| n.wk[i] += d));
         }
         assert!(worst < 1e-5, "the worst relative gap is {worst:.3e}");
     }
@@ -1753,6 +1775,17 @@ mod tests {
     fn the_gradient_is_the_derivative_of_the_loss() {
         check_arm(false);
         check_arm(true);
+    }
+
+    /// The state normalised between two cycles: the backward pass has to go through it. A straight-through identity
+    /// here leaves the analytic gradient short of the numeric one on every field the normalisation touches, so this
+    /// fails on the code that does not carry it.
+    #[test]
+    fn the_gradient_holds_through_the_state_normalisation() {
+        let mut net = tiny(false);
+        net.cycles = 2;
+        net.norm_state = true;
+        check_net(&net, false);
     }
 
     /// The same check with the cycle switched off, so the tensor's path through the attention alone is

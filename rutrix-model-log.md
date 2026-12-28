@@ -3571,3 +3571,59 @@ worse.
 
 **Still to measure**, on this same gradient: each mode alone (`MODE=0` to `3`), the split tensor against the shared one,
 the ordinary attention against the tensor's, and the divergence against none, three seeds each.
+
+## 121 - the state's scale between two cycles, and the weight that has to pay for itself
+
+**Two keys, both off.** `NORMSTATE=1` puts the state's own scale back between two cycles: `norm_forward(&state,
+&net.gain)` with the `gain` the block already holds, so the normalisation costs no weight and the `gain` that was
+already learned at the head and the feed-forward is the one it uses. It sits inside the cycle loop, after the distance
+across the cycle is measured and before the `squash == 1` branch, so the distance a run prints is the distance of the
+cycle as it ran and not of the row the scale produced. `DECAY=x` multiplies every weight by `1 - rate * x` after each
+step, in the loop that applies the gradient. Unset, `NORMSTATE` is a branch not taken and `DECAY` is `0.0`, so the
+multiply is `* 1.0`, which is exact: on one corpus, one seed and one arm, the run with neither key prints the same
+`INIT`, `GRAD`, `BLOCK`, `DRIFT`, `TEACHER` and `REFERENCE` lines as the commit before it, byte for byte apart from the
+seconds and the knob count. The counter's `env knobs` goes from 27 to 29, the reads being thirty-two less the three
+claims that carry an override.
+
+**A normalisation at one cycle is a normalisation of a normalisation.** The block normalises the state once more after
+the cycle loop, before the head, so with `CYCLES=1` the new key applies `LN` to a row that is about to be `LN`-ed
+again, and `LN(LN(x))` is `LN(x)` up to the gain's second application: the price moves in the fourth decimal
+(4.5140 to 4.5141 on the small corpus, three seeds) and the key is unmeasurable there. It is a key about repetition,
+and a run with one cycle cannot say anything about it. Every number below is therefore at `CYCLES=4`.
+
+**The normalisation had no derivative.** The first version normalised in the forward pass and the backward pass walked
+the state through as if nothing had happened: a straight-through identity, the same defect the morning's review found
+in the residual. The analytic gradient was then the derivative of a different function than the one the price is read
+from, and it showed: on the seven fields the probe reads, the analytic norm stood at 1.2439 against a numeric 1.1237 on
+`e`, 1.5923 against 1.3363 on `wo`, 1.7227 against 1.7470 on `gain` and 2.4651 against 2.4430 on the tensor, worst
+relative gap 9.5e-2. The backward pass now takes the gradient through `norm_backward` at each boundary, with the row and
+the inverse spread the forward recorded, and the same probe reads gaps of 6e-10, 5.9e-10, 3.4e-10 and 7.9e-10 on those
+four fields. The test is `the_gradient_holds_through_the_state_normalisation`: a net with two cycles and the key on, the
+same seven-field probe, and a numeric gradient of zero fails it. With the boundary taken out of the backward pass it
+fails at 9.473e-2; with it in, the worst gap is 6.0e-10.
+
+**On this machine's corpus.** `CORPUS` 1,324,739 bytes of Arabic, `EVAL` 24,591 bytes, 2,715 positions priced, 40,000
+steps, `D=16`, `CYCLES=4`, `CLIP=0.1`, `SAMPLE=5`, three seeds, 13,328 free variables, alphabet 216:
+
+| arm | seed 11 | seed 22 | seed 33 |
+| --- | --- | --- | --- |
+| keys off | 4.5008 | 4.5539 | 4.6159 |
+| `NORMSTATE=1` | 4.5891 | 4.5920 | 4.6106 |
+
+The normalisation costs 0.088, 0.038 and gains 0.005 bits: it does not pay here, and the spread across seeds is
+0.115 bits, larger than any of the three differences. The drift says the same thing in another place: with the keys off
+the four cycles move 0.2668, 0.2575, 0.2513, 0.2473, and with `NORMSTATE=1` they move 0.1857, 0.4613, 0.5270, 0.6296.
+The scale does not settle the repetition, it re-measures the state and lets the next cycle travel further.
+
+**The weight that has to pay.** `DECAY=0.01`, same arm and seed: 5.5315 alone and 5.5048 above the normalisation,
+against 4.5008 with neither. A pull of one percent of the rate every step is a tenth of the weight's value gone every
+thousand steps, and on a corpus this size the block never earns it back.
+
+**What this is not.** The critic's arm reads 4.7223 against 4.8264 for a gain of 0.10 bits, on its own corpus, with the
+normalisation's derivative missing. That number is a run of a forward pass whose gradient was not the gradient of the
+loss it is priced on, so it is not a judgement on the block and not a comparison with the table above; the corpus it
+was measured on is not on this machine either. The one-cycle finding, the derivative and the two tables are the entry's
+content.
+
+`COUNTER|alphabet 216|free variables 13328|named constants 6|env knobs 29|steps 40000|positions 2715|bits per symbol
+4.5008|log2(216) 7.7549|knowledge 8835|knowledge per 1000 variables 662.8751`
