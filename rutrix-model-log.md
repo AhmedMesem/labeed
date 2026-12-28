@@ -331,7 +331,7 @@ number and the verdict. New experiments are appended here; this file is not repl
   numbers did not move: **4.1711 / 3.3911 / 2.8501 bits a character**, top-1 11,558 / 18,934 / 24,665, medians 5 / 3 / 2.
   The six numbers are cut out of the code's bits: the point takes the low nine, the dual the twelve above them plus their
   ones, **117 distinct points, 0 collisions**, and the round trip **23,900,000 in, 23,900,000 out, 0 differences**.
-- **Repo state:** `main` at `187efac` when this entry was written, which carries entries 50 to 100; entry 101's
+- **Repo state:** `main` at `e3a8525` when this entry was written, which carries entries 50 to 101; entry 102's
   patch is against it. Every experiment leaves as a patch against the main it was
   measured on, and the tree is returned to it. No branches are kept.
 - **The log domain (entry 75): no table, no division, and the cost is speed.** `ln2` from `2·atanh(1/3)` in 6 terms
@@ -2888,3 +2888,26 @@ went beside the name and was moved onto it. On my corpus, 25 memory files each w
 **no crash at any of them**, 19 refused and built from the text again, and 6 that stayed inside every range and were read as
 they stood - the format carries no checksum, so a byte that lands inside every bound cannot be told from a true one, and closing
 that needs a hash in the header and not another bound.
+
+### 102. The run's default depth is four
+Rule: the owner's decision - increase the context, so `DEFAULT_DEPTH` is four and the run starts at four symbols of context.
+Nothing else moves: the speaker's context is `ORDER`, which is four already, and the default's price is the same.
+**The numbers**, on `slice24` (sha `e5059a34...`, 23,900,000 bytes) and `w100k24` (sha `ed769325...`, 55,488 characters),
+seed 11:
+- depth three: **2.8501 bits a character**, 1.5815 a byte, top-1 24,665 of 55,484, median 2, 65 positions fell back, 701,704
+  bytes of stored table, 2,312,614 positions a second.
+- depth four: **2.7173 bits a character**, 1.5078 a byte, top-1 **27,038 of 55,483**, median 2, 632 positions fell back,
+  **2,610,680 bytes** of stored table, **1,735,628 positions a second**. The matrix the run opens at work is 158,069,128 bytes,
+  its 332,078 rows holding 1,116,956 cells of the 187,388,721 the depth could name.
+- so the fourth symbol buys **0.1328 of a bit a character** and 2,373 more top-1 positions, and costs **1,908,976 more stored
+  bytes** and a quarter of the speed.
+- the two tiers at the default price, 60,000 characters, at depth four: 40,309 permanent and 20,020 recent rows of 332,078,
+  271,749 routine dropped, 471,421 of 1,116,956 cells kept, **1,009,640 bytes** of the 2,610,680, and **2.8763 bits a
+  character** - worse than depth three's 2.8708, because at four the filter keeps a smaller share of a much larger table.
+- the law's own answer on the stored table is depth one on the eval's scale and three on the corpus's; on the state's bits it
+  is four. The run's default is the owner's four.
+- `talk` and `agent` say the same words as before, because the speaker's context did not change: `وقال إن` gives the same
+  eighty characters, `اقرأ /tmp/corpus/w100k24.txt` gives `ما` and fifty eight spaces, and `شغّل ls /tmp/corpus` gives forty
+  `و`.
+**Checked.** Build, `cargo clippy --all-targets -- -D warnings` 0 errors, three tests, the default run at four with the four
+DEPTH lines above, `memory` at the default price, and the three requests.
