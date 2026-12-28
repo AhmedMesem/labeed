@@ -51,14 +51,14 @@ const HEAD_SPREAD: f64 = 1.0;
 const BANDS: usize = 4;
 /// The claims: every named constant here whose value is a choice.
 const CLAIMS: [&str; 6] = ["EPS", "SPARK", "BANDS", "ORDER", "SMOOTH", "DEFAULT_RATE"];
-/// The knobs: every environment key this path reads, the thirty-nine reads less the three that are claims with an
+/// The knobs: every environment key this path reads, the forty reads less the three that are claims with an
 /// override - `RATE`, `ORDER` and `SMOOTH` - which are counted among the claims and not twice. A key read without a line
 /// here, or a line for a key nothing reads, makes the counter's count a false claim.
-const KNOBS: [&str; 36] = [
+const KNOBS: [&str; 37] = [
     "CORPUS", "EVAL", "SEED", "D", "HIDDEN", "WINDOW", "CYCLES", "SPLIT", "ORDINARY", "LAMBDA", "STEPS",
     "SAMPLE", "CAP", "FORWARD", "KEPT", "CLIP", "MODE", "CUT", "EVAL_OUT", "PAIRS", "TRAIN_OUT", "SQUASH",
     "SCHEDULE", "NORM", "WARM", "FLOOR", "EVAL_EVERY", "NORMSTATE", "DECAY", "SAVE", "LOAD", "PRIOR",
-    "TEACHER_IN", "TEACHER_OUT", "EVAL_POSITIONS", "HEAD_SPREAD",
+    "TEACHER_IN", "TEACHER_OUT", "EVAL_POSITIONS", "HEAD_SPREAD", "WRAP",
 ];
 /// The ranks of the backoff mixture the teacher is built from.
 const ORDER: usize = 5;
@@ -1601,6 +1601,10 @@ pub fn run() {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(HEAD_SPREAD);
+    // **The walk can go round.** A capacity test needs many steps on a few positions, and the loop walks the corpus once:
+    // `WRAP=1` sends the position back to the first window after the cap instead of stopping, so a run of two thousand
+    // steps over sixteen positions is sixteen positions seen a hundred and twenty-five times.
+    let wrap = std::env::var("WRAP").is_ok();
     // The ordinary arm pays for its two projections with two cells of the tensor, so the two arms
     // carry the same number of weights to the last one.
     let cells = if ordinary { window.saturating_sub(2).max(4) } else { window };
@@ -1794,7 +1798,12 @@ pub fn run() {
     // the same step under three seeds is a property of the text and not of the weights.
     let mut worst: Vec<(f64, usize, f64)> = Vec::new();
     for step in 0..steps {
-        let at = window - 1 + already + step;
+        let span = limit.saturating_sub(window).max(1);
+        let at = if wrap {
+            window - 1 + (already + step) % span
+        } else {
+            window - 1 + already + step
+        };
         if at + 1 >= limit {
             break;
         }
