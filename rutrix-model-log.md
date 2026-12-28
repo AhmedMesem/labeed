@@ -331,8 +331,8 @@ number and the verdict. New experiments are appended here; this file is not repl
   numbers did not move: **4.1711 / 3.3911 / 2.8501 bits a character**, top-1 11,558 / 18,934 / 24,665, medians 5 / 3 / 2.
   The six numbers are cut out of the code's bits: the point takes the low nine, the dual the twelve above them plus their
   ones, **117 distinct points, 0 collisions**, and the round trip **23,900,000 in, 23,900,000 out, 0 differences**.
-- **Repo state:** `main` at `fd7ed7b` when this entry was written, which carries entries 50 to 109; entries 110 and
-  111's patch is against it. Every experiment leaves as a patch against the main it was
+- **Repo state:** `main` at `6594c6c1` when this entry was written, which carries entries 50 to 111; entry 112's patch is
+  against it. Every experiment leaves as a patch against the main it was
   measured on, and the tree is returned to it. No branches are kept.
 - **The log domain (entry 75): no table, no division, and the cost is speed.** `ln2` from `2·atanh(1/3)` in 6 terms
   (Q24 11,629,072, relative error 6.85e-7), `ln(1+y)` 160 terms at y=1 and 19 at y=1/2, the exp series 35 terms at -ln2,
@@ -3122,3 +3122,30 @@ count was 148,494 and nothing wrapped.
 **Checked.** Build, `cargo clippy --all-targets -- -D warnings` 0 errors, the three test lines, the two counter tests (`3^15 - 1`
 turns read back as `3^15 - 1`, the turn past the top comes back to zero, three turns of a digit carry into the one above), and
 the run above.
+
+### 112. The counter goes, and the weight is a number learned by ordinary gradient
+Rule: the owner's final decision - the counter goes and every tool of arithmetic is allowed. The weight is a number, learned by
+an ordinary gradient: the derivative through the dual numbers, the step by subtraction, and the row normalised by the softmax.
+**What was built.** Law 1's counter, its fifteen digits, the direction and the turns all go. The tensor is `117 · 6,885 =
+807,651` numbers, laid a pair of the context first and the symbol being predicted after it, so a position walks the tensor once
+and every row over the alphabet is contiguous. A position does five things: the pair's products (the dual's value, with the
+part carrying the derivative against the first held point), the scores (each pair's row read over the alphabet and the sum
+divided by the number of pairs, 6,885), the softmax in `f64`, the derivative of the loss against each score (`chance - 1` at the
+symbol that came), and the step, `w -= rate · (chance - 1) · twice · product / 6,885`, at `RATE = 0.001`, which the environment
+can override and which the run prints.
+**The numbers**, `slice24` (sha `e5059a34…`), `w100k24` (sha `ed769325…`), four symbols of context, `RATE=0.001`, the first
+**300,000** characters learned in 88.43 s:
+- **6.4400 bits a character**, 3.5734 a byte, top-1 **9,392 of 55,483**, 6,461,208 bytes, 6,707 positions a second.
+- the largest weight **0.0410**, and **807,651 weights moved off zero** - every weight of the tensor.
+**It learns with the slice, which the two updates before it did not.** The same code at three slices, all printed:
+20,000 characters **8.4897** bits a character and top-1 9,892; 100,000 **7.3532** and 10,048; 300,000 **6.4400** and 9,392. The
+price falls as the corpus grows, which is what a gradient does and what neither the addition nor the counter did.
+**Against the numbers the owner named.** The addition (entry 109) read 18.0645, so this is **11.6245 better**; the counter that
+stops (entry 111) read 16.2092, so **9.7692 better**; the counter of Law 1 that was removed read **2.7173**, so this is
+**3.7227 worse**. Top-1 is 9,392 against the matrix's 10,048.
+**The cost, and why the slice is 300,000.** The learning is `0.29 ms` a position (88.43 s over 300,000), because every position
+touches all 807,651 weights twice, once to read the score and once to step. A million positions is about 290 s of arithmetic
+from that rate, and a single run here is held to about two minutes, so the number above is the three-hundred-thousandth
+character and not the millionth. The slice is printed by the run, and the price is a price for that slice.
+**Checked.** Build, `cargo clippy --all-targets -- -D warnings` 0 errors, the three test lines, the representation test, and the
+runs above.
