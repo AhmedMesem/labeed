@@ -1070,13 +1070,14 @@ pub fn run() {
 }
 
 mod model {
-//! Three levels: the previous word's row, then the two previous words' row, then the frequency.
+//! Three levels, and the magnitudes kept inside the first one.
 //!
-//! A candidate that appears in the row of the previous word at all is ranked by that count; one that does
-//! not but appears in the row of the previous two words together is ranked by that count; one that
-//! appears in neither is ranked by its corpus frequency. Every level is decided by the same structural
-//! question - is the candidate present here at all - so there is no threshold, no weight and no smoothing
-//! constant, and the two-word level costs one more table.
+//! A candidate in the previous word's row is ranked by the product of its probability within that row and
+//! its probability in the corpus, so a count of a thousand against one and a count of two against one are
+//! told apart; a candidate that is not in the row falls back to the two previous words' row, and then to
+//! the corpus frequency. The product is zero outside the row, so the switch still owns that regime. Every
+//! level is entered by the same structural question - is the candidate present here at all - and the
+//! product costs one integer multiplication, with no division anywhere in the loop.
 //!
 //!     CORPUS=/tmp/corpus/slice24.txt EVAL=/tmp/corpus/w100k24.txt ./target/release/rutrix
 //!     CORPUS=/tmp/corpus/slice24.txt EVAL=/tmp/corpus/w100k24.txt ./target/release/rutrix scaling
@@ -1199,7 +1200,7 @@ pub fn run() {
     }
 
     println!(
-        "SETTINGS|corpus {corpus_path} sha {} {} bytes|eval {eval_path} sha {} {} bytes|seed {seed}|the vocabulary is every distinct word of the corpus|level 1 is the row of the previous word: a candidate whose count after the previous word is above zero is ranked by that count|level 2 is the row of the previous two words taken together: a candidate that level 1 does not have and whose count after that pair is above zero is ranked by that count|level 3 is the corpus frequency, which is the unigram floor|each level is decided by the same structural question, is the candidate present at this level at all, so there is no threshold, no weight and no smoothing constant|the blocks are ordered by level, then by the level's own rank, then by the vocabulary's index, which is the reading of the switch that entry 40 measured and the one the line uses|every score is an integer and two scores are compared as they are, with no division and no ratio inside the loop|the two-level switch of entry 40 is recomputed beside it for comparison|sampled every {SAMPLE}th position from the first, the first position excluded, and only those whose true word is in the vocabulary|measured",
+        "SETTINGS|corpus {corpus_path} sha {} {} bytes|eval {eval_path} sha {} {} bytes|seed {seed}|the vocabulary is every distinct word of the corpus|level 1 is the row of the previous word: a candidate whose count after the previous word is above zero is ranked by that count|level 2 is the row of the previous two words taken together: a candidate that level 1 does not have and whose count after that pair is above zero is ranked by that count|level 3 is the corpus frequency, which is the unigram floor|each level is decided by the same structural question, is the candidate present at this level at all, so there is no threshold, no weight and no smoothing constant|the blocks are ordered by level, then by the level's own rank, then by the vocabulary's index, which is the reading of the switch that entry 40 measured and the one the line uses|every score is an integer and two scores are compared as they are, with no division and no ratio inside the loop|inside the count regime the candidates are also scored by the product of their probability within the row and their probability in the corpus, which is the count over the row total times the frequency over the corpus words, and since the row total and the corpus size are the same for every candidate at a position the order of that product is the order of the count times the frequency, which is one integer multiplication and no division|the product is zero for a candidate that is not in the row, so the switch still owns that regime and only the count regime changes|the two-level switch of entry 40 is recomputed beside it for comparison|sampled every {SAMPLE}th position from the first, the first position excluded, and only those whose true word is in the vocabulary|measured",
         sha256(&corpus),
         corpus.len(),
         sha256(&eval),
@@ -1254,7 +1255,14 @@ pub fn run() {
     let mut seen: Vec<u32> = Vec::new();
     let mut count_rank: Vec<u32> = vec![0; count_of_words];
     let mut switched_below: Vec<u32> = vec![0; count_of_words];
-    let mut ranked: [Vec<u32>; 4] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+    let mut product: Vec<u64> = vec![0; count_of_words];
+    let mut ranked: [Vec<u32>; 5] = [
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+    ];
     let mut level_one = 0usize;
     let mut level_two = 0usize;
     let mut level_three = 0usize;
@@ -1262,6 +1270,13 @@ pub fn run() {
     let mut pair_rows = 0usize;
     let mut compared = 0u64;
     let mut violations = 0usize;
+    let mut flips = 0usize;
+    let mut toward = 0usize;
+    let mut away = 0usize;
+    let mut became_winner = 0usize;
+    let mut stopped_winner = 0usize;
+    let mut in_regime = 0usize;
+    let mut flips_in_regime = 0usize;
     for &at in &positions {
         let previous = index_of(&held_words[at - 1]);
         let earlier = if at >= 2 {
@@ -1370,7 +1385,68 @@ pub fn run() {
             better + 1
         };
         ranked[3].push(rank_three);
-        compared += count_of_words as u64;
+        for (k, count) in counts.iter().enumerate() {
+            product[k] = u64::from(*count) * u64::from(model.frequency[k]);
+        }
+        let mut switch_winner = usize::MAX;
+        let mut switch_best = 0u32;
+        let mut product_winner = usize::MAX;
+        let mut product_best = 0u64;
+        for (k, count) in counts.iter().enumerate() {
+            if *count > 0 && (switch_winner == usize::MAX || *count > switch_best) {
+                switch_best = *count;
+                switch_winner = k;
+            }
+            if *count > 0 && (product_winner == usize::MAX || product[k] > product_best) {
+                product_best = product[k];
+                product_winner = k;
+            }
+        }
+        if switch_winner == usize::MAX {
+            switch_winner = by_frequency[0] as usize;
+            product_winner = by_frequency[0] as usize;
+        }
+        let rank_product = if counts[target] > 0 {
+            in_regime += 1;
+            let truth = product[target];
+            let mut better = 0u32;
+            for (k, count) in counts.iter().enumerate() {
+                if *count > 0 && (product[k] > truth || (product[k] == truth && k < target)) {
+                    better += 1;
+                }
+            }
+            better + 1
+        } else {
+            let mut better = support as u32;
+            for (k, count) in counts.iter().enumerate() {
+                if *count == 0
+                    && (frequency_rank[k] < frequency_rank[target]
+                        || (frequency_rank[k] == frequency_rank[target] && k < target))
+                {
+                    better += 1;
+                }
+            }
+            better + 1
+        };
+        ranked[4].push(rank_product);
+        if switch_winner != product_winner {
+            flips += 1;
+            if counts[target] > 0 {
+                flips_in_regime += 1;
+            }
+            if rank_product < switched_below[target] {
+                toward += 1;
+            } else if rank_product > switched_below[target] {
+                away += 1;
+            }
+            if product_winner == target && switch_winner != target {
+                became_winner += 1;
+            }
+            if switch_winner == target && product_winner != target {
+                stopped_winner += 1;
+            }
+        }
+        compared += 2 * count_of_words as u64;
         ranked[0].push(count_rank[target]);
         ranked[1].push(frequency_rank[target] + 1);
     }
@@ -1381,17 +1457,23 @@ pub fn run() {
         positions.len()
     );
     println!(
-        "VIOLATIONS|{violations} candidates over the 179 positions have a count above zero after the two previous words and a count of zero after the previous word alone|measured"
+        "VIOLATIONS|{violations} candidates over the {} positions have a count above zero after the two previous words and a count of zero after the previous word alone|measured",
+        positions.len()
     );
     println!(
         "LEVELS|level 1 decides {level_one} positions, level 2 decides {level_two} and level 3 decides {level_three}|of the {} positions the bigram leaves empty, the two-word level decides {level_two} and leaves {level_three} to the frequency|measured",
         level_two + level_three
+    );
+    println!(
+        "FLIPS|the product changes the winner at {flips} of the {} positions, {flips_in_regime} of them inside the count regime of {in_regime}|of those {flips}, the true word's rank moved toward it at {toward} and away at {away}|the true word became the winner at {became_winner} positions and stopped being it at {stopped_winner}|measured",
+        positions.len()
     );
     let names = [
         "count_reference",
         "unigram_floor",
         "switch_two_levels",
         "switch_three_levels",
+        "product_in_count_regime",
     ];
     for (which, name) in names.iter().enumerate() {
         let mut sorted = ranked[which].clone();
@@ -1399,10 +1481,10 @@ pub fn run() {
         print_rank(which, name, &sorted, count_of_words);
     }
     println!(
-        "COST|{compared} comparisons over {} positions|{} comparisons and {} operations per position, four passes over the vocabulary of {count_of_words}|{spent:.1} s|{} bytes of trigram table|no division and no ratio in the loop|measured",
+        "COST|{compared} comparisons over {} positions|{} comparisons and {} operations per position, six passes over the vocabulary of {count_of_words}|{spent:.1} s|{} bytes of trigram table|no division and no ratio in the loop|measured",
         positions.len(),
-        count_of_words,
-        4 * count_of_words,
+        2 * count_of_words,
+        6 * count_of_words,
         trigrams.len() * 16
     );
 
