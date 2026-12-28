@@ -271,53 +271,17 @@ impl Dual {
     }
 }
 
-/// **Law 1's counter, and it is the weight.** A weight is a count, and a count is written in ternary digits that are the
-/// ring's three states: a digit turns to the next state, and a digit that has turned a whole turn carries the turn into the
-/// digit above it. The number of digits is the least that holds the most turns one weight can take, by Law 1's inequality
-/// `3^(k-1) - 1 < N <= 3^k - 1` with `N` the corpus's positions, one turn a position at most: `3^14 - 1 = 4,782,968 <
-/// 13,150,015 <= 3^15 - 1 = 14,348,906`, so **fifteen digits**.
-const DIGITS: usize = 15;
+/// **The step.** The weight moves against the derivative of the loss, by subtraction, at this rate. `RATE` in the environment
+/// overrides it for a sweep, and the rate the run used is printed with the numbers. The rate is entry 112's own: the numbers the
+/// log records were measured at a thousandth, and the run starts there so the default reproduces them.
+const RATE: f64 = 0.001;
 
-/// The number the counter reads: the digits put back together, the lowest worth one and every digit above worth three times
-/// the one below it. Reading is not an update; it is how a count is spelled.
-fn counter_number(digits: &[u8; DIGITS]) -> f64 {
-    let mut number = 0u64;
-    let mut place = 1u64;
-    for digit in digits {
-        number += *digit as u64 * place;
-        place *= 3;
-    }
-    number as f64
-}
-
-/// One turn up: the lowest digit goes to its next state, and a digit that comes back to where it started carries the turn
-/// into the digit above it. A turn out of the top digit is the counter coming back to zero, which is what a counter of
-/// fifteen digits does. Returns whether the turn went past the top.
-fn turn_up(digits: &mut [u8; DIGITS]) -> bool {
-    for digit in digits.iter_mut() {
-        if *digit < 2 {
-            *digit += 1;
-            return false;
-        }
-        *digit = 0;
-    }
-    true
-}
-
-/// One turn down, the same turn the other way. A counter at zero has no count below it, so that turn is refused and the
-/// digits are left where they were. Returns whether the counter turned.
-fn turn_down(digits: &mut [u8; DIGITS]) -> bool {
-    for digit in digits.iter_mut() {
-        if *digit > 0 {
-            *digit -= 1;
-            return true;
-        }
-        *digit = 2;
-    }
-    for digit in digits.iter_mut() {
-        *digit = 0;
-    }
-    false
+/// The rate this run steps at: the constant, unless the environment names another.
+fn rate() -> f64 {
+    std::env::var("RATE")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(RATE)
 }
 
 /// The weights of the second path, and the alphabet they are written in.
@@ -553,15 +517,27 @@ pub fn learn() {
     let train_codes: Vec<Option<u32>> = train.iter().map(|code| Some(*code)).collect();
     let began = std::time::Instant::now();
     let mut matrix = vec![0.0f64; alphabet * alphabet];
-    // The tensor is held the symbol being predicted first, so its rows are one after another in memory. Every weight is a
-    // counter of Law 1: `x` is the difference of a symbol's point from the state, which is a point too, the triple product
-    // is the ring product of two of them, and the weight counts the turns that product has asked for.
+    // The tensor is held a pair of the context first and the symbol being predicted after it, so the row of a pair over the
+    // alphabet is one after another in memory and a position walks the whole tensor once. Every weight is a number: `x` is
+    // the difference of a symbol's point from the state, which is a point too, the pair's product is the ring product of two
+    // of them, and the weight is what that product is worth for the symbol being predicted.
     let square = alphabet * alphabet;
-    let mut tensor = vec![[0u8; DIGITS]; if tensor_mode { square * alphabet } else { 0 }];
+    // The pairs of a context, in the order they are held: the first symbol and the second, with the second never before it.
+    let mut pair_list: Vec<(usize, usize)> = Vec::with_capacity(square / 2 + 1);
+    for first in 0..alphabet {
+        for second in first..alphabet {
+            pair_list.push((first, second));
+        }
+    }
+    let pairs = pair_list.len();
+    let mut tensor = vec![0.0f64; if tensor_mode { pairs * alphabet } else { 0 }];
     let mut held_points = vec![(0.0f64, 0.0f64); alphabet];
-    let mut wraps = 0usize;
-    let mut refused = 0usize;
-    let mut turns = 0usize;
+    let mut products = vec![0.0f64; pairs];
+    let mut scores = vec![0.0f64; alphabet];
+    let mut chances = vec![0.0f64; alphabet];
+    // The score is the sum of the pairs divided by their count, so it stays a number of order one.
+    let scale = 1.0 / pairs as f64;
+    let rate = rate();
     // TRAIN caps how much of the corpus is learned from, so a run that would take minutes can be measured in a slice.
     let cap: usize = std::env::var("TRAIN")
         .ok()
@@ -575,32 +551,49 @@ pub fn learn() {
         }
         let next = *next as usize;
         if tensor_mode {
-            // The learning is a turn and not an addition: the derivative of the loss picks the way, and the weight's lowest
-            // digit turns that way, carrying up when it has turned a whole turn.
-            let base = next * square;
-            for first in 0..alphabet {
+            // The pair's products, once a position, carried by the dual numbers: the value is the ring product of the two
+            // held points and the part is its derivative against the first of them.
+            for (k, (first, second)) in pair_list.iter().enumerate() {
                 let one = Dual {
-                    value: held_points[first],
+                    value: held_points[*first],
                     part: (1.0, 0.0),
                 };
-                let row = base + first * alphabet;
-                for second in first..alphabet {
-                    let other = Dual {
-                        value: held_points[second],
-                        part: (0.0, 0.0),
-                    };
-                    let product = one.times(other);
-                    // The weight is a count on the ring's real axis, so the derivative of the loss against it is the
-                    // product's value read on that axis. Its sign picks the way; the count itself is never added to.
-                    let derivative = product.value.0;
-                    turns += 1;
-                    if derivative < 0.0 {
-                        if turn_up(&mut tensor[row + second]) {
-                            wraps += 1;
-                        }
-                    } else if derivative > 0.0 && !turn_down(&mut tensor[row + second]) {
-                        refused += 1;
-                    }
+                let other = Dual {
+                    value: held_points[*second],
+                    part: (0.0, 0.0),
+                };
+                let twice = if first == second { 1.0 } else { 2.0 };
+                products[k] = twice * one.times(other).value.0 * scale;
+            }
+            // The scores: the weights of the context's pairs, each pair's row read over the alphabet.
+            for score in scores.iter_mut() {
+                *score = 0.0;
+            }
+            for (k, product) in products.iter().enumerate() {
+                let base = k * alphabet;
+                for (symbol, score) in scores.iter_mut().enumerate() {
+                    *score += *product * tensor[base + symbol];
+                }
+            }
+            // The softmax, and the derivative of the loss against every score: the chance the model gave the symbol less the
+            // one the corpus gave it.
+            let top = scores.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+            let mut sum = 0.0f64;
+            for (chance, score) in chances.iter_mut().zip(scores.iter()) {
+                *chance = (score - top).exp();
+                sum += *chance;
+            }
+            for chance in chances.iter_mut() {
+                *chance /= sum;
+            }
+            chances[next] -= 1.0;
+            // The step, by subtraction. The derivative of the score against a weight is the pair's product, because the
+            // weight's own dual part is one; the loss's derivative against the score is the chance above.
+            for (k, product) in products.iter().enumerate() {
+                let step = rate * *product;
+                let base = k * alphabet;
+                for (symbol, against) in chances.iter().enumerate() {
+                    tensor[base + symbol] -= step * *against;
                 }
             }
         } else {
@@ -611,14 +604,12 @@ pub fn learn() {
         }
     }
     let learned = began.elapsed().as_secs_f64();
-    // Every counter's number, read once, so the price does not walk fifteen digits a weight at a time.
-    let counts: Vec<f64> = tensor.iter().map(counter_number).collect();
     if tensor_mode {
-        let largest = counts.iter().cloned().fold(0.0f64, f64::max);
-        let at_zero = counts.iter().filter(|count| **count == 0.0).count();
+        let largest = tensor.iter().map(|weight| weight.abs()).fold(0.0f64, f64::max);
+        let moved = tensor.iter().filter(|weight| **weight != 0.0).count();
         println!(
-            "COUNTER|{DIGITS} ternary digits a weight|{turns} turns|largest count {largest:.0}|{at_zero} weights at zero|{wraps} turns past the top|{refused} turns refused at zero|{} bytes of digits",
-            tensor.len() * DIGITS
+            "GRADIENT|the step is a subtraction|rate {rate}|largest weight {largest:.4}|{moved} weights moved off zero|{} bytes of weights",
+            tensor.len() * std::mem::size_of::<f64>()
         );
     }
     println!(
@@ -631,7 +622,7 @@ pub fn learn() {
             format!("{alphabet} by {alphabet} weights")
         },
         if tensor_mode {
-            tensor.len() * DIGITS
+            tensor.len() * std::mem::size_of::<f64>()
         } else {
             matrix.len() * std::mem::size_of::<f64>()
         }
@@ -666,17 +657,14 @@ pub fn learn() {
             for score in scores.iter_mut() {
                 *score = 0.0;
             }
-            for (first, one) in held_points.iter().enumerate() {
-                for (second, other) in held_points.iter().enumerate().skip(first) {
-                    let product = (
-                        one.0 * other.0 - one.1 * other.1,
-                        one.0 * other.1 + one.1 * other.0 - one.1 * other.1,
-                    );
-                    let twice = if first == second { 1.0 } else { 2.0 };
-                    let at = first * alphabet + second;
-                    for (symbol, score) in scores.iter_mut().enumerate() {
-                        *score += twice * product.0 * counts[symbol * square + at];
-                    }
+            for (k, (first, second)) in pair_list.iter().enumerate() {
+                let one = held_points[*first];
+                let other = held_points[*second];
+                let product = one.0 * other.0 - one.1 * other.1;
+                let twice = if first == second { 1.0 } else { 2.0 };
+                let base = k * alphabet;
+                for (symbol, score) in scores.iter_mut().enumerate() {
+                    *score += twice * product * tensor[base + symbol];
                 }
             }
             for score in scores.iter() {
@@ -747,7 +735,7 @@ pub fn learn() {
         bits / measured.max(1) as f64,
         bits / measured.max(1) as f64 * characters / bytes,
         if tensor_mode {
-            tensor.len() * DIGITS
+            tensor.len() * std::mem::size_of::<f64>()
         } else {
             matrix.len() * std::mem::size_of::<f64>()
         },
@@ -884,45 +872,6 @@ pub fn agent() {
 }
 
 
-#[cfg(test)]
-mod counter_tests {
-    use super::{counter_number, turn_down, turn_up, DIGITS};
-
-    /// **A digit has three states, and three turns come back.** The third turn is not a third state: it carries into the
-    /// digit above, which is the whole of the carry.
-    #[test]
-    fn three_turns_of_a_digit_come_back() {
-        let mut digits = [0u8; DIGITS];
-        turn_up(&mut digits);
-        assert_eq!(counter_number(&digits), 1.0, "one turn reads one");
-        turn_up(&mut digits);
-        assert_eq!(counter_number(&digits), 2.0, "two turns read two");
-        assert!(!turn_up(&mut digits), "the third turn carries into the digit above");
-        assert_eq!(counter_number(&digits), 3.0, "three turns read three");
-    }
-
-    /// **Law 1's counter, as the tree holds it.** A digit has three states, a turn that fills a digit carries into the one
-    /// above, and the number read back is the number of turns: `3^15 - 1` turns come back as `3^15 - 1`, which is the most
-    /// fifteen digits hold, and the turn after it comes back to zero.
-    #[test]
-    fn a_counter_reads_back_the_turns_it_took() {
-        let mut digits = [0u8; DIGITS];
-        assert_eq!(counter_number(&digits), 0.0, "a counter starts at zero");
-        let most = 14_348_906u64;
-        for _ in 0..most {
-            turn_up(&mut digits);
-        }
-        assert_eq!(counter_number(&digits), most as f64, "the counter reads back every turn");
-        assert!(turn_up(&mut digits), "the turn past the top comes back to zero");
-        assert_eq!(counter_number(&digits), 0.0);
-        assert!(!turn_down(&mut digits), "a counter at zero has no count below it");
-        assert_eq!(counter_number(&digits), 0.0, "the refused turn leaves the counter at zero");
-        assert!(!turn_up(&mut digits), "a turn from zero does not leave the top digit");
-        assert_eq!(counter_number(&digits), 1.0);
-        assert!(turn_down(&mut digits));
-        assert_eq!(counter_number(&digits), 0.0, "one turn up and one down come back");
-    }
-}
 }
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
