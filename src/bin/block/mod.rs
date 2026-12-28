@@ -51,15 +51,16 @@ const HEAD_SPREAD: f64 = 1.0;
 const BANDS: usize = 4;
 /// The claims: every named constant here whose value is a choice.
 const CLAIMS: [&str; 6] = ["EPS", "SPARK", "BANDS", "ORDER", "SMOOTH", "DEFAULT_RATE"];
-/// The knobs: every environment key this path reads, the forty-seven reads less the three that are claims with an
+/// The knobs: every environment key this path reads, the fifty-two reads less the three that are claims with an
 /// override - `RATE`, `ORDER` and `SMOOTH` - which are counted among the claims and not twice. A key read without a line
 /// here, or a line for a key nothing reads, makes the counter's count a false claim.
-const KNOBS: [&str; 47] = [
+const KNOBS: [&str; 52] = [
     "CORPUS", "EVAL", "SEED", "D", "HIDDEN", "WINDOW", "CYCLES", "SPLIT", "ORDINARY", "LAMBDA", "STEPS",
     "SAMPLE", "CAP", "FORWARD", "KEPT", "CLIP", "MODE", "CUT", "EVAL_OUT", "PAIRS", "TRAIN_OUT", "SQUASH",
     "SCHEDULE", "NORM", "WARM", "FLOOR", "EVAL_EVERY", "NORMSTATE", "DECAY", "SAVE", "LOAD", "PRIOR",
     "TEACHER_IN", "TEACHER_OUT", "EVAL_POSITIONS", "HEAD_SPREAD", "WRAP", "HEAD_SCALE", "STATE_PROBE", "INJECT",
-    "PREHEAD", "EMB", "METRICS", "EVEN", "BRANCH", "BATCH", "CLEAN",
+    "PREHEAD", "EMB", "METRICS", "EVEN", "BRANCH", "BATCH", "CLEAN", "BIAS_RATE", "BIAS_DECAY",
+    "BIAS_CAP", "BIAS_FADE", "CLIP_AUTO",
 ];
 /// The ranks of the backoff mixture the teacher is built from.
 const ORDER: usize = 5;
@@ -1990,6 +1991,10 @@ pub fn run() {
     // **The step is the mean of a batch.** At one window a step the gradient was 6% signal and 94% the noise of the
     // single window it read; at sixty-four the signal is 56% of the step, and the rate did not move.
     let batch: usize = number("BATCH", 64).max(1);
+    let bias_rate: f64 = std::env::var("BIAS_RATE")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(1.0);
     let cap_setting = number("CAP", 0);
     // **The cut.** How many steps of the cycle the backward pass reads, so a step's memory and work
     // are bounded by this number and not by how many times the cycle is repeated.
@@ -2022,7 +2027,13 @@ pub fn run() {
         .unwrap_or(1.0);
     // **`CLIP=0` is no clip and not a zero step.** The comparison `norm > clip` held for every clip of zero, so
     // `shrink = 0` and the run moved nothing while printing a normal number: a trap for anyone who reads zero as "off".
-    let clip = if clip <= 0.0 { f64::INFINITY } else { clip };
+    let mut clip = if clip <= 0.0 { f64::INFINITY } else { clip };
+    // **The clip from the gradient's own distribution.** A fixed one is a number picked before the run; the gradients of
+    // the first thousand steps say what this text and this arm produce, and the ninety-ninth percentile of their norms
+    // is a clip that cuts the tail and leaves the rest alone. `CLIP_AUTO=1` takes it; the derivative does not change,
+    // only the number the step is divided by.
+    let clip_auto = std::env::var("CLIP_AUTO").is_ok();
+    let mut seen_norms: Vec<f64> = Vec::new();
     let spread: f64 = std::env::var("HEAD_SPREAD")
         .ok()
         .and_then(|v| v.parse().ok())
@@ -2389,6 +2400,31 @@ pub fn run() {
             worst.sort_by(|a, b| b.0.total_cmp(&a.0));
             worst.truncate(5);
         }
+        if clip_auto && seen_norms.len() < 1000 {
+            seen_norms.push(norm);
+            if seen_norms.len() == 1000 {
+                let mut sorted = seen_norms.clone();
+                sorted.sort_by(|a, b| a.total_cmp(b));
+                let median = sorted[sorted.len() / 2];
+                // **The percentile is not usable and the median is.** The norm of the whole gradient has a tail that
+                // reaches 1e31 in the first thousand steps, so its ninety-ninth percentile is 2e11 and cuts nothing; the
+                // median is 56. `CLIP_AUTO=median` takes three times the median, `CLIP_AUTO=1` the percentile, and both
+                // print the three numbers they were chosen from.
+                let by_median = std::env::var("CLIP_AUTO").is_ok_and(|value| value == "median");
+                let at = ((sorted.len() as f64 - 1.0) * 0.99).round() as usize;
+                clip = if by_median {
+                    (3.0 * median).max(1e-9)
+                } else {
+                    sorted[at].max(1e-9)
+                };
+                println!(
+                    "CLIP|{} of the first thousand steps|{clip:.6}|the median {median:.6}|the ninety-ninth percentile {:.6}|the largest {:.6}|measured",
+                    if by_median { "three times the median" } else { "the ninety-ninth percentile" },
+                    sorted[at],
+                    sorted[sorted.len() - 1]
+                );
+            }
+        }
         let shrink = if normed {
             if norm > 0.0 { 1.0 / norm } else { 0.0 }
         } else if norm > clip {
@@ -2422,6 +2458,56 @@ pub fn run() {
                 // Weight decay: the weight is pulled toward zero at `DECAY` of the rate every step, so a weight that
                 // does not pay for itself in the price shrinks instead of being carried.
                 *weight *= 1.0 - rate * decay;
+            }
+        }
+        // **The bias, kept from running.** Its gradient is bounded but nothing pulls it back, so over a long sitting it
+        // drifts: the price at 500,000 positions was worse than at 250,000. Three ways to hold it: a decay of its own,
+        // a cap on its size, and a step that fades as the corpus is read.
+        let bias_decay: f64 = std::env::var("BIAS_DECAY")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(0.0);
+        let bias_cap: f64 = std::env::var("BIAS_CAP")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(0.0);
+        let bias_fade = std::env::var("BIAS_FADE").is_ok();
+        if bias_decay != 0.0 || bias_cap != 0.0 || bias_fade {
+            let mut at_cap = 0usize;
+            let fade = if bias_fade {
+                1.0 / (1.0 + (already + done * batch) as f64 / 100_000.0)
+            } else {
+                1.0
+            };
+            for (weight, d) in net.bias.iter_mut().zip(g.bias.iter()) {
+                if bias_fade {
+                    *weight -= step_size * fade * d;
+                }
+                if bias_decay != 0.0 {
+                    *weight *= 1.0 - rate * bias_decay;
+                }
+                if bias_cap != 0.0 {
+                    if *weight > bias_cap {
+                        *weight = bias_cap;
+                        at_cap += 1;
+                    } else if *weight < -bias_cap {
+                        *weight = -bias_cap;
+                        at_cap += 1;
+                    }
+                }
+            }
+            if bias_cap != 0.0 && done.is_multiple_of(1560) {
+                println!(
+                    "BIAS|step {done}|{at_cap} of {} coefficients at the cap of {bias_cap}|measured",
+                    net.bias.len()
+                );
+            }
+        }
+        // **The bias at its own rate.** Its gradient shrinks as the distribution it carries approaches the counts, so at
+        // the rate the other weights use it is still moving when they have settled. `BIAS_RATE` multiplies its step alone.
+        if bias_rate != 1.0 {
+            for (weight, d) in net.bias.iter_mut().zip(g.bias.iter()) {
+                *weight -= (bias_rate - 1.0) * step_size * d;
             }
         }
         done += 1;
