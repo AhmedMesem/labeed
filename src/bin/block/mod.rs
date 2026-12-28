@@ -1009,6 +1009,17 @@ struct Backoff {
 }
 
 impl Backoff {
+    /// The number of distinct contexts a rank reads, which is the rank below's keys: rank 2 reads one symbol of context, so
+    /// its count is `ranks[1]`, and the number of distinct *sequences* of `r` symbols is `ranks[r]`, which is the rank's
+    /// cells and not its contexts.
+    fn contexts(&self, rank: usize) -> usize {
+        if rank < 2 {
+            self.alphabet
+        } else {
+            self.ranks[rank - 1].len()
+        }
+    }
+
     fn new(train: &[u32], alphabet: usize, order: usize, smoothing: f64, sample: usize) -> Backoff {
         let base = (alphabet + 1) as u64;
         let mut unigrams = vec![0u32; alphabet];
@@ -1689,6 +1700,16 @@ pub fn run() {
     // **The mixture is built from the whole training text**, because it is the ground the block is measured against and
     // not a property of the slice this sitting happens to read.
     let teacher = Backoff::new(&train_codes, alphabet, order, smoothing, 40000);
+    // **How many contexts each rank actually holds.** A rank whose contexts explode is a table and not a model, and the
+    // number is the one that says whether the next rank is memory or information.
+    let counted: Vec<String> = (2..=order)
+        .map(|rank| format!("{rank} {}", teacher.contexts(rank)))
+        .collect();
+    println!(
+        "RANKS|{} symbols of context|distinct contexts by rank {}|measured",
+        order,
+        counted.join("|")
+    );
     // The price text as the mixture reads it: a symbol the training never showed is one index the mixture treats as a
     // word it does not know, and the window around it is skipped by the price.
     let eval_flat: Vec<u32> = eval_codes.iter().map(|code| code.unwrap_or(0)).collect();
