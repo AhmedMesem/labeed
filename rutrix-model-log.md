@@ -3774,3 +3774,29 @@ On the clean eval at 6,786 positions, one cycle, `EMB=4`, `INJECT=1`, `PRIOR=0`:
 The branch measure buys 0.07 bits at 4,000 steps and 0.79 by 15,000, and then the curve **turns up**: 7.2083 at fifteen
 thousand becomes 7.2825 at twenty. The price getting worse with more training is a property of this arm, not of the
 number of steps: something in the walk is undoing what it learned after fifteen thousand positions.
+
+## 129 - the step is the mean of sixty-four windows, and the cap that stopped the walk early
+
+**A step read one window.** The gradient of a single window is mostly the noise of that window: the main line measured
+the signal at 6% of the step, and at sixty-four windows it is 56%, with the rate untouched. `BATCH` is now the default
+at 64.
+
+**The cap counted steps and not positions.** `CAP` was computed as `already + steps + window`, so with a batch the walk
+stopped after a sixty-fourth of the steps it was asked for and the settings line printed the number it asked for, not
+the number it read. It is `steps * batch + window` now, and the saved position count is `steps * batch` too, so a
+resumed sitting continues where the walk actually got to.
+
+**And the batch settles the two knobs.** Four arms on the held-out 100,000 characters (99,919 positions priced), 1,000
+steps of 64 windows, mean of the last three points with its range:
+
+| arm | mean of the last three | range |
+| --- | --- | --- |
+| `BRANCH=0 PREHEAD=0` | 7.2341 | 0.1102 |
+| `BRANCH=1 PREHEAD=0` | 7.2832 | 0.2130 |
+| `BRANCH=0 PREHEAD=1` | 7.2614 | 0.1941 |
+| `BRANCH=1 PREHEAD=1` | 7.2416 | 0.0824 |
+
+Every pair differs by less than the range of the points it is made of, so **none of these differences is measured**.
+That includes the one the single-window ground gave a clear answer for: with one window a step, leaving out the measure
+before the head cost 0.78 bits; with a batch of sixty-four it costs nothing measurable. The batch is what the measure
+was paying for, and the two knobs it was hiding are no longer separable.
