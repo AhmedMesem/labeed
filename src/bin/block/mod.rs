@@ -1939,6 +1939,37 @@ fn state_probe(net: &Net, codes: &[Option<u32>], window: usize) {
         println!(
             "STATE|one symbol changed|the state moved {moved:.6}|the logits moved {turned:.6}|measured"
         );
+        // **The symbol at each end of the window, as a fraction of the state it produces.** A distance alone does not say
+        // whether the head can see the symbol: the state's own length is the scale everything after it reads at, so the
+        // ratio is the share of the state that a single symbol at that place moves.
+        let length = norm_of(&one.hn).max(1e-12);
+        println!(
+            "STATE|the last symbol of the window|the state moves {:.6} of its own length|the logits move {:.6}|measured",
+            moved / length,
+            turned / norm_of(&one.logits).max(1e-12)
+        );
+        let mut first_changed = first.clone();
+        first_changed[0] = (first_changed[0] + 1) % net.alphabet as u32;
+        let from_first = forward(net, &first_changed, None);
+        let moved_first: f64 = one
+            .hn
+            .iter()
+            .zip(from_first.hn.iter())
+            .map(|(a, b)| (a - b) * (a - b))
+            .sum::<f64>()
+            .sqrt();
+        let turned_first: f64 = one
+            .logits
+            .iter()
+            .zip(from_first.logits.iter())
+            .map(|(a, b)| (a - b) * (a - b))
+            .sum::<f64>()
+            .sqrt();
+        println!(
+            "STATE|the first symbol of the window|the state moves {:.6} of its own length|the logits move {:.6}|measured",
+            moved_first / length,
+            turned_first / norm_of(&one.logits).max(1e-12)
+        );
         let mut long = net.clone();
         long.cycles = 7;
         let a = forward(&long, first, None).hn;
