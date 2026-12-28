@@ -532,6 +532,18 @@ use crate::representation::{symbol_of_point, symbol_point};
 
 /// The sampling: every this many positions is scored against the whole vocabulary.
 /// SHA-256, so a number can carry the slice it was measured on.
+/// The numbers the run is allowed to be steered by, each named once and read everywhere: the fixed point the exponential is
+/// held at, the rounds of squaring it takes, the order and the depth the run starts at, how much it says, how much of a
+/// result it keeps, the tiny divisor that keeps a timing from dividing by zero, and the bits a byte is counted at.
+const SCALE_BITS: u32 = 40;
+const SQUARING_ROUNDS: u32 = 16;
+const DEFAULT_ORDER: usize = 4;
+const DEFAULT_DEPTH: usize = 3;
+const DEFAULT_SAY: usize = 200;
+const KEPT_CHARACTERS: usize = 2000;
+const TINY: f64 = 1e-9;
+const BITS_A_BYTE: f64 = 8.0;
+
 pub fn sha256(bytes: &[u8]) -> String {
     const K: [u32; 64] = [
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
@@ -839,11 +851,11 @@ pub fn talk() {
     let order: usize = std::env::var("ORDER")
         .ok()
         .and_then(|value| value.parse().ok())
-        .unwrap_or(4);
+        .unwrap_or(DEFAULT_ORDER);
     let say: usize = std::env::var("SAY")
         .ok()
         .and_then(|value| value.parse().ok())
-        .unwrap_or(200);
+        .unwrap_or(DEFAULT_SAY);
     println!(
         "SETTINGS|the text {corpus_path} sha {} {} bytes|{order} symbols of context at most|the prompt comes from stdin|measured",
         sha256(&corpus),
@@ -865,11 +877,11 @@ pub fn agent() {
     let order: usize = std::env::var("ORDER")
         .ok()
         .and_then(|value| value.parse().ok())
-        .unwrap_or(4);
+        .unwrap_or(DEFAULT_ORDER);
     let say: usize = std::env::var("SAY")
         .ok()
         .and_then(|value| value.parse().ok())
-        .unwrap_or(200);
+        .unwrap_or(DEFAULT_SAY);
     let mut request = String::new();
     if std::io::Read::read_to_string(&mut std::io::stdin(), &mut request).is_err() {
         return;
@@ -898,7 +910,7 @@ pub fn agent() {
         step += 1;
         match std::fs::read(&path).map(|bytes| String::from_utf8_lossy(&bytes).to_string()) {
             Ok(content) => {
-                let kept: String = content.chars().take(2000).collect();
+                let kept: String = content.chars().take(KEPT_CHARACTERS).collect();
                 println!(
                     "STEP|{step}|the rule read the file {path}|{} bytes came back, {} characters kept",
                     content.len(),
@@ -929,7 +941,7 @@ pub fn agent() {
         match std::process::Command::new("sh").arg("-c").arg(&command).output() {
             Ok(output) => {
                 let text = String::from_utf8_lossy(&output.stdout).to_string();
-                let kept: String = text.chars().take(2000).collect();
+                let kept: String = text.chars().take(KEPT_CHARACTERS).collect();
                 println!(
                     "STEP|{step}|the rule ran the command {command}|{} bytes came back, {} of them stdout",
                     output.stdout.len() + output.stderr.len(),
@@ -963,7 +975,7 @@ pub fn stream() {
     let order: usize = std::env::var("ORDER")
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or(4);
+        .unwrap_or(DEFAULT_ORDER);
     println!(
         "SETTINGS|the text {path} sha {} {} bytes|seed {seed}|one pass in order, no held out part, nothing counted before the first symbol|at every symbol the price comes from the state built from the symbols before it, and only then does the state take the symbol in|the state is the rows of the one to {order} symbols before, and level zero is the symbol's own count|a row prices a symbol by the discounted count on its own cells, the discount measured on those cells, and the removed mass given back through the symbol's own share|a symbol the state has never seen is priced by the distinct symbols over the total, spread over the distinct symbols it has|the size of the state is its keys and its counts, reported as it grows|measured",
         sha256(bytes),
@@ -1864,7 +1876,7 @@ pub fn symbols_depth() {
     let depths: usize = std::env::var("DEPTHS")
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or(3);
+        .unwrap_or(DEFAULT_DEPTH);
     println!(
         "SETTINGS|corpus {corpus_path} sha {} {} bytes|eval {eval_path} sha {} {} bytes|seed {seed}|the symbols are the distinct characters of the corpus|each depth is priced alone: the rows of exactly that many symbols before the symbol being priced|the price is the discounted count, the discount measured on that depth's own cells, the removed mass given back through the symbol's own share|a context no row holds falls to the symbol's share|the rows are a direct array indexed by the context wherever the machine has the room, and a hash where it does not|no number is written|measured",
         sha256(&corpus),
@@ -2418,16 +2430,12 @@ pub fn symbols_depth() {
             bits / measured as f64 * characters / bytes,
             ranks[ranks.len() / 2],
             cells_seen / measured.max(1) as u64,
-            (measured as f64 / priced.max(1e-9)) as u64
+            (measured as f64 / priced.max(TINY)) as u64
         );
         let a_byte = bits / measured as f64 * characters / bytes;
-        // Law 5 on the representation the run now has: the model's cost is the matrix it multiplies, one row of 4 bytes a
-        // symbol plus the row's total and its cell count, and not the packed bytes it is stored in.
-        let model_bytes = match &matrix {
-            Some(opened) => opened.bytes(),
-            None => table_bytes,
-        };
-        let table_bits = 8.0 * model_bytes as f64;
+        // Law 5 counts the model as it is stored: the packed table, not the matrix the run opens at work. The owner's
+        // decision is that memory is counted on the stored form, and the matrix is the working shape and nothing else.
+        let table_bits = BITS_A_BYTE * table_bytes as f64;
         let data_eval = a_byte * eval.len() as f64;
         let data_corpus = a_byte * corpus.len() as f64;
         j_on_eval.push(data_eval + table_bits);
@@ -2444,7 +2452,7 @@ pub fn symbols_depth() {
         );
         j_on_information.push(data_corpus + table_information);
         println!(
-            "LAW|5|a depth pays only while the data it saves outweighs the table it costs|depth {depth}|the matrix {model_bytes} bytes and {table_bits:.0} bits|the data {data_eval:.0} bits on the eval and {data_corpus:.0} on the corpus|J {:.0} and {:.0}|measured",
+            "LAW|5|a depth pays only while the data it saves outweighs the table it costs|depth {depth}|the stored table {table_bytes} bytes and {table_bits:.0} bits|the data {data_eval:.0} bits on the eval and {data_corpus:.0} on the corpus|J {:.0} and {:.0}|measured",
             data_eval + table_bits,
             data_corpus + table_bits
         );
@@ -2475,8 +2483,8 @@ pub fn symbols_depth() {
         );
         println!(
             "LAW|6|the table can be larger than its information and never smaller|the information {table_information:.0} bits|the table {:.0} bits|{:.2} times|measured",
-            table_bytes as f64 * 8.0,
-            table_bytes as f64 * 8.0 / table_information.max(1.0)
+            table_bytes as f64 * BITS_A_BYTE,
+            table_bytes as f64 * BITS_A_BYTE / table_information.max(1.0)
         );
         println!(
             "LAW|7|the bits are never below the empirical conditional entropy|the floor {:.4} bits a character|the model {:.4}|the gap {:.4}|measured",
@@ -2528,8 +2536,8 @@ pub fn symbols_depth() {
         let shift: u32 = std::env::var("SHIFT")
             .ok()
             .and_then(|value| value.parse().ok())
-            .unwrap_or(16);
-        let scale_shift: u32 = 40;
+            .unwrap_or(SQUARING_ROUNDS);
+        let scale_shift: u32 = SCALE_BITS;
         let mut out = vec![0u128; symbols];
         let mut counts = vec![0u32; symbols];
         let mut bits = 0.0f64;
@@ -2605,7 +2613,7 @@ pub fn symbols_depth() {
             "W|shift {shift}|the score is the row's count times the row's total|the exponential is repeated squaring at a fixed scale|the price is the difference of the logarithms of the row's sum and the symbol's own|the eval {:.4} bits a character|{:.4} bits a byte|top-1 {picks} of {measured}|{divisions} divisions for {measured} positions|{floored} positions fell back|{} positions a second|measured",
             bits / measured.max(1) as f64,
             bits / measured.max(1) as f64 * characters / bytes,
-            (measured as f64 / priced.max(1e-9)) as u64
+            (measured as f64 / priced.max(TINY)) as u64
         );
     }
     // Law 14: the second reading the owner asked for - the aggregate point is the state, and the price comes straight out
@@ -2616,7 +2624,7 @@ pub fn symbols_depth() {
         let windows: usize = std::env::var("K")
             .ok()
             .and_then(|value| value.parse().ok())
-            .unwrap_or(4);
+            .unwrap_or(DEFAULT_ORDER);
         let mut terms: Vec<f64> = vec![0.0f64; symbols];
         for window in 1..=windows {
             let began = std::time::Instant::now();
@@ -2675,7 +2683,7 @@ pub fn symbols_depth() {
                 "ATT2|window {window}|the state is the sum of the ring products of the last {window} positions with the one before them|the price is the count over one plus the metric between the aggregate and the symbol's point|the eval {:.4} bits a character|{:.4} bits a byte|top-1 {picks} of {measured}|the state adds no table|{} positions a second|measured",
                 bits / measured.max(1) as f64,
                 bits / measured.max(1) as f64 * characters / bytes,
-                (measured as f64 / priced.max(1e-9)) as u64
+                (measured as f64 / priced.max(TINY)) as u64
             );
         }
     }
@@ -2685,7 +2693,7 @@ pub fn symbols_depth() {
     // law allows, and nothing else.
     if std::env::var("ATT").map(|v| v == "1").unwrap_or(false) && views.len() >= 2 {
         let began = std::time::Instant::now();
-        let scale: u128 = 1 << 40;
+        let scale: u128 = 1u128 << SCALE_BITS;
         let mut counts: Vec<Vec<u32>> = views.iter().map(|_| vec![0u32; symbols]).collect();
         let mut bits = 0.0f64;
         let mut measured = 0usize;
@@ -2785,7 +2793,7 @@ pub fn symbols_depth() {
             "ATT|the ring's product is the score and the sum is the aggregate|the weight is the metric a2-ab+b2|the eval {:.4} bits a character|{:.4} bits a byte|top-1 {picks} of {measured}|{floored} positions fell back|the state adds no table|{} positions a second|measured",
             bits / measured.max(1) as f64,
             bits / measured.max(1) as f64 * characters / bytes,
-            (measured as f64 / priced.max(1e-9)) as u64
+            (measured as f64 / priced.max(TINY)) as u64
         );
     }
 }
