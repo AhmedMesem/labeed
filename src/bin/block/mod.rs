@@ -101,6 +101,9 @@ struct Net {
     /// state it is added to is the same size or larger, so the state barely moves with the window; above one the window can
     /// move it.
     inject: f64,
+    /// Whether every step's output is re-measured to one length before it is added, so the five steps of a cycle move
+    /// the state by the same amount instead of one by 1.75 and the next by 0.009.
+    unit: bool,
     /// Whether the state is normalised between two cycles, with the gain the block already holds.
     norm_state: bool,
     /// Where the nonlinearity stands in the cycle. 0: nowhere, so the cycle is a linear map of the window and n cycles
@@ -236,6 +239,10 @@ struct Step {
     added: bool,
     /// Whether the step multiplies its taps together instead of contracting the tensor with them.
     product: bool,
+    /// What this step added to the state, at one length, and the reciprocal of the length it was measured from. The
+    /// backward needs both: the measure is not the identity, so the gradient comes back through `(I - yhat yhat^T)`.
+    unit: Vec<f64>,
+    inv: f64,
 }
 
 impl Step {
@@ -247,6 +254,8 @@ impl Step {
             out: Vec::new(),
             added: true,
             product: false,
+            unit: Vec::new(),
+            inv: 1.0,
         }
     }
     fn push(&mut self, cell: usize, row: &[f64], source: Source) {
@@ -465,6 +474,31 @@ fn tracing() -> bool {
     *TRACE.get_or_init(|| std::env::var("METRICS").is_ok())
 }
 
+/// **A step's output at one length.** The five steps of a cycle read the same tensor but not the same rows, so their
+/// outputs come out at wildly different sizes: the two-dimensional step added 1.75 to the state and the four- and
+/// five-dimensional steps added 0.027 and 0.009, which is no contribution at all. Re-measuring each step to unit
+/// length before the injection makes every step move the state by the same amount, and leaves the size of the move to
+/// `INJECT`, where it is a knob and not an accident of a contraction's row count.
+fn measure_step(step: &mut Step, y: &[f64], on: bool) -> Vec<f64> {
+    if !on {
+        step.inv = 1.0;
+        step.unit = y.to_vec();
+        return step.unit.clone();
+    }
+    let inv = 1.0 / norm_of(y).max(1e-12);
+    step.inv = inv;
+    step.unit = y.iter().map(|value| value * inv).collect();
+    step.unit.clone()
+}
+
+/// Whether the input row is built from two parts re-measured to one length each. Read once, so the backward reads the
+/// same answer the forward did. Off by default: at one length each the state stops depending on the window at all,
+/// which is the collapse the hundred-window probe reports as a mean distance of zero.
+fn even_row() -> bool {
+    static EVEN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *EVEN.get_or_init(|| std::env::var("EVEN").is_ok_and(|value| value != "0"))
+}
+
 /// The length of a row.
 fn norm_of(row: &[f64]) -> f64 {
     row.iter().map(|value| value * value).sum::<f64>().sqrt()
@@ -474,9 +508,8 @@ fn forward(net: &Net, codes: &[u32], prior: Option<&[f64]>) -> Cache {
     // **The two parts of the input row, each at its own length.** The code's values reach a few hundredths and the
     // encoding's reach a few units, so adding them raw left the symbol a twentieth of the row: the row said where the
     // place was and almost nothing about the letter. Each part is re-measured to one length, so the row is half
-    // symbol. `EVEN=1` turns it on, and at four priced positions it measured worse (4.3651 against 3.8110), so the raw
-    // sum stays the default until a larger run says otherwise.
-    let even = std::env::var("EVEN").is_ok_and(|value| value != "0");
+    // symbol. `EVEN=0` puts the raw sum back, so the two can be priced against each other.
+    let even = even_row();
     let d = net.d;
     let l = codes.len();
     let mut x = vec![0.0f64; l * d];
@@ -661,12 +694,13 @@ fn forward(net: &Net, codes: &[u32], prior: Option<&[f64]>) -> Cache {
                     }
                     let y = conv_forward(net, &two);
                     let before_step = norm_of(&state);
-                    let injection = y
+                    let added = measure_step(&mut two, &y, net.unit);
+                    let injection = added
                         .iter()
                         .map(|b| (net.inject * b) * (net.inject * b))
                         .sum::<f64>()
                         .sqrt();
-                    for (slot, b) in state.iter_mut().zip(y.iter()) {
+                    for (slot, b) in state.iter_mut().zip(added.iter()) {
                         *slot += net.inject * b;
                     }
                     if tracing() && cycle == 0 {
@@ -696,12 +730,13 @@ fn forward(net: &Net, codes: &[u32], prior: Option<&[f64]>) -> Cache {
                     }
                     let y = conv_forward(net, &four);
                     let before_step = norm_of(&state);
-                    let injection = y
+                    let added = measure_step(&mut four, &y, net.unit);
+                    let injection = added
                         .iter()
                         .map(|b| (net.inject * b) * (net.inject * b))
                         .sum::<f64>()
                         .sqrt();
-                    for (slot, b) in state.iter_mut().zip(y.iter()) {
+                    for (slot, b) in state.iter_mut().zip(added.iter()) {
                         *slot += net.inject * b;
                     }
                     if tracing() && cycle == 0 {
@@ -741,12 +776,13 @@ fn forward(net: &Net, codes: &[u32], prior: Option<&[f64]>) -> Cache {
                     }
                     let y = conv_forward(net, &five);
                     let before_step = norm_of(&state);
-                    let injection = y
+                    let added = measure_step(&mut five, &y, net.unit);
+                    let injection = added
                         .iter()
                         .map(|b| (net.inject * b) * (net.inject * b))
                         .sum::<f64>()
                         .sqrt();
-                    for (slot, b) in state.iter_mut().zip(y.iter()) {
+                    for (slot, b) in state.iter_mut().zip(added.iter()) {
                         *slot += net.inject * b;
                     }
                     if tracing() && cycle == 0 {
@@ -770,12 +806,13 @@ fn forward(net: &Net, codes: &[u32], prior: Option<&[f64]>) -> Cache {
                     }
                     let y = conv_forward(net, &three);
                     let before_step = norm_of(&state);
-                    let injection = y
+                    let added = measure_step(&mut three, &y, net.unit);
+                    let injection = added
                         .iter()
                         .map(|b| (net.inject * b) * (net.inject * b))
                         .sum::<f64>()
                         .sqrt();
-                    for (slot, b) in state.iter_mut().zip(y.iter()) {
+                    for (slot, b) in state.iter_mut().zip(added.iter()) {
                         *slot += net.inject * b;
                     }
                     if tracing() && cycle == 0 {
@@ -945,7 +982,24 @@ fn loss_and_grads(
         }
         // The step's output went into the state at `inject`, so the gradient comes back at the same factor.
         let mut dy = if cache.steps[t].added {
-            dstate.iter().map(|d| d * net.inject).collect()
+            let step = &cache.steps[t];
+            if net.unit {
+                // The step was added at unit length, so the gradient comes back through `(I - yhat yhat^T) / |y|`:
+                // the part of the gradient along the step's own direction does not move it, only what is across.
+                let along: f64 = dstate
+                    .iter()
+                    .zip(step.unit.iter())
+                    .map(|(d, u)| d * u)
+                    .sum();
+                let scale = net.inject * step.inv;
+                dstate
+                    .iter()
+                    .zip(step.unit.iter())
+                    .map(|(d, u)| scale * (d - u * along))
+                    .collect()
+            } else {
+                dstate.iter().map(|d| d * net.inject).collect()
+            }
         } else {
             vec![0.0f64; d]
         };
@@ -1122,8 +1176,19 @@ fn loss_and_grads(
             &mut g.gain,
         );
         let code = cache.codes[q] as usize;
-        for (i, value) in drow.iter().enumerate() {
-            g.e[code * d + i] += value;
+        if even_row() {
+            // The row is `e/|e| + p/|p|`, so the gradient comes back through `(I - ehat ehat^T) / |e|`: the part along
+            // the code's own direction changes its length and not its direction, and the row only sees the direction.
+            let e = &net.e[code * d..code * d + d];
+            let en = norm_of(e).max(1e-12);
+            let along: f64 = drow.iter().zip(e.iter()).map(|(g, v)| g * (v / en)).sum();
+            for (i, value) in drow.iter().enumerate() {
+                g.e[code * d + i] += (value - (e[i] / en) * along) / en;
+            }
+        } else {
+            for (i, value) in drow.iter().enumerate() {
+                g.e[code * d + i] += value;
+            }
         }
     }
     (loss, g)
@@ -1858,6 +1923,7 @@ pub fn run() {
     // **The scale of the head.** The head's entries start at 0.025 and the row entering it is normalised, so the logits
     // start at a tenth of a nat: the softmax is nearly flat and the price sits at `log2(alphabet)` however right the
     // ranking is. `HEAD_SCALE` multiplies the initialisation, and the run prints the logits it produced.
+    let unit: bool = std::env::var("UNIT").map_or(true, |value| value != "0");
     let inject: f64 = std::env::var("INJECT")
         .ok()
         .and_then(|v| v.parse().ok())
@@ -1906,6 +1972,7 @@ pub fn run() {
         wq: if ordinary { vec![0.0f64; d * d] } else { Vec::new() },
         wk: if ordinary { vec![0.0f64; d * d] } else { Vec::new() },
         inject,
+        unit,
         norm_state,
         squash,
     };
@@ -2381,6 +2448,7 @@ mod tests {
                 Vec::new()
             },
             inject: 1.0,
+            unit: false,
             norm_state: false,
             squash: 0,
         }
