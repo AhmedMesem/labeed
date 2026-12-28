@@ -36,6 +36,13 @@ number and the verdict. New experiments are appended here; this file is not repl
   980,867,506 multiply-adds and is not built in full; the sum leaves 5 positions with no evidence
   instead of the trigram's 123, but loses top-1 (7 against 21) and the median (1,560 against 1,342)
   because the square's entries are on average 30,125.2 times the count's.**
+- **The transition matrix over a finite field (entry 25): full rank, so no compression.** On the N
+  most frequent words the rank is 493 of 500, 991 of 1,000 and 1,950 of 2,000 over GF(2), and 493, 992
+  and 1,959 over GF(7): the rank grows with N at 0.986, 0.991 and 0.975 of it, so it does not flatten.
+  The field arithmetic costs the prediction its frequency information: GF(7) top-1 is 9 against the
+  count's 21 and its median 2,007 against 1,342. The one useful field result is GF(2) as a filter: the
+  parity set holds 876.3 candidates of 360,361, keeps the true word at 42 of 179 positions, and where
+  it keeps it the median rank is 5 against the count's 11 on the same positions.
 - **Repo state:** `main` at `b591472` when this entry was written; every experiment leaves as a patch
   against the main it was measured on, and the tree is returned to it. No branches are kept.
 
@@ -328,3 +335,40 @@ median, while being 12,963.9 better in the mean and leaving **5 empty positions 
 and it pays for that by drowning the count: the square's entries are products of counts, 30,125.2 times
 the count's on average, so an equal-weight sum is the square with a little of M in it. The square is
 also 793 times the size of M in multiply-adds, so it is not a cheaper way to hold the same knowledge.
+
+### 25. The transition matrix over GF(2) and GF(7)
+Rule: stated before measuring. M is the transition matrix of entry 24: `M[i][j]` is the number of times
+word `j` came after word `i`, kept sparse. The rank is the rank of the square submatrix over the N most
+frequent words, over GF(2) with each entry reduced mod 2 and over GF(7) with each entry reduced mod 7,
+by Gaussian elimination; the null space dimension is `N - rank`. The field prediction reads row `t-1` of
+M modulo the field's prime and orders the candidates by that residue, the larger first, a tie going to
+the smaller vocabulary index. Over GF(2) the matvec gives a parity set instead of an order, so the set
+is reported and then ordered by the count itself, which is the same rule as the count with the
+even-count candidates removed. The control is the count alone with the vocabulary's index breaking its
+ties. Same sample as entries 20 to 24: every 50th position from the first, 179 positions with the true
+word in the vocabulary.
+Number: rank over GF(2): N 500 **493**, nullity 7, 26,941 non-zero entries, 0.00 s; N 1,000 **991**,
+nullity 9, 54,498 entries, 0.01 s; N 2,000 **1,950**, nullity 50, 97,652 entries, 0.07 s. Rank over
+GF(7): N 500 **493**, nullity 7, 0.06 s; N 1,000 **992**, nullity 8, 0.45 s; N 2,000 **1,959**, nullity
+41, 3.64 s. The least frequent word in each submatrix appears 350, 172 and 85 times. The rank is
+0.986, 0.991 and 0.975 of N over GF(2) and 0.986, 0.992 and 0.980 of N over GF(7). Prediction over
+GF(7): top-1 **9 of 179**, top-10 27, top-100 45, top-1000 80, mean rank **55,787.8**, median rank
+**2,007**, and 27 of the 179 positions have every residue zero, so the residue orders nothing there.
+The control in the same run: top-1 **21**, top-10 42, top-100 60, top-1000 87, mean rank **55,047.2**,
+median rank **1,342**. Prediction over GF(2): the parity set holds **876.3** candidates on average of
+360,361, and the true word is inside it at **42 of 179** positions. Inside the set, ordered by the
+count: top-1 **10 of 42**, top-10 27, top-100 35, top-1000 40, mean rank **332.0**, median rank **5**.
+The count alone over those same 42 positions: top-1 **8 of 42**, top-10 21, top-100 32, top-1000 39,
+mean rank **439.3**, median rank **11**. Cost: 64,504,619 count comparisons over the 179 positions in
+0.1 s, the two rank curves in 4.2 s, M built in 0.4 s. GF(2) elimination is 0.07 s at N 2,000 against
+GF(7)'s 3.64 s, 52 times cheaper, because it is XOR on 64 bits at a time and not multiplication.
+Verdict: **the rank grows linearly with N and does not flatten, so there is no compression here.** At
+N 2,000 the nullity is 50 over GF(2) and 41 over GF(7) out of 2,000, about 2 per cent; the matrix is
+essentially full rank and the whole language is not described by a few independent vectors. The field
+arithmetic does destroy the frequency information and the accuracy drops: GF(7) is 12 top-1 short of the
+count's 21 and 665 ranks worse at the median. That is a real result and it does not cancel the rank
+finding, which is about the matrix and not about the prediction. The one place the field pays is GF(2)
+as a filter: it cuts the field to 876.3 candidates of 360,361, and where the true word survives it the
+median rank is 5 against the count's 11 and top-1 is 10 of 42 against 8, but it keeps the true word at
+only 42 of the 179 positions, because the parity set holds exactly the candidates with an odd count and
+the true word's count is odd at 42 positions.
