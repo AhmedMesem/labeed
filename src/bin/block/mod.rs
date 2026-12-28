@@ -51,14 +51,14 @@ const HEAD_SPREAD: f64 = 1.0;
 const BANDS: usize = 4;
 /// The claims: every named constant here whose value is a choice.
 const CLAIMS: [&str; 6] = ["EPS", "SPARK", "BANDS", "ORDER", "SMOOTH", "DEFAULT_RATE"];
-/// The knobs: every environment key this path reads, the forty-one reads less the three that are claims with an
+/// The knobs: every environment key this path reads, the forty-two reads less the three that are claims with an
 /// override - `RATE`, `ORDER` and `SMOOTH` - which are counted among the claims and not twice. A key read without a line
 /// here, or a line for a key nothing reads, makes the counter's count a false claim.
-const KNOBS: [&str; 38] = [
+const KNOBS: [&str; 39] = [
     "CORPUS", "EVAL", "SEED", "D", "HIDDEN", "WINDOW", "CYCLES", "SPLIT", "ORDINARY", "LAMBDA", "STEPS",
     "SAMPLE", "CAP", "FORWARD", "KEPT", "CLIP", "MODE", "CUT", "EVAL_OUT", "PAIRS", "TRAIN_OUT", "SQUASH",
     "SCHEDULE", "NORM", "WARM", "FLOOR", "EVAL_EVERY", "NORMSTATE", "DECAY", "SAVE", "LOAD", "PRIOR",
-    "TEACHER_IN", "TEACHER_OUT", "EVAL_POSITIONS", "HEAD_SPREAD", "WRAP", "HEAD_SCALE",
+    "TEACHER_IN", "TEACHER_OUT", "EVAL_POSITIONS", "HEAD_SPREAD", "WRAP", "HEAD_SCALE", "STATE_PROBE",
 ];
 /// The ranks of the backoff mixture the teacher is built from.
 const ORDER: usize = 5;
@@ -1477,6 +1477,88 @@ pub fn corpus() {
     );
 }
 
+/// **The state probe.** Does the state carry the window at all? Three numbers: how far apart the states of a hundred
+/// different windows are, how far the state and the logits move when one symbol of a window changes, and whether the
+/// cycle sends two different windows to the same point when it is repeated.
+fn state_probe(net: &Net, codes: &[Option<u32>], window: usize) {
+    let mut windows: Vec<Vec<u32>> = Vec::new();
+    let mut at = window;
+    while at + 1 < codes.len() && windows.len() < 100 {
+        match codes[at + 1 - window..=at]
+            .iter()
+            .map(|code| *code)
+            .collect::<Option<Vec<u32>>>()
+        {
+            Some(one) => {
+                windows.push(one);
+                at += 7;
+            }
+            None => at += 1,
+        }
+    }
+    let states: Vec<Vec<f64>> = windows.iter().map(|win| forward(net, win, None).hn).collect();
+    let mut sum = 0.0f64;
+    let mut count = 0usize;
+    let mut far = 0.0f64;
+    let mut near = f64::MAX;
+    for i in 0..states.len() {
+        for j in i + 1..states.len() {
+            let dist = states[i]
+                .iter()
+                .zip(states[j].iter())
+                .map(|(a, b)| (a - b) * (a - b))
+                .sum::<f64>()
+                .sqrt();
+            sum += dist;
+            count += 1;
+            far = far.max(dist);
+            near = near.min(dist);
+        }
+    }
+    println!(
+        "STATE|{} windows|mean distance {:.4}|closest {near:.4}|farthest {far:.4}|how far apart the states of a hundred windows are|measured",
+        states.len(),
+        sum / count.max(1) as f64
+    );
+    if let Some(first) = windows.first() {
+        let one = forward(net, first, None);
+        let mut changed = first.clone();
+        let last = changed.len() - 1;
+        changed[last] = (changed[last] + 1) % net.alphabet as u32;
+        let other = forward(net, &changed, None);
+        let moved: f64 = one
+            .hn
+            .iter()
+            .zip(other.hn.iter())
+            .map(|(a, b)| (a - b) * (a - b))
+            .sum::<f64>()
+            .sqrt();
+        let turned: f64 = one
+            .logits
+            .iter()
+            .zip(other.logits.iter())
+            .map(|(a, b)| (a - b) * (a - b))
+            .sum::<f64>()
+            .sqrt();
+        println!(
+            "STATE|one symbol changed|the state moved {moved:.6}|the logits moved {turned:.6}|measured"
+        );
+        let mut long = net.clone();
+        long.cycles = 7;
+        let a = forward(&long, first, None).hn;
+        let b = forward(&long, &changed, None).hn;
+        let apart: f64 = a
+            .iter()
+            .zip(b.iter())
+            .map(|(x, y)| (x - y) * (x - y))
+            .sum::<f64>()
+            .sqrt();
+        println!(
+            "STATE|seven cycles|the two windows are {apart:.6} apart|a cycle that pulls them together erases the input|measured"
+        );
+    }
+}
+
 /// The price on the arm that does not start its row from the mixture: the same block, the same positions, the head
 /// alone.
 fn price_without_prior(
@@ -1779,6 +1861,10 @@ pub fn run() {
             "LOGITS|head scale {head_scale}|max {top:.4}|min {bottom:.4}|range {:.4}|the logits the initialisation produced at one position|measured",
             top - bottom
         );
+    }
+    if std::env::var("STATE_PROBE").is_ok() {
+        state_probe(&net, &eval_codes, window);
+        std::process::exit(0);
     }
     let (init_bits, init_positions, _, _, init_seconds) = if prior_on {
         price(&net, &eval_codes, &eval_flat, &teacher, stride, window)
