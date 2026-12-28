@@ -217,7 +217,14 @@ number and the verdict. New experiments are appended here; this file is not repl
   part. The cleaned build reproduces the switch **22/45/69/105**, mean **16,055.2**, median **299** number for
   number, the count 21/42/60/87 and the floor 4/14/50/96 unchanged, the split 70/109 with 27 empty rows, and
   the round trip 2,102,362 of 2,102,362 words.
-- **Repo state:** `main` at `0b3f2b2` when this entry was written; every experiment leaves as a patch
+- **Inside the matrix (entry 50): the count-plus-prediction formula is PMI, and Kneser-Ney is the one that
+  moved H.** 360,361 rows, 360,361 columns, 1,235,743 non-zero cells, 253,332 rows with a single cell, median row
+  length 1. The count is above independence at 70 of the 179 positions, below at 82, equal at 27. Count plus the
+  prediction: **11.8741** bits, top-1 **23**, median 333. Kneser-Ney with D = **0.839025** from the cells seen
+  once and twice, continuation counts on the columns: **11.5297** bits, top-1 **21**, top-100 76, median **234**.
+  Since `(c·N + R·C)/(2·R·N)` is a monotone function of the same cell as PMI, rewriting a count cannot help;
+  only changing the counts (KN), cutting a rank, or removing small-count noise can.
+- **Repo state:** `main` at `f2e584b` when this entry was written; every experiment leaves as a patch
   against the main it was measured on, and the tree is returned to it. No branches are kept.
 
 ## Entries
@@ -1464,3 +1471,35 @@ measurement that answered a question and was then answered. Nothing is lost from
 number with the slice it was measured on, so a later reader can rebuild any experiment from its entry. What is
 left is the three parts and the two commands that drive them, and the cleaned build gives the winning rule's
 numbers exactly, which is the check that the deletion took nothing the rule needs.
+
+### 50. Inside the matrix: the count against independence, and Kneser-Ney on the same cells
+Rule: stated before measuring. The matrix is the count of the candidate after the previous word: **360,361 rows**
+that appeared, **360,361 columns**, **1,235,743 non-zero cells**. Independence predicts a cell at the row's total
+times the column's total over the corpus's words, so the difference between the count and that prediction is what
+the pair carries beyond its two margins. Two distributions are measured on it, both with every number taken from
+the cells. The first is the **count plus the prediction**, over twice the row's total times the corpus's words,
+and a row with no cells falls back to the column's mass. The second is **Kneser-Ney**: the count discounted by
+`D` over the row's total, plus the discount times the row's continuation count over the row's total times the
+**continuation share** of the column, the continuation count of a column being the number of rows with a non-zero
+cell in it and not the column's total, and `D` being the cells seen once over the cells seen once plus twice the
+cells seen twice. The rank is by the same probability, multiplied through so the comparison is between integers.
+Same slice, eval, seed and the same 179 positions, on `main` `f2e584b`.
+Number: **253,332 rows hold a single cell**, the median row holds **1** cell and the longest **12,468**; the
+median column total is **1** and the largest is **28,554**, the column `من`. The true word's count is **above**
+what independence predicts at **70** of the 179 positions, **below** at **82** and **equal** at **27**, and the
+70 above are exactly the 70 positions where the true word is in the row at all. **Count plus the prediction**:
+**11.8741** bits per word, top-1 **23 of 179**, top-10 47, top-100 68, top-1000 105, mean rank **16,042.7**,
+median **333**. **Kneser-Ney**: 1,048,621 cells seen once and 100,594 seen twice, so **D = 0.839025** = 1,048,621
+over 1,249,809, and the continuation total is 1,235,743; it gives **11.5297** bits per word, top-1 **21 of 179**,
+top-10 47, top-100 **76**, top-1000 **107**, mean rank **18,616.2**, median **234**.
+Verdict: **the count-plus-prediction formula is PMI in another dress, so no re-ordering of the same cells can add
+anything.** The probability is `(c·N + R·C)/(2·R·N)` and PMI is `log2(c·N/(R·C))`, a monotone function of the
+same two numbers, so the order the formula induces is the order the counts already had: the gain can only come
+from **changing the counts, cutting a rank, or removing the noise of the small counts**, and not from rewriting
+the same cell into another form. Kneser-Ney does the first of those three - it changes the count, discounting it
+and giving the discounted mass back through the continuation counts - and it is the one that moved the number:
+**11.5297 against 11.8741**, 0.3444 bits better, and 1.6459 better than the unigram floor's 13.1756. It pays at
+the head - top-1 21 against 23 - and it wins the body: the median 234 against 333, top-100 76 against 68 and
+top-1000 107 against 105, while the mean is worse, 18,616.2 against 16,042.7. So on this slice the discounted
+counts are the better distribution and the undiscounted ones are the better picker, and the two are different
+questions.

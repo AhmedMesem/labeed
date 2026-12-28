@@ -14,6 +14,11 @@
 //! as they are, with no division and no ratio anywhere.
 //!
 //!     CORPUS=/tmp/corpus/slice24.txt EVAL=/tmp/corpus/w100k24.txt ./target/release/rutrix
+//!     CORPUS=/tmp/corpus/slice24.txt EVAL=/tmp/corpus/w100k24.txt ./target/release/rutrix entropy
+//!     CORPUS=/tmp/corpus/slice24.txt EVAL=/tmp/corpus/w100k24.txt ./target/release/rutrix conditions
+//!     CORPUS=/tmp/corpus/slice24.txt EVAL=/tmp/corpus/w100k24.txt ./target/release/rutrix inequalities
+//!     CORPUS=/tmp/corpus/slice24.txt EVAL=/tmp/corpus/w100k24.txt ./target/release/rutrix matrix
+//!     CORPUS=/tmp/corpus/slice24.txt EVAL=/tmp/corpus/w100k24.txt ./target/release/rutrix kn
 //!     CORPUS=/tmp/corpus/slice24.txt ./target/release/rutrix roundtrip
 //!
 //! Every number printed here carries the slice it was measured on and the seed on the same line. The log
@@ -419,6 +424,1087 @@ pub fn run() {
     );
 }
 
+/// The distribution the rule implies, and its cross-entropy in bits per word, beside the unigram floor.
+///
+/// Three distributions are measured on the same positions. The **floor** is the corpus frequency over the
+/// corpus's words. The **additive** one is the count plus the frequency over the row's total plus the corpus's
+/// words: two counts of the same event added, with no constant anywhere. The **mixture** one gives the row the
+/// weight its own evidence carries, `total / (total + corpus words)`, and the frequency the rest, so a row seen
+/// five times is trusted little and a row seen thousands of times is trusted a lot, and the weight is a ratio of
+/// two counts of the data rather than a number chosen by hand.
+pub fn entropy() {
+    let (corpus_path, corpus, eval_path, eval, seed) = texts();
+    println!(
+        "SETTINGS|corpus {corpus_path} sha {} {} bytes|eval {eval_path} sha {} {} bytes|seed {seed}|the vocabulary is every distinct word of the corpus|the count is the count of the candidate after the previous word, and the row's total is how many followers that word was seen with|the floor is the frequency over the corpus's words|the additive distribution is the count plus the frequency over the row's total plus the corpus's words|the rule-shaped distribution gives the row the mass of the corpus its followers carry divided by the corpus's words, and the rest of the mass to the words outside the row in proportion to their frequency, so the weight is the coverage the row has of the corpus and no number is chosen by hand|the cross-entropy is the mean over the positions of minus the logarithm in base two of the true word's probability, in bits per word|the rank is the place of the true word in the distribution's own order, ties by the vocabulary's index|no constant is fitted and nothing is smoothed by a number chosen by hand|sampled every {SAMPLE}th position from the first, the first position excluded, and only those whose true word is in the vocabulary|measured",
+        sha256(&corpus),
+        corpus.len(),
+        sha256(&eval),
+        eval.len()
+    );
+
+    let train_words = words_of(&corpus);
+    let held_words = words_of(&eval);
+    let model = count_model(&train_words);
+    let count_of_words = model.vocabulary.len();
+    let corpus_words = train_words.len() as f64;
+    let mut index: HashMap<&str, u32> = HashMap::new();
+    for (k, word) in model.vocabulary.iter().enumerate() {
+        index.insert(word.as_str(), k as u32);
+    }
+    let unknown = u32::MAX;
+    let index_of = |w: &str| -> u32 { index.get(w).copied().unwrap_or(unknown) };
+    let mut by_frequency: Vec<u32> = (0..count_of_words as u32).collect();
+    by_frequency.sort_by(|a, b| {
+        model.frequency[*b as usize]
+            .cmp(&model.frequency[*a as usize])
+            .then(a.cmp(b))
+    });
+    let mut frequency_rank: Vec<u32> = vec![0; count_of_words];
+    for (rank, word) in by_frequency.iter().enumerate() {
+        frequency_rank[*word as usize] = rank as u32;
+    }
+    let mut positions: Vec<usize> = Vec::new();
+    for (at, word) in held_words.iter().enumerate() {
+        if at % SAMPLE == 0 && at > 0 && index.contains_key(word.as_str()) {
+            positions.push(at);
+        }
+    }
+    // the regime weight, measured and not chosen: the share of the second half of the corpus whose next word
+    // appears in the row built from the first half, so the weight is a ratio of two counts of the data
+    let half = train_words.len() / 2;
+    let first_half = count_model(&train_words[..half]);
+    let mut first_index: HashMap<&str, u32> = HashMap::new();
+    for (k, word) in first_half.vocabulary.iter().enumerate() {
+        first_index.insert(word.as_str(), k as u32);
+    }
+    let mut held_positions = 0u64;
+    let mut held_in_row = 0u64;
+    for pair in train_words[half..].windows(2) {
+        if let (Some(previous), Some(next)) = (
+            first_index.get(pair[0].as_str()),
+            first_index.get(pair[1].as_str()),
+        ) {
+            held_positions += 1;
+            if first_half.rows[*previous as usize]
+                .iter()
+                .any(|(column, _)| *column == *next)
+            {
+                held_in_row += 1;
+            }
+        }
+    }
+    let regime_weight = held_in_row as f64 / held_positions.max(1) as f64;
+    println!(
+        "WEIGHT|the row built from the first half of the corpus covers the next word at {held_in_row} of {held_positions} positions of the second half|the regime weight is {regime_weight:.6}, a measured ratio and not a number chosen by hand|measured"
+    );
+    let mut counts: Vec<u32> = vec![0; count_of_words];
+    let mut held_bits = 0f64;
+    let mut held_ranked: Vec<u32> = Vec::new();
+    let mut floor_bits = 0f64;
+    let mut additive_bits = 0f64;
+    let mut mixture_bits = 0f64;
+    let mut ranked: [Vec<u32>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+    let mut empty_rows = 0usize;
+    let mut compared = 0u64;
+    let started = std::time::Instant::now();
+    for &at in &positions {
+        let previous = index_of(&held_words[at - 1]);
+        let target = index[held_words[at].as_str()] as usize;
+        for value in counts.iter_mut() {
+            *value = 0;
+        }
+        let mut total = 0u32;
+        if previous != unknown {
+            for (column, count) in &model.rows[previous as usize] {
+                counts[*column as usize] = *count;
+            }
+            total = model.row_total[previous as usize];
+        }
+        if total == 0 {
+            empty_rows += 1;
+        }
+        let frequency = f64::from(model.frequency[target]);
+        let row = f64::from(counts[target]);
+        let row_total = f64::from(total);
+        let floor = frequency / corpus_words;
+        let additive = (row + frequency) / (row_total + corpus_words);
+        let mut mass_in = 0f64;
+        if previous != unknown {
+            for (column, _) in &model.rows[previous as usize] {
+                mass_in += f64::from(model.frequency[*column as usize]);
+            }
+        }
+        let covered = mass_in / corpus_words;
+        let outside = corpus_words - mass_in;
+        let rule_shaped = if total > 0 && counts[target] > 0 {
+            covered * row / row_total
+        } else if outside > 0.0 {
+            (1.0 - covered) * frequency / outside
+        } else {
+            frequency / corpus_words
+        };
+        floor_bits -= floor.log2();
+        additive_bits -= additive.log2();
+        mixture_bits -= rule_shaped.log2();
+        let held = if total > 0 && counts[target] > 0 {
+            regime_weight * row / row_total
+        } else {
+            (1.0 - regime_weight) * frequency / (corpus_words - mass_in).max(1.0)
+        };
+        held_bits -= held.log2();
+        let score: u128 = if total > 0 && counts[target] > 0 {
+            u128::from(mass_in as u64) * u128::from(counts[target]) * u128::from(outside as u64)
+        } else {
+            u128::from(outside as u64) * u128::from(model.frequency[target]) * u128::from(total)
+        };
+        let mut better_floor = 0u32;
+        let mut better_additive = 0u32;
+        let mut better_mixture = 0u32;
+        for (k, count) in counts.iter().enumerate() {
+            let other = f64::from(model.frequency[k]);
+            if other > frequency || (other == frequency && k < target) {
+                better_floor += 1;
+            }
+            let value = f64::from(*count) + other;
+            if value > row + frequency || (value == row + frequency && k < target) {
+                better_additive += 1;
+            }
+            let other_score: u128 = if total > 0 && *count > 0 {
+                u128::from(mass_in as u64) * u128::from(*count) * u128::from(outside as u64)
+            } else {
+                u128::from(outside as u64) * u128::from(model.frequency[k]) * u128::from(total)
+            };
+            if other_score > score || (other_score == score && k < target) {
+                better_mixture += 1;
+            }
+        }
+        let in_weight = (regime_weight * 1_000_000.0) as u128;
+        let out_weight = 1_000_000u128 - in_weight;
+        let inside_mass = (corpus_words - mass_in).max(1.0) as u128;
+        let held_score: u128 = if total > 0 && counts[target] > 0 {
+            in_weight * u128::from(counts[target]) * inside_mass
+        } else {
+            out_weight * u128::from(model.frequency[target]) * u128::from(total)
+        };
+        let mut better_held = 0u32;
+        for (k, count) in counts.iter().enumerate() {
+            let other: u128 = if total > 0 && *count > 0 {
+                in_weight * u128::from(*count) * inside_mass
+            } else {
+                out_weight * u128::from(model.frequency[k]) * u128::from(total)
+            };
+            if other > held_score || (other == held_score && k < target) {
+                better_held += 1;
+            }
+        }
+        held_ranked.push(better_held + 1);
+        ranked[0].push(better_floor + 1);
+        ranked[1].push(better_additive + 1);
+        ranked[2].push(better_mixture + 1);
+        compared += 3 * count_of_words as u64;
+    }
+    let spent = started.elapsed().as_secs_f64();
+    let n = positions.len() as f64;
+    println!(
+        "ENTROPY|{} positions|{empty_rows} of them have an empty row|the floor's cross-entropy is {:.4} bits per word|the additive distribution's is {:.4}|the rule-shaped distribution's is {:.4}|the held-out-weight distribution's is {:.4}|measured",
+        positions.len(),
+        floor_bits / n,
+        additive_bits / n,
+        mixture_bits / n,
+        held_bits / n
+    );
+    let mut held_sorted = held_ranked.clone();
+    held_sorted.sort_unstable();
+    print_rank(3, "heldout_weight_distribution", &held_sorted, count_of_words);
+    let names = ["floor_distribution", "additive_distribution", "rule_shaped_distribution"];
+    for (which, name) in names.iter().enumerate() {
+        let mut sorted = ranked[which].clone();
+        sorted.sort_unstable();
+        print_rank(which, name, &sorted, count_of_words);
+    }
+    let top = 5_000usize.min(count_of_words);
+    let mut in_top = 0usize;
+    let mut floor_bits_top = 0f64;
+    let mut additive_bits_top = 0f64;
+    let mut ranked_top: [Vec<u32>; 2] = [Vec::new(), Vec::new()];
+    for &at in &positions {
+        let previous = index_of(&held_words[at - 1]);
+        let target = index[held_words[at].as_str()] as usize;
+        if frequency_rank[target] as usize >= top {
+            continue;
+        }
+        in_top += 1;
+        for value in counts.iter_mut() {
+            *value = 0;
+        }
+        let mut total = 0u32;
+        if previous != unknown {
+            for (column, count) in &model.rows[previous as usize] {
+                counts[*column as usize] = *count;
+            }
+            total = model.row_total[previous as usize];
+        }
+        let mut floor_mass = 0f64;
+        let mut additive_mass = 0f64;
+        for word in &by_frequency[..top] {
+            let k = *word as usize;
+            floor_mass += f64::from(model.frequency[k]) / corpus_words;
+            additive_mass +=
+                (f64::from(counts[k]) + f64::from(model.frequency[k])) / (f64::from(total) + corpus_words);
+        }
+        let frequency = f64::from(model.frequency[target]);
+        let row = f64::from(counts[target]);
+        floor_bits_top -= (frequency / corpus_words / floor_mass).log2();
+        additive_bits_top -=
+            ((row + frequency) / (f64::from(total) + corpus_words) / additive_mass).log2();
+        let mut better_floor = 0u32;
+        let mut better_additive = 0u32;
+        for word in &by_frequency[..top] {
+            let k = *word as usize;
+            if k == target {
+                continue;
+            }
+            let other = f64::from(model.frequency[k]);
+            if other > frequency || (other == frequency && k < target) {
+                better_floor += 1;
+            }
+            let value = f64::from(counts[k]) + other;
+            if value > row + frequency || (value == row + frequency && k < target) {
+                better_additive += 1;
+            }
+        }
+        ranked_top[0].push(better_floor + 1);
+        ranked_top[1].push(better_additive + 1);
+    }
+    let m = in_top.max(1) as f64;
+    println!(
+        "ENTROPY5K|the same {top} candidates of the corpus by frequency|{in_top} of the {} positions have the true word in them|the floor's cross-entropy is {:.4} bits per word|the additive distribution's is {:.4}|measured",
+        positions.len(),
+        floor_bits_top / m,
+        additive_bits_top / m
+    );
+    for (which, name) in ["floor_5k", "additive_5k"].iter().enumerate() {
+        let mut sorted = ranked_top[which].clone();
+        sorted.sort_unstable();
+        print_rank(which, name, &sorted, top);
+    }
+    println!(
+        "COST|{compared} comparisons over {} positions|{} comparisons and {} operations per position, three passes over the vocabulary of {count_of_words}|{spent:.1} s|measured",
+        positions.len(),
+        3 * count_of_words,
+        3 * count_of_words
+    );
+}
+
+/// The trigram table: the row of a two-word context as one sorted table of sixteen bytes a row.
+fn trigram_table(words: &[String], index: &HashMap<&str, u32>) -> Vec<(u64, u32, u32)> {
+    let mut table: Vec<(u64, u32, u32)> = Vec::with_capacity(words.len().saturating_sub(2));
+    for window in words.windows(3) {
+        let first = index[window[0].as_str()] as u64;
+        let second = index[window[1].as_str()] as u64;
+        let third = index[window[2].as_str()];
+        table.push(((first << 32) | second, third, 1));
+    }
+    table.sort_unstable_by_key(|row| (row.0, row.1));
+    let mut merged: Vec<(u64, u32, u32)> = Vec::with_capacity(table.len());
+    for (key, word, count) in table {
+        match merged.last_mut() {
+            Some(last) if last.0 == key && last.1 == word => last.2 += count,
+            _ => merged.push((key, word, count)),
+        }
+    }
+    merged
+}
+
+/// The row of one two-word context: the range of the trigram table with that key, by binary search.
+fn trigram_row(table: &[(u64, u32, u32)], key: u64) -> &[(u64, u32, u32)] {
+    let start = table.partition_point(|row| row.0 < key);
+    let end = table.partition_point(|row| row.0 <= key);
+    &table[start..end]
+}
+
+/// Conditions as bit maps over the vocabulary, one word a bit, and their intersections: how many candidates
+/// each level leaves, whether the true word survives it, its rank inside what is left, and the cross-entropy of
+/// the distribution the level implies over the positions where the true word survived.
+///
+/// Three conditions, each a fact about the data and nothing chosen by hand: the row of the previous word, the
+/// row of the two previous words together, and the frequency above the mean, the mean being the corpus's words
+/// over the vocabulary's size.
+pub fn conditions() {
+    let (corpus_path, corpus, eval_path, eval, seed) = texts();
+    println!(
+        "SETTINGS|corpus {corpus_path} sha {} {} bytes|eval {eval_path} sha {} {} bytes|seed {seed}|the vocabulary is every distinct word of the corpus|condition A is the row of the previous word: the candidate's count after it is above zero|condition B is the row of the two previous words together: the candidate's count after the pair is above zero|condition C is the frequency above the mean, the mean being the corpus's words over the vocabulary's size|each condition is a bit map over the vocabulary, one word a bit, and an intersection is the bitwise and of two or three of them, so a level costs one pass over the words|the rank inside a level is by the candidate's count after the previous word, highest first, then by the frequency rank, then by the vocabulary's index|the cross-entropy of a level is over the distribution count plus frequency restricted to the level's surviving candidates and normalised by their sum, taken over the positions where the true word survived the level|no threshold and no constant is chosen by hand|sampled every {SAMPLE}th position from the first, the first position excluded, and only those whose true word is in the vocabulary|measured",
+        sha256(&corpus),
+        corpus.len(),
+        sha256(&eval),
+        eval.len()
+    );
+
+    let train_words = words_of(&corpus);
+    let held_words = words_of(&eval);
+    let model = count_model(&train_words);
+    let count_of_words = model.vocabulary.len();
+    let mut index: HashMap<&str, u32> = HashMap::new();
+    for (k, word) in model.vocabulary.iter().enumerate() {
+        index.insert(word.as_str(), k as u32);
+    }
+    let unknown = u32::MAX;
+    let index_of = |w: &str| -> u32 { index.get(w).copied().unwrap_or(unknown) };
+    let mut frequency_rank: Vec<u32> = vec![0; count_of_words];
+    let mut by_frequency: Vec<u32> = (0..count_of_words as u32).collect();
+    by_frequency.sort_by(|a, b| {
+        model.frequency[*b as usize]
+            .cmp(&model.frequency[*a as usize])
+            .then(a.cmp(b))
+    });
+    for (rank, word) in by_frequency.iter().enumerate() {
+        frequency_rank[*word as usize] = rank as u32;
+    }
+    let trigrams = trigram_table(&train_words, &index);
+    println!(
+        "TRIGRAM|{} distinct three-word rows|{} bytes as one sorted table of sixteen bytes a row|measured",
+        trigrams.len(),
+        trigrams.len() * 16
+    );
+    let words_in_corpus = train_words.len() as u64;
+    let mut above_mean: Vec<u64> = vec![0; count_of_words.div_ceil(64)];
+    let mut above_mean_count = 0usize;
+    for k in 0..count_of_words {
+        if u64::from(model.frequency[k]) * count_of_words as u64 > words_in_corpus {
+            above_mean[k / 64] |= 1u64 << (k % 64);
+            above_mean_count += 1;
+        }
+    }
+    println!(
+        "MEAN|{above_mean_count} words are above the mean frequency, which is the corpus's {words_in_corpus} words over the vocabulary's {count_of_words}|measured"
+    );
+
+    let mut positions: Vec<usize> = Vec::new();
+    for (at, word) in held_words.iter().enumerate() {
+        if at % SAMPLE == 0 && at > 0 && index.contains_key(word.as_str()) {
+            positions.push(at);
+        }
+    }
+    let names = ["A_row", "B_pair_row", "C_frequency", "A_and_B", "A_and_C", "B_and_C", "A_and_B_and_C"];
+    let mut survivors: [u64; 7] = [0; 7];
+    let mut kept: [usize; 7] = [0; 7];
+    let mut ranks: [Vec<u32>; 7] = [
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+    ];
+    let mut bits: [f64; 7] = [0.0; 7];
+    let mut counts: Vec<u32> = vec![0; count_of_words];
+    let mut a: Vec<u64> = vec![0; count_of_words.div_ceil(64)];
+    let mut b: Vec<u64> = vec![0; count_of_words.div_ceil(64)];
+    let mut level: Vec<u64> = vec![0; count_of_words.div_ceil(64)];
+    let started = std::time::Instant::now();
+    for &at in &positions {
+        let previous = index_of(&held_words[at - 1]);
+        let earlier = if at >= 2 {
+            index_of(&held_words[at - 2])
+        } else {
+            unknown
+        };
+        let target = index[held_words[at].as_str()] as usize;
+        for value in counts.iter_mut() {
+            *value = 0;
+        }
+        for value in a.iter_mut() {
+            *value = 0;
+        }
+        for value in b.iter_mut() {
+            *value = 0;
+        }
+        if previous != unknown {
+            for (column, count) in &model.rows[previous as usize] {
+                counts[*column as usize] = *count;
+                a[*column as usize / 64] |= 1u64 << (*column as usize % 64);
+            }
+        }
+        let key = if previous != unknown && earlier != unknown {
+            ((earlier as u64) << 32) | previous as u64
+        } else {
+            u64::MAX
+        };
+        if key != u64::MAX {
+            for (_, column, _) in trigram_row(&trigrams, key) {
+                b[*column as usize / 64] |= 1u64 << (*column as usize % 64);
+            }
+        }
+        for (which, name) in names.iter().enumerate() {
+            let _ = name;
+            for (word, value) in level.iter_mut().enumerate() {
+                *value = match which {
+                    0 => a[word],
+                    1 => b[word],
+                    2 => above_mean[word],
+                    3 => a[word] & b[word],
+                    4 => a[word] & above_mean[word],
+                    5 => b[word] & above_mean[word],
+                    _ => a[word] & b[word] & above_mean[word],
+                };
+            }
+            let size: u64 = level.iter().map(|word| word.count_ones() as u64).sum();
+            survivors[which] += size;
+            if level[target / 64] & (1u64 << (target % 64)) != 0 {
+                kept[which] += 1;
+                let mut better = 0u32;
+                let mut mass = 0u64;
+                for (k, word) in level.iter().enumerate() {
+                    let mut value = *word;
+                    while value != 0 {
+                        let bit = value.trailing_zeros() as usize;
+                        value &= value - 1;
+                        let candidate = k * 64 + bit;
+                        mass += u64::from(counts[candidate]) + u64::from(model.frequency[candidate]);
+                        if counts[candidate] > counts[target]
+                            || (counts[candidate] == counts[target]
+                                && (frequency_rank[candidate] < frequency_rank[target]
+                                    || (frequency_rank[candidate] == frequency_rank[target]
+                                        && candidate < target)))
+                        {
+                            better += 1;
+                        }
+                    }
+                }
+                ranks[which].push(better + 1);
+                let probability = (u64::from(counts[target]) + u64::from(model.frequency[target]))
+                    as f64
+                    / mass.max(1) as f64;
+                bits[which] -= probability.log2();
+            }
+        }
+    }
+    let spent = started.elapsed().as_secs_f64();
+    for (which, name) in names.iter().enumerate() {
+        let mut sorted = ranks[which].clone();
+        sorted.sort_unstable();
+        let median = if sorted.is_empty() {
+            0
+        } else {
+            sorted[sorted.len() / 2]
+        };
+        let entropy = if sorted.is_empty() {
+            0.0
+        } else {
+            bits[which] / sorted.len() as f64
+        };
+        println!(
+            "LEVEL|{name}|{:.1} survivors on average|the true word survived at {} of the {} positions|its median rank inside the level is {median}|the level's cross-entropy is {entropy:.4} bits over those {} positions|measured",
+            survivors[which] as f64 / positions.len() as f64,
+            kept[which],
+            positions.len(),
+            kept[which]
+        );
+    }
+    println!(
+        "COST|{} positions in {spent:.1} s|seven levels, each one pass over the vocabulary of {count_of_words}|measured",
+        positions.len()
+    );
+}
+
+/// Whether a candidate passes each of the nested inequalities at a position, as one mask: bit 0 is the first
+/// inequality, and a candidate's level is the number of bits set from the first gap, so the levels nest.
+fn level_of(
+    count: u32,
+    frequency: u32,
+    support: u32,
+    row_total: u32,
+    words_in_corpus: u64,
+    vocabulary: u64,
+) -> usize {
+    if count == 0 {
+        return 0;
+    }
+    let mut level = 1;
+    if u64::from(frequency) * vocabulary >= words_in_corpus {
+        level += 1;
+        if u64::from(count) * vocabulary >= u64::from(frequency) * u64::from(support) {
+            level += 1;
+            if u64::from(count) * u64::from(support) >= u64::from(row_total) {
+                level += 1;
+            }
+        }
+    }
+    level
+}
+
+/// The probability from the intersection of nested inequalities: a candidate that passes more of them gets a
+/// bigger mass, the mass of each level is the share of positions whose true word stops at that level, measured
+/// on the second half of the corpus with the first half's counts, and the mass inside a level follows the count
+/// plus the frequency. Every number in it is measured on the data; none is chosen by hand.
+pub fn inequalities() {
+    let (corpus_path, corpus, eval_path, eval, seed) = texts();
+    println!(
+        "SETTINGS|corpus {corpus_path} sha {} {} bytes|eval {eval_path} sha {} {} bytes|seed {seed}|the vocabulary is every distinct word of the corpus|the inequalities are general conditions on any candidate in any context and none of them is a table of one word|the first is that the candidate's count after the previous word is above zero|the second adds that its frequency is at least the mean frequency, the corpus's words over the vocabulary's size|the third adds that its share in the row is at least its share in the corpus, count times the vocabulary against frequency times the row's support|the fourth adds that its count is at least the row's mean count, count times the support against the row's total|the levels nest, so a candidate's level is the number of the inequalities it passes from the first one on|the mass of a level is the share of positions whose true word stops at that level, measured on the second half of the corpus with the counts of the first half, and the shares of the levels and of the outside sum to one by construction|inside a level the mass follows the candidate's count plus its frequency, and outside the first inequality it follows the frequency|the cross-entropy is the mean over the positions of minus the logarithm in base two of the true word's probability, and the rank is its place in the same probability|no threshold and no constant is chosen by hand|sampled every {SAMPLE}th position from the first, the first position excluded, and only those whose true word is in the vocabulary|measured",
+        sha256(&corpus),
+        corpus.len(),
+        sha256(&eval),
+        eval.len()
+    );
+
+    let train_words = words_of(&corpus);
+    let held_words = words_of(&eval);
+    let model = count_model(&train_words);
+    let count_of_words = model.vocabulary.len();
+    let vocabulary = count_of_words as u64;
+    let words_in_corpus = train_words.len() as u64;
+    let mut index: HashMap<&str, u32> = HashMap::new();
+    for (k, word) in model.vocabulary.iter().enumerate() {
+        index.insert(word.as_str(), k as u32);
+    }
+    let unknown = u32::MAX;
+    let index_of = |w: &str| -> u32 { index.get(w).copied().unwrap_or(unknown) };
+
+    // the shares, measured on the second half of the corpus with the first half's counts
+    let half = train_words.len() / 2;
+    let first_half = count_model(&train_words[..half]);
+    let mut first_index: HashMap<&str, u32> = HashMap::new();
+    for (k, word) in first_half.vocabulary.iter().enumerate() {
+        first_index.insert(word.as_str(), k as u32);
+    }
+    let mut shares = [0u64; 5];
+    let mut measured = 0u64;
+    for pair in train_words[half..].windows(2) {
+        if let (Some(previous), Some(next)) = (
+            first_index.get(pair[0].as_str()),
+            first_index.get(pair[1].as_str()),
+        ) {
+            let row = &first_half.rows[*previous as usize];
+            let count = row
+                .iter()
+                .find(|(column, _)| column == next)
+                .map(|(_, count)| *count)
+                .unwrap_or(0);
+            let support = row.len() as u32;
+            let row_total = first_half.row_total[*previous as usize];
+            measured += 1;
+            shares[level_of(
+                count,
+                first_half.frequency[*next as usize],
+                support,
+                row_total,
+                half as u64,
+                first_half.vocabulary.len() as u64,
+            )] += 1;
+        }
+    }
+    let share = |level: usize| -> f64 { shares[level] as f64 / measured.max(1) as f64 };
+    println!(
+        "SHARES|over {measured} positions of the second half|outside every inequality {:.6}|level one {:.6}|level two {:.6}|level three {:.6}|level four {:.6}|the shares sum to one by construction|measured",
+        share(0),
+        share(1),
+        share(2),
+        share(3),
+        share(4)
+    );
+
+    let mut positions: Vec<usize> = Vec::new();
+    for (at, word) in held_words.iter().enumerate() {
+        if at % SAMPLE == 0 && at > 0 && index.contains_key(word.as_str()) {
+            positions.push(at);
+        }
+    }
+    let mut prefix = [0f64; 5];
+    prefix[0] = share(0);
+    for level in 1..5 {
+        prefix[level] = prefix[level - 1] + share(level);
+    }
+    let mut counts: Vec<u32> = vec![0; count_of_words];
+    let mut bits = 0f64;
+    let mut uniform_bits = 0f64;
+    let mut cumulative_bits = 0f64;
+    let mut ranked: Vec<u32> = Vec::new();
+    let mut uniform_ranked: Vec<u32> = Vec::new();
+    let mut cumulative_ranked: Vec<u32> = Vec::new();
+    let mut outside_positions = 0usize;
+    let mut level_positions = [0usize; 5];
+    let started = std::time::Instant::now();
+    for &at in &positions {
+        let previous = index_of(&held_words[at - 1]);
+        let target = index[held_words[at].as_str()] as usize;
+        for value in counts.iter_mut() {
+            *value = 0;
+        }
+        let mut support = 0u32;
+        let mut row_total = 0u32;
+        if previous != unknown {
+            for (column, count) in &model.rows[previous as usize] {
+                counts[*column as usize] = *count;
+            }
+            support = model.rows[previous as usize].len() as u32;
+            row_total = model.row_total[previous as usize];
+        }
+        // the mass of each level: the sum of count plus frequency over the candidates that stop at it
+        let mut level_mass = [0f64; 5];
+        let mut level_size = [0u64; 5];
+        for (k, count) in counts.iter().enumerate() {
+            let level = level_of(
+                *count,
+                model.frequency[k],
+                support,
+                row_total,
+                words_in_corpus,
+                vocabulary,
+            );
+            level_mass[level] += f64::from(*count) + f64::from(model.frequency[k]);
+            level_size[level] += 1;
+        }
+        let mut cumulative_mass = 0f64;
+        for (k, count) in counts.iter().enumerate() {
+            let level = level_of(
+                *count,
+                model.frequency[k],
+                support,
+                row_total,
+                words_in_corpus,
+                vocabulary,
+            );
+            cumulative_mass += prefix[level] * (f64::from(*count) + f64::from(model.frequency[k]));
+        }
+        let outside_frequency: f64 = counts
+            .iter()
+            .enumerate()
+            .filter(|(k, count)| **count == 0 && model.frequency[*k] > 0)
+            .map(|(k, _)| f64::from(model.frequency[k]))
+            .sum();
+        let target_level = level_of(
+            counts[target],
+            model.frequency[target],
+            support,
+            row_total,
+            words_in_corpus,
+            vocabulary,
+        );
+        level_positions[target_level] += 1;
+        if target_level == 0 {
+            outside_positions += 1;
+        }
+        let probability = if target_level == 0 {
+            share(0) * f64::from(model.frequency[target]) / outside_frequency.max(1.0)
+        } else {
+            share(target_level) * (f64::from(counts[target]) + f64::from(model.frequency[target]))
+                / level_mass[target_level].max(1.0)
+        };
+        let uniform = if target_level == 0 {
+            share(0) * f64::from(model.frequency[target]) / outside_frequency.max(1.0)
+        } else {
+            share(target_level) / level_size[target_level].max(1) as f64
+        };
+        let cumulative = prefix[target_level]
+            * (f64::from(counts[target]) + f64::from(model.frequency[target]))
+            / cumulative_mass.max(1e-30);
+        bits -= probability.log2();
+        uniform_bits -= uniform.log2();
+        cumulative_bits -= cumulative.log2();
+        let mut better = 0u32;
+        let mut better_uniform = 0u32;
+        let mut better_cumulative = 0u32;
+        for (k, count) in counts.iter().enumerate() {
+            let level = level_of(
+                *count,
+                model.frequency[k],
+                support,
+                row_total,
+                words_in_corpus,
+                vocabulary,
+            );
+            let other = if level == 0 {
+                share(0) * f64::from(model.frequency[k]) / outside_frequency.max(1.0)
+            } else {
+                share(level) * (f64::from(*count) + f64::from(model.frequency[k]))
+                    / level_mass[level].max(1.0)
+            };
+            if other > probability || (other == probability && k < target) {
+                better += 1;
+            }
+            let other_uniform = if level == 0 {
+                share(0) * f64::from(model.frequency[k]) / outside_frequency.max(1.0)
+            } else {
+                share(level) / level_size[level].max(1) as f64
+            };
+            if other_uniform > uniform || (other_uniform == uniform && k < target) {
+                better_uniform += 1;
+            }
+            let other_cumulative = prefix[level] * (f64::from(*count) + f64::from(model.frequency[k]))
+                / cumulative_mass.max(1e-30);
+            if other_cumulative > cumulative || (other_cumulative == cumulative && k < target) {
+                better_cumulative += 1;
+            }
+        }
+        ranked.push(better + 1);
+        uniform_ranked.push(better_uniform + 1);
+        cumulative_ranked.push(better_cumulative + 1);
+    }
+    let spent = started.elapsed().as_secs_f64();
+    let n = positions.len() as f64;
+    println!(
+        "ENTROPY|{} positions|{outside_positions} of them have the true word outside every inequality|the levels take {} {} {} {} {} of them|the count-plus-frequency mass gives {:.4} bits per word|the uniform mass gives {:.4}|the cumulative mass, where a candidate that passes more inequalities adds the shares it passes, gives {:.4}|measured",
+        positions.len(),
+        level_positions[0],
+        level_positions[1],
+        level_positions[2],
+        level_positions[3],
+        level_positions[4],
+        bits / n,
+        uniform_bits / n,
+        cumulative_bits / n
+    );
+    for (which, name) in ["count_plus_frequency", "uniform_in_level", "cumulative_mass"]
+        .iter()
+        .enumerate()
+    {
+        let mut sorted = match which {
+            0 => ranked.clone(),
+            1 => uniform_ranked.clone(),
+            _ => cumulative_ranked.clone(),
+        };
+        sorted.sort_unstable();
+        print_rank(which, name, &sorted, count_of_words);
+    }
+    println!(
+        "COST|{} positions in {spent:.1} s|five passes over the vocabulary of {count_of_words} per position|measured",
+        positions.len()
+    );
+}
+
+/// The matrix itself: its shape, the work in its rows and its columns, and the one inequality inside it - the
+/// count against what independence predicts, the row's total times the column's total over the corpus's words.
+pub fn matrix() {
+    let (corpus_path, corpus, eval_path, eval, seed) = texts();
+    println!(
+        "SETTINGS|corpus {corpus_path} sha {} {} bytes|eval {eval_path} sha {} {} bytes|seed {seed}|the rows are the contexts that actually appeared: the word before, and only those with at least one follower|the columns are the vocabulary|a cell is how often the column followed the row|independence predicts the row's total times the column's total over the corpus's words, and the difference between the count and that prediction is the relation the pair carries beyond its two margins|the distribution is the count times the corpus's words plus the prediction, over twice the row's total times the corpus's words, so the observed count and the expected count are the two terms and no number is chosen by hand|the cross-entropy is over the 179 positions, and the rank is the place of the true word in that same score|no threshold and no constant is chosen by hand|sampled every {SAMPLE}th position from the first, the first position excluded, and only those whose true word is in the vocabulary|measured",
+        sha256(&corpus),
+        corpus.len(),
+        sha256(&eval),
+        eval.len()
+    );
+
+    let train_words = words_of(&corpus);
+    let held_words = words_of(&eval);
+    let model = count_model(&train_words);
+    let count_of_words = model.vocabulary.len();
+    let words_in_corpus = train_words.len() as u64;
+    let mut index: HashMap<&str, u32> = HashMap::new();
+    for (k, word) in model.vocabulary.iter().enumerate() {
+        index.insert(word.as_str(), k as u32);
+    }
+    let unknown = u32::MAX;
+    let index_of = |w: &str| -> u32 { index.get(w).copied().unwrap_or(unknown) };
+
+    let mut rows_with_cells = 0usize;
+    let mut rows_with_one = 0usize;
+    let mut lengths: Vec<u32> = Vec::new();
+    let mut column_total: Vec<u64> = vec![0; count_of_words];
+    let mut cells = 0usize;
+    for (at, row) in model.rows.iter().enumerate() {
+        if row.is_empty() {
+            continue;
+        }
+        rows_with_cells += 1;
+        lengths.push(row.len() as u32);
+        if row.len() == 1 {
+            rows_with_one += 1;
+        }
+        cells += row.len();
+        let _ = at;
+        for (column, count) in row {
+            column_total[*column as usize] += u64::from(*count);
+        }
+    }
+    lengths.sort_unstable();
+    let mut totals: Vec<u64> = column_total.clone();
+    totals.sort_unstable();
+    let largest_column = totals.last().copied().unwrap_or(0);
+    let largest_column_word = column_total
+        .iter()
+        .enumerate()
+        .max_by_key(|(_, total)| **total)
+        .map(|(k, _)| model.vocabulary[k].clone())
+        .unwrap_or_default();
+    println!(
+        "SHAPE|{rows_with_cells} rows that appeared|{count_of_words} columns|{cells} non-zero cells|{rows_with_one} rows hold a single cell|the median row holds {} cells and the longest {}|the median column total is {} and the largest is {largest_column}, the column {largest_column_word:?}|measured",
+        lengths.get(lengths.len() / 2).copied().unwrap_or(0),
+        lengths.last().copied().unwrap_or(0),
+        totals.get(totals.len() / 2).copied().unwrap_or(0)
+    );
+
+    let mut positions: Vec<usize> = Vec::new();
+    for (at, word) in held_words.iter().enumerate() {
+        if at % SAMPLE == 0 && at > 0 && index.contains_key(word.as_str()) {
+            positions.push(at);
+        }
+    }
+    let mut counts: Vec<u32> = vec![0; count_of_words];
+    let mut bits = 0f64;
+    let mut ranked: Vec<u32> = Vec::new();
+    let mut above = 0usize;
+    let mut below = 0usize;
+    let mut equal = 0usize;
+    let mut in_row = 0usize;
+    let started = std::time::Instant::now();
+    for &at in &positions {
+        let previous = index_of(&held_words[at - 1]);
+        let target = index[held_words[at].as_str()] as usize;
+        for value in counts.iter_mut() {
+            *value = 0;
+        }
+        let mut row_total = 0u64;
+        if previous != unknown {
+            for (column, count) in &model.rows[previous as usize] {
+                counts[*column as usize] = *count;
+            }
+            row_total = u64::from(model.row_total[previous as usize]);
+        }
+        if counts[target] > 0 {
+            in_row += 1;
+        }
+        let observed = u64::from(counts[target]) * words_in_corpus;
+        let expected = row_total * column_total[target];
+        if observed > expected {
+            above += 1;
+        } else if observed < expected {
+            below += 1;
+        } else {
+            equal += 1;
+        }
+        let probability = if row_total == 0 {
+            column_total[target] as f64 / words_in_corpus as f64
+        } else {
+            (observed + expected) as f64 / (2 * row_total * words_in_corpus) as f64
+        };
+        bits -= probability.log2();
+        let score = if row_total == 0 {
+            column_total[target]
+        } else {
+            observed + expected
+        };
+        let mut better = 0u32;
+        for (k, count) in counts.iter().enumerate() {
+            let other = if row_total == 0 {
+                column_total[k]
+            } else {
+                u64::from(*count) * words_in_corpus + row_total * column_total[k]
+            };
+            if other > score || (other == score && k < target) {
+                better += 1;
+            }
+        }
+        ranked.push(better + 1);
+    }
+    let spent = started.elapsed().as_secs_f64();
+    let n = positions.len() as f64;
+    println!(
+        "INDEPENDENCE|the true word's count is above what independence predicts at {above} of the {} positions, below at {below} and equal at {equal}|{in_row} of them are in the row at all|measured",
+        positions.len()
+    );
+    println!(
+        "ENTROPY|the count plus the prediction gives {:.4} bits per word over the {} positions|measured",
+        bits / n,
+        positions.len()
+    );
+    let mut sorted = ranked.clone();
+    sorted.sort_unstable();
+    print_rank(0, "count_plus_expected", &sorted, count_of_words);
+    println!(
+        "COST|{} positions in {spent:.1} s, one pass over the vocabulary of {count_of_words} per position|measured",
+        positions.len()
+    );
+
+    // the column reduction: the vocabulary cut to the most frequent columns, and what it costs
+    let mut by_frequency: Vec<u32> = (0..count_of_words as u32).collect();
+    by_frequency.sort_by(|a, b| {
+        model.frequency[*b as usize]
+            .cmp(&model.frequency[*a as usize])
+            .then(a.cmp(b))
+    });
+    let mut frequency_rank: Vec<u32> = vec![0; count_of_words];
+    for (rank, word) in by_frequency.iter().enumerate() {
+        frequency_rank[*word as usize] = rank as u32;
+    }
+    for top in [5_000usize, 50_000] {
+        let top = top.min(count_of_words);
+        let mut kept = 0usize;
+        let mut top_bits = 0f64;
+        let mut top_ranked: Vec<u32> = Vec::new();
+        for &at in &positions {
+            let previous = index_of(&held_words[at - 1]);
+            let target = index[held_words[at].as_str()] as usize;
+            if frequency_rank[target] as usize >= top {
+                continue;
+            }
+            kept += 1;
+            for value in counts.iter_mut() {
+                *value = 0;
+            }
+            let mut row_total = 0u64;
+            if previous != unknown {
+                for (column, count) in &model.rows[previous as usize] {
+                    counts[*column as usize] = *count;
+                }
+                row_total = u64::from(model.row_total[previous as usize]);
+            }
+            let mut mass = 0f64;
+            for word in &by_frequency[..top] {
+                let k = *word as usize;
+                mass += if row_total == 0 {
+                    column_total[k] as f64
+                } else {
+                    (u64::from(counts[k]) * words_in_corpus + row_total * column_total[k]) as f64
+                };
+            }
+            let score = if row_total == 0 {
+                column_total[target] as f64
+            } else {
+                (u64::from(counts[target]) * words_in_corpus + row_total * column_total[target]) as f64
+            };
+            top_bits -= (score / mass.max(1.0)).log2();
+            let mut better = 0u32;
+            for word in &by_frequency[..top] {
+                let k = *word as usize;
+                let other = if row_total == 0 {
+                    column_total[k]
+                } else {
+                    u64::from(counts[k]) * words_in_corpus + row_total * column_total[k]
+                };
+                if other > score as u64 || (other == score as u64 && k < target) {
+                    better += 1;
+                }
+            }
+            top_ranked.push(better + 1);
+        }
+        let mut sorted = top_ranked.clone();
+        sorted.sort_unstable();
+        println!(
+            "COLUMNS|the vocabulary cut to the {top} most frequent columns|the true word survives at {kept} of the {} positions|the count plus the prediction gives {:.4} bits per word over those|measured",
+            positions.len(),
+            if kept == 0 { 0.0 } else { top_bits / kept as f64 }
+        );
+        print_rank(1, &format!("columns_{top}"), &sorted, top);
+    }
+}
+
+/// Kneser-Ney on the same matrix: the count discounted by `D`, the discounted mass given back through the
+/// continuation counts, and `D` taken from the data as the counts seen once over the counts seen once plus twice
+/// the counts seen twice. Every number in it is a count of the matrix; none is chosen by hand.
+pub fn kneser_ney() {
+    let (corpus_path, corpus, eval_path, eval, seed) = texts();
+    println!(
+        "SETTINGS|corpus {corpus_path} sha {} {} bytes|eval {eval_path} sha {} {} bytes|seed {seed}|the vocabulary is every distinct word of the corpus|the matrix is the count of the candidate after the previous word|the continuation count of a column is the number of rows that hold a non-zero cell in it, not the column's total|the continuation total is the number of non-zero cells of the whole matrix|the discount is the number of cells seen once over the number of cells seen once plus twice the number of cells seen twice, so it is a ratio of counts of the matrix|the probability is the discounted count over the row's total, plus the discount times the row's continuation count over the row's total times the continuation share of the column, and a row with no cells falls back to the continuation share alone|the score compared for the rank is the same probability multiplied through by the row's total, the discount's denominator and the continuation total, so the comparison is between integers|no threshold and no constant is chosen by hand|sampled every {SAMPLE}th position from the first, the first position excluded, and only those whose true word is in the vocabulary|measured",
+        sha256(&corpus),
+        corpus.len(),
+        sha256(&eval),
+        eval.len()
+    );
+
+    let train_words = words_of(&corpus);
+    let held_words = words_of(&eval);
+    let model = count_model(&train_words);
+    let count_of_words = model.vocabulary.len();
+    let mut index: HashMap<&str, u32> = HashMap::new();
+    for (k, word) in model.vocabulary.iter().enumerate() {
+        index.insert(word.as_str(), k as u32);
+    }
+    let unknown = u32::MAX;
+    let index_of = |w: &str| -> u32 { index.get(w).copied().unwrap_or(unknown) };
+    let mut continuation: Vec<u64> = vec![0; count_of_words];
+    let mut once = 0u64;
+    let mut twice = 0u64;
+    let mut cells = 0u64;
+    for row in &model.rows {
+        for (column, count) in row {
+            continuation[*column as usize] += 1;
+            cells += 1;
+            match count {
+                1 => once += 1,
+                2 => twice += 1,
+                _ => {}
+            }
+        }
+    }
+    let discount_denominator = once + 2 * twice;
+    println!(
+        "KN|{cells} non-zero cells|{once} seen once and {twice} seen twice|the discount is {once} over {discount_denominator} = {:.6}|the continuation total is {cells}|measured",
+        once as f64 / discount_denominator.max(1) as f64
+    );
+
+    let mut positions: Vec<usize> = Vec::new();
+    for (at, word) in held_words.iter().enumerate() {
+        if at % SAMPLE == 0 && at > 0 && index.contains_key(word.as_str()) {
+            positions.push(at);
+        }
+    }
+    let mut counts: Vec<u32> = vec![0; count_of_words];
+    let mut bits = 0f64;
+    let mut ranked: Vec<u32> = Vec::new();
+    let started = std::time::Instant::now();
+    for &at in &positions {
+        let previous = index_of(&held_words[at - 1]);
+        let target = index[held_words[at].as_str()] as usize;
+        for value in counts.iter_mut() {
+            *value = 0;
+        }
+        let mut row_total = 0u64;
+        let mut row_continuation = 0u64;
+        if previous != unknown {
+            for (column, count) in &model.rows[previous as usize] {
+                counts[*column as usize] = *count;
+            }
+            row_total = u64::from(model.row_total[previous as usize]);
+            row_continuation = model.rows[previous as usize].len() as u64;
+        }
+        let score_of = |count: u32, continuation_count: u64| -> u128 {
+            if row_total == 0 {
+                return u128::from(continuation_count);
+            }
+            let discounted = u128::from(count) * u128::from(discount_denominator);
+            let discounted = discounted.saturating_sub(u128::from(once));
+            discounted * u128::from(cells)
+                + u128::from(once) * u128::from(row_continuation) * u128::from(continuation_count)
+        };
+        let score = score_of(counts[target], continuation[target]);
+        let probability = if row_total == 0 {
+            continuation[target] as f64 / cells as f64
+        } else {
+            let discounted = (f64::from(counts[target])
+                - once as f64 / discount_denominator.max(1) as f64)
+                .max(0.0);
+            discounted / row_total as f64
+                + once as f64 / discount_denominator.max(1) as f64 * row_continuation as f64
+                    / row_total as f64
+                    * continuation[target] as f64
+                    / cells as f64
+        };
+        bits -= probability.log2();
+        let mut better = 0u32;
+        for (k, count) in counts.iter().enumerate() {
+            let other = score_of(*count, continuation[k]);
+            if other > score || (other == score && k < target) {
+                better += 1;
+            }
+        }
+        ranked.push(better + 1);
+    }
+    let spent = started.elapsed().as_secs_f64();
+    println!(
+        "ENTROPY|Kneser-Ney gives {:.4} bits per word over the {} positions|measured",
+        bits / positions.len() as f64,
+        positions.len()
+    );
+    let mut sorted = ranked.clone();
+    sorted.sort_unstable();
+    print_rank(0, "kneser_ney", &sorted, count_of_words);
+    println!(
+        "COST|{} positions in {spent:.1} s, one pass over the vocabulary of {count_of_words} per position|measured",
+        positions.len()
+    );
+}
+
 /// The encoder and the decoder together: every word of the corpus through the points and back, counted.
 pub fn roundtrip() {
     let (corpus_path, corpus, _, _, _) = texts();
@@ -440,6 +1526,11 @@ pub fn roundtrip() {
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(|s| s.as_str()) {
+        Some("entropy") => model::entropy(),
+        Some("conditions") => model::conditions(),
+        Some("inequalities") => model::inequalities(),
+        Some("matrix") => model::matrix(),
+        Some("kn") => model::kneser_ney(),
         Some("roundtrip") => model::roundtrip(),
         _ => model::run(),
     }
