@@ -331,12 +331,24 @@ fn band_of(distance: usize, window: usize) -> usize {
     }
 }
 
+/// **The floor under the spread.** `EPS` in the environment overrides it, so the floor's own effect is a measurement and
+/// not a number to be assumed; unset, it is the constant the run has always used.
+fn eps() -> f64 {
+    static FLOOR: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *FLOOR.get_or_init(|| {
+        std::env::var("EPS")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(EPS)
+    })
+}
+
 /// The normalisation: the row's mean and spread taken out and the gain put back.
 fn norm_forward(x: &[f64], gain: &[f64]) -> (Vec<f64>, f64) {
     let n = x.len() as f64;
     let mean = x.iter().sum::<f64>() / n;
     let var = x.iter().map(|v| (v - mean) * (v - mean)).sum::<f64>() / n;
-    let inv = 1.0 / (var + EPS).sqrt();
+    let inv = 1.0 / (var + eps()).sqrt();
     let z: Vec<f64> = x
         .iter()
         .zip(gain.iter())
