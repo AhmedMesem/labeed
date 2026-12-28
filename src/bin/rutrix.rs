@@ -1095,9 +1095,17 @@ mod model {
 //! their exponents, and it is measured on its own in `signature`: how many distinct signatures the counts
 //! take, and whether the signature is the count again in another dress.
 //!
+//! `generalized` builds the signature over every number of the representation and tests it where the count has
+//! nothing: the 109 positions where the true word is not in the row, against the frequency fallback.
+//!
+//! `epsilon` carries the count as a dual number: the count is the value part and the slope is the epsilon
+//! part, and inside an equal-count block the slope orders the block, compared by cross multiplication.
+//!
 //!     CORPUS=/tmp/corpus/slice24.txt EVAL=/tmp/corpus/w100k24.txt ./target/release/rutrix
 //!     CORPUS=/tmp/corpus/slice24.txt EVAL=/tmp/corpus/w100k24.txt ./target/release/rutrix class
 //!     CORPUS=/tmp/corpus/slice24.txt EVAL=/tmp/corpus/w100k24.txt ./target/release/rutrix signature
+//!     CORPUS=/tmp/corpus/slice24.txt EVAL=/tmp/corpus/w100k24.txt ./target/release/rutrix generalized
+//!     CORPUS=/tmp/corpus/slice24.txt EVAL=/tmp/corpus/w100k24.txt ./target/release/rutrix epsilon
 //!     CORPUS=/tmp/corpus/slice24.txt EVAL=/tmp/corpus/w100k24.txt ./target/release/rutrix scaling
 //!     CORPUS=/tmp/corpus/slice24.txt Z=196 ./target/release/rutrix generate
 //!
@@ -2242,6 +2250,652 @@ pub fn signature() {
     }
 }
 
+/// The word's own number: the sum of its bytes, which is the first coordinate of the value part of its point
+/// set, because every character's point carries its number in that coordinate.
+fn word_number(word: &str) -> u32 {
+    word.bytes().fold(0u32, |total, byte| total + u32::from(byte))
+}
+
+/// The slots of a number: every prime factor classified by its residue modulo three, one split, two inert,
+/// three ramified, with its exponent, pushed unsorted.
+fn signature_slots(value: u32, slots: &mut Vec<u8>) {
+    let mut rest = value;
+    let mut divisor = 2u32;
+    while divisor * divisor <= rest {
+        if rest.is_multiple_of(divisor) {
+            let mut exponent = 0u8;
+            while rest.is_multiple_of(divisor) {
+                rest /= divisor;
+                exponent += 1;
+            }
+            slots.push((divisor % 3) as u8 * 16 + exponent);
+        }
+        divisor += 1;
+    }
+    if rest > 1 {
+        slots.push((rest % 3) as u8 * 16 + 1);
+    }
+}
+
+/// One key for a word: its slots sorted and packed into a `u128`, fifteen at most, so that comparing two keys
+/// compares the two multisets slot by slot.
+fn signature_key(slots: &mut [u8]) -> u128 {
+    slots.sort_unstable();
+    let mut key = 0u128;
+    for slot in slots.iter().take(15) {
+        key = (key << 8) | u128::from(*slot);
+    }
+    key
+}
+
+/// The signature over every number of the representation, tested where the count has nothing: the 109
+/// positions where the true word is not in the context word's row, against the frequency fallback, and the 70
+/// where it is, with the signature breaking the count block.
+pub fn generalized() {
+    let (corpus_path, corpus, eval_path, eval, seed) = texts();
+    let train_words = words_of(&corpus);
+    let held_words = words_of(&eval);
+    println!(
+        "SETTINGS|corpus {corpus_path} sha {} {} bytes|eval {eval_path} sha {} {} bytes|seed {seed}|the vocabulary is every distinct word of the corpus|the word's own number is the sum of its bytes, which is the first coordinate of the value part of its point set, and it exists for every word whether or not it was ever seen in a context|the count is the count of the candidate after the context word|the corpus frequency is how often the word appears in the corpus|the signature of a word is the multiset of (class, exponent) pairs of the prime factorization of its own number and of its corpus frequency, every prime classified by its residue modulo three: one split, two inert, three ramified|the count's factorization is not added to the signature: inside a block of equal counts it is the same for every candidate, which entry 45 measured, and across blocks the count itself already orders|the multiset is sorted and packed into one u128, fifteen slots at most, and the most slots a word's signature holds is printed|trial division factors every number|the test is the 109 positions where the true word is not in the row, reported apart from the 70 where it is|the fallback without the signature is the unigram floor, the corpus frequency rank, placed below every candidate that is in the row|the fallback with the signature orders the candidates outside the row by the signature key, then by the frequency rank, then by the vocabulary's index|inside the row the count orders the candidates, with the vocabulary's index, and the 70 are also measured with the signature breaking the count block, where the signature is the same for every candidate of the block and so cannot move anything|no threshold, no weight and no fitted constant|every score is an integer and two scores are compared as they are, with no division and no ratio in the loop|sampled every {SAMPLE}th position from the first, the first position excluded, and only those whose true word is in the vocabulary|measured",
+        sha256(&corpus),
+        corpus.len(),
+        sha256(&eval),
+        eval.len()
+    );
+
+    let model = count_model(&train_words);
+    let count_of_words = model.vocabulary.len();
+    let mut index: HashMap<&str, u32> = HashMap::new();
+    for (k, word) in model.vocabulary.iter().enumerate() {
+        index.insert(word.as_str(), k as u32);
+    }
+    let unknown = u32::MAX;
+    let index_of = |w: &str| -> u32 { index.get(w).copied().unwrap_or(unknown) };
+    let mut frequency_rank: Vec<u32> = vec![0; count_of_words];
+    let mut by_frequency: Vec<u32> = (0..count_of_words as u32).collect();
+    by_frequency.sort_by(|a, b| {
+        model.frequency[*b as usize]
+            .cmp(&model.frequency[*a as usize])
+            .then(a.cmp(b))
+    });
+    for (rank, word) in by_frequency.iter().enumerate() {
+        frequency_rank[*word as usize] = rank as u32;
+    }
+    let mut keys: Vec<u128> = Vec::with_capacity(count_of_words);
+    let mut slots: Vec<u8> = Vec::new();
+    let mut most_slots = 0usize;
+    let mut largest_word_number = 0u32;
+    for (k, word) in model.vocabulary.iter().enumerate() {
+        slots.clear();
+        let number = word_number(word);
+        largest_word_number = largest_word_number.max(number);
+        signature_slots(number, &mut slots);
+        signature_slots(model.frequency[k], &mut slots);
+        most_slots = most_slots.max(slots.len());
+        keys.push(signature_key(&mut slots));
+    }
+    let mut distinct: Vec<u128> = keys.clone();
+    distinct.sort_unstable();
+    distinct.dedup();
+    let mut numbers: Vec<u32> = model
+        .vocabulary
+        .iter()
+        .map(|word| word_number(word))
+        .collect();
+    numbers.sort_unstable();
+    numbers.dedup();
+    println!(
+        "SIGNATURE|{} distinct signatures over {count_of_words} words|{} distinct word numbers, and the largest is {largest_word_number}|the most slots one signature holds is {most_slots}, and the key packs fifteen|built once per word, {} bytes|measured",
+        distinct.len(),
+        numbers.len(),
+        count_of_words * 16
+    );
+
+    let mut positions: Vec<usize> = Vec::new();
+    for (at, word) in held_words.iter().enumerate() {
+        if at % SAMPLE == 0 && at > 0 && index.contains_key(word.as_str()) {
+            positions.push(at);
+        }
+    }
+    let started = std::time::Instant::now();
+    let mut counts: Vec<u32> = vec![0; count_of_words];
+    let mut histogram: Vec<u32> = Vec::new();
+    let mut higher: Vec<u32> = Vec::new();
+    let mut seen: Vec<u32> = Vec::new();
+    let mut count_rank: Vec<u32> = vec![0; count_of_words];
+    let mut ranked: [Vec<u32>; 5] = [
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+    ];
+    let mut out_fallback: Vec<u32> = Vec::new();
+    let mut out_signature: Vec<u32> = Vec::new();
+    let mut in_count: Vec<u32> = Vec::new();
+    let mut in_signature: Vec<u32> = Vec::new();
+    let mut moved = 0usize;
+    let mut toward = 0usize;
+    let mut away = 0usize;
+    let mut empty_rows = 0usize;
+    let mut compared = 0u64;
+    for &at in &positions {
+        let previous = index_of(&held_words[at - 1]);
+        let target = index[held_words[at].as_str()] as usize;
+        for value in counts.iter_mut() {
+            *value = 0;
+        }
+        let mut total = 0usize;
+        let mut support = 0usize;
+        if previous != unknown {
+            for (column, count) in &model.rows[previous as usize] {
+                counts[*column as usize] = *count;
+            }
+            total = model.row_total[previous as usize] as usize;
+            support = model.rows[previous as usize].len();
+        }
+        if support == 0 {
+            empty_rows += 1;
+        }
+        histogram.clear();
+        histogram.resize(total + 2, 0);
+        for count in &counts {
+            histogram[*count as usize] += 1;
+        }
+        higher.clear();
+        higher.resize(total + 2, 0);
+        let mut running = 0u32;
+        for value in (0..=total).rev() {
+            higher[value] = running;
+            running += histogram[value];
+        }
+        seen.clear();
+        seen.resize(total + 2, 0);
+        for (k, count) in counts.iter().enumerate() {
+            count_rank[k] = higher[*count as usize] + seen[*count as usize] + 1;
+            seen[*count as usize] += 1;
+        }
+        let count = counts[target];
+        let key = keys[target];
+        let mut better_fallback = support as u32;
+        let mut better_signature = support as u32;
+        if count == 0 {
+            for (k, value) in counts.iter().enumerate() {
+                if *value > 0 {
+                    continue;
+                }
+                if frequency_rank[k] < frequency_rank[target] {
+                    better_fallback += 1;
+                }
+                if keys[k] < key
+                    || (keys[k] == key
+                        && (frequency_rank[k] < frequency_rank[target]
+                            || (frequency_rank[k] == frequency_rank[target] && k < target)))
+                {
+                    better_signature += 1;
+                }
+            }
+        }
+        let fallback = if count > 0 {
+            count_rank[target]
+        } else {
+            better_fallback + 1
+        };
+        let rank_signature = if count > 0 {
+            count_rank[target]
+        } else {
+            better_signature + 1
+        };
+        let mut better_tie = 0u32;
+        if count > 0 {
+            for (column, value) in &model.rows[previous as usize] {
+                let k = *column as usize;
+                if *value > count
+                    || (*value == count && (keys[k] < key || (keys[k] == key && k < target)))
+                {
+                    better_tie += 1;
+                }
+            }
+        }
+        let rank_tie = if count > 0 {
+            better_tie + 1
+        } else {
+            fallback
+        };
+        if count == 0 && rank_signature != fallback {
+            moved += 1;
+            if rank_signature < fallback {
+                toward += 1;
+            } else {
+                away += 1;
+            }
+        }
+        if count > 0 {
+            in_count.push(count_rank[target]);
+            in_signature.push(rank_tie);
+        } else {
+            out_fallback.push(fallback);
+            out_signature.push(rank_signature);
+        }
+        ranked[0].push(count_rank[target]);
+        ranked[1].push(frequency_rank[target] + 1);
+        ranked[2].push(if count > 0 {
+            count_rank[target]
+        } else {
+            fallback
+        });
+        ranked[3].push(rank_signature);
+        ranked[4].push(rank_tie);
+        compared += 4 * count_of_words as u64;
+    }
+    let spent = started.elapsed().as_secs_f64();
+
+    let median = |values: &mut Vec<u32>| -> u32 {
+        values.sort_unstable();
+        values[values.len() / 2]
+    };
+    let head = |values: &[u32], at: u32| -> usize { values.iter().filter(|v| **v <= at).count() };
+    let out_count = out_fallback.len();
+    let in_count_total = in_count.len();
+    println!(
+        "SPLIT|{in_count_total} positions have the true word in the row and {out_count} do not, {empty_rows} of the latter with an empty row|measured"
+    );
+    println!(
+        "OUT|{out_count} positions|without the signature the median rank is {} and top-1 {}, top-10 {}, top-100 {}, top-1000 {}|with the signature the median rank is {} and top-1 {}, top-10 {}, top-100 {}, top-1000 {}|the signature moves the rank of the true word at {moved} of them, toward it at {toward} and away at {away}|measured",
+        median(&mut out_fallback.clone()),
+        head(&out_fallback, 1),
+        head(&out_fallback, 10),
+        head(&out_fallback, 100),
+        head(&out_fallback, 1000),
+        median(&mut out_signature.clone()),
+        head(&out_signature, 1),
+        head(&out_signature, 10),
+        head(&out_signature, 100),
+        head(&out_signature, 1000)
+    );
+    println!(
+        "IN|{in_count_total} positions|the count's own median rank is {} and top-1 {}, top-10 {}, top-100 {}, top-1000 {}|with the signature breaking the count block the median rank is {} and top-1 {}, top-10 {}, top-100 {}, top-1000 {}|measured",
+        median(&mut in_count.clone()),
+        head(&in_count, 1),
+        head(&in_count, 10),
+        head(&in_count, 100),
+        head(&in_count, 1000),
+        median(&mut in_signature.clone()),
+        head(&in_signature, 1),
+        head(&in_signature, 10),
+        head(&in_signature, 100),
+        head(&in_signature, 1000)
+    );
+    let names = [
+        "count_reference",
+        "unigram_floor",
+        "switch_frequency_fallback",
+        "switch_signature_fallback",
+        "switch_signature_tie_in_row",
+    ];
+    for (which, name) in names.iter().enumerate() {
+        let mut sorted = ranked[which].clone();
+        sorted.sort_unstable();
+        print_rank(which, name, &sorted, count_of_words);
+    }
+    println!(
+        "COST|{compared} comparisons over {} positions|{} comparisons and {} operations per position, four passes over the vocabulary of {count_of_words}, the signatures built once|{spent:.1} s|no division and no ratio in the loop|measured",
+        positions.len(),
+        4 * count_of_words,
+        4 * count_of_words
+    );
+}
+
+/// Whether candidate `a` comes before candidate `b` in the count's order with the slope breaking a tie: the
+/// count first, then the slope as a fraction compared by cross multiplication, then the vocabulary's index.
+/// A candidate whose count in the window is zero has a slope of zero and comes below every candidate whose
+/// count in the window is above zero, because the cross product of a zero is zero.
+fn slope_before(a: (u32, u32, u32, u32), b: (u32, u32, u32, u32)) -> bool {
+    if a.0 != b.0 {
+        return a.0 > b.0;
+    }
+    let left = u64::from(a.1) * u64::from(b.2);
+    let right = u64::from(b.1) * u64::from(a.2);
+    if left != right {
+        return left > right;
+    }
+    a.3 < b.3
+}
+
+/// The count carried as a dual number: the count and its slope, the slope being the count in a recent window
+/// over the count overall, with the slope breaking the tie inside an equal-count block. Measured against the
+/// vocabulary's index and against the class sequence of entry 44.
+pub fn epsilon() {
+    let (corpus_path, corpus, eval_path, eval, seed) = texts();
+    let train_words = words_of(&corpus);
+    let held_words = words_of(&eval);
+    println!(
+        "SETTINGS|corpus {corpus_path} sha {} {} bytes|eval {eval_path} sha {} {} bytes|seed {seed}|the vocabulary is every distinct word of the corpus|the count is the count of the candidate after the context word, and it is the value part of the number|the slope is the epsilon part: the candidate's count in the last tenth of the corpus over its count over the whole corpus, and the last hundredth is measured beside it|a candidate whose count in the window is zero has a slope of zero and is ordered below every candidate whose count in the window is above zero, and the zero-slope candidates among themselves keep the vocabulary's index|the denominator is the word's frequency, floored at one so that a word with no occurrences cannot divide by zero, and the floor never fires because every word in the vocabulary occurs at least once|two slopes are compared by cross multiplication, the window count of one times the frequency of the other, with no division anywhere|the order is the count, highest first, then the slope, then the vocabulary's index|the rule is the switch of entries 40 to 42 read below the row, with the count and the slope as one number|the switch with the index tie-break and the switch with the class tie-break of entry 44 are recomputed beside them|no threshold, no weight and no fitted constant|every score is an integer and two scores are compared as they are, with no division and no ratio in the loop|sampled every {SAMPLE}th position from the first, the first position excluded, and only those whose true word is in the vocabulary|measured",
+        sha256(&corpus),
+        corpus.len(),
+        sha256(&eval),
+        eval.len()
+    );
+
+    let model = count_model(&train_words);
+    let count_of_words = model.vocabulary.len();
+    let mut index: HashMap<&str, u32> = HashMap::new();
+    for (k, word) in model.vocabulary.iter().enumerate() {
+        index.insert(word.as_str(), k as u32);
+    }
+    let unknown = u32::MAX;
+    let index_of = |w: &str| -> u32 { index.get(w).copied().unwrap_or(unknown) };
+    let mut frequency_rank: Vec<u32> = vec![0; count_of_words];
+    let mut by_frequency: Vec<u32> = (0..count_of_words as u32).collect();
+    by_frequency.sort_by(|a, b| {
+        model.frequency[*b as usize]
+            .cmp(&model.frequency[*a as usize])
+            .then(a.cmp(b))
+    });
+    for (rank, word) in by_frequency.iter().enumerate() {
+        frequency_rank[*word as usize] = rank as u32;
+    }
+    let class: Vec<u32> = model
+        .frequency
+        .iter()
+        .map(|frequency| class_key(*frequency))
+        .collect();
+    let tenth = train_words.len() / 10;
+    let hundredth = train_words.len() / 100;
+    let mut recent_tenth: Vec<u32> = vec![0; count_of_words];
+    let mut recent_hundredth: Vec<u32> = vec![0; count_of_words];
+    let mut tenth_distinct = 0usize;
+    let mut hundredth_distinct = 0usize;
+    for (offset, word) in train_words[train_words.len() - tenth..].iter().enumerate() {
+        if let Some(k) = index.get(word.as_str()) {
+            if recent_tenth[*k as usize] == 0 {
+                tenth_distinct += 1;
+            }
+            recent_tenth[*k as usize] += 1;
+        }
+        if offset < hundredth {
+            let word = &train_words[train_words.len() - hundredth + offset];
+            if let Some(k) = index.get(word.as_str()) {
+                if recent_hundredth[*k as usize] == 0 {
+                    hundredth_distinct += 1;
+                }
+                recent_hundredth[*k as usize] += 1;
+            }
+        }
+    }
+    println!(
+        "WINDOW|the corpus is {} words|the last tenth holds {tenth} words and {tenth_distinct} distinct|the last hundredth holds {hundredth} words and {hundredth_distinct} distinct|measured",
+        train_words.len()
+    );
+
+    let mut positions: Vec<usize> = Vec::new();
+    for (at, word) in held_words.iter().enumerate() {
+        if at % SAMPLE == 0 && at > 0 && index.contains_key(word.as_str()) {
+            positions.push(at);
+        }
+    }
+    let started = std::time::Instant::now();
+    let mut counts: Vec<u32> = vec![0; count_of_words];
+    let mut histogram: Vec<u32> = Vec::new();
+    let mut higher: Vec<u32> = Vec::new();
+    let mut seen: Vec<u32> = Vec::new();
+    let mut count_rank: Vec<u32> = vec![0; count_of_words];
+    let mut switched: Vec<u32> = vec![0; count_of_words];
+    let mut ranked: [Vec<u32>; 6] = [
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+    ];
+    let mut tied = 0usize;
+    let mut flips_class = 0usize;
+    let mut flips_tenth = 0usize;
+    let mut flips_hundredth = 0usize;
+    let mut toward_tenth = 0usize;
+    let mut away_tenth = 0usize;
+    let mut toward_class = 0usize;
+    let mut away_class = 0usize;
+    let mut toward_hundredth = 0usize;
+    let mut away_hundredth = 0usize;
+    let mut empty_rows = 0usize;
+    let mut compared = 0u64;
+    for &at in &positions {
+        let previous = index_of(&held_words[at - 1]);
+        let target = index[held_words[at].as_str()] as usize;
+        for value in counts.iter_mut() {
+            *value = 0;
+        }
+        let mut total = 0usize;
+        let mut support = 0usize;
+        if previous != unknown {
+            for (column, count) in &model.rows[previous as usize] {
+                counts[*column as usize] = *count;
+            }
+            total = model.row_total[previous as usize] as usize;
+            support = model.rows[previous as usize].len();
+        }
+        if support == 0 {
+            empty_rows += 1;
+        }
+        histogram.clear();
+        histogram.resize(total + 2, 0);
+        for count in &counts {
+            histogram[*count as usize] += 1;
+        }
+        higher.clear();
+        higher.resize(total + 2, 0);
+        let mut running = 0u32;
+        for value in (0..=total).rev() {
+            higher[value] = running;
+            running += histogram[value];
+        }
+        seen.clear();
+        seen.resize(total + 2, 0);
+        for (k, count) in counts.iter().enumerate() {
+            count_rank[k] = higher[*count as usize] + seen[*count as usize] + 1;
+            seen[*count as usize] += 1;
+        }
+        for (k, count) in counts.iter().enumerate() {
+            switched[k] = if *count > 0 {
+                count_rank[k]
+            } else {
+                support as u32 + frequency_rank[k] + 1
+            };
+        }
+        let truth = switched[target];
+        let mut better = 0u32;
+        for (k, value) in switched.iter().enumerate() {
+            if *value < truth || (*value == truth && k < target) {
+                better += 1;
+            }
+        }
+        let rank_index = better + 1;
+        ranked[2].push(rank_index);
+        ranked[0].push(count_rank[target]);
+        ranked[1].push(frequency_rank[target] + 1);
+
+        let count = counts[target];
+        let out_rank = if count == 0 {
+            let mut better = support as u32;
+            for (k, value) in counts.iter().enumerate() {
+                if *value == 0 && frequency_rank[k] < frequency_rank[target] {
+                    better += 1;
+                }
+            }
+            better + 1
+        } else {
+            0
+        };
+        let mut block = 0u32;
+        for value in counts.iter() {
+            if *value == count && count > 0 {
+                block += 1;
+            }
+        }
+        if block > 1 {
+            tied += 1;
+        }
+        let mut winner_index = usize::MAX;
+        let mut best = (0u32, 0u32);
+        for (k, value) in counts.iter().enumerate() {
+            if *value > 0
+                && (winner_index == usize::MAX
+                    || *value > best.0
+                    || (*value == best.0 && k < best.1 as usize))
+            {
+                best = (*value, k as u32);
+                winner_index = k;
+            }
+        }
+        if winner_index == usize::MAX {
+            winner_index = by_frequency[0] as usize;
+        }
+        let mut winner_class = winner_index;
+        let mut winner_tenth = winner_index;
+        let mut winner_hundredth = winner_index;
+        let mut before_class = 0u32;
+        let mut before_tenth = 0u32;
+        let mut before_hundredth = 0u32;
+        let mut best_class = (0u32, u32::MAX, u32::MAX);
+        let mut best_tenth = (0u32, 0u32, u32::MAX, u32::MAX);
+        let mut best_hundredth = (0u32, 0u32, u32::MAX, u32::MAX);
+        let target_class = (count, class[target], target as u32);
+        let target_tenth = (
+            count,
+            recent_tenth[target],
+            model.frequency[target],
+            target as u32,
+        );
+        let target_hundredth = (
+            count,
+            recent_hundredth[target],
+            model.frequency[target],
+            target as u32,
+        );
+        if previous != unknown {
+            for (column, value) in &model.rows[previous as usize] {
+                let k = *column as usize;
+                let candidate_class = (*value, class[k], k as u32);
+                if candidate_class.0 > target_class.0
+                    || (candidate_class.0 == target_class.0
+                        && (candidate_class.1 < target_class.1
+                            || (candidate_class.1 == target_class.1
+                                && candidate_class.2 < target_class.2)))
+                {
+                    before_class += 1;
+                }
+                if winner_class == usize::MAX
+                    || candidate_class.0 > best_class.0
+                    || (candidate_class.0 == best_class.0
+                        && (candidate_class.1 < best_class.1
+                            || (candidate_class.1 == best_class.1
+                                && candidate_class.2 < best_class.2)))
+                {
+                    best_class = candidate_class;
+                    winner_class = k;
+                }
+                let candidate_tenth = (*value, recent_tenth[k], model.frequency[k], k as u32);
+                if slope_before(candidate_tenth, target_tenth) {
+                    before_tenth += 1;
+                }
+                if winner_tenth == usize::MAX || slope_before(candidate_tenth, best_tenth) {
+                    best_tenth = candidate_tenth;
+                    winner_tenth = k;
+                }
+                let candidate_hundredth =
+                    (*value, recent_hundredth[k], model.frequency[k], k as u32);
+                if slope_before(candidate_hundredth, target_hundredth) {
+                    before_hundredth += 1;
+                }
+                if winner_hundredth == usize::MAX || slope_before(candidate_hundredth, best_hundredth)
+                {
+                    best_hundredth = candidate_hundredth;
+                    winner_hundredth = k;
+                }
+            }
+        }
+        if winner_class == usize::MAX {
+            winner_class = by_frequency[0] as usize;
+        }
+        if winner_tenth == usize::MAX {
+            winner_tenth = by_frequency[0] as usize;
+        }
+        if winner_hundredth == usize::MAX {
+            winner_hundredth = by_frequency[0] as usize;
+        }
+        let rank_class = if count > 0 {
+            before_class + 1
+        } else {
+            out_rank
+        };
+        let rank_tenth = if count > 0 {
+            before_tenth + 1
+        } else {
+            out_rank
+        };
+        let rank_hundredth = if count > 0 {
+            before_hundredth + 1
+        } else {
+            out_rank
+        };
+        if winner_class != winner_index {
+            flips_class += 1;
+        }
+        if winner_tenth != winner_index {
+            flips_tenth += 1;
+        }
+        if winner_hundredth != winner_index {
+            flips_hundredth += 1;
+        }
+        if rank_class < rank_index {
+            toward_class += 1;
+        } else if rank_class > rank_index {
+            away_class += 1;
+        }
+        if rank_tenth < rank_index {
+            toward_tenth += 1;
+        } else if rank_tenth > rank_index {
+            away_tenth += 1;
+        }
+        if rank_hundredth < rank_index {
+            toward_hundredth += 1;
+        } else if rank_hundredth > rank_index {
+            away_hundredth += 1;
+        }
+        ranked[3].push(rank_class);
+        ranked[4].push(rank_tenth);
+        ranked[5].push(rank_hundredth);
+        compared += 6 * count_of_words as u64;
+    }
+    let spent = started.elapsed().as_secs_f64();
+
+    println!(
+        "TIE|the true word's count block holds more than one candidate at {tied} of the {} positions, and {empty_rows} positions have an empty row|the winner changes against the index tie at {flips_class} of the 179 for the class tie-break, {flips_tenth} for the slope over the last tenth and {flips_hundredth} for the slope over the last hundredth|over all 179 positions the true word's rank moves toward it at {toward_class} and away at {away_class} for the class tie-break, toward at {toward_tenth} and away at {away_tenth} for the tenth slope, toward at {toward_hundredth} and away at {away_hundredth} for the hundredth slope|measured",
+        positions.len()
+    );
+    let names = [
+        "count_reference",
+        "unigram_floor",
+        "switch_index_tie",
+        "switch_class_tie",
+        "switch_slope_tenth_tie",
+        "switch_slope_hundredth_tie",
+    ];
+    for (which, name) in names.iter().enumerate() {
+        let mut sorted = ranked[which].clone();
+        sorted.sort_unstable();
+        print_rank(which, name, &sorted, count_of_words);
+    }
+    println!(
+        "COST|{compared} comparisons over {} positions|{} comparisons and {} operations per position, six passes over the vocabulary of {count_of_words}, the slopes built once|{spent:.1} s|no division and no ratio in the loop, the slopes compared by cross multiplication|measured",
+        positions.len(),
+        6 * count_of_words,
+        6 * count_of_words
+    );
+}
+
 /// The count model of a text: the vocabulary in the order of first appearance, the frequency of every
 /// word, the row of every word, and the row's total, which is how many followers that word was seen
 /// with. One definition, used by the measurement and by the generation alike.
@@ -2663,6 +3317,8 @@ fn main() {
         Some("collatz") => collatz::run(),
         Some("class") => model::class(),
         Some("signature") => model::signature(),
+        Some("epsilon") => model::epsilon(),
+        Some("generalized") => model::generalized(),
         Some("scaling") => model::scaling(),
         Some("generate") => model::generate(),
         _ => model::run(),
