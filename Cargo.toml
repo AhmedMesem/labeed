@@ -13,3 +13,12 @@ publish = false
 [lib]
 name = "rutrix"
 path = "src/lib.rs"
+
+[profile.release]
+# **One object for the whole crate.** The training loop is a few functions called in a tight order and the release
+# profile keeps them in sixteen codegen units, so the step is a call the compiler could not see into. `lto = "fat"` costs
+# about five seconds of build and takes the training loop from 5.45 s to 5.10 s on the same run - the same 300 steps, the
+# same weights sha, the same 3.5752 bits. `target-cpu=native` was measured beside it and is not here: it added nothing
+# over the link-time pass on this machine, and a binary built for one CPU is a number that another machine cannot
+# reproduce.
+lto = "fat"
