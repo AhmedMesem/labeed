@@ -331,7 +331,7 @@ number and the verdict. New experiments are appended here; this file is not repl
   numbers did not move: **4.1711 / 3.3911 / 2.8501 bits a character**, top-1 11,558 / 18,934 / 24,665, medians 5 / 3 / 2.
   The six numbers are cut out of the code's bits: the point takes the low nine, the dual the twelve above them plus their
   ones, **117 distinct points, 0 collisions**, and the round trip **23,900,000 in, 23,900,000 out, 0 differences**.
-- **Repo state:** `main` at `8831d0d` when this entry was written, which carries entries 50 to 70; entries 71 to 94's
+- **Repo state:** `main` at `8831d0d` when this entry was written, which carries entries 50 to 70; entries 71 to 95's
   patch is against it. Every experiment leaves as a patch against the main it was
   measured on, and the tree is returned to it. No branches are kept.
 - **The log domain (entry 75): no table, no division, and the cost is speed.** `ln2` from `2·atanh(1/3)` in 6 terms
@@ -2702,3 +2702,23 @@ ring's real part is signed: a symbol whose product points the other way has no p
 and the norm of a sum of 117 exponentials is far larger than any single term, so the price charges the whole row for each
 symbol. A distribution whose parts can be negative cannot be a probability without a rule that makes them non-negative
 first; the model's own price never leaves the positive integers.
+
+### 95. The three coordinates and the sum of their squares
+Rule: the owner's shape - the point has three coordinates that sum to zero, the negative is an ordinary coordinate and not a
+sign, the dual carries the part that is updated, the score is the sum of the squares of the three coordinates (always
+positive, and twice the metric `a² - a·b + b²`), so nothing negative is clamped, no conjugate is needed and the path divides
+nothing at all. Measured on W and on the second reading, beside the model's 2.8501.
+**The shape as built.** The product of the aggregate with a symbol's point is a point `(x, y)` with the third coordinate
+`-x - y`; the score is `x² + y² + (x + y)²` times the row's count; the exponential is repeated squaring at a scale of 2^40;
+the price is `log2(the row's sum) - log2(the symbol's own exponential)`. No reciprocal and no division: the run counts **0
+divisions for 55,484 positions**.
+**The numbers.** `W=1`: **15.4901 bits a character** and 8.5952 bits a byte, top-1 **18,168 of 55,484**, 65 positions fell
+back, **1,741,907 positions a second**. The shift changes nothing: 8, 16 and 24 all give 15.4901 and 18,168. The second
+reading is unchanged at **6.0110 / 5.4560 / 5.2066 / 5.0817** over windows one to four, top-1 8,254 / 9,420 / 9,693 / 9,693.
+Beside the model's **2.8501**: the first reading 2.9917, the second 5.2066 at its third window, this one 15.4901.
+**Does the weight follow the size or the accuracy?** The size, and the numbers say it plainly. The score grows with the
+point's magnitude - the sum of squares of a product of two codes - so the softmax orders the symbols by how large their codes
+are, not by how often they followed this context: top-1 falls from 24,665 to 18,168 while the bits rise from 2.8501 to
+15.4901, and the second reading shows the same thing at the level of the rows, its weight being the aggregate's own metric and
+its best window still 2.36 bits behind the single depth it is trying to beat. A weight that is to steer a price has to be
+measured against what happened; the metric of a point measures the point.
