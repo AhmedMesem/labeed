@@ -486,7 +486,7 @@ const RATE: f64 = 0.001;
 /// learned, and the rate they were learned at, so a run can stop and the next can carry on from the same place. A state that
 /// cannot be written, or cannot be read, or is not this model's, is **refused with the file and the reason and the run leaves by
 /// exit code two** - never a panic, because a saved file is an input and an input can be wrong.
-fn save_state(path: &str, tensor: &[f64], trained: usize, rate: f64) -> Result<u64, String> {
+pub fn save_state(path: &str, tensor: &[f64], trained: usize, rate: f64) -> Result<u64, String> {
     let mut bytes = format!("RUTRIX1 {trained} {rate} {}\n", tensor.len()).into_bytes();
     for weight in tensor {
         bytes.extend_from_slice(&weight.to_le_bytes());
@@ -498,7 +498,7 @@ fn save_state(path: &str, tensor: &[f64], trained: usize, rate: f64) -> Result<u
 }
 
 /// The state read back: the weights, the positions learned, and the rate, or the reason it is refused.
-fn load_state(path: &str) -> Result<(Vec<f64>, usize, f64), String> {
+pub fn load_state(path: &str) -> Result<(Vec<f64>, usize, f64), String> {
     let bytes = std::fs::read(path).map_err(|error| format!("{path}: {error}"))?;
     let end = bytes
         .iter()
