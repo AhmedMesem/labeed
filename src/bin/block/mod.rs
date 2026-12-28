@@ -45,13 +45,14 @@ const SPARK: f64 = 0.05;
 const BANDS: usize = 4;
 /// The claims: every named constant here whose value is a choice.
 const CLAIMS: [&str; 6] = ["EPS", "SPARK", "BANDS", "ORDER", "SMOOTH", "DEFAULT_RATE"];
-/// The knobs: every environment key this path reads, the thirty-five reads less the three that are claims with an
+/// The knobs: every environment key this path reads, the thirty-seven reads less the three that are claims with an
 /// override - `RATE`, `ORDER` and `SMOOTH` - which are counted among the claims and not twice. A key read without a line
 /// here, or a line for a key nothing reads, makes the counter's count a false claim.
-const KNOBS: [&str; 32] = [
+const KNOBS: [&str; 34] = [
     "CORPUS", "EVAL", "SEED", "D", "HIDDEN", "WINDOW", "CYCLES", "SPLIT", "ORDINARY", "LAMBDA", "STEPS",
     "SAMPLE", "CAP", "FORWARD", "KEPT", "CLIP", "MODE", "CUT", "EVAL_OUT", "PAIRS", "TRAIN_OUT", "SQUASH",
     "SCHEDULE", "NORM", "WARM", "FLOOR", "EVAL_EVERY", "NORMSTATE", "DECAY", "SAVE", "LOAD", "PRIOR",
+    "TEACHER_IN", "TEACHER_OUT",
 ];
 /// The ranks of the backoff mixture the teacher is built from.
 const ORDER: usize = 5;
@@ -1658,11 +1659,29 @@ pub fn run() {
             std::process::exit(2);
         }
         already = positions;
+        // A state written before the mixture moved out of it still carries one; a state written now does not, and the
+        // mixture is read from `TEACHER_IN`.
         if !extra.is_empty() {
             match Backoff::from_bytes(&extra) {
                 Ok(mixture) => saved_teacher = Some(mixture),
                 Err(reason) => {
                     eprintln!("STATE|the saved state is refused|{path}: {reason}");
+                    std::process::exit(2);
+                }
+            }
+        }
+        if let Ok(teacher_path) = std::env::var("TEACHER_IN") {
+            let bytes = match std::fs::read(&teacher_path) {
+                Ok(bytes) => bytes,
+                Err(reason) => {
+                    eprintln!("STATE|the teacher is refused|{teacher_path}: {reason}");
+                    std::process::exit(2);
+                }
+            };
+            match Backoff::from_bytes(&bytes) {
+                Ok(mixture) => saved_teacher = Some(mixture),
+                Err(reason) => {
+                    eprintln!("STATE|the teacher is refused|{teacher_path}: {reason}");
                     std::process::exit(2);
                 }
             }
@@ -1851,12 +1870,10 @@ pub fn run() {
     }
     let trained = began.elapsed().as_secs_f64();
     if let Ok(path) = std::env::var("SAVE") {
-        let mixture = teacher.to_bytes();
-        match crate::model::save_state_extra(&path, &net.flat(), already + done, rate, &mixture) {
+        match crate::model::save_state(&path, &net.flat(), already + done, rate) {
             Ok(bytes) => println!(
-                "SAVE|{} positions and {weights} weights written|{bytes} bytes on disk|of which the mixture is {}|sha256 {}|measured",
+                "SAVE|{} positions and {weights} weights written|{bytes} bytes on disk|sha256 {}|measured",
                 already + done,
-                mixture.len(),
                 net.fingerprint()
             ),
             Err(reason) => {
@@ -1878,6 +1895,22 @@ pub fn run() {
         println!(
             "SPIKE|gradient {norm:.4}|at {at}|loss {loss:.4}|the text `{text}`|measured"
         );
+    }
+    // **The mixture is a teacher and not a weight.** It is written to its own file when a run asks for it, so a corpus
+    // learned in pieces can carry the same mixture from sitting to sitting without the mixture becoming part of the model
+    // that is delivered: `V` is the weights, and the teacher's bytes are not counted in it.
+    if let Ok(path) = std::env::var("TEACHER_OUT") {
+        let mixture = teacher.to_bytes();
+        match std::fs::write(&path, &mixture) {
+            Ok(()) => println!(
+                "TEACHER_OUT|{} bytes of mixture written|{path}|not counted in the model's variables|measured",
+                mixture.len()
+            ),
+            Err(reason) => {
+                eprintln!("STATE|the teacher is refused|{path}: {reason}");
+                std::process::exit(2);
+            }
+        }
     }
     let (bits, measured, picks, skipped, seconds) = if prior_on {
         price(&net, &eval_codes, &eval_flat, &teacher, sample, window)
