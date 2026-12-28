@@ -934,6 +934,16 @@ fn generate(model: &Model, prompt: &[u32], count: usize, temperature: f64, seed:
     out
 }
 
+/// **A price is a division, and nothing under it is not a price.** `.max(1)` turned no positions into one and printed a
+/// number for it.
+fn per_position(bits: f64, positions: usize) -> String {
+    if positions == 0 {
+        "not measured".to_string()
+    } else {
+        format!("{:.4}", bits / positions as f64)
+    }
+}
+
 /// The name of a field by the index `Grads::fields` gives it: four at the top and twelve a layer.
 fn field_name(index: usize) -> String {
     const TOP: [&str; 5] = ["emb", "proj", "head", "gf", "bf"];
@@ -1167,6 +1177,15 @@ fn singular_values(rows: &[Vec<f64>]) -> Vec<f64> {
 pub fn run() {
     let d = number("D", 64);
     let heads = number("HEADS", 4).max(1);
+    // **A head has to be a whole number of columns.** `dh = d / heads` was taken without a check, so `D=10 HEADS=4` dropped
+    // two columns of every head without a word, and `D=2 HEADS=4` gave `dh = 0`, which turns the attention into zeros and
+    // every gradient under it into zeros: a run that trains nothing and prices as if it had.
+    if d < heads || !d.is_multiple_of(heads) {
+        eprintln!(
+            "{d} columns cannot be cut into {heads} heads of the same size: every head needs at least one column and the division has to be whole"
+        );
+        std::process::exit(2);
+    }
     let layers = number("LAYERS", 2).max(1);
     let ff = number("FF", 4 * d).max(1);
     let seq = number("SEQ", 64).max(2);
@@ -1291,7 +1310,7 @@ pub fn run() {
     let (init_bits, init_positions, init_seconds) = price(&model, &eval_codes[..slice], sample);
     println!(
         "INIT|bits per symbol {:.4}|log2({alphabet}) {:.4}|positions {init_positions}|seconds {init_seconds:.3}|weights {}|the price before any training|measured",
-        init_bits / init_positions.max(1) as f64,
+        per_position(init_bits, init_positions),
         (alphabet as f64).log2(),
         model.weights()
     );
@@ -1337,8 +1356,8 @@ pub fn run() {
             let (seen_bits, seen_positions, _) = price(&model, &seen, sample);
             println!(
                 "AT|step {step}|bits per symbol {:.4}|train bits per symbol {:.4}|positions {positions} and {seen_positions}|gradient norm {:.6e}|measured",
-                bits / positions.max(1) as f64,
-                seen_bits / seen_positions.max(1) as f64,
+                per_position(bits, positions),
+                per_position(seen_bits, seen_positions),
                 g.norm()
             );
         }
@@ -1353,7 +1372,7 @@ pub fn run() {
         / model.fields().len() as f64;
     println!(
         "TRANSFORMER|bits per symbol {:.4}|positions {positions}|seconds {seconds:.3}|weights {}|positions trained {}|seconds training {trained:.3}|mean |w| {mean:.6}|the price after the walk|measured",
-        bits / positions.max(1) as f64,
+        per_position(bits, positions),
         model.weights(),
         steps * seq
     );
