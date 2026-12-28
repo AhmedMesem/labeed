@@ -177,13 +177,6 @@ fn lattice_bound(alphabet: usize) -> i64 {
 }
 
 /// Which way a symbol enters the network: the learned table, the Eisenstein point, or the point added to the table.
-#[derive(Clone, Copy, PartialEq)]
-enum Source {
-    Table,
-    Point,
-    Both,
-}
-
 /// The alphabet of the training text and both texts in it, with a symbol the training never showed left out of the price
 /// rather than priced on a symbol the model cannot see.
 fn encode(train: &[u8], eval: &[u8]) -> (Vec<char>, Vec<u32>, Vec<Option<u32>>) {
@@ -241,12 +234,10 @@ struct Model {
     seq: usize,
     alphabet: usize,
     bound: i64,
-    emb: Vec<f64>,
     pw1: Vec<f64>,
     pc1: Vec<f64>,
     pw2: Vec<f64>,
     pc2: Vec<f64>,
-    source: Source,
     head: Vec<f64>,
     gf: Vec<f64>,
     bf: Vec<f64>,
@@ -293,7 +284,7 @@ struct Shape {
 }
 
 impl Model {
-    fn new(shape: Shape, seed: u64, source: Source) -> Model {
+    fn new(shape: Shape, seed: u64) -> Model {
         let Shape {
             d,
             heads,
@@ -331,28 +322,15 @@ impl Model {
             seq,
             alphabet,
             bound: lattice_bound(alphabet),
-            emb: if source == Source::Point {
-                Vec::new()
-            } else {
-                (0..alphabet * d).map(|i| spark(seed, 1, i) * 0.1).collect()
-            },
-            // **The lift is not linear.** Four numbers projected straight onto the width is a map of rank four however wide
-            // the model is, so the four go through a hidden row of sixteen with a squashing function and only then onto the
-            // width: `4 -> 16 -> d` costs 4*16 + 16 + 16*d + d weights, which is 1,168 at `d = 64` against the learned
-            // table's 7,424 at 116 symbols.
-            pw1: if source == Source::Table {
-                Vec::new()
-            } else {
-                (0..16 * 4).map(|i| spark(seed, 8, i) * 0.5).collect()
-            },
-            pc1: if source == Source::Table { Vec::new() } else { vec![0.0; 16] },
-            pw2: if source == Source::Table {
-                Vec::new()
-            } else {
-                (0..d * 16).map(|i| spark(seed, 9, i) * 0.5).collect()
-            },
-            pc2: if source == Source::Table { Vec::new() } else { vec![0.0; d] },
-            source,
+            // **The lift is not linear, and its hidden row is the cap.** Four numbers projected straight onto the width is a
+            // map of rank four however wide the model is, so the four go through a hidden row with a squashing function and
+            // only then onto the width. A lift `4 -> h -> d` cannot be wider than `h`: measured on enpt at 116 symbols and
+            // d 64, the rank of the symbol space is 17 at h 16, 32 at h 32, and 64 at h 64, which is the whole width. The
+            // row is 64, and the lift costs 4*64 + 64 + 64*64 + 64 = 4,480 weights against the table's 7,424.
+            pw1: (0..64 * 4).map(|i| spark(seed, 8, i) * 0.5).collect(),
+            pc1: vec![0.0; 64],
+            pw2: (0..d * 64).map(|i| spark(seed, 9, i) * 0.5).collect(),
+            pc2: vec![0.0; d],
             head: (0..alphabet * d).map(|i| spark(seed, 2, i) * scale).collect(),
             gf: vec![1.0; d],
             bf: vec![0.0; d],
@@ -362,8 +340,7 @@ impl Model {
     }
 
     fn weights(&self) -> usize {
-        self.emb.len()
-            + self.pw1.len()
+        self.pw1.len()
             + self.pc1.len()
             + self.pw2.len()
             + self.pc2.len()
@@ -386,7 +363,7 @@ impl Model {
 
     /// Every parameter as one list of slices, so AdamW and the gradient check walk the model once.
     fn fields(&self) -> Vec<&Vec<f64>> {
-        let mut out = vec![&self.emb, &self.pw1, &self.pc1, &self.pw2, &self.pc2, &self.head, &self.gf, &self.bf];
+        let mut out = vec![&self.pw1, &self.pc1, &self.pw2, &self.pc2, &self.head, &self.gf, &self.bf];
         for l in &self.block {
             out.extend([
                 &l.wq, &l.wk, &l.wv, &l.wo, &l.g1, &l.b1, &l.w1, &l.c1, &l.w2, &l.c2, &l.g2, &l.b2,
@@ -397,7 +374,6 @@ impl Model {
 
     fn fields_mut(&mut self) -> Vec<&mut Vec<f64>> {
         let mut out = vec![
-            &mut self.emb,
             &mut self.pw1,
             &mut self.pc1,
             &mut self.pw2,
@@ -417,7 +393,7 @@ impl Model {
 
     /// The hidden row the point is lifted through, kept in one place so the backward pass reads the same numbers.
     fn lift_hidden(&self, point: &[f64; 4]) -> Vec<f64> {
-        (0..16)
+        (0..64)
             .map(|k| {
                 (self.pw1[k * 4..k * 4 + 4]
                     .iter()
@@ -433,9 +409,9 @@ impl Model {
     /// The four numbers of the point lifted onto the model's width through a hidden row and a squashing function.
     fn lift(&self, point: &[f64; 4]) -> Vec<f64> {
         let hidden = self.lift_hidden(point);
-        (0..self.pw2.len() / 16)
+        (0..self.pw2.len() / 64)
             .map(|i| {
-                self.pw2[i * 16..i * 16 + 16]
+                self.pw2[i * 64..i * 64 + 64]
                     .iter()
                     .zip(hidden.iter())
                     .map(|(w, v)| w * v)
@@ -455,14 +431,7 @@ impl Model {
         for (p, code) in codes.iter().enumerate() {
             let point = eisenstein(*code as usize, self.bound);
             for i in 0..d {
-                let mut value = self.pos[p * d + i];
-                if self.source != Source::Point {
-                    value += self.emb[*code as usize * d + i];
-                }
-                if self.source != Source::Table {
-                    value += self.lift(&point)[i];
-                }
-                x.push(value);
+                x.push(self.pos[p * d + i] + self.lift(&point)[i]);
             }
         }
         let mut caches = Vec::new();
@@ -608,7 +577,6 @@ struct LayerGrad {
 }
 
 struct Grads {
-    emb: Vec<f64>,
     pw1: Vec<f64>,
     pc1: Vec<f64>,
     pw2: Vec<f64>,
@@ -622,7 +590,6 @@ struct Grads {
 impl Grads {
     fn zeros(model: &Model) -> Grads {
         Grads {
-            emb: vec![0.0; model.emb.len()],
             pw1: vec![0.0; model.pw1.len()],
             pc1: vec![0.0; model.pc1.len()],
             pw2: vec![0.0; model.pw2.len()],
@@ -652,7 +619,7 @@ impl Grads {
     }
 
     fn fields(&self) -> Vec<&Vec<f64>> {
-        let mut out = vec![&self.emb, &self.pw1, &self.pc1, &self.pw2, &self.pc2, &self.head, &self.gf, &self.bf];
+        let mut out = vec![&self.pw1, &self.pc1, &self.pw2, &self.pc2, &self.head, &self.gf, &self.bf];
         for l in &self.block {
             out.extend([
                 &l.wq, &l.wk, &l.wv, &l.wo, &l.g1, &l.b1, &l.w1, &l.c1, &l.w2, &l.c2, &l.g2, &l.b2,
@@ -849,22 +816,17 @@ fn loss_and_grads(model: &Model, codes: &[u32]) -> (f64, usize, Grads) {
     for (p, code) in codes[..seq].iter().enumerate() {
         let point = eisenstein(*code as usize, model.bound);
         for i in 0..d {
-            if model.source != Source::Point {
-                g.emb[*code as usize * d + i] += dx[p * d + i];
+            let hidden = model.lift_hidden(&point);
+            let dvalue = dx[p * d + i];
+            for (k, h) in hidden.iter().enumerate() {
+                g.pw2[i * 64 + k] += dvalue * h;
             }
-            if model.source != Source::Table {
-                let hidden = model.lift_hidden(&point);
-                let dvalue = dx[p * d + i];
-                for (k, h) in hidden.iter().enumerate() {
-                    g.pw2[i * 16 + k] += dvalue * h;
-                }
-                g.pc2[i] += dvalue;
-                for (k, h) in hidden.iter().enumerate() {
-                    let dh = dvalue * model.pw2[i * 16 + k] * (1.0 - h * h);
-                    g.pc1[k] += dh;
-                    for (m, value) in point.iter().enumerate() {
-                        g.pw1[k * 4 + m] += dh * value;
-                    }
+            g.pc2[i] += dvalue;
+            for (k, h) in hidden.iter().enumerate() {
+                let dh = dvalue * model.pw2[i * 64 + k] * (1.0 - h * h);
+                g.pc1[k] += dh;
+                for (m, value) in point.iter().enumerate() {
+                    g.pw1[k * 4 + m] += dh * value;
                 }
             }
         }
@@ -1014,7 +976,7 @@ fn per_position(bits: f64, positions: usize) -> String {
 
 /// The name of a field by the index `Grads::fields` gives it: four at the top and twelve a layer.
 fn field_name(index: usize) -> String {
-    const TOP: [&str; 8] = ["emb", "w1p", "c1p", "w2p", "c2p", "head", "gf", "bf"];
+    const TOP: [&str; 7] = ["w1p", "c1p", "w2p", "c2p", "head", "gf", "bf"];
     const LAYER: [&str; 12] = [
         "wq", "wk", "wv", "wo", "g1", "b1", "w1", "c1", "w2", "c2", "g2", "b2",
     ];
@@ -1034,12 +996,10 @@ fn clone_model(model: &Model) -> Model {
         seq: model.seq,
         alphabet: model.alphabet,
         bound: model.bound,
-        emb: model.emb.clone(),
         pw1: model.pw1.clone(),
         pc1: model.pc1.clone(),
         pw2: model.pw2.clone(),
         pc2: model.pc2.clone(),
-        source: model.source,
         head: model.head.clone(),
         gf: model.gf.clone(),
         bf: model.bf.clone(),
@@ -1067,21 +1027,20 @@ fn clone_model(model: &Model) -> Model {
 
 /// One weight of the model, by the same index `fields` uses.
 fn touch(model: &mut Model, index: usize, at: usize, by: f64) {
-    if index < 8 {
+    if index < 7 {
         match index {
-            0 => model.emb[at] += by,
-            1 => model.pw1[at] += by,
-            2 => model.pc1[at] += by,
-            3 => model.pw2[at] += by,
-            4 => model.pc2[at] += by,
-            5 => model.head[at] += by,
-            6 => model.gf[at] += by,
+            0 => model.pw1[at] += by,
+            1 => model.pc1[at] += by,
+            2 => model.pw2[at] += by,
+            3 => model.pc2[at] += by,
+            4 => model.head[at] += by,
+            5 => model.gf[at] += by,
             _ => model.bf[at] += by,
         }
         return;
     }
-    let layer = (index - 8) / 12;
-    let which = (index - 8) % 12;
+    let layer = (index - 7) / 12;
+    let which = (index - 7) % 12;
     let l = &mut model.block[layer];
     match which {
         0 => l.wq[at] += by,
@@ -1310,14 +1269,9 @@ pub fn run() {
     };
     let (symbols, train_codes, eval_codes) = encode(&corpus, &eval);
     let alphabet = symbols.len();
-    // **The point is the encoding.** The learned table grows with every symbol the alphabet gains and the point does not:
-    // the table's 132,480 weights against the point's 116,160 at 255 symbols, and the gap widens with the alphabet. The
-    // operator's decision, not a measurement of this run: `ARM=table` and `ARM=both` stay for the experiment.
-    let source = match std::env::var("ARM").as_deref() {
-        Ok("table") => Source::Table,
-        Ok("both") => Source::Both,
-        _ => Source::Point,
-    };
+    // **The point is the only encoding.** The learned table grew with every symbol the alphabet gained and the point does
+    // not: 132,480 weights against 116,160 at 255 symbols. The operator took the table out, and the arms `table` and `both`
+    // are gone from the code rather than left switched off, so a run cannot price a path the decision closed.
     let mut model = Model::new(
         Shape {
             d,
@@ -1328,7 +1282,6 @@ pub fn run() {
             alphabet,
         },
         seed,
-        source,
     );
     println!(
         "SETTINGS|corpus {corpus_path} sha {} {} bytes|eval {eval_path} sha {} {} bytes|d {d}|heads {heads}|layers {layers}|ff {ff}|seq {seq}|steps {steps}|rate {rate}|wd {decay}|seed {seed}|adamw|clip {clip}|measured",
@@ -1338,15 +1291,10 @@ pub fn run() {
         eval.len()
     );
     println!(
-        "SHAPE|alphabet {alphabet}|log2 {:.4}|weights {}|of which attention and feed-forward {}|arm {}|measured",
+        "SHAPE|alphabet {alphabet}|log2 {:.4}|weights {}|of which attention and feed-forward {}|measured",
         (alphabet as f64).log2(),
         model.weights(),
-        model.weights() - model.emb.len() - model.head.len(),
-        match source {
-            Source::Table => "table",
-            Source::Point => "point",
-            Source::Both => "both",
-        }
+        model.weights() - model.head.len()
     );
     // The encoding is a relabelling: every index of the alphabet comes back from its pair, and the run says so.
     let mut back = 0usize;
@@ -1362,42 +1310,27 @@ pub fn run() {
             .map(|index| {
                 let point = eisenstein(index, model.bound);
                 (0..d)
-                    .map(|i| {
-                        let mut value = 0.0f64;
-                        if source != Source::Point {
-                            value += model.emb[index * d + i];
-                        }
-                        if source != Source::Table {
-                            value += model.lift(&point)[i];
-                        }
-                        value
-                    })
+                    .map(|i| model.lift(&point)[i])
                     .collect()
             })
             .collect();
         let values = singular_values(&rows);
-        let above = values.iter().filter(|v| **v > 1e-8).count();
+        // **The floor is relative.** The Jacobi rotations on the Gram matrix leave a rank-r matrix with eigenvalues of the
+        // order of its own rounding, so a fixed 1e-8 counts rounding as a direction: the floor is taken from the largest
+        // singular value and printed, so the rank is read against a number the run states.
+        let floor = values.first().copied().unwrap_or(0.0) * 1e-8;
+        let above = values.iter().filter(|v| **v > floor).count();
         let top: Vec<String> = values.iter().take(6).map(|v| format!("{v:.4e}")).collect();
         println!(
-            "RANK|{} symbols by {d}|singular values above 1e-8: {above}|the first six {}|the {}th {:.6e}|arm {}|measured",
+            "RANK|{} symbols by {d}|floor {floor:.3e} is 1e-8 of the largest|singular values above the floor: {above}|the first six {}|the {}th {:.6e}|measured",
             alphabet,
             top.join(", "),
             above,
-            values.get(above.saturating_sub(1)).copied().unwrap_or(0.0),
-            match source {
-                Source::Table => "table",
-                Source::Point => "point",
-                Source::Both => "both",
-            }
+            values.get(above.saturating_sub(1)).copied().unwrap_or(0.0)
         );
     }
     println!(
-        "ENCODING|{back} of {alphabet} indices come back from their pair|arm {}|measured",
-        match source {
-            Source::Table => "table",
-            Source::Point => "point",
-            Source::Both => "both",
-        }
+        "ENCODING|{back} of {alphabet} indices come back from their pair|measured"
     );
     let slice = eval_codes.len().min(eval_chars);
     // The same price read on the text the walk is reading: a fixed slice of the training text, so a curve that rises can
@@ -1534,7 +1467,6 @@ mod tests {
                 alphabet: 5,
             },
             3,
-            Source::Both,
         );
         let codes = &text[..9];
         let (loss, counted, g) = loss_and_grads(&model, codes);
