@@ -331,7 +331,7 @@ number and the verdict. New experiments are appended here; this file is not repl
   numbers did not move: **4.1711 / 3.3911 / 2.8501 bits a character**, top-1 11,558 / 18,934 / 24,665, medians 5 / 3 / 2.
   The six numbers are cut out of the code's bits: the point takes the low nine, the dual the twelve above them plus their
   ones, **117 distinct points, 0 collisions**, and the round trip **23,900,000 in, 23,900,000 out, 0 differences**.
-- **Repo state:** `main` at `b300c73f` when this entry was written, which carries entries 50 to 113; entry 114's patch is
+- **Repo state:** `main` at `4a93349e` when this entry was written, which carries entries 50 to 114; entry 115's patch is
   against it. Every experiment leaves as a patch against the main it was
   measured on, and the tree is returned to it. No branches are kept.
 - **The log domain (entry 75): no table, no division, and the cost is speed.** `ln2` from `2·atanh(1/3)` in 6 terms
@@ -3225,3 +3225,32 @@ two**. Three refusals checked on the built binary: a file whose header promises 
 directory`), and a file whose header is not this model's (`"HELLO" is not a RUTRIX1 header of four fields`). All three exit 2.
 **Checked.** Build, `cargo clippy --all-targets -- -D warnings` 0 errors, the three test lines, the three refusals, and the run
 above.
+
+### 115. The probe that asks the price whether it is a distribution, and the first barrier
+Rule: the owner - a price can only be called a measure of knowledge if it is a probability distribution, and a number can only
+be called an improvement if it is below the uniform price. Both are to be printed by the run and neither is to be taken on
+trust.
+**What was built.** `PROBE=1` prices the eval and, at each of the first twenty positions it measures, sums `2^-cost` over the
+whole alphabet; the line prints the least and the most of those twenty sums, the price in bits a character, and `log2(alphabet)`
+beside them, so the uniform price is never out of sight of the number. It runs on both paths - the tensor and `MATRIX=1` - and
+it prints once, on the eval, whatever else the run is doing.
+**The units, corrected.** The check is `Σ 2^-cost`, not `Σ exp(-cost)`: the price is `log2(total / raised)`, so `2^-cost` is
+`raised / total` and the sum is one by construction. In natural exponentials the sum would not be one and nothing would be wrong.
+**What the probe says on the arabic_clean pair** (38 symbols, 13,585 eval positions, `RATE=0.001`, `log2(38) = 5.2479`):
+- the tensor: the twenty sums run from **1.000000000000** to **1.000000000000**, and the price is **11.5512** bits a character.
+- `MATRIX=1`: the twenty sums are **1.000000000000** on both ends, and the price is **19.6351**.
+- the same rows priced by an exact softmax of the scores, with no truncation of the exponent and no fixed point, read **11.6067**
+  bits a character on the eval - so the rounding is not what lifts the number, and the price is a distribution that is simply
+  worse than uniform.
+**The first barrier.** A price below `log2(alphabet)` is the first thing a learned model has to do; above it, the model is worse
+than guessing evenly and no amount of it is knowledge. The barrier is **5.2479** on 38 symbols and **6.8704** on 117. The tensor
+stands at 11.5512 on this pair and the lane's at 7.3459, both above their barrier, so nothing on this path has yet learned
+anything above the uniform guess - the numbers above the barrier are a loss being measured, not learning.
+**The counter line, fixed.** Every measurement carries one line:
+`COUNTER|alphabet A|free variables N|named constants M|env knobs E|steps S|positions n|bits per char B|log2(A) L|knowledge K|knowledge per 1000 variables X`,
+with `K = (L - B) * n` and `X = K / (N / 1000)`, higher `X` better, and `n` the positions `B` was measured on and no other - a
+rate measured on the eval and multiplied by the corpus's positions would be a mixing of units and is not reported. `A` has to be
+the same on both sides of any comparison. On this pair: `alphabet 38|free variables 28158|named constants 7|env knobs 14|steps
+392614|positions 13585|bits per char 11.5512|log2(38) 5.2479|knowledge -85630|knowledge per 1000 variables -3041`.
+**Checked.** Build, `cargo clippy --all-targets -- -D warnings` 0 errors, the one test, and the probe on both paths, with a
+checkpoint, and with a holdout - one line each, and no line when `PROBE` is unset.
