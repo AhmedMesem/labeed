@@ -3785,3 +3785,9 @@ the gradient's length, and `TRANSFORMER` the price after the walk with the weigh
 `SCHEDULE_STEPS` give the rate a straight line up and a straight line down to a tenth of itself, and the same model at
 `RATE=1e-3` with `WARM=200` and `SCHEDULE_STEPS=14000` reads 4.0048, 4.0414, 3.8353, 3.8217, 3.9052, 3.7158, 3.7308 - the
 same seven thousand steps, 0.17 bits lower and quiet.
+
+**A walk longer than one sitting.** `SAVE` writes the step AdamW has taken, every weight and both moments, and `LOAD` reads
+them back, so a walk of twenty-one thousand steps is three pieces of seven and not one sitting that has to fit in a minute.
+The small model, `RATE=1e-3`, `WARM=200`, `SCHEDULE_STEPS=21000`: 7.0837 before any training, 3.7376 at seven thousand,
+3.6461 at fourteen, 3.5301 at twenty-one, with the lowest point read 3.3272 at twenty thousand. The price is still falling
+at twenty-one thousand and the count's rank seven on this text is 2.2447.
