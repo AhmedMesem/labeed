@@ -331,7 +331,7 @@ number and the verdict. New experiments are appended here; this file is not repl
   numbers did not move: **4.1711 / 3.3911 / 2.8501 bits a character**, top-1 11,558 / 18,934 / 24,665, medians 5 / 3 / 2.
   The six numbers are cut out of the code's bits: the point takes the low nine, the dual the twelve above them plus their
   ones, **117 distinct points, 0 collisions**, and the round trip **23,900,000 in, 23,900,000 out, 0 differences**.
-- **Repo state:** `main` at `8831d0d` when this entry was written, which carries entries 50 to 70; entries 71 to 96's
+- **Repo state:** `main` at `8831d0d` when this entry was written, which carries entries 50 to 70; entries 71 to 97's
   patch is against it. Every experiment leaves as a patch against the main it was
   measured on, and the tree is returned to it. No branches are kept.
 - **The log domain (entry 75): no table, no division, and the cost is speed.** `ln2` from `2·atanh(1/3)` in 6 terms
@@ -2744,3 +2744,22 @@ every symbol that is not the spike. A softmax cannot improve a distribution that
 log-weight; it can only re-space it, and this spacing is worse. The attention path is closed: `ATT`, `ATT2` and `W` stay
 behind their switches, the default run is the counts, and the log keeps the four measurements so the door is shut with the
 numbers in hand.
+
+### 97. Law 5 in the two shapes the owner named: the state's bits give four, the memory gives one
+Rule: the owner corrected the definition of the model's variables - a word is a list of symbols over the alphabet, so the
+model's variables are the state, the depth's symbols and the counter, and the table is data and not variables - so the depth is
+read two ways: `V` as the state's own bits, and the memory as a separate limit at eight bits a byte. Neither changes the run's
+default.
+**The numbers**, printed by the run on the corpus (slice24 sha256 e5059a34..., 23,900,000 bytes; w100k24 sha256 ed769325...,
+55,488 characters), `DEPTHS=4`:
+- the state's bits: 37 / 44 / 51 / 57 bits at depths one to four, so `J` is **231,483 / 188,211 / 158,196 / 150,835** on the
+  eval's scale and **55,315,575 / 44,972,105 / 37,796,889 / 36,035,941** on the corpus's. The law gives **depth four on both
+  scales**.
+- the memory at eight bits a byte: the matrix is 55,692 / 1,600,312 / 24,742,956 / 158,069,128 bytes, so `J` is **676,982 /
+  12,990,664 / 198,101,794 / 1,264,703,802** on the eval's scale and **55,761,075 / 57,774,557 / 235,740,487 /
+  1,300,588,907** on the corpus's. The law gives **depth one on both scales**.
+**What the two shapes say.** The state is cheap and the table is expensive: with `V` the state's bits, every depth pays - the
+data falls by 17.5 million bits from one to three and by 1.76 million from three to four, while the state grows by 7 bits a
+depth - so the deepest depth the run can build wins, and the default stays three until the owner says otherwise. With the
+memory as a limit, the table at depth three is thirty five times its stored form and the law stops at one. The two answers are
+not in conflict: they are the law applied to the variables and to the machine.
