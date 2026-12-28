@@ -45,16 +45,13 @@ const SPARK: f64 = 0.05;
 const BANDS: usize = 4;
 /// The claims: every named constant here whose value is a choice.
 const CLAIMS: [&str; 6] = ["EPS", "SPARK", "BANDS", "ORDER", "SMOOTH", "DEFAULT_RATE"];
-/// The knobs: every environment key this path reads, the twenty-four reads less the three that are claims with an
+/// The knobs: every environment key this path reads, the thirty-two reads less the three that are claims with an
 /// override - `RATE`, `ORDER` and `SMOOTH` - which are counted among the claims and not twice. A key read without a line
 /// here, or a line for a key nothing reads, makes the counter's count a false claim.
-/// The knobs: every environment key this path reads, the thirty reads less the three that are claims with an override -
-/// `RATE`, `ORDER` and `SMOOTH` - which are counted among the claims and not twice. A key read without a line here, or a
-/// line for a key nothing reads, makes the counter's count a false claim.
-const KNOBS: [&str; 27] = [
+const KNOBS: [&str; 29] = [
     "CORPUS", "EVAL", "SEED", "D", "HIDDEN", "WINDOW", "CYCLES", "SPLIT", "ORDINARY", "LAMBDA", "STEPS",
     "SAMPLE", "CAP", "FORWARD", "KEPT", "CLIP", "MODE", "CUT", "EVAL_OUT", "PAIRS", "TRAIN_OUT", "SQUASH",
-    "SCHEDULE", "NORM", "WARM", "FLOOR", "EVAL_EVERY",
+    "SCHEDULE", "NORM", "WARM", "FLOOR", "EVAL_EVERY", "NORMSTATE", "DECAY",
 ];
 /// The ranks of the backoff mixture the teacher is built from.
 const ORDER: usize = 5;
@@ -93,6 +90,8 @@ struct Net {
     /// The ordinary attention's two projections, `d by d` each; empty on the inter-dimensional arm.
     wq: Vec<f64>,
     wk: Vec<f64>,
+    /// Whether the state is normalised between two cycles, with the gain the block already holds.
+    norm_state: bool,
     /// Where the nonlinearity stands in the cycle. 0: nowhere, so the cycle is a linear map of the window and n cycles
     /// are the same function class as one. 1: on the state between two cycles. 2: on each step's output, so the state
     /// keeps adding but every addition is bounded.
@@ -348,6 +347,9 @@ struct Cache {
     steps: Vec<Step>,
     hn: Vec<f64>,
     hn_inv: f64,
+    /// The state's normalisation between two cycles: how many steps were recorded before it, the row it produced and the
+    /// inverse spread it took, so the backward pass goes through it instead of treating it as the identity.
+    norms: Vec<(usize, Vec<f64>, f64)>,
     logits: Vec<f64>,
     /// The distance the state moved across each cycle, so a run says whether the repetition is settling, drifting or
     /// exploding instead of leaving it to be inferred from the price.
@@ -504,6 +506,7 @@ fn forward(net: &Net, codes: &[u32]) -> Cache {
     // the state itself updated.
     let mut steps: Vec<Step> = Vec::new();
     let mut drift: Vec<f64> = Vec::new();
+    let mut norms: Vec<(usize, Vec<f64>, f64)> = Vec::new();
     for _ in 0..net.cycles {
         let before = state.clone();
         let only = net.mode;
@@ -612,6 +615,13 @@ fn forward(net: &Net, codes: &[u32]) -> Cache {
                 .sum::<f64>()
                 .sqrt(),
         );
+        // The state's own scale put back between two cycles, with the gain the block already holds, so it costs no
+        // weight: the squashing function bounded the value and lost; a scale does not bound anything, it re-measures.
+        if net.norm_state {
+            let (scaled, inv) = norm_forward(&state, &net.gain);
+            norms.push((steps.len(), scaled.clone(), inv));
+            state.copy_from_slice(&scaled);
+        }
         // The one nonlinearity inside the cycle, and the only thing that can make two cycles a different function from
         // one: everything else in the loop is a contraction and an addition.
         if net.squash == 1 {
@@ -638,6 +648,7 @@ fn forward(net: &Net, codes: &[u32]) -> Cache {
         steps,
         hn,
         hn_inv,
+        norms,
         logits,
         drift,
     }
@@ -699,9 +710,20 @@ fn loss_and_grads(
     // **The cut.** The backward pass reads at most `kept` steps of the cycle, so the memory and the
     // work of a step are bounded by that number and not by how many times the cycle was repeated: a
     // step further back than `kept` is a constant to this prediction and carries no gradient.
+    let mut norm_at = cache.norms.len();
     for (back, t) in (0..cache.steps.len()).rev().enumerate() {
         if back >= kept {
             break;
+        }
+        // The normalisation between two cycles is not the identity, so the gradient that arrives at the row it produced
+        // is taken back through it: into the state before it and into the `gain` it used. Leaving it out would make the
+        // analytic gradient the derivative of a different function than the one the forward pass computes.
+        while norm_at > 0 && cache.norms[norm_at - 1].0 == t + 1 {
+            let (_, z, inv) = &cache.norms[norm_at - 1];
+            let mut through = vec![0.0f64; d];
+            norm_backward(&dstate, z, &net.gain, *inv, &mut through, &mut g.gain);
+            dstate = through;
+            norm_at -= 1;
         }
         let mut dy = if cache.steps[t].added {
             dstate.clone()
@@ -1316,6 +1338,11 @@ pub fn run() {
     // decays it to `FLOOR` of itself by the end; `NORM=1` makes the step `rate * g / |g|` instead of `rate * g` clipped,
     // so a position with a large gradient cannot move the weights by more than the rate allows.
     let schedule = std::env::var("SCHEDULE").is_ok();
+    let norm_state = std::env::var("NORMSTATE").is_ok();
+    let decay: f64 = std::env::var("DECAY")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(0.0);
     let normed = std::env::var("NORM").is_ok();
     let warm: usize = number("WARM", 500).max(1);
     let floor: f64 = std::env::var("FLOOR")
@@ -1364,6 +1391,7 @@ pub fn run() {
         t: (0..cells * d * d).map(|i| spark(seed, 6, i)).collect(),
         wq: if ordinary { vec![0.0f64; d * d] } else { Vec::new() },
         wk: if ordinary { vec![0.0f64; d * d] } else { Vec::new() },
+        norm_state,
         squash,
     };
     for (code, symbol) in symbols.iter().enumerate() {
@@ -1488,6 +1516,9 @@ pub fn run() {
         ] {
             for (weight, d) in w.iter_mut().zip(grad.iter()) {
                 *weight -= step_size * d;
+                // Weight decay: the weight is pulled toward zero at `DECAY` of the rate every step, so a weight that
+                // does not pay for itself in the price shrinks instead of being carried.
+                *weight *= 1.0 - rate * decay;
             }
         }
         done += 1;
@@ -1662,6 +1693,7 @@ mod tests {
             } else {
                 Vec::new()
             },
+            norm_state: false,
             squash: 0,
         }
     }
@@ -1713,21 +1745,26 @@ mod tests {
     }
 
     fn check_arm(ordinary: bool) {
-        let net = tiny(ordinary);
+        check_net(&tiny(ordinary), ordinary);
+    }
+
+    /// The same probe on a net the caller built, so an arm with a cycle count or a normalisation the default does not
+    /// carry is differentiated as it stands.
+    fn check_net(net: &Net, ordinary: bool) {
         let codes = [0u32, 1, 2, 0];
         let teacher = [0.5, 0.3, 0.2];
-        let (_, g) = loss_and_grads(&net, &codes, 1, &teacher, 0.3, usize::MAX);
+        let (_, g) = loss_and_grads(net, &codes, 1, &teacher, 0.3, usize::MAX);
         let mut worst: f64 = 0.0;
-        worst = worst.max(probe(&net, "e", &g.e, |n, i, d| n.e[i] += d));
-        worst = worst.max(probe(&net, "w1", &g.w1, |n, i, d| n.w1[i] += d));
-        worst = worst.max(probe(&net, "w2", &g.w2, |n, i, d| n.w2[i] += d));
-        worst = worst.max(probe(&net, "wo", &g.wo, |n, i, d| n.wo[i] += d));
-        worst = worst.max(probe(&net, "head", &g.head, |n, i, d| n.head[i] += d));
-        worst = worst.max(probe(&net, "gain", &g.gain, |n, i, d| n.gain[i] += d));
-        worst = worst.max(probe(&net, "tensor", &g.t, |n, i, d| n.t[i] += d));
+        worst = worst.max(probe(net, "e", &g.e, |n, i, d| n.e[i] += d));
+        worst = worst.max(probe(net, "w1", &g.w1, |n, i, d| n.w1[i] += d));
+        worst = worst.max(probe(net, "w2", &g.w2, |n, i, d| n.w2[i] += d));
+        worst = worst.max(probe(net, "wo", &g.wo, |n, i, d| n.wo[i] += d));
+        worst = worst.max(probe(net, "head", &g.head, |n, i, d| n.head[i] += d));
+        worst = worst.max(probe(net, "gain", &g.gain, |n, i, d| n.gain[i] += d));
+        worst = worst.max(probe(net, "tensor", &g.t, |n, i, d| n.t[i] += d));
         if ordinary {
-            worst = worst.max(probe(&net, "wq", &g.wq, |n, i, d| n.wq[i] += d));
-            worst = worst.max(probe(&net, "wk", &g.wk, |n, i, d| n.wk[i] += d));
+            worst = worst.max(probe(net, "wq", &g.wq, |n, i, d| n.wq[i] += d));
+            worst = worst.max(probe(net, "wk", &g.wk, |n, i, d| n.wk[i] += d));
         }
         assert!(worst < 1e-5, "the worst relative gap is {worst:.3e}");
     }
@@ -1738,6 +1775,17 @@ mod tests {
     fn the_gradient_is_the_derivative_of_the_loss() {
         check_arm(false);
         check_arm(true);
+    }
+
+    /// The state normalised between two cycles: the backward pass has to go through it. A straight-through identity
+    /// here leaves the analytic gradient short of the numeric one on every field the normalisation touches, so this
+    /// fails on the code that does not carry it.
+    #[test]
+    fn the_gradient_holds_through_the_state_normalisation() {
+        let mut net = tiny(false);
+        net.cycles = 2;
+        net.norm_state = true;
+        check_net(&net, false);
     }
 
     /// The same check with the cycle switched off, so the tensor's path through the attention alone is
