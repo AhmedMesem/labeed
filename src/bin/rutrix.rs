@@ -199,7 +199,7 @@ fn texts() -> (String, Vec<u8>, String, Vec<u8>, u64) {
 /// `1..order`, each `p_r` itself a whole distribution (an unseen context inside it falls back to the rank below, not to
 /// zero). The mixture of distributions is a distribution, so `lambda` sums to one. The only variables are the `order`
 /// numbers of `lambda`; every count is the corpus's own and is not a weight.
-fn backoff_price(
+pub fn backoff_price(
     train: &[u32],
     held: &[Option<u32>],
     alphabet: usize,
@@ -222,10 +222,20 @@ fn backoff_price(
         }
         packed
     };
+    // **The rank below the first.** Rank 2's context is one symbol, so `ranks[1]` is the count of every symbol standing as a
+    // context. It was never filled here: rank 2 read a context count of zero at every position, fell back to the unigram at
+    // every position, and the mixture was priced without its bigram. The block's teacher was given the line and this path
+    // was not, so the counts path and the teacher it is compared with were two different mixtures.
+    for at in 0..train.len() {
+        *ranks[1].entry(key(&train[at..at + 1])).or_insert(0) += 1;
+    }
     for rank in 2..=order {
         let table = &mut ranks[rank];
         for at in rank - 1..train.len() {
-            *table.entry(key(&train[at - rank + 1..at + 1])).or_insert(0) += 1;
+            // `at + 1 - rank` and not `at - rank + 1`: the first position of the loop is `rank - 1`, where `at - rank` is one
+            // below zero. Release wraps that and the `+ 1` lands on the right index, so the line read as working; a debug
+            // build, and this suite, panics on it.
+            *table.entry(key(&train[at + 1 - rank..at + 1])).or_insert(0) += 1;
         }
     }
     // **The component probabilities of one position**, the first rank that knows the context and every shorter one after it.
@@ -1350,6 +1360,25 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::representation::{symbol_of_point, symbol_point};
+    use crate::model::backoff_price;
+
+    /// The second rank has to read a context count. On a text where `b` always follows `a` the two-symbol rank prices the
+    /// next symbol at almost nothing, and a path whose `ranks[1]` is empty prices it as the unigram, which is about one bit.
+    #[test]
+    fn the_second_rank_reads_a_context_count() {
+        let train: Vec<u32> = (0..400).map(|i| (i % 2) as u32).collect();
+        let held: Vec<Option<u32>> = (0..200).map(|i| Some((i % 2) as u32)).collect();
+        let (weights, _, eval_bits, positions, _, _) = backoff_price(&train, &held, 2, 2, 64, 0.5);
+        println!(
+            "SECOND|weights {}|eval {eval_bits:.4} bits on {positions} positions|the bigram the rank two rank is",
+            weights.iter().map(|w| format!("{w:.4}")).collect::<Vec<_>>().join(",")
+        );
+        assert!(positions > 100, "the eval is {positions} positions, too few to price");
+        assert!(
+            eval_bits < 0.45,
+            "the second rank priced the alternating text at {eval_bits:.4} bits, which is the unigram's 1.0: its context count is not being read"
+        );
+    }
 
     /// The encoder and the decoder: every symbol comes back from its six numbers, and both triples sum to zero.
     #[test]
