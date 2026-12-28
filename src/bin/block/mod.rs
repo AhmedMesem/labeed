@@ -51,15 +51,16 @@ const HEAD_SPREAD: f64 = 1.0;
 const BANDS: usize = 4;
 /// The claims: every named constant here whose value is a choice.
 const CLAIMS: [&str; 6] = ["EPS", "SPARK", "BANDS", "ORDER", "SMOOTH", "DEFAULT_RATE"];
-/// The knobs: every environment key this path reads, the fifty reads less the three that are claims with an
+/// The knobs: every environment key this path reads, the fifty-six reads less the three that are claims with an
 /// override - `RATE`, `ORDER` and `SMOOTH` - which are counted among the claims and not twice. A key read without a line
 /// here, or a line for a key nothing reads, makes the counter's count a false claim.
-const KNOBS: [&str; 50] = [
+const KNOBS: [&str; 56] = [
     "CORPUS", "EVAL", "SEED", "D", "HIDDEN", "WINDOW", "CYCLES", "SPLIT", "ORDINARY", "LAMBDA", "STEPS",
     "SAMPLE", "CAP", "FORWARD", "KEPT", "CLIP", "MODE", "CUT", "EVAL_OUT", "PAIRS", "TRAIN_OUT", "SQUASH",
     "SCHEDULE", "NORM", "WARM", "FLOOR", "EVAL_EVERY", "NORMSTATE", "DECAY", "SAVE", "LOAD", "PRIOR",
     "TEACHER_IN", "TEACHER_OUT", "EVAL_POSITIONS", "HEAD_SPREAD", "WRAP", "HEAD_SCALE", "STATE_PROBE", "INJECT",
     "PREHEAD", "EMB", "METRICS", "EVEN", "BRANCH", "BATCH", "CLEAN", "RANK", "GROUPNORM", "SQRTK",
+    "BIAS_RATE", "BIAS_DECAY", "BIAS_CAP", "BIAS_FADE", "CLIP_AUTO", "RATE_AUTO",
 ];
 /// The ranks of the backoff mixture the teacher is built from.
 const ORDER: usize = 5;
@@ -91,6 +92,11 @@ struct Net {
     wo: Vec<f64>,
     /// The head, `alphabet by d`.
     head: Vec<f64>,
+    /// **The symbol's own way to the logits.** Everything the block knows travels from the row through the state and out
+    /// of the head, and how often a symbol occurs is not something sixteen numbers carry well. These
+    /// numbers put the symbol at the position straight onto its logit: one learned number a symbol, starting at zero and
+    /// moved only by the gradient, so it is a bias and not a table of counts.
+    bias: Vec<f64>,
     /// The normalisation's gain, `d`.
     gain: Vec<f64>,
     /// **What one cell of the tensor is worth.** The contraction divided by the number of cells the step read, so a
@@ -135,6 +141,7 @@ impl Net {
             + self.gain.len()
             + self.t.len()
             + self.wq.len()
+            + self.bias.len()
             + self.wcell.len()
             + self.u.len()
             + self.v.len()
@@ -145,8 +152,8 @@ impl Net {
     fn fingerprint(&self) -> String {
         let mut bytes = Vec::new();
         for field in [
-            &self.e, &self.w1, &self.w2, &self.wo, &self.head, &self.gain, &self.wcell, &self.t,
-            &self.wq, &self.wk, &self.u, &self.v,
+            &self.e, &self.w1, &self.w2, &self.wo, &self.head, &self.bias, &self.gain, &self.wcell,
+            &self.t, &self.wq, &self.wk, &self.u, &self.v,
         ] {
             for w in field {
                 bytes.extend_from_slice(&w.to_le_bytes());
@@ -158,8 +165,8 @@ impl Net {
     fn flat(&self) -> Vec<f64> {
         let mut out = Vec::new();
         for field in [
-            &self.e, &self.w1, &self.w2, &self.wo, &self.head, &self.gain, &self.wcell, &self.t,
-            &self.wq, &self.wk, &self.u, &self.v,
+            &self.e, &self.w1, &self.w2, &self.wo, &self.head, &self.bias, &self.gain, &self.wcell,
+            &self.t, &self.wq, &self.wk, &self.u, &self.v,
         ] {
             out.extend_from_slice(field);
         }
@@ -181,6 +188,7 @@ impl Net {
             &mut self.w2,
             &mut self.wo,
             &mut self.head,
+            &mut self.bias,
             &mut self.gain,
             &mut self.wcell,
             &mut self.t,
@@ -197,8 +205,8 @@ impl Net {
     }
     fn nonzero(&self) -> usize {
         [
-            &self.e, &self.w1, &self.w2, &self.wo, &self.head, &self.gain, &self.wcell, &self.t,
-            &self.wq, &self.wk, &self.u, &self.v,
+            &self.e, &self.w1, &self.w2, &self.wo, &self.head, &self.bias, &self.gain, &self.wcell,
+            &self.t, &self.wq, &self.wk, &self.u, &self.v,
         ]
         .iter()
         .map(|v| v.iter().filter(|w| **w != 0.0).count())
@@ -213,6 +221,7 @@ struct Grads {
     w2: Vec<f64>,
     wo: Vec<f64>,
     head: Vec<f64>,
+    bias: Vec<f64>,
     gain: Vec<f64>,
     wcell: Vec<f64>,
     t: Vec<f64>,
@@ -232,6 +241,7 @@ impl Grads {
             (&mut self.w2, &other.w2),
             (&mut self.wo, &other.wo),
             (&mut self.head, &other.head),
+            (&mut self.bias, &other.bias),
             (&mut self.gain, &other.gain),
             (&mut self.wcell, &other.wcell),
             (&mut self.t, &other.t),
@@ -251,6 +261,7 @@ impl Grads {
             w2: vec![0.0; net.w2.len()],
             wo: vec![0.0; net.wo.len()],
             head: vec![0.0; net.head.len()],
+            bias: vec![0.0; net.bias.len()],
             gain: vec![0.0; net.gain.len()],
             wcell: vec![0.0; net.wcell.len()],
             t: vec![0.0; net.t.len()],
@@ -1001,9 +1012,6 @@ fn forward(net: &Net, codes: &[u32], prior: Option<&[f64]>) -> Cache {
             *slot += q[a].max(1e-30).ln();
         }
     }
-    // **The bigram on the symbol just read.** The symbol at the window's last place is looked up in `V`, and `U` maps its
-    // `rank` numbers onto the alphabet: `logits[a] += sum_k U[a][k] V[prev][k]`. A relation between two symbols at `rank`
-    // numbers a side, not a table of `alphabet` by `alphabet` counts.
     if net.rank > 0 {
         let prev = codes[l - 1] as usize * net.rank;
         for (a, slot) in logits.iter_mut().enumerate() {
@@ -1014,6 +1022,12 @@ fn forward(net: &Net, codes: &[u32], prior: Option<&[f64]>) -> Cache {
                 .map(|(u, v)| u * v)
                 .sum::<f64>();
         }
+    }
+    // **The symbol's own way out.** One learned number a symbol, added straight to its logit: not a table of counts, a
+    // bias that starts at zero and is moved only by the gradient, so what a symbol is worth to the price is learned
+    // rather than assumed.
+    for (symbol, slot) in logits.iter_mut().enumerate() {
+        *slot += net.bias[symbol];
     }
     if tracing() {
         let top = logits.iter().cloned().fold(f64::MIN, f64::max);
@@ -1097,6 +1111,11 @@ fn loss_and_grads(
         *slot = ce + lambda * (terms[i] - p[i] * row);
     }
     let mut g = Grads::zeros(net);
+    // The two direct coefficients move the logits before the softmax, so their gradient is the loss's own gradient there:
+    // the symbol just read takes one, every other symbol the other.
+    for (symbol, slot) in dz.iter().enumerate() {
+        g.bias[symbol] += slot;
+    }
     for (a, slot) in dz.iter().enumerate() {
         for (gi, hn) in g.head[a * d..a * d + d].iter_mut().zip(cache.hn.iter()) {
             *gi += slot * hn;
@@ -2059,7 +2078,7 @@ pub fn run() {
         .and_then(|value| value.parse().ok())
         .unwrap_or(0);
     let forward_only = std::env::var("FORWARD").is_ok();
-    let rate: f64 = std::env::var("RATE")
+    let mut rate: f64 = std::env::var("RATE")
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(DEFAULT_RATE);
@@ -2079,6 +2098,10 @@ pub fn run() {
     // **The step is the mean of a batch.** At one window a step the gradient was 6% signal and 94% the noise of the
     // single window it read; at sixty-four the signal is 56% of the step, and the rate did not move.
     let batch: usize = number("BATCH", 64).max(1);
+    let bias_rate: f64 = std::env::var("BIAS_RATE")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(1.0);
     let cap_setting = number("CAP", 0);
     // **The cut.** How many steps of the cycle the backward pass reads, so a step's memory and work
     // are bounded by this number and not by how many times the cycle is repeated.
@@ -2117,7 +2140,14 @@ pub fn run() {
         .unwrap_or(1.0);
     // **`CLIP=0` is no clip and not a zero step.** The comparison `norm > clip` held for every clip of zero, so
     // `shrink = 0` and the run moved nothing while printing a normal number: a trap for anyone who reads zero as "off".
-    let clip = if clip <= 0.0 { f64::INFINITY } else { clip };
+    let mut clip = if clip <= 0.0 { f64::INFINITY } else { clip };
+    // **The clip from the gradient's own distribution.** A fixed one is a number picked before the run; the gradients of
+    // the first thousand steps say what this text and this arm produce, and the ninety-ninth percentile of their norms
+    // is a clip that cuts the tail and leaves the rest alone. `CLIP_AUTO=1` takes it; the derivative does not change,
+    // only the number the step is divided by.
+    let clip_auto = std::env::var("CLIP_AUTO").is_ok();
+    let rate_auto = std::env::var("RATE_AUTO").is_ok();
+    let mut seen_norms: Vec<f64> = Vec::new();
     let spread: f64 = std::env::var("HEAD_SPREAD")
         .ok()
         .and_then(|v| v.parse().ok())
@@ -2171,6 +2201,7 @@ pub fn run() {
         // a softmax over the alphabet sums to zero and every row was the same vector. `HEAD_SPREAD` is what the exact rule
         // costs: each row carries its own offset at that scale, `INIT` is `log2(alphabet)` to a thousandth, and the
         // derivative through the head is real from the first step.
+        bias: vec![0.0; alphabet],
         head: (0..alphabet * d)
             .map(|i| head_scale * (spark(seed, 4, i % d) + spread * spark(seed, 7, i)))
             .collect(),
@@ -2460,6 +2491,7 @@ pub fn run() {
                 ("w2", &g.w2),
                 ("wo", &g.wo),
                 ("head", &g.head),
+                ("bias", &g.bias),
                 ("gain", &g.gain),
                 ("t", &g.t),
                 ("wq", &g.wq),
@@ -2478,7 +2510,10 @@ pub fn run() {
         }
         // The clip: the norm of the whole gradient, cut at `clip` before anything moves.
         let mut norm = 0.0f64;
-        for field in [&g.e, &g.w1, &g.w2, &g.wo, &g.head, &g.gain, &g.wcell, &g.t, &g.wq, &g.wk, &g.u, &g.v] {
+        for field in [
+            &g.e, &g.w1, &g.w2, &g.wo, &g.head, &g.bias, &g.gain, &g.wcell, &g.t, &g.wq, &g.wk, &g.u,
+            &g.v,
+        ] {
             norm += field.iter().map(|d| d * d).sum::<f64>();
         }
         let norm = norm.sqrt();
@@ -2486,6 +2521,40 @@ pub fn run() {
         if worst.len() > 5 {
             worst.sort_by(|a, b| b.0.total_cmp(&a.0));
             worst.truncate(5);
+        }
+        if (clip_auto || rate_auto) && seen_norms.len() < 1000 {
+            seen_norms.push(norm);
+            if seen_norms.len() == 1000 {
+                let mut sorted = seen_norms.clone();
+                sorted.sort_by(|a, b| a.total_cmp(b));
+                let median = sorted[sorted.len() / 2];
+                // **The percentile is not usable and the median is.** The norm of the whole gradient has a tail that
+                // reaches 1e31 in the first thousand steps, so its ninety-ninth percentile is 2e11 and cuts nothing; the
+                // median is 56. `CLIP_AUTO=median` takes three times the median, `CLIP_AUTO=1` the percentile, and both
+                // print the three numbers they were chosen from.
+                let by_median = std::env::var("CLIP_AUTO").is_ok_and(|value| value == "median");
+                // **The rate from the gradient's own size.** With the clip at one, the step is `rate / |g|` of the
+                // gradient, so the rate is the number that carries the whole scale and the clip is only a safety. Taking
+                // the rate as one over the median norm makes that explicit and leaves the step where it was.
+                if rate_auto {
+                    rate = 1.0 / median.max(1e-9);
+                    println!(
+                        "RATE|one over the median norm of the first thousand steps|{rate:.6}|the median {median:.6}|the clip one|measured"
+                    );
+                }
+                let at = ((sorted.len() as f64 - 1.0) * 0.99).round() as usize;
+                clip = if by_median {
+                    (3.0 * median).max(1e-9)
+                } else {
+                    sorted[at].max(1e-9)
+                };
+                println!(
+                    "CLIP|{} of the first thousand steps|{clip:.6}|the median {median:.6}|the ninety-ninth percentile {:.6}|the largest {:.6}|measured",
+                    if by_median { "three times the median" } else { "the ninety-ninth percentile" },
+                    sorted[at],
+                    sorted[sorted.len() - 1]
+                );
+            }
         }
         let shrink = if normed {
             if norm > 0.0 { 1.0 / norm } else { 0.0 }
@@ -2504,7 +2573,8 @@ pub fn run() {
         let step_size = rate * shrink * walked;
         let mut per_group: Vec<f64> = if groupnorm {
             [
-                &g.e, &g.w1, &g.w2, &g.wo, &g.head, &g.gain, &g.wcell, &g.t, &g.wq, &g.wk, &g.u, &g.v,
+                &g.e, &g.w1, &g.w2, &g.wo, &g.head, &g.bias, &g.gain, &g.wcell, &g.t, &g.wq, &g.wk,
+                &g.u, &g.v,
             ]
             .iter()
             .map(|field| {
@@ -2527,6 +2597,7 @@ pub fn run() {
             (&mut net.w2, &g.w2),
             (&mut net.wo, &g.wo),
             (&mut net.head, &g.head),
+            (&mut net.bias, &g.bias),
             (&mut net.gain, &g.gain),
             (&mut net.wcell, &g.wcell),
             (&mut net.t, &g.t),
@@ -2544,6 +2615,56 @@ pub fn run() {
                 // Weight decay: the weight is pulled toward zero at `DECAY` of the rate every step, so a weight that
                 // does not pay for itself in the price shrinks instead of being carried.
                 *weight *= 1.0 - rate * decay;
+            }
+        }
+        // **The bias, kept from running.** Its gradient is bounded but nothing pulls it back, so over a long sitting it
+        // drifts: the price at 500,000 positions was worse than at 250,000. Three ways to hold it: a decay of its own,
+        // a cap on its size, and a step that fades as the corpus is read.
+        let bias_decay: f64 = std::env::var("BIAS_DECAY")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(0.0);
+        let bias_cap: f64 = std::env::var("BIAS_CAP")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(0.0);
+        let bias_fade = std::env::var("BIAS_FADE").is_ok();
+        if bias_decay != 0.0 || bias_cap != 0.0 || bias_fade {
+            let mut at_cap = 0usize;
+            let fade = if bias_fade {
+                1.0 / (1.0 + (already + done * batch) as f64 / 100_000.0)
+            } else {
+                1.0
+            };
+            for (weight, d) in net.bias.iter_mut().zip(g.bias.iter()) {
+                if bias_fade {
+                    *weight -= step_size * fade * d;
+                }
+                if bias_decay != 0.0 {
+                    *weight *= 1.0 - rate * bias_decay;
+                }
+                if bias_cap != 0.0 {
+                    if *weight > bias_cap {
+                        *weight = bias_cap;
+                        at_cap += 1;
+                    } else if *weight < -bias_cap {
+                        *weight = -bias_cap;
+                        at_cap += 1;
+                    }
+                }
+            }
+            if bias_cap != 0.0 && done.is_multiple_of(1560) {
+                println!(
+                    "BIAS|step {done}|{at_cap} of {} coefficients at the cap of {bias_cap}|measured",
+                    net.bias.len()
+                );
+            }
+        }
+        // **The bias at its own rate.** Its gradient shrinks as the distribution it carries approaches the counts, so at
+        // the rate the other weights use it is still moving when they have settled. `BIAS_RATE` multiplies its step alone.
+        if bias_rate != 1.0 {
+            for (weight, d) in net.bias.iter_mut().zip(g.bias.iter()) {
+                *weight -= (bias_rate - 1.0) * step_size * d;
             }
         }
         done += 1;
@@ -2743,6 +2864,7 @@ mod tests {
             wo: (0..d * d)
                 .map(|i| 0.11 * ((i % 5) as f64 - 2.0) + 0.02 * (i as f64))
                 .collect(),
+            bias: vec![0.0; alphabet],
             head: (0..alphabet * d)
                 .map(|i| 0.19 * ((i % 7) as f64 - 3.0) + 0.13 * (i as f64))
                 .collect(),
@@ -2888,6 +3010,7 @@ mod tests {
         worst = worst.max(probe(net, "w2", &g.w2, |n, i, d| n.w2[i] += d));
         worst = worst.max(probe(net, "wo", &g.wo, |n, i, d| n.wo[i] += d));
         worst = worst.max(probe(net, "head", &g.head, |n, i, d| n.head[i] += d));
+        worst = worst.max(probe(net, "bias", &g.bias, |n, i, d| n.bias[i] += d));
         worst = worst.max(probe(net, "gain", &g.gain, |n, i, d| n.gain[i] += d));
         worst = worst.max(probe(net, "tensor", &g.t, |n, i, d| n.t[i] += d));
         if net.rank > 0 {
