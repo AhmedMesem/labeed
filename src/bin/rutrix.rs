@@ -780,12 +780,17 @@ pub fn learn() {
     );
     // **The price of a range of positions**: the same attention, the same score at the same scale the learning read it at,
     // and the row normalised once, over every `stride`th position of `codes` between `from` and `to`.
-    let price = |codes: &[Option<u32>], from: usize, to: usize, stride: usize| -> (f64, usize, usize) {
+    // PROBE=1 asks the price whether it is a distribution at all: the sum of 2^-cost over the alphabet must be one at every
+    // position, and the line prints the least and the most of the first twenty it measures, beside log2(alphabet) and the
+    // price itself, so a number can never be read as knowledge without the uniform price standing next to it.
+    let probe = std::env::var("PROBE").is_ok();
+    let price = |codes: &[Option<u32>], from: usize, to: usize, stride: usize, stage: &str| -> (f64, usize, usize) {
         let began = std::time::Instant::now();
         let _ = began;
         let mut bits = 0.0f64;
         let mut picks = 0usize;
         let mut measured = 0usize;
+        let mut sums: Vec<f64> = Vec::new();
         let mut scores = vec![0.0f64; alphabet];
         let mut held_points = vec![(0.0f64, 0.0f64); alphabet];
         let mut closeness = vec![0.0f64; alphabet];
@@ -867,6 +872,25 @@ pub fn learn() {
                 }
             };
             bits += cost;
+            if probe && sums.len() < 20 {
+                let width = (top - low).max(1.0);
+                let scale = width / 32.0;
+                let mut total = 0u128;
+                let mut raised: Vec<u128> = Vec::with_capacity(alphabet);
+                for score in scores.iter() {
+                    let exponent = ((*score - top) / scale) as i64;
+                    let one = exp_scaled(exponent, 10, SCALE_BITS);
+                    total += one;
+                    raised.push(one);
+                }
+                let mut sum = 0.0f64;
+                for one in raised.iter() {
+                    if *one > 0 && total > 0 {
+                        sum += (*one as f64) / (total as f64);
+                    }
+                }
+                sums.push(sum);
+            }
             let reached = scores[target];
             let mut better = 0u32;
             for (symbol, score) in scores.iter().enumerate() {
@@ -878,14 +902,24 @@ pub fn learn() {
                 picks += 1;
             }
         }
+        if probe && stage == "eval" && !sums.is_empty() {
+            let least = sums.iter().cloned().fold(f64::INFINITY, f64::min);
+            let most = sums.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+            println!(
+                "PROBE|{} positions|the sum of 2^-cost over {alphabet} symbols|least {least:.12}|most {most:.12}|bits per char {:.4}|log2({alphabet}) {:.4}|the price is a distribution when the sum is one|measured",
+                sums.len(),
+                bits / measured.max(1) as f64,
+                (alphabet as f64).log2()
+            );
+        }
         (bits, picks, measured)
     };
     let began = std::time::Instant::now();
-    let (bits, picks, measured) = price(&held, depth, held.len(), 1);
+    let (bits, picks, measured) = price(&held, depth, held.len(), 1, "eval");
     let priced = began.elapsed().as_secs_f64();
     if tensor_mode {
-        let (on_bits, on_picks, on_seen) = price(&train_codes, depth, learned_to, sample);
-        let (off_bits, off_picks, off_seen) = price(&train_codes, learned_to, cap, sample);
+        let (on_bits, on_picks, on_seen) = price(&train_codes, depth, learned_to, sample, "trained");
+        let (off_bits, off_picks, off_seen) = price(&train_codes, learned_to, cap, sample, "holdout");
         println!(
             "PRICES|{cap} characters of the slice|learned on {} positions|held out {held_out} positions|every {sample}th position priced|trained {:.4} bits a character|top-1 {on_picks} of {on_seen}|holdout {:.4} bits a character|top-1 {off_picks} of {off_seen}|measured",
             learned_to.saturating_sub(depth),
