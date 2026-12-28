@@ -3715,3 +3715,23 @@ repeated. So every symbol's row is the **same direction** at a different length,
 alphabet. Of the 257 symbols, **130 distinct embeddings** exist and 253 of them share their embedding with another
 symbol: `low` and `middle` trade off against each other in that sum. Scaling the row cannot fix a code that carries one
 number, and normalising it takes even that number away.
+
+## 125 - the ceiling in the code, not in the block
+
+The alphabet is 257 symbols and the block can tell **130** of them apart. Not 130 by accident of a measurement or of an
+order: the embedding takes `symbol_point`'s four numbers into one sum, `value + coefficient/2 + dual/8 + ones/16`, and
+lays that sum on a pattern that depends only on the column's index, `(1, 1/2, 1/4)` repeated across the width. So the
+row of a symbol is a single number on a single direction, and every symbol with the same number has the same row.
+
+Counted three ways, all 130: by the sum, by the sixteen numbers rounded to twelve places, and by the same sixteen after
+shuffling the alphabet. The cosine between every one of the 32,640 pairs of rows is 1.000000, the angle zero degrees in
+all of them. One symbol, code 0, has a row of length zero.
+
+**What that means for every number this log records.** `EMB`, `INJECT`, `HEAD_SCALE`, the number of cycles, the order
+of the mixture: none of them moves that ceiling. A block reading a row that carries one number per symbol can order
+symbols by that number and cannot separate two that share it, so 127 of the 257 symbols are indistinguishable from at
+least one other at the same place in the window. The ceiling is in the conversion from symbol to row, not in the
+tensor, not in the attention, not in the head. Raising the factor raises the number; it does not give the symbol a
+direction.
+
+Nothing here was changed: the representation of a symbol is the user's decision.
