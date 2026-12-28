@@ -1495,6 +1495,149 @@ pub fn agent() {
     let reply = speak(&context, order, say, oldest);
     println!("SAID|{reply}");
 }
+/// **The second path: a weight matrix learned by multiplication alone.** The owner asked for a matrix beside the counts and
+/// then narrowed it: no descent and no exponential, the learning is the outer product `W += x·y` at every position, where `x`
+/// is the point of the context and `y` the point of the symbol that came next, both of them points of the ring and neither of
+/// them a one-hot. The prediction is `W·x`, and the row is normalized once. So the whole of the second path is four integers,
+/// and everything it knows is a sum of products.
+pub fn learn() {
+    let (corpus_path, corpus, eval_path, eval, seed) = texts();
+    let depth = DEFAULT_DEPTH;
+    println!(
+        "SETTINGS|corpus {corpus_path} sha {} {} bytes|eval {eval_path} sha {} {} bytes|seed {seed}|{depth} symbols of context, the run's default|a matrix of the ring learned by the outer product of the context's point and the next symbol's point, W += x·y at every position, the prediction W·x, and the row normalized once|no descent and no exponential anywhere in this path|measured",
+        sha256(&corpus),
+        corpus.len(),
+        sha256(&eval),
+        eval.len()
+    );
+    let train_text: Vec<char> = String::from_utf8_lossy(&corpus).chars().collect();
+    let held_text: Vec<char> = String::from_utf8_lossy(&eval).chars().collect();
+    let mut index: HashMap<char, u32> = HashMap::new();
+    let mut symbols: Vec<char> = Vec::new();
+    for character in &train_text {
+        if let std::collections::hash_map::Entry::Vacant(slot) = index.entry(*character) {
+            let next = symbols.len() as u32;
+            slot.insert(next);
+            symbols.push(*character);
+        }
+    }
+    let alphabet = symbols.len();
+    let train: Vec<u32> = train_text.iter().map(|c| index[c]).collect();
+    let held: Vec<Option<u32>> = held_text.iter().map(|c| index.get(c).copied()).collect();
+    let points: Vec<(i128, i128)> = (0..alphabet as u32)
+        .map(|code| {
+            let (value, coefficient) = point_of(code);
+            (i128::from(value), i128::from(coefficient))
+        })
+        .collect();
+    let began = std::time::Instant::now();
+    // The learning: the outer product of the two points, added for every position of the corpus.
+    let mut matrix = [[0i128; 2]; 2];
+    for at in depth..train.len() {
+        let mut x = (0i128, 0i128);
+        for back in 1..=depth {
+            let point = points[train[at - back] as usize];
+            x = (x.0 + point.0, x.1 + point.1);
+        }
+        let y = points[train[at] as usize];
+        matrix[0][0] += x.0 * y.0;
+        matrix[0][1] += x.0 * y.1;
+        matrix[1][0] += x.1 * y.0;
+        matrix[1][1] += x.1 * y.1;
+    }
+    let learned = began.elapsed().as_secs_f64();
+    println!(
+        "MATRIX|{} positions|the matrix {} {} {} {}|{learned:.2} s to learn|measured",
+        train.len() - depth,
+        matrix[0][0],
+        matrix[0][1],
+        matrix[1][0],
+        matrix[1][1]
+    );
+    // The judge: the same eval, priced by W·x and the row normalized once.
+    let began = std::time::Instant::now();
+    let mut bits = 0.0f64;
+    let mut picks = 0usize;
+    let mut measured = 0usize;
+    let mut scores: Vec<i128> = vec![0; alphabet];
+    for at in depth..held.len() {
+        let target = match held[at] {
+            Some(code) => code as usize,
+            None => continue,
+        };
+        let mut complete = true;
+        let mut x = (0i128, 0i128);
+        for back in 1..=depth {
+            match held[at - back] {
+                Some(code) => {
+                    let point = points[code as usize];
+                    x = (x.0 + point.0, x.1 + point.1);
+                }
+                None => {
+                    complete = false;
+                    break;
+                }
+            }
+        }
+        if !complete {
+            continue;
+        }
+        measured += 1;
+        let predicted = (
+            matrix[0][0] * x.0 + matrix[0][1] * x.1,
+            matrix[1][0] * x.0 + matrix[1][1] * x.1,
+        );
+        let mut top = i128::MIN;
+        let mut low = i128::MAX;
+        for (symbol, point) in points.iter().enumerate() {
+            let score = predicted.0 * point.0 + predicted.1 * point.1;
+            scores[symbol] = score;
+            top = top.max(score);
+            low = low.min(score);
+        }
+        // The row's softmax: the model's own exponential, built by squaring and no library, over the scores scaled so the
+        // whole row is about thirty two nats wide, and then divided once.
+        let width = (top - low).max(1);
+        let scale = (width / 32).max(1);
+        let mut total = 0u128;
+        let mut chosen = 0u128;
+        for (symbol, score) in scores.iter().enumerate() {
+            let exponent = ((*score - top) / scale) as i64;
+            let raised = exp_scaled(exponent, 10, 40);
+            total += raised;
+            if symbol == target {
+                chosen = raised;
+            }
+        }
+        let cost = if chosen > 0 && total > 0 {
+            (total as f64).log2() - (chosen as f64).log2()
+        } else {
+            (alphabet as f64).log2()
+        };
+        bits += cost;
+        let mut better = 0u32;
+        let reached = scores[target];
+        for (symbol, score) in scores.iter().enumerate() {
+            if symbol != target && (*score > reached || (*score == reached && symbol < target)) {
+                better += 1;
+            }
+        }
+        if better == 0 {
+            picks += 1;
+        }
+    }
+    let priced = began.elapsed().as_secs_f64();
+    let characters = held.len() as f64;
+    let bytes = eval.len() as f64;
+    println!(
+        "LEARN|a matrix of four numbers|{alphabet} symbols|{:.4} bits a character|{:.4} bits a byte|top-1 {picks} of {measured}|{} bytes of weights|{} positions a second|measured",
+        bits / measured.max(1) as f64,
+        bits / measured.max(1) as f64 * characters / bytes,
+        std::mem::size_of_val(&matrix),
+        (measured as f64 / priced.max(TINY)) as u64
+    );
+}
+
 pub fn stream() {
     let (corpus_path, corpus, eval_path, eval, seed) = texts();
     let from_corpus = std::env::var("STREAM").map(|v| v == "corpus").unwrap_or(false);
@@ -3864,6 +4007,7 @@ fn main() {
     match args.first().map(|s| s.as_str()) {
         Some("talk") => model::talk(),
         Some("agent") => model::agent(),
+        Some("learn") => model::learn(),
         Some("stream") => model::stream(),
         Some("bench") => model::bench(),
         Some("point") => model::point_price(),

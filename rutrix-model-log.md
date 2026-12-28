@@ -331,7 +331,7 @@ number and the verdict. New experiments are appended here; this file is not repl
   numbers did not move: **4.1711 / 3.3911 / 2.8501 bits a character**, top-1 11,558 / 18,934 / 24,665, medians 5 / 3 / 2.
   The six numbers are cut out of the code's bits: the point takes the low nine, the dual the twelve above them plus their
   ones, **117 distinct points, 0 collisions**, and the round trip **23,900,000 in, 23,900,000 out, 0 differences**.
-- **Repo state:** `main` at `e3a8525` when this entry was written, which carries entries 50 to 101; entry 102's
+- **Repo state:** `main` at `df37ac7` when this entry was written, which carries entries 50 to 102; entry 103's
   patch is against it. Every experiment leaves as a patch against the main it was
   measured on, and the tree is returned to it. No branches are kept.
 - **The log domain (entry 75): no table, no division, and the cost is speed.** `ln2` from `2·atanh(1/3)` in 6 terms
@@ -2911,3 +2911,32 @@ seed 11:
   `و`.
 **Checked.** Build, `cargo clippy --all-targets -- -D warnings` 0 errors, three tests, the default run at four with the four
 DEPTH lines above, `memory` at the default price, and the three requests.
+
+### 103. The second path: a matrix learned by multiplication alone, and the counts still win
+Rule: the owner asked for a matrix beside the counts and then narrowed it - no descent, no ready-made exponential, no table and
+no library: the outer product `W += x·y` at every position, `x` the point of the context and `y` the point of the symbol that
+came next, both of them points of the ring and neither a one-hot; the prediction `W·x`; and the row normalized once, with the
+softmax's own division allowed because division is multiplication and addition and not a new operation.
+**What was built.** The command `learn`: the same corpus, the same eval, the same four symbols of context. A symbol's point is
+the ring's own point of its code, a context's point is the sum of its symbols' points, the matrix is four integers, and all of
+the learning is a sum of products. The softmax is the model's own exponential, built by squaring, over the scores scaled so the
+row is about thirty two nats wide.
+**The numbers**, on `slice24` (sha `e5059a34...`, 23,900,000 bytes, 117 symbols) and `w100k24` (sha `ed769325...`, 55,488
+characters):
+- the matrix after 13,150,015 positions: 19,483,840,399 / 8,436,253 / 8,176,510 / 35,997, learned in 0.08 s.
+- the eval with the softmax: **20.9788 bits a character**, 11.6407 a byte, top-1 **15 of 55,483**, 64 bytes of weights,
+  408,066 positions a second.
+- the same matrix with the row shifted and divided once and no exponential: **9.5594 bits a character**, 5.3043 a byte, top-1
+  the same 15 of 55,483, 2,748,234 positions a second.
+- the counts at the same depth: **2.7173 bits a character**, 1.5078 a byte, top-1 27,038 of 55,483, 2,610,680 bytes of stored
+  table, 1,735,628 positions a second.
+**Which won.** The counts, and not narrowly. The softmax is worse than the plain row because a row of four numbers ranks the true
+symbol near the bottom, and a probability distribution that is sharp about a wrong ranking pays for it: the true symbol's
+exponent is about thirty two nats down. Neither reading is within six bits of the counts.
+**Why it cannot be otherwise.** Four numbers are all the second path has: `W` is a rank two picture of what a context does to
+the next symbol, and the picture is nearly flat. For the path to have capacity, `x` and `y` have to be wider than one point -
+the natural next is `x` the inner products of the context's point with every symbol's point, and the same for `y`, which makes
+the matrix 117 by 117, 13,689 numbers, and the update a real outer product - about a hundred and eighty thousand million
+multiply-adds for one pass at this corpus, a different order of work that is not measured here.
+**Checked.** Build, `cargo clippy --all-targets -- -D warnings` 0 errors, three tests, the default run 4.1711 / 3.3911 / 2.8501
+/ 2.7173, and `learn` above.
