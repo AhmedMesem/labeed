@@ -43,7 +43,15 @@ number and the verdict. New experiments are appended here; this file is not repl
   count's 21 and its median 2,007 against 1,342. The one useful field result is GF(2) as a filter: the
   parity set holds 876.3 candidates of 360,361, keeps the true word at 42 of 179 positions, and where
   it keeps it the median rank is 5 against the count's 11 on the same positions.
-- **Repo state:** `main` at `b591472` when this entry was written; every experiment leaves as a patch
+- **The tensor and the softmax (entry 26): the tensor collapses to two numbers and the softmax to one
+  candidate.** Every word vector is `(S, 0, -S, P, 0, -P)`, so the vocabulary's 360,361 words take
+  only **12,942** distinct `(S, P)` pairs; the 6x6 tensor has 16 non-zero entries and holds nothing
+  else. Variant 1's score is exactly `A*S*S + 2*B*S*P + C*P*P` (0 mismatches over 64,504,619 candidate
+  scores) and variant 2's is exactly `alpha*S + beta*P`, a plain dot product (0 mismatches). With
+  temperature 1 the softmax gives **1.0** candidate a non-zero probability out of 360,361, so its
+  order is the vocabulary's own index order. Both variants: top-1 0, median 18,313 by the softmax and
+  326,248 by the raw score, against the count's 21 and 1,342.
+- **Repo state:** `main` at `f067629` when this entry was written; every experiment leaves as a patch
   against the main it was measured on, and the tree is returned to it. No branches are kept.
 
 ## Entries
@@ -372,3 +380,41 @@ as a filter: it cuts the field to 876.3 candidates of 360,361, and where the tru
 median rank is 5 against the count's 11 and top-1 is 10 of 42 against 8, but it keeps the true word at
 only 42 of the 179 positions, because the parity set holds exactly the candidates with an odd count and
 the true word's count is odd at 42 positions.
+
+### 26. The tensor product of the word vectors, and the softmax over the quadratic form
+Rule: stated before measuring. A word's vector is the sum of its characters' points, one point per
+character, which is `(S, 0, -S, P, 0, -P)` with `S` the sum of the character numbers and `P` the sum of
+their places. Variant 1 accumulates `T = the sum over every word read so far of v outer v` and scores
+a candidate by `v_c x T x v_c`, the quadratic form. Variant 2 accumulates `T = the sum over every
+consecutive pair read so far of v_t outer v_(t+1)` and scores a candidate by `v_context x T x v_c`, the
+context being the word just read. Both scores are turned into a softmax with the largest score
+subtracted before exponentiating, at **temperature 1**, and the candidates are ordered by the softmax
+value, ties going to the smaller vocabulary index. The control is the count alone with the index
+breaking its ties. Same sample as entries 20 to 25: every 50th position from the first, 179 positions
+with the true word in the vocabulary.
+Number: the vocabulary's 360,361 words take **12,942 distinct `(S, P)` pairs**. Each tensor is 6 by 6
+with **16 non-zero entries** at the last sampled position, and both together are **1,152 bytes** at 16
+bytes an entry. The collapse: variant 1's score is exactly `A*S*S + 2*B*S*P + C*P*P`, a quadratic form
+in two numbers, with **0 mismatches over 64,504,619 candidate scores**; variant 2's score is exactly
+`alpha*S + beta*P`, a plain dot product, with **0 mismatches**; and the 360,361 candidates take exactly
+**12,942 distinct scores** at the first sampled position, one for each `(S, P)` pair. The softmax: with
+the largest score subtracted and temperature 1, **1.0 of 360,361** candidates gets a non-zero
+probability on average and the mean largest probability is **1.0000**, so the softmax is saturated and
+its order is the vocabulary's own index order. The true word's score is shared by **183.4** candidates
+on average in both variants, and the two variants give the true word the same rank at **179 of 179**
+positions. Ranks: **count control** top-1 **21 of 179**, top-10 42, top-100 60, top-1000 87, mean rank
+**55,047.2**, median rank **1,342**. **Variant 1 by the softmax** top-1 **0**, top-10 0, top-100 22,
+top-1000 53, mean rank **67,822.3**, median rank **18,313**; **variant 1 by the raw score** top-1 **0**,
+top-10 0, top-100 0, top-1000 0, mean rank **298,929.2**, median rank **326,248**. **Variant 2** gives
+the same six numbers as variant 1, by the softmax and by the raw score, at every figure. Cost:
+64,504,619 count comparisons over the 179 positions in 7.1 s, the count built in 0.4 s, the two
+tensors accumulated in 36 multiply-adds a word.
+Verdict: **both variants lose to the count on every figure, and the tensor is not adding anything.**
+Top-1 is 0 against 21; the median is 18,313 against 1,342 by the softmax and 326,248 against 1,342 by
+the raw score. The tensor collapses exactly, and the numbers say why: a word's vector carries only two
+numbers, so the 6x6 tensor reduces to a 2x2 quadratic form (`A`, `B`, `C`) and, for the pairs, to a
+straight line (`alpha`, `beta`); 12,942 classes cover the whole vocabulary and the score is constant on
+each class. The softmax then collapses the other way: the scores are integers of order `S*S*T`, so with
+temperature 1 every candidate but the largest underflows to exactly zero, and ordering by the softmax
+value is ordering by the vocabulary index. That is why the softmax rank (median 18,313) is better than
+the raw score rank (median 326,248): the tensor's score is worse than the vocabulary's own order.

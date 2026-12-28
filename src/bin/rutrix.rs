@@ -1070,14 +1070,14 @@ pub fn run() {
 }
 
 mod model {
-//! The transition matrix over a finite field: its rank, and the prediction the field arithmetic makes.
+//! The tensor product of the word vectors, and the softmax over the quadratic form it gives.
 //!
-//! M is the transition matrix over the corpus's whole vocabulary: `M[i][j]` is the number of times
-//! word `j` came after word `i`, kept sparse. Its rank is measured over GF(2) and over GF(7) on the
-//! square submatrix of the N most frequent words, at three sizes, by Gaussian elimination; the null
-//! space dimension is `N - rank`. Prediction reads row `t-1` of M modulo the field's prime and orders
-//! the candidates by that residue; over GF(2) the matvec gives a parity set instead of an order, so
-//! the set is reported and then ordered by the count itself.
+//! A word's vector is the sum of its characters' points, which is `(S, 0, -S, P, 0, -P)` for `S` the
+//! sum of the character numbers and `P` the sum of their places. Variant 1 accumulates
+//! `T = sum over every word read so far of v outer v` and scores a candidate by `v_c x T x v_c`, the
+//! quadratic form. Variant 2 accumulates `T = sum over every consecutive pair of v_t outer v_(t+1)`
+//! and scores by `v_context x T x v_c`. Both are turned into a softmax with the largest score
+//! subtracted, at temperature 1, and the candidates are ordered by it.
 //!
 //!     CORPUS=/tmp/corpus/slice24.txt EVAL=/tmp/corpus/w100k24.txt ./target/release/rutrix
 //!
@@ -1087,86 +1087,92 @@ use std::collections::HashMap;
 /// The sampling: every this many positions is scored against the whole vocabulary.
 const SAMPLE: usize = 50;
 
-/// The sizes of the square submatrix whose rank is measured over each field.
-const RANK_SIZES: [usize; 3] = [500, 1_000, 2_000];
+/// The temperature of the softmax: the scores are used as they are, the largest one subtracted.
+const TEMPERATURE: f64 = 1.0;
 
-/// The rank of a matrix over GF(2), one row a bitset, by elimination: for each column a row with a
-/// one in it is brought up and added to every other row that has one there.
-fn rank_binary(mut rows: Vec<Vec<u64>>, size: usize) -> usize {
-    let mut rank = 0;
-    for column in 0..size {
-        let mask = 1u64 << (column % 64);
-        let word = column / 64;
-        let pivot = (rank..size).find(|row| rows[*row][word] & mask != 0);
-        let Some(found) = pivot else { continue };
-        rows.swap(rank, found);
-        let pivot_row = rows[rank].clone();
-        for (row, line) in rows.iter_mut().enumerate() {
-            if row != rank && line[word] & mask != 0 {
-                for (w, cell) in line.iter_mut().enumerate() {
-                    *cell ^= pivot_row[w];
-                }
-            }
-        }
-        rank += 1;
-        if rank == size {
-            break;
-        }
+/// The vector of a single character number, and the vector of a single place: every word vector is
+/// `S` times the first plus `P` times the second.
+const UNIT_VALUE: [i128; 6] = [1, 0, -1, 0, 0, 0];
+const UNIT_PLACE: [i128; 6] = [0, 0, 0, 1, 0, -1];
+
+/// A word's vector: the sum of its characters' points, one point per character, which is
+/// `(S, 0, -S, P, 0, -P)` with `S` the sum of the character numbers and `P` the sum of their places.
+fn word_vector(word: &str) -> [i128; 6] {
+    let mut numbers = 0i128;
+    let mut places = 0i128;
+    for (place, character) in word.chars().enumerate() {
+        numbers += character as i128;
+        places += place as i128;
     }
-    rank
+    [numbers, 0, -numbers, places, 0, -places]
 }
 
-/// The rank of a matrix over GF(p), one row a byte, by elimination: the pivot row is scaled by the
-/// inverse of its pivot, and every other row with something in that column has the pivot row taken
-/// from it as many times as that column asks for.
-fn rank_prime(mut rows: Vec<Vec<u8>>, size: usize, prime: u8) -> usize {
-    let p = prime as usize;
-    let mut times = vec![vec![0u8; p]; p];
-    for (a, row) in times.iter_mut().enumerate() {
-        for (b, cell) in row.iter_mut().enumerate() {
-            *cell = ((a * b) % p) as u8;
+/// `a outer b`, added into the tensor.
+fn add_outer(tensor: &mut [i128; 36], a: &[i128; 6], b: &[i128; 6]) {
+    for i in 0..6 {
+        for j in 0..6 {
+            tensor[i * 6 + j] += a[i] * b[j];
         }
     }
-    let mut inverse = vec![0u8; p];
-    for (a, slot) in inverse.iter_mut().enumerate().skip(1) {
-        for b in 1..p {
-            if (a * b) % p == 1 {
-                *slot = b as u8;
-            }
+}
+
+/// `v x T x v`, the quadratic form.
+fn quadratic(tensor: &[i128; 36], v: &[i128; 6]) -> i128 {
+    let mut total = 0i128;
+    for i in 0..6 {
+        if v[i] == 0 {
+            continue;
         }
-    }
-    let mut rank = 0;
-    for column in 0..size {
-        let pivot = (rank..size).find(|row| rows[*row][column] != 0);
-        let Some(found) = pivot else { continue };
-        rows.swap(rank, found);
-        let scale = inverse[rows[rank][column] as usize];
-        if scale != 1 {
-            for c in column..size {
-                rows[rank][c] = times[rows[rank][c] as usize][scale as usize];
-            }
-        }
-        let pivot_row = rows[rank].clone();
-        for (row, line) in rows.iter_mut().enumerate() {
-            if row == rank {
+        for j in 0..6 {
+            if v[j] == 0 {
                 continue;
             }
-            let factor = line[column];
-            if factor == 0 {
-                continue;
-            }
-            for (c, cell) in line.iter_mut().enumerate().skip(column) {
-                let taken = times[factor as usize][pivot_row[c] as usize];
-                let value = *cell + prime - taken;
-                *cell = if value >= prime { value - prime } else { value };
-            }
-        }
-        rank += 1;
-        if rank == size {
-            break;
+            total += v[i] * tensor[i * 6 + j] * v[j];
         }
     }
-    rank
+    total
+}
+
+/// `a x T x b`, the bilinear form.
+fn bilinear(tensor: &[i128; 36], a: &[i128; 6], b: &[i128; 6]) -> i128 {
+    let mut total = 0i128;
+    for i in 0..6 {
+        if a[i] == 0 {
+            continue;
+        }
+        for j in 0..6 {
+            if b[j] == 0 {
+                continue;
+            }
+            total += a[i] * tensor[i * 6 + j] * b[j];
+        }
+    }
+    total
+}
+
+/// The softmax of the scores with the largest one subtracted, at `TEMPERATURE`, and the rank of the
+/// target under it. Ties go to the smaller vocabulary index. Returns the rank, how many candidates
+/// end up with a probability that is not zero, and the largest probability.
+fn softmax_rank(scores: &[i128], target: usize, values: &mut [f64]) -> (u32, usize, f64) {
+    let largest = scores.iter().max().copied().unwrap_or(0);
+    let mut total = 0f64;
+    let mut non_zero = 0usize;
+    for (k, score) in scores.iter().enumerate() {
+        let weight = (((score - largest) as f64) / TEMPERATURE).exp();
+        if weight > 0.0 {
+            non_zero += 1;
+        }
+        values[k] = weight;
+        total += weight;
+    }
+    let own = values[target];
+    let mut better = 0u32;
+    for (k, value) in values.iter().enumerate() {
+        if *value > own || (*value == own && k < target) {
+            better += 1;
+        }
+    }
+    (better + 1, non_zero, 1.0 / total.max(f64::MIN_POSITIVE))
 }
 
 /// The words of a text, in order, split on the spaces: the same words every measurement on this line
@@ -1280,14 +1286,14 @@ pub fn run() {
     }
 
     println!(
-        "SETTINGS|corpus {corpus_path} sha {} {} bytes|eval {eval_path} sha {} {} bytes|seed {seed}|the vocabulary is every distinct word of the corpus|M is the transition matrix, M[i][j] the number of times word j came after word i in the corpus, kept sparse|the rank is the rank of the square submatrix over the N most frequent words, over GF(2) and over GF(7), by Gaussian elimination|the field prediction reads row t-1 of M mod the field's prime and orders the candidates by that residue, the larger first, a tie going to the smaller vocabulary index|the parity prediction keeps the candidates whose count is odd, reports how many there are and whether the true word is among them, and orders that set by the count itself|the control is the count alone with the vocabulary's index breaking its ties|sampled every {SAMPLE}th position from the first, the first position excluded|measured",
+        "SETTINGS|corpus {corpus_path} sha {} {} bytes|eval {eval_path} sha {} {} bytes|seed {seed}|the vocabulary is every distinct word of the corpus|a word's vector is the sum of its characters' points, one point per character, which is (S, 0, -S, P, 0, -P) with S the sum of the character numbers and P the sum of their places|variant 1 accumulates T = the sum over every word read so far of v outer v and scores a candidate by v_c x T x v_c|variant 2 accumulates T = the sum over every consecutive pair read so far of v_t outer v_(t+1) and scores a candidate by v_context x T x v_c, the context being the word just read|both are softmaxed with the largest score subtracted and temperature 1|the control is the count alone with the vocabulary's index breaking its ties|sampled every {SAMPLE}th position from the first, the first position excluded|measured",
         sha256(&corpus),
         corpus.len(),
         sha256(&eval),
         eval.len()
     );
 
-    // the vocabulary: every distinct word of the corpus, with its index, and how often it appears
+    // the vocabulary, and the vector of every candidate
     let mut index: HashMap<&str, u32> = HashMap::new();
     let mut vocabulary: Vec<&str> = Vec::new();
     for word in &train_words {
@@ -1299,18 +1305,20 @@ pub fn run() {
     let unknown = u32::MAX;
     let index_of = |w: &str| -> u32 { index.get(w).copied().unwrap_or(unknown) };
     let count_of_words = vocabulary.len();
-    let mut frequency: Vec<u32> = vec![0; count_of_words];
-    for word in &train_words {
-        let at = index_of(word);
-        if at != unknown {
-            frequency[at as usize] += 1;
-        }
+    let candidates: Vec<[i128; 6]> = vocabulary
+        .iter()
+        .map(|w| word_vector(w))
+        .collect();
+    let mut shapes: std::collections::HashSet<(i128, i128)> = std::collections::HashSet::new();
+    for v in &candidates {
+        shapes.insert((v[0], v[3]));
     }
     println!(
-        "VOCABULARY|{count_of_words} distinct words in the corpus|chance for top-1 is 1 in {count_of_words}|measured"
+        "VOCABULARY|{count_of_words} distinct words in the corpus|chance for top-1 is 1 in {count_of_words}|the vocabulary takes {} distinct (S, P) pairs|measured",
+        shapes.len()
     );
 
-    // M, the transition matrix, one entry for every pair the corpus holds
+    // the count, for the control
     let started = std::time::Instant::now();
     let mut pairs: HashMap<u64, u32> = HashMap::new();
     for pair in train_words.windows(2) {
@@ -1323,148 +1331,193 @@ pub fn run() {
     }
     let built = started.elapsed().as_secs_f64();
     println!(
-        "MATRIX|{} non-zero entries in M over {} words|{} bytes at a u32 column with a u32 count|built in {:.1} s|measured",
+        "COUNTS|{} bigram entries|{} bytes at a u64 key with a u32 count|built in {:.1} s|measured",
         pairs.len(),
-        count_of_words,
-        pairs.len() * 12,
+        pairs.len() * 16,
         built
     );
 
-    // the rank of the submatrix over the N most frequent words, over each field
-    let mut order: Vec<u32> = (0..count_of_words as u32).collect();
-    order.sort_by(|a, b| {
-        frequency[*b as usize]
-            .cmp(&frequency[*a as usize])
-            .then(a.cmp(b))
-    });
-    let mut rank_seconds = 0f64;
-    for size in RANK_SIZES {
-        let chosen = &order[..size];
-        let mut local: Vec<usize> = vec![usize::MAX; count_of_words];
-        for (at, word) in chosen.iter().enumerate() {
-            local[*word as usize] = at;
-        }
-        let words = size.div_ceil(64);
-        let mut binary: Vec<Vec<u64>> = vec![vec![0u64; words]; size];
-        let mut seven: Vec<Vec<u8>> = vec![vec![0u8; size]; size];
-        let mut nonzero = 0usize;
-        for (at, word) in chosen.iter().enumerate() {
-            for (column, count) in &rows[*word as usize] {
-                let there = local[*column as usize];
-                if there != usize::MAX {
-                    nonzero += 1;
-                    if count % 2 == 1 {
-                        binary[at][there / 64] |= 1u64 << (there % 64);
-                    }
-                    seven[at][there] = (count % 7) as u8;
-                }
-            }
-        }
-        let field_started = std::time::Instant::now();
-        let rank_binary_value = rank_binary(binary, size);
-        let binary_seconds = field_started.elapsed().as_secs_f64();
-        let field_started = std::time::Instant::now();
-        let rank_seven_value = rank_prime(seven, size, 7);
-        let seven_seconds = field_started.elapsed().as_secs_f64();
-        rank_seconds += binary_seconds + seven_seconds;
-        println!(
-            "RANK_GF2|N {size}|rank {rank_binary_value}|nullity {}|{nonzero} non-zero entries in the submatrix|the least frequent word in it appears {} times|{binary_seconds:.2} s|measured",
-            size - rank_binary_value,
-            frequency[chosen[size - 1] as usize]
-        );
-        println!(
-            "RANK_GF7|N {size}|rank {rank_seven_value}|nullity {}|{nonzero} non-zero entries in the submatrix|the least frequent word in it appears {} times|{seven_seconds:.2} s|measured",
-            size - rank_seven_value,
-            frequency[chosen[size - 1] as usize]
-        );
-    }
-
+    // the two tensors, and the scores they give
+    let mut tensor_words: [i128; 36] = [0; 36];
+    let mut tensor_pairs: [i128; 36] = [0; 36];
     let mut counts: Vec<u32> = vec![0; count_of_words];
-    let mut control: Vec<u32> = Vec::new();
-    let mut control_inside: Vec<u32> = Vec::new();
-    let mut residue: Vec<u32> = Vec::new();
-    let mut parity: Vec<u32> = Vec::new();
-    let mut empty_residue = 0usize;
-    let mut inside = 0usize;
-    let mut set_total = 0u64;
+    let mut scores: Vec<i128> = vec![0; count_of_words];
+    let mut values: Vec<f64> = vec![0.0; count_of_words];
+    let mut ranks: [Vec<u32>; 5] = [
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+    ];
+    let mut tie_group = [0f64; 2];
+    let mut mismatch_quadratic = 0u64;
+    let mut mismatch_linear = 0u64;
+    let mut checked = 0u64;
+    let mut distinct_scores = 0usize;
+    let mut non_zero_probability = 0f64;
+    let mut largest_probability = 0f64;
     let mut scored = 0usize;
     let mut unranked = 0usize;
     let mut compared = 0u64;
-    let prediction_started = std::time::Instant::now();
+    let mut previous_vector: [i128; 6] = [0; 6];
     for (at, word) in held_words.iter().enumerate() {
+        let vector = word_vector(word);
         if at % SAMPLE == 0 && at > 0 {
             match index.get(word.as_str()) {
                 Some(target) => {
                     let target = *target as usize;
-                    let previous = index_of(&held_words[at - 1]);
+                    // the count, for the control
+                    let previous_word = index_of(&held_words[at - 1]);
                     for value in counts.iter_mut() {
                         *value = 0;
                     }
-                    if previous != unknown {
-                        for (column, count) in &rows[previous as usize] {
+                    if previous_word != unknown {
+                        for (column, count) in &rows[previous_word as usize] {
                             counts[*column as usize] = *count;
                         }
                     }
                     let c_true = counts[target];
-                    let r_true = c_true % 7;
-                    let mut better = [0u32; 3];
-                    let mut odd = 0u32;
-                    let mut any_residue = false;
-                    for (k, &c) in counts.iter().enumerate().take(count_of_words) {
-                        let r = c % 7;
-                        if r != 0 {
-                            any_residue = true;
-                        }
-                        let is_odd = c % 2 == 1;
-                        if is_odd {
-                            odd += 1;
-                        }
-                        let ahead = c > c_true || (c == c_true && k < target);
-                        if ahead {
-                            better[0] += 1;
-                        }
-                        if r > r_true || (r == r_true && k < target) {
-                            better[1] += 1;
-                        }
-                        if is_odd && ahead {
-                            better[2] += 1;
+                    let mut better_count = 0u32;
+                    for (k, count) in counts.iter().enumerate() {
+                        if *count > c_true || (*count == c_true && k < target) {
+                            better_count += 1;
                         }
                         compared += 1;
                     }
-                    set_total += odd as u64;
-                    control.push(better[0] + 1);
-                    residue.push(better[1] + 1);
-                    if !any_residue {
-                        empty_residue += 1;
+                    ranks[0].push(better_count + 1);
+
+                    // variant 1: the quadratic form in the tensor of the words read so far
+                    for k in 0..count_of_words {
+                        scores[k] = quadratic(&tensor_words, &candidates[k]);
                     }
-                    if c_true % 2 == 1 {
-                        inside += 1;
-                        parity.push(better[2] + 1);
-                        control_inside.push(better[0] + 1);
+                    if scored == 0 {
+                        let seen: std::collections::HashSet<i128> = scores.iter().copied().collect();
+                        distinct_scores = seen.len();
                     }
+                    let a = quadratic(&tensor_words, &UNIT_VALUE);
+                    let b = bilinear(&tensor_words, &UNIT_VALUE, &UNIT_PLACE);
+                    let c = quadratic(&tensor_words, &UNIT_PLACE);
+                    for k in 0..count_of_words {
+                        let expected =
+                            a * candidates[k][0] * candidates[k][0]
+                                + 2 * b * candidates[k][0] * candidates[k][3]
+                                + c * candidates[k][3] * candidates[k][3];
+                        if expected != scores[k] {
+                            mismatch_quadratic += 1;
+                        }
+                        checked += 1;
+                    }
+                    let (rank_one, nonzero, largest) =
+                        softmax_rank(&scores, target, &mut values);
+                    ranks[1].push(rank_one);
+                    let own_score = scores[target];
+                    let mut better_score = 0u32;
+                    let mut same_score = 0u32;
+                    for (k, score) in scores.iter().enumerate() {
+                        if *score == own_score {
+                            same_score += 1;
+                        }
+                        if *score > own_score || (*score == own_score && k < target) {
+                            better_score += 1;
+                        }
+                    }
+                    ranks[2].push(better_score + 1);
+                    tie_group[0] += same_score as f64;
+                    non_zero_probability += nonzero as f64;
+                    largest_probability += largest;
+
+                    // variant 2: the bilinear form in the tensor of consecutive pairs
+                    for k in 0..count_of_words {
+                        scores[k] = bilinear(&tensor_pairs, &previous_vector, &candidates[k]);
+                    }
+                    let alpha = bilinear(&tensor_pairs, &previous_vector, &UNIT_VALUE);
+                    let beta = bilinear(&tensor_pairs, &previous_vector, &UNIT_PLACE);
+                    for k in 0..count_of_words {
+                        let expected =
+                            alpha * candidates[k][0] + beta * candidates[k][3];
+                        if expected != scores[k] {
+                            mismatch_linear += 1;
+                        }
+                    }
+                    let (rank_two, _, _) = softmax_rank(&scores, target, &mut values);
+                    ranks[3].push(rank_two);
+                    let own_score = scores[target];
+                    let mut better_score = 0u32;
+                    let mut same_score = 0u32;
+                    for (k, score) in scores.iter().enumerate() {
+                        if *score == own_score {
+                            same_score += 1;
+                        }
+                        if *score > own_score || (*score == own_score && k < target) {
+                            better_score += 1;
+                        }
+                    }
+                    ranks[4].push(better_score + 1);
+                    tie_group[1] += same_score as f64;
                     scored += 1;
                 }
                 None => unranked += 1,
             }
         }
+        // the state grows with the word, after the position has been scored
+        add_outer(&mut tensor_words, &vector, &vector);
+        if at > 0 {
+            add_outer(&mut tensor_pairs, &previous_vector, &vector);
+        }
+        previous_vector = vector;
     }
-    let prediction_seconds = prediction_started.elapsed().as_secs_f64();
+    let spent = started.elapsed().as_secs_f64();
 
+    println!(
+        "TENSOR|each tensor is 6 by 6|{} non-zero entries in the tensor of the words at the last sampled position|{} non-zero entries in the tensor of the pairs|{} bytes for both at 16 bytes an entry|measured",
+        tensor_words.iter().filter(|e| **e != 0).count(),
+        tensor_pairs.iter().filter(|e| **e != 0).count(),
+        72 * 16
+    );
     println!(
         "SAMPLE|every {SAMPLE}th position from the first, the first position excluded because it has no word before it|{} positions scored|{} positions where the true word is not in the vocabulary at all|{} words in the vocabulary|measured",
         scored,
         unranked,
         count_of_words
     );
-    let show = |name: &str, ranks_of: &Vec<u32>, note: &str| {
-        let mut sorted = ranks_of.clone();
+    println!(
+        "COLLAPSE|variant 1 is exactly A*S*S + 2*B*S*P + C*P*P, a quadratic form in two numbers, with {mismatch_quadratic} mismatches over {checked} candidate scores|variant 2 is exactly alpha*S + beta*P, a plain dot product, with {mismatch_linear} mismatches|the {count_of_words} candidates take {distinct_scores} distinct scores at the first sampled position|measured"
+    );
+    println!(
+        "SOFTMAX|temperature 1, the largest score subtracted|{:.1} of {} candidates get a non-zero probability on average|the mean largest probability is {:.4}|measured",
+        non_zero_probability / scored.max(1) as f64,
+        count_of_words,
+        largest_probability / scored.max(1) as f64
+    );
+    let same_rank = ranks[2]
+        .iter()
+        .zip(ranks[4].iter())
+        .filter(|(a, b)| a == b)
+        .count();
+    println!(
+        "TIES|the true word's score is shared by {:.1} candidates on average in variant 1 and by {:.1} in variant 2|the two variants give the true word the same rank at {same_rank} of {} positions|measured",
+        tie_group[0] / scored.max(1) as f64,
+        tie_group[1] / scored.max(1) as f64,
+        ranks[2].len()
+    );
+    let names = [
+        "count_control",
+        "quadratic_softmax",
+        "quadratic_score",
+        "pairs_softmax",
+        "pairs_score",
+    ];
+    for f in 0..5 {
+        let mut sorted = ranks[f].clone();
         sorted.sort_unstable();
         let n = sorted.len().max(1);
         let top = |k: u32| sorted.iter().filter(|r| **r <= k).count();
         let mean = sorted.iter().map(|r| *r as f64).sum::<f64>() / n as f64;
         let median = sorted[sorted.len() / 2];
         println!(
-            "RANK|{name}|{note}|{n} positions|top-1 {} of {}|top-10 {}|top-100 {}|top-1000 {}|mean rank {:.1}|median rank {}|chance 1 in {}|measured",
+            "RANK|{f}|{}|{n} positions|top-1 {} of {}|top-10 {}|top-100 {}|top-1000 {}|mean rank {:.1}|median rank {}|chance 1 in {}|measured",
+            names[f],
             top(1),
             n,
             top(10),
@@ -1474,37 +1527,10 @@ pub fn run() {
             median,
             count_of_words
         );
-    };
-    show(
-        "count_control",
-        &control,
-        "the count alone, the vocabulary's index breaking its ties",
-    );
-    show(
-        "gf7_residue",
-        &residue,
-        "the count mod 7, the larger residue first",
-    );
+    }
     println!(
-        "GF7|{empty_residue} of {scored} positions have every residue zero, so the residue orders nothing there|measured"
-    );
-    println!(
-        "GF2|the parity set holds {:.1} candidates on average|the true word is inside it at {inside} of {scored} positions|measured",
-        set_total as f64 / scored.max(1) as f64
-    );
-    show(
-        "gf2_parity_then_count",
-        &parity,
-        "the odd-count candidates only, ordered by the count",
-    );
-    show(
-        "count_control_same_positions",
-        &control_inside,
-        "the count alone over the same positions, where the true word's count is odd",
-    );
-    println!(
-        "COST|{compared} comparisons over {scored} positions in {:.1} s|the two rank curves took {rank_seconds:.1} s|M built in {:.1} s|measured",
-        prediction_seconds, built
+        "COST|{compared} count comparisons over {scored} positions in {:.1} s including {} s for the count|measured",
+        spent, built
     );
 
 }
