@@ -1278,6 +1278,17 @@ impl From<Tally> for u64 {
     }
 }
 
+/// **Law 8, the model is three rules and nothing else.** A model of this kind is fixed once three things are written:
+/// **the update rule** - seeing a symbol after a context raises that cell's count by one, which is multiplying the
+/// digit's triple by `w` (Law 1), and changes nothing else; **the prediction rule** - the price of a candidate is the
+/// row's discounted count with the removed mass given back as the alphabet's share (Law 3), and the price of a row never
+/// seen is the alphabet's share alone; **the selection rule** - the candidate is the one with the greatest weight, ties
+/// broken by the symbol's own order, which is a comparison of two integers and nothing more. Two things follow and the
+/// machine checks both: the prediction rule is a probability over the alphabet for every row (Law 3), and the update rule
+/// is the only place the state changes, so the model is a function of the counts and of nothing else. Everything else in
+/// the run is measurement: the discount is the argmin of Law 3b, the depth the argmin of Law 5, the table the information
+/// of Law 6, and the bits are held above the floor of Law 7.
+///
 /// **Law 3b, the discount is an inequality, not a number.** Of the two numbers `p < q` the price needs, `p/q` is the
 /// mass taken from each count, and it is fixed by requiring the model to predict the corpus's own cells best when each
 /// occurrence is held out: the loss of holding out one occurrence of a symbol in a row is
@@ -1412,6 +1423,16 @@ pub fn symbols_depth() {
     let base = symbols as u64;
     let train: Vec<u32> = train_text.iter().map(|c| index[c]).collect();
     let held: Vec<Option<u32>> = held_text.iter().map(|c| index.get(c).copied()).collect();
+    let held_chars: Vec<char> = if std::env::var("IN_SAMPLE").is_ok() {
+        train_text.clone()
+    } else {
+        held_text.clone()
+    };
+    // The corpus's own positions, priced with the corpus's own table: the in-sample reading, which is the one the floor
+    // of Law 7 can be compared with, because the floor is the corpus's empirical entropy and not the eval's.
+    let in_sample = std::env::var("IN_SAMPLE").is_ok();
+    let own: Vec<Option<u32>> = train.iter().map(|code| Some(*code)).collect();
+    let priced_text: &[Option<u32>] = if in_sample { &own } else { &held };
     let mut tallies: Vec<Tally> = vec![Tally::ZERO; symbols];
     for code in &train {
         tallies[*code as usize].raise();
@@ -1737,15 +1758,15 @@ pub fn symbols_depth() {
         let mut law_broken = 0u64;
         let mut cells_seen = 0u64;
         let mut records: Vec<(f64, usize, u64, u64, u32, u64)> = Vec::new();
-        for at in depth..held.len() {
-            let target = match held[at] {
+        for at in depth..priced_text.len() {
+            let target = match priced_text[at] {
                 Some(code) => code as usize,
                 None => continue,
             };
             let mut context = 0u64;
             let mut complete = true;
             for step in (1..=depth).rev() {
-                match held[at - step] {
+                match priced_text[at - step] {
                     Some(code) => context = context * base + u64::from(code),
                     None => {
                         complete = false;
@@ -1940,9 +1961,9 @@ pub fn symbols_depth() {
         let mut worst_total = 0.0f64;
         for (cost, at, row_total, row_cells, count, seen) in records.iter().take(10) {
             worst_total += cost;
-            let code = held_text[*at] as u32;
+            let code = held_chars[*at] as u32;
             let shown = if (0x21..=0x7E).contains(&code) || code == 0x20 {
-                format!("'{}'", held_text[*at])
+                format!("'{}'", held_chars[*at])
             } else {
                 format!("U+{code:04X}")
             };
