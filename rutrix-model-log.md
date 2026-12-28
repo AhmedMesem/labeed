@@ -3355,3 +3355,54 @@ one it started from (3.3262): a row that is very slightly worse than the uniform
 **Checked.** Build, `cargo clippy --all-targets -- -D warnings` 0 errors, one test, the eight runs above, the four-symbol
 corpus at 1,000, 5,000 and 20,000 positions, the Arabic pair on both paths, and the 117-symbol corpus before and after the
 turn.
+
+## 118 - the ranks' weights: the price backs off, and the weights are five numbers
+
+**The shape.** `BACKOFF=n` prices a symbol by the mixture `p(s) = sum over r of lambda_r p_r(s)`, with `r` running over the
+context ranks `1..n`. Each `p_r` is itself a whole distribution: a context the corpus never showed falls back inside it to
+the rank below rather than to zero, so the mixture of distributions is a distribution and `lambda` sums to one. The counts
+are the corpus's own and are not weights; the only variables are the `n` numbers of `lambda`, learned by gradient on
+positions of the training file and renormalised after every step. `BYTES=1` counts the files' bytes instead of their
+characters, so a price can be read on the same unit as a byte-level reference.
+
+**The numbers, order five, five variables.** The Arabic pair (`slice24` 23,900,000 bytes into `w100k24` 100,000) reads
+**2.1550 bits a byte** on 99,995 positions, against the byte-level reference's **2.1621**: the mixture is 0.0071 under it.
+The weights are `0.0816, 0.0816, 0.2372, 0.2649, 0.3347`, and they rise with the rank, so the price trusts the longest
+context most. On characters the same pair reads 2.7969 bits a symbol on 55,483 positions with weights
+`0.0794, 0.0794, 0.2016, 0.2743, 0.3653`, which is 1.5519 bits a byte over the 1.8022 bytes a character.
+`BACKOFF|order 5|weights 0.0816,0.0816,0.2372,0.2649,0.3347|train 1.8708 bits|eval 2.1550 bits per byte on 99995 positions|variables 5|seconds 1.152`
+`SPEED|positions per second 86769|operations per position 10|threads 1`
+
+**The measurement that was wrong all day, and is recorded here so nobody repeats it.** The gate's `abcd` eval file
+(`abcd_eval-34668d71.txt`) is the **reverse** cycle: its first forty bytes are `dcbadcbadcba...` while the training file's
+are `abcdabcdabcd...`. Every `abcd` price measured on it before this entry is therefore a price on transitions that appear
+nowhere in the training, and every one of those numbers is void, including the four-shape table of entry 117. A forward
+eval file, five thousand bytes of `abcd`, is `/downloads/abcd_fwd_eval.txt`, and on it this path reads **0.1663 bits** on
+4,995 positions with weights `0.0725,0.0725,0.2850,0.2850,0.2850`. The same file on the two-layer shapes of this session
+reads 4.4740/4.5515 at one column of sixteen cells and 0.7408/1.7241 at two columns of eight, so the mixture is an order of
+magnitude ahead of them on the corpus that tests order.
+
+**On `abab`.** 0.1932 bits on the training positions and 0.1933 on the eval's 4,995, weights
+`0.1254,0.1254,0.2498,0.2498,0.2498`.
+
+**Still open.** The layers are not on this path: this entry adds the reference, and the layers are to be built over the
+mixture, not beside it. The Arabic reference of 2.1621 was measured with a byte-level count of the same two files.
+**A symbol the training never showed costs 39.86 bits here**, because the first rank's fallback is zero and the mixture is
+clamped at `1e-12`; the `arabic_clean` eval has no such symbol, so nothing in this entry's numbers carries it, and a corpus
+whose eval holds an unseen byte or letter would read its price raised by about forty bits for each one.
+**The counter line.** This path printed five fields with prose inside `free variables`; it prints the ten of entry 115 now,
+with `steps` the gradient steps the five weights were moved by and `env knobs` the seventeen `var` reads less `RATE`. The
+lines below are the `arabic_clean` pair this machine holds - the `slice24` figures above are the lane's run on a corpus that
+is not here - and they keep the shape the entry was judged by:
+`COUNTER|alphabet 256|free variables 5|named constants 6|env knobs 16|steps 60|positions 24586|bits per byte 1.9520|log2(256) 8.0000|knowledge 148696|knowledge per 1000 variables 29739161.0478`
+`COUNTER|alphabet 38|free variables 5|named constants 6|env knobs 16|steps 60|positions 13584|bits per char 2.5727|log2(38) 5.2479|knowledge 36340|knowledge per 1000 variables 7268042.2823`
+`COUNTER|alphabet 4|free variables 5|named constants 6|env knobs 16|steps 60|positions 4995|bits per char 0.1663|log2(4) 2.0000|knowledge 9159|knowledge per 1000 variables 1831883.1939`
+`COUNTER|alphabet 2|free variables 5|named constants 6|env knobs 16|steps 60|positions 4995|bits per char 0.1933|log2(2) 1.0000|knowledge 4029|knowledge per 1000 variables 805890.0918`
+The same `arabic_clean` pair reads 1.9520 bits a byte at order five and **2.4808** at order three, weights
+`0.2096,0.2096,0.5808`, so the ranks are carrying the price and not the unigram alone. The rising weights of the lane's run
+come out here too: `0.0839,0.0839,0.2037,0.2690,0.3595` on characters against the lane's
+`0.0794,0.0794,0.2016,0.2743,0.3653`, and `0.0884,0.0884,0.2403,0.2628,0.3200` on bytes against
+`0.0816,0.0816,0.2372,0.2649,0.3347`.
+
+**Checked.** Build, `cargo clippy --all-targets -- -D warnings` 0 errors, `cargo test --release`, the Arabic pair on bytes
+and on characters, `abcd` on the forward eval, `abab`, and the same pair at order three.
