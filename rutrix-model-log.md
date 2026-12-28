@@ -331,7 +331,7 @@ number and the verdict. New experiments are appended here; this file is not repl
   numbers did not move: **4.1711 / 3.3911 / 2.8501 bits a character**, top-1 11,558 / 18,934 / 24,665, medians 5 / 3 / 2.
   The six numbers are cut out of the code's bits: the point takes the low nine, the dual the twelve above them plus their
   ones, **117 distinct points, 0 collisions**, and the round trip **23,900,000 in, 23,900,000 out, 0 differences**.
-- **Repo state:** `main` at `8831d0d` when this entry was written, which carries entries 50 to 70; entries 71 to 84's
+- **Repo state:** `main` at `8831d0d` when this entry was written, which carries entries 50 to 70; entries 71 to 85's
   patch is against it. Every experiment leaves as a patch against the main it was
   measured on, and the tree is returned to it. No branches are kept.
 - **The log domain (entry 75): no table, no division, and the cost is speed.** `ln2` from `2·atanh(1/3)` in 6 terms
@@ -2517,3 +2517,30 @@ table beside the order three one - **115,384 bytes more**, which by Law 5 adds 9
 Verdict: **the price is not where the gap is.** The three rules are written and the machine holds them; the model is
 0.0142 of a bit from its floor in sample and 0.3442 away on held-out data, so what is left is not tuning the price but
 sharing statistics across contexts, and the law says what that sharing may cost before it stops paying.
+- **The shorter context as the escape (entry 85): measured and thrown away.** Law 9 would give a row's removed mass
+  back as the shorter row's own estimate; the price stays a probability (0 of 55,486 / 55,485 / 55,484 break it) but the
+  eval reads **4.1711 / 3.3918 / 2.8509** against the plain 4.1711 / 3.3911 / **2.8501**, in sample it is identical
+  (3.9878 / 3.1335 / 2.5201), and it costs 115,384 bytes, 923,072 bits of `J` and two thirds of the speed (185,087
+  against 492,689 a second at depth three). The condition was 0.07 of a bit saved; it saves none, so it does not ship.
+### 85. The shorter context as the escape: measured, and thrown away
+Rule: the user's order after entry 84 - the escape falls to the shorter context's own estimate instead of the alphabet's
+share, measured on the eval, with the condition stated before the run: it must save more than **0.07 of a bit a
+character** on the corpus or the equivalent, and if it does not it is thrown away and the tree goes back.
+**The law it would be.** Law 9: the prediction rule of Law 8 applied one order down - a row's removed mass is given back
+not as the alphabet's share but as the shorter row's own estimate of the same symbol, which is the same three rules at
+every order, so nothing new is added but the shorter table. The price becomes
+`w(x) = (q·c(x) - p)·q'·T'·N + p·D·p'·... ` in the same shape as Law 3, with the shorter row's weights in place of the
+frequencies, and it stays a probability: summing over the alphabet gives `(q·T - p·D)·q'·T'·N + p·D·q'·T'·N = q·T·q'·T'·N`,
+the row's new denominator, and the machine confirms **0 of 55,486, 0 of 55,485 and 0 of 55,484** positions break it.
+Number, printed by the run: the eval reads **4.1711, 3.3918 and 2.8509 bits a character** against the plain escape's
+4.1711, 3.3911 and **2.8501** - at depth three the shorter context costs **0.0008 of a bit** instead of saving anything.
+In sample on the corpus it reads **3.9878, 3.1335 and 2.5201**, the same to the fourth decimal as the plain escape, so
+the change does not touch the model's fit at all and only moves the held-out reading the wrong way. What it costs: the
+shorter table has to stay alive, **115,384 bytes more** at depth three and **923,072 bits more of `J`**, and the price
+falls from **492,689 to 185,087 positions a second**, 2.66 times slower, because every candidate now reads two rows
+instead of one.
+Verdict: **thrown away.** The condition was more than 0.07 of a bit saved and the change saves nothing, costs 0.0008 of a
+bit on the eval, 115,384 bytes, 923,072 bits of `J` and two thirds of the speed. The tree goes back to entry 84's state
+and the switch does not ship. What the measurement says about the gap: it is not the escape's shape either - the escape
+is already the right size, and the gap of 0.3442 at depth three is what the eval's new contexts cost, which no
+re-arrangement of the same rows can pay.
