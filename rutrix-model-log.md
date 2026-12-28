@@ -331,8 +331,8 @@ number and the verdict. New experiments are appended here; this file is not repl
   numbers did not move: **4.1711 / 3.3911 / 2.8501 bits a character**, top-1 11,558 / 18,934 / 24,665, medians 5 / 3 / 2.
   The six numbers are cut out of the code's bits: the point takes the low nine, the dual the twelve above them plus their
   ones, **117 distinct points, 0 collisions**, and the round trip **23,900,000 in, 23,900,000 out, 0 differences**.
-- **Repo state:** `main` at `2e49ebd` when this entry was written, which carries entries 50 to 107; entries 108 and
-  109's patch is against it. Every experiment leaves as a patch against the main it was
+- **Repo state:** `main` at `fd7ed7b` when this entry was written, which carries entries 50 to 109; entry 110's patch is
+  against it. Every experiment leaves as a patch against the main it was
   measured on, and the tree is returned to it. No branches are kept.
 - **The log domain (entry 75): no table, no division, and the cost is speed.** `ln2` from `2·atanh(1/3)` in 6 terms
   (Q24 11,629,072, relative error 6.85e-7), `ln(1+y)` 160 terms at y=1 and 19 at y=1/2, the exp series 35 terms at -ln2,
@@ -3063,3 +3063,29 @@ and a hundred and seventy seven times the time of a position. Learning the whole
 minutes.
 **Checked.** Build, `cargo clippy --all-targets -- -D warnings` 0 errors, the three test lines, the run above, and the same run
 with `MATRIX=1` for the matrix.
+
+### 110. The dual numbers, the derivative, and the rotation that turned every weight into the same weight
+Rule: the owner answered the question of the sum with the derivative. The dual numbers go on the path - every weight a point with a
+part whose square is zero - and the derivative of the loss against a weight comes with the product itself. The update is a
+rotation: the weight is multiplied by `ω` or by `ω²` and never added to, and the sign of the derivative picks the direction.
+**What was built.** A dual number over the ring with `ε² = 0`; the product of two duals carries the derivative in its part; and in
+the tensor's learning the weight of the symbol that came is turned by a third of a turn, by `ω` when the derivative is negative
+and by `ω²` when it is positive.
+**The numbers**, `slice24` (sha `e5059a34...`), `w100k24` (sha `ed769325...`), four symbols of context, the first 1,000,000
+characters learned in 9.43 s:
+- **6.8704 bits a character**, 3.8122 a byte, top-1 **1,390 of 55,483**, 25,625,808 bytes, 2,036 positions a second.
+- the same tensor with the additive update of entry 109: 18.0645 bits a character, top-1 10,048.
+**What the number is.** `log2(117)` is **6.8704**. The price did not fall to the uniform price by learning: every weight turned by
+the same third of a turn at every position, so all the weights of the tensor became the same number, every symbol got the same
+score, and the row became uniform. Top-1 fell from 10,048 to 1,390 for the same reason - the ties are broken by index, and 1,390
+is what a uniform row gets by luck.
+**What that says about the rule.** A rotation by `ω` is a third of a turn and the ring holds no smaller one: the weights have three
+places to be and no way to be a little more of what they are. An update that can only turn cannot say how much, and the sum the
+owner removed was the thing that made a weight the accumulation of what it had seen.
+**The places that still add or subtract.** 42 in the new path, counting every `+` or `-` on a number of the model and not
+counting array indices: the ring's product itself (3), which is defined by additions and subtractions (`a·c - b·d`,
+`a·d + b·c - b·d`); the dual product (2); the closeness `a² - a·b + b²` (4); the attention's weighted sum (8); the learning's
+body (13); the score's sum over `i` and `j` (6); and the pricing, softmax and plain (6). Inside the update itself there is
+exactly one: the derivative read at `product.part.0 * weight.0 + product.part.1 * weight.1`. None of the other 41 is an update;
+every one of them is how the ring multiplies or how a sum of contributions is read.
+**Checked.** Build, `cargo clippy --all-targets -- -D warnings` 0 errors, the three test lines, and the run above.
