@@ -73,7 +73,13 @@ number and the verdict. New experiments are appended here; this file is not repl
   count's 1,342. The two-step composition improves it to mean **122,877.1** and median **81,989** and
   is still 80 times worse than the count. Cost **0.33 s a position**, and nothing stored beyond the
   vocabulary.
-- **Repo state:** `main` at `f4a3efb` when this entry was written; every experiment leaves as a patch
+- **The two-layer form (entry 31): the hidden layer does not earn its cost.** At k 64, 256 and 1,024 the
+  median rank is **13,478, 3,254 and 1,427** against the plain count's **1,342**: no k beats it, and the
+  closest is 85 ranks short. k 1,024 does beat the mean (54,026.4 against 55,047.2) and top-100 (61
+  against 60) while losing top-1 by 2 and top-10 by 2. The class row is a superset of the word's own row,
+  so no count is lost, only diluted: it carries **16,677.18, 7,696.05 and 4,995.22** times the word's own
+  mass, and the positions with no evidence stay at **27** at every k.
+- **Repo state:** `main` at `b4ce0af` when this entry was written; every experiment leaves as a patch
   against the main it was measured on, and the tree is returned to it. No branches are kept.
 
 ## Entries
@@ -566,3 +572,34 @@ gained by writing the relation as a matrix and computing it on demand. The secon
 139,128.8 to **122,877.1**, median 104,040 to **81,989**, top-100 3 to 4, top-1000 6 to 8 - so the
 longer context is worth **22,051 ranks at the median**, and it is still **80 times worse** than the
 count. Stopped there rather than tuning it, as ordered.
+
+### 31. The two-layer form: a hidden layer of k classes between the words
+Rule: stated before measuring. `G` is word to class: the k classes are the k most frequent words, and
+every word is assigned to the seed whose row has the largest cosine with its own row, ties to the smaller
+seed, and a word that shares no column with any seed goes to the first seed's class. `H` is class to
+word: the class row is the sum of the rows of the words in the class, which is the counts and nothing
+else. The prediction is `logits = H x (G x context)`, so the logits are the class row of the context
+word, and a stable softmax over the logits with the largest subtracted at temperature 1 orders the
+candidates. Nothing is trained: G and H are computed from the counts and the rows. The control is the
+count alone with the vocabulary's index breaking its ties. Same sample as entries 20 to 30: every 50th
+position from the first, 179 positions with the true word in the vocabulary.
+Number: **k 64**: H holds 629,247 non-zero entries, 7,550,964 bytes; the class row carries **16,677.18**
+times the mass of the word's own row, so the word's own row is **0.00006** of the class row; built in 0.2
+s; top-1 **17 of 179**, top-10 24, top-100 40, top-1000 67, mean rank **64,910.7**, median rank
+**13,478**. **k 256**: 722,687 entries, 8,672,244 bytes; **7,696.05** times the mass, own row **0.00013**;
+0.3 s; top-1 **17**, top-10 29, top-100 48, top-1000 77, mean rank **61,192.5**, median rank **3,254**.
+**k 1,024**: 799,394 entries, 9,592,728 bytes; **4,995.22** times the mass, own row **0.00020**; 0.8 s;
+top-1 **19**, top-10 40, top-100 61, top-1000 87, mean rank **54,026.4**, median rank **1,427**. The
+control in the same run: top-1 **21**, top-10 42, top-100 60, top-1000 87, mean rank **55,047.2**, median
+rank **1,342**. Positions with no evidence at all: **27 at every k**, the same as the plain count, because
+those positions' previous word is not in the vocabulary at all. Cost: the whole run 3.6 s, M built in 0.4
+s.
+Verdict: **no k beats the plain count, and the hidden layer does not earn its cost.** The median is
+**13,478, 3,254 and 1,427** against 1,342, so the closest, k 1,024, is still **85 ranks short**, and the
+small k are far worse (12,136 and 1,912 ranks short). k 1,024 does beat the mean by **1,020.8** and
+top-100 by 1, is level at top-1000, and loses top-1 by 2 and top-10 by 2. The two numbers asked for: the
+class row loses **no** count, because it is a sum that contains the word's own row, so what a small k
+costs is dilution and not missing mass - the class row is **16,677.18, 7,696.05 and 4,995.22** times the
+word's own row - and the positions with no evidence stay at **27** at every k, so the hidden layer fills
+none of them either. A layer of 1,024 classes costs 9.6 MB of H and 0.8 s and returns 85 ranks at the
+median worse than the plain count it was built from.
