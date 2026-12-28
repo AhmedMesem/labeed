@@ -473,34 +473,21 @@ mod tests {
     }
 
     #[test]
-    fn a_small_d_collides_and_that_is_why_32_is_chosen() {
-        let mut seen = std::collections::HashMap::new();
-        let mut clashes = 0usize;
-        for b in 0..=255u8 {
-            for position in 0..=40usize {
-                if seen
-                    .insert(point_at(b, position, (8, 0)), (b, position))
-                    .is_some()
-                {
-                    clashes += 1;
-                }
-            }
-        }
-        assert_eq!(
-            clashes, 4440,
-            "d = 8 clashes, which is why it is not the choice"
-        );
-    }
-
-    #[test]
-    fn a_point_returns_its_byte_and_its_position() {
-        for b in 0..=255u8 {
+    fn a_point_returns_its_character_and_its_position() {
+        for n in [0x0627u32, 0x0643, 0x062a, 0x0628, 0x41, 0x1F600] {
             for position in 0..=30usize {
-                let p = point_at(b, position, D);
+                let p = point_of_char(n, position);
+                assert_eq!(p.0, n as i64, "the value part is the character's number");
+                assert_eq!(p.1, 0, "the number sits on the first axis");
+                assert_eq!(p.2, -p.0, "the three value coordinates sum to zero");
+                assert_eq!(p.3, position as i64, "the e part is the place in the word");
+                assert_eq!(p.4, 0);
+                assert_eq!(p.5, -p.3);
+                let word = char::from_u32(n).unwrap().to_string();
                 assert_eq!(
-                    byte_and_position(p, D, 30),
-                    Some((b, position)),
-                    "byte {b} at {position}"
+                    decode_word(&word_points(word.as_bytes())),
+                    word.as_bytes(),
+                    "character {n:#x} at {position}"
                 );
             }
         }
@@ -520,11 +507,11 @@ mod tests {
             plain, plain2,
             "the anagram pair must collide without the position"
         );
-        // with position they are different sets, and the distance is not zero
-        let sa = word_set(a, D);
-        let sb = word_set(b, D);
+        // with the place inside the point they are different sets, and the distance is not zero
+        let sa = word_points(a);
+        let sb = word_points(b);
         assert_ne!(sa, sb);
-        assert!(distance(&sa, &sb) > 0);
+        assert!(chamfer_dual(&sa, &sb) > 0);
     }
 
     #[test]
@@ -536,9 +523,9 @@ mod tests {
             2,
             "the closest pair of the corpus must be 2 apart"
         );
-        assert_eq!(size(&s), 6);
-        assert_eq!(size(&t), 6);
-        assert_eq!(size(&intersection(&s, &t)), 5);
+        assert_eq!(size(&s), 3, "three characters, three numbers");
+        assert_eq!(size(&t), 3);
+        assert_eq!(size(&intersection(&s, &t)), 2, "the م and the ن are shared");
     }
 
     #[test]
