@@ -1070,26 +1070,27 @@ pub fn run() {
 }
 
 mod model {
-//! The state is the matrix, and the words are grouped by the similarity of their rows.
+//! The matrix as a function of the points, not as stored counts.
 //!
-//! M is the transition matrix over the corpus's whole vocabulary and it is the whole state: the list of
-//! words read is dropped, and M does not grow as the text is read. Two rows with a large cosine are two
-//! words used alike. Each word keeps its most similar rows as its group, and a candidate is scored by
-//! its own count after the context word plus its group's counts after that word, so a word never seen
-//! after this context can still be reached through the words used like it.
+//! A cell `(i, j)` is `SCALE / (1 + d)`, where `d` is the symmetric Chamfer distance on the lattice
+//! between the points of word `i` and the points of word `j`, so the cell is computed from the two
+//! words' points and nothing else and no count is stored anywhere. The row of a word is computed on
+//! demand, and a longer context costs another row computation instead of a bigger matrix: the two-step
+//! score multiplies the rows of the two words before the position.
 //!
 //!     CORPUS=/tmp/corpus/slice24.txt EVAL=/tmp/corpus/w100k24.txt ./target/release/rutrix
 //!
 //! Every number printed here carries the slice it was measured on and the seed on the same line.
 use std::collections::HashMap;
 
+use super::arithmetic::DualPoint;
+use super::representation::{chamfer_dual, word_points};
+
 /// The sampling: every this many positions is scored against the whole vocabulary.
 const SAMPLE: usize = 50;
 
-/// The most frequent words the row similarity is computed over, and the most neighbours a word keeps.
-const SIMILAR_WORDS: usize = 3_000;
-const NEIGHBOURS: usize = 10;
-
+/// The scale of a cell: every cell is a whole number of `1 / SCALE`.
+const SCALE: i128 = 1_000;
 
 /// The words of a text, in order, split on the spaces: the same words every measurement on this line
 /// has been taken on.
@@ -1202,14 +1203,14 @@ pub fn run() {
     }
 
     println!(
-        "SETTINGS|corpus {corpus_path} sha {} {} bytes|eval {eval_path} sha {} {} bytes|seed {seed}|the state is the matrix M alone, M[i][j] the number of times word j came after word i in the corpus, kept sparse, and the list of words read is dropped as the state|the similarity of two rows is the cosine between them, the dot product of the two rows over the square root of the product of their own dot products, so a frequent word's length does not dominate|the neighbours of a word are the {NEIGHBOURS} rows with the largest cosine above zero, over the {SIMILAR_WORDS} most frequent words|variant A scores a candidate by its own count after the context word plus the mean of its group's counts after the context word, weight 1|variant B scores a candidate by its own count plus the mean of the context word's group's counts of it, which is the only one of the two that can fill a row that is empty|both are kept as fractions and compared exactly by cross multiplication|the control is the count alone with the vocabulary's index breaking its ties|sampled every {SAMPLE}th position from the first, the first position excluded|measured",
+        "SETTINGS|corpus {corpus_path} sha {} {} bytes|eval {eval_path} sha {} {} bytes|seed {seed}|the vocabulary is every distinct word of the corpus|a cell (i, j) is SCALE/(1 + d), where d is the symmetric Chamfer distance on the lattice between the points of word i and the points of word j, so the cell is a function of the two words' points and nothing else|SCALE is {SCALE}|the row of a word is computed on demand from that function and never stored|the one-step score is the row of the word before the position; the two-step score multiplies the rows of the two words before it, so a candidate has to be close to both|both are kept as fractions and compared exactly by cross multiplication|the control is the count of entries 22 and 24 on the identical sample, quoted rather than rebuilt, because building it would store the counts and this build stores nothing beyond the vocabulary|sampled every {SAMPLE}th position from the first, the first position excluded|measured",
         sha256(&corpus),
         corpus.len(),
         sha256(&eval),
         eval.len()
     );
 
-    // the vocabulary, and how often each word appears
+    // the vocabulary, and the points of every candidate: the only thing held
     let mut index: HashMap<&str, u32> = HashMap::new();
     let mut vocabulary: Vec<&str> = Vec::new();
     for word in &train_words {
@@ -1218,220 +1219,68 @@ pub fn run() {
             vocabulary.push(word.as_str());
         }
     }
-    let unknown = u32::MAX;
-    let index_of = |w: &str| -> u32 { index.get(w).copied().unwrap_or(unknown) };
     let count_of_words = vocabulary.len();
-    let mut frequency: Vec<u32> = vec![0; count_of_words];
-    for word in &train_words {
-        let at = index_of(word);
-        if at != unknown {
-            frequency[at as usize] += 1;
-        }
-    }
-    println!(
-        "VOCABULARY|{count_of_words} distinct words in the corpus|chance for top-1 is 1 in {count_of_words}|the similarity is computed over the {SIMILAR_WORDS} most frequent words|measured"
-    );
-
-    // M, the whole state
     let started = std::time::Instant::now();
-    let mut pairs: HashMap<u64, u32> = HashMap::new();
-    for pair in train_words.windows(2) {
-        let key = ((index_of(&pair[0]) as u64) << 32) | index_of(&pair[1]) as u64;
-        *pairs.entry(key).or_insert(0) += 1;
+    let candidates: Vec<Vec<DualPoint>> = vocabulary
+        .iter()
+        .map(|w| word_points(w.as_bytes()))
+        .collect();
+    let mut point_total = 0u64;
+    for points in &candidates {
+        point_total += points.len() as u64;
     }
-    let mut rows: Vec<Vec<(u32, u32)>> = vec![Vec::new(); count_of_words];
-    for (key, count) in &pairs {
-        rows[(key >> 32) as usize].push((*key as u32, *count));
-    }
-    let built = started.elapsed().as_secs_f64();
     println!(
-        "MATRIX|{} non-zero entries in M over {} words|{} bytes at a u32 column with a u32 count|built in {:.1} s|the state is fixed: M does not grow as the text is read, the vocabulary and its counts are fixed before the first position|measured",
-        pairs.len(),
-        count_of_words,
-        pairs.len() * 12,
-        built
+        "VOCABULARY|{count_of_words} distinct words in the corpus|chance for top-1 is 1 in {count_of_words}|{point_total} points over the vocabulary|{} bytes for the candidate point sets at 48 bytes a point|nothing else is held|measured",
+        point_total * 48
     );
 
-    // the most frequent words, and the submatrix over them
-    let mut order: Vec<u32> = (0..count_of_words as u32).collect();
-    order.sort_by(|a, b| {
-        frequency[*b as usize]
-            .cmp(&frequency[*a as usize])
-            .then(a.cmp(b))
-    });
-    let chosen = &order[..SIMILAR_WORDS];
-    let mut local: Vec<u32> = vec![u32::MAX; count_of_words];
-    for (at, word) in chosen.iter().enumerate() {
-        local[*word as usize] = at as u32;
-    }
-    let mut column: Vec<Vec<(u32, u32)>> = vec![Vec::new(); SIMILAR_WORDS];
-    for (at, word) in chosen.iter().enumerate() {
-        for (column_word, count) in &rows[*word as usize] {
-            let there = local[*column_word as usize];
-            if there != u32::MAX {
-                column[there as usize].push((at as u32, *count));
-            }
-        }
-    }
-    // the Gram matrix: how much two rows share, over the words they share
-    let mut gram: Vec<u64> = vec![0; SIMILAR_WORDS * SIMILAR_WORDS];
-    let mut shared_pairs = 0u64;
-    for entries in &column {
-        for (first, first_count) in entries {
-            for (second, second_count) in entries {
-                gram[*first as usize * SIMILAR_WORDS + *second as usize] +=
-                    (*first_count as u64) * (*second_count as u64);
-                shared_pairs += 1;
-            }
-        }
-    }
-    let mut neighbours: Vec<Vec<u32>> = vec![Vec::new(); SIMILAR_WORDS];
-    let mut with_neighbours = 0usize;
-    let mut neighbour_total = 0u64;
-    let mut largest = 0usize;
-    for at in 0..SIMILAR_WORDS {
-        let own = gram[at * SIMILAR_WORDS + at];
-        if own == 0 {
-            continue;
-        }
-        let mut scored: Vec<(f64, u32)> = Vec::new();
-        for other in 0..SIMILAR_WORDS {
-            if other == at {
-                continue;
-            }
-            let both = gram[at * SIMILAR_WORDS + other];
-            if both == 0 {
-                continue;
-            }
-            let theirs = gram[other * SIMILAR_WORDS + other];
-            if theirs == 0 {
-                continue;
-            }
-            let cosine = both as f64 / ((own as f64) * (theirs as f64)).sqrt();
-            if cosine > 0.0 {
-                scored.push((cosine, other as u32));
-            }
-        }
-        scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
-        neighbours[at] = scored.iter().take(NEIGHBOURS).map(|(_, w)| *w).collect();
-        if !neighbours[at].is_empty() {
-            with_neighbours += 1;
-            neighbour_total += neighbours[at].len() as u64;
-            if neighbours[at].len() > largest {
-                largest = neighbours[at].len();
-            }
-        }
-    }
-    let similarity_seconds = started.elapsed().as_secs_f64();
-    println!(
-        "GROUPS|{with_neighbours} of the {SIMILAR_WORDS} words have at least one neighbour|the neighbour sets hold {:.1} words on average and at most {largest}|{shared_pairs} shared-row pairs were counted|{:.1} s|measured",
-        neighbour_total as f64 / with_neighbours.max(1) as f64,
-        similarity_seconds
-    );
-
-    let mut group_size: Vec<u32> = vec![0; count_of_words];
-    for at_local in 0..SIMILAR_WORDS {
-        group_size[chosen[at_local] as usize] = neighbours[at_local].len() as u32;
-    }
-    let mut counts: Vec<u32> = vec![0; count_of_words];
-    let mut group_sum: Vec<u32> = vec![0; count_of_words];
-    let mut from_context: Vec<u32> = vec![0; count_of_words];
-    let mut ranks: [Vec<u32>; 3] = [Vec::new(), Vec::new(), Vec::new()];
-    let mut empty_positions = 0usize;
-    let mut filled_a = 0usize;
-    let mut filled_b = 0usize;
+    let mut first_distance: Vec<i128> = vec![0; count_of_words];
+    let mut second_distance: Vec<i128> = vec![0; count_of_words];
+    let mut ranks: [Vec<u32>; 2] = [Vec::new(), Vec::new()];
     let mut scored = 0usize;
     let mut unranked = 0usize;
-    let mut compared = 0u64;
+    let mut chamfers = 0u64;
     for (at, word) in held_words.iter().enumerate() {
         if at % SAMPLE == 0 && at > 0 {
             match index.get(word.as_str()) {
                 Some(target) => {
                     let target = *target as usize;
-                    let previous_word = index_of(&held_words[at - 1]);
-                    for value in counts.iter_mut() {
-                        *value = 0;
-                    }
-                    if previous_word != unknown {
-                        for (column_word, count) in &rows[previous_word as usize] {
-                            counts[*column_word as usize] = *count;
+                    // the two rows, computed on demand and never stored
+                    let context = word_points(held_words[at - 1].as_bytes());
+                    let earlier = if at >= 2 {
+                        word_points(held_words[at - 2].as_bytes())
+                    } else {
+                        Vec::new()
+                    };
+                    for (k, candidate) in candidates.iter().enumerate() {
+                        first_distance[k] = chamfer_dual(&context, candidate);
+                        chamfers += 1;
+                        second_distance[k] = if earlier.is_empty() {
+                            0
+                        } else {
+                            chamfer_dual(&earlier, candidate)
+                        };
+                        if !earlier.is_empty() {
+                            chamfers += 1;
                         }
                     }
-                    // variant A: the candidate's own group
-                    for value in group_sum.iter_mut() {
-                        *value = 0;
-                    }
-                    for at_local in 0..SIMILAR_WORDS {
-                        if neighbours[at_local].is_empty() {
-                            continue;
-                        }
-                        let mut total = 0u32;
-                        for other in &neighbours[at_local] {
-                            total += counts[chosen[*other as usize] as usize];
-                        }
-                        group_sum[chosen[at_local] as usize] = total;
-                    }
-                    // variant B: the context word's group
-                    for value in from_context.iter_mut() {
-                        *value = 0;
-                    }
-                    let mut context_group = 0u32;
-                    if previous_word != unknown {
-                        let at_local = local[previous_word as usize];
-                        if at_local != u32::MAX {
-                            for other in &neighbours[at_local as usize] {
-                                let row_of = chosen[*other as usize];
-                                for (column_word, count) in &rows[row_of as usize] {
-                                    from_context[*column_word as usize] += *count;
-                                }
-                                context_group += 1;
-                            }
-                        }
-                    }
-                    let mut any_count = false;
-                    for value in counts.iter() {
-                        if *value > 0 {
-                            any_count = true;
-                            break;
-                        }
-                    }
-                    if !any_count {
-                        empty_positions += 1;
-                        if group_sum.iter().any(|v| *v > 0) {
-                            filled_a += 1;
-                        }
-                        if from_context.iter().any(|v| *v > 0) {
-                            filled_b += 1;
-                        }
-                    }
-                    // the three rankings, each on the same candidates
-                    let target_size = group_size[target].max(1) as u64;
-                    let own_a = counts[target] as u64 * group_size[target] as u64
-                        + group_sum[target] as u64;
-                    let own_b = counts[target] as u64 * context_group.max(1) as u64
-                        + from_context[target] as u64;
-                    let mut better = [0u32; 3];
+                    let own_first = 1 + first_distance[target];
+                    let own_second = 1 + second_distance[target];
+                    let own_product = own_first * own_second;
+                    let mut better = [0u32; 2];
                     for k in 0..count_of_words {
-                        let c = counts[k];
-                        if c > counts[target] || (c == counts[target] && k < target) {
+                        let first = 1 + first_distance[k];
+                        if first < own_first || (first == own_first && k < target) {
                             better[0] += 1;
                         }
-                        let left_a = c as u64 * group_size[k] as u64 + group_sum[k] as u64;
-                        let left = left_a * target_size;
-                        let right = own_a * group_size[k].max(1) as u64;
-                        if left > right || (left == right && k < target) {
+                        let second = 1 + second_distance[k];
+                        let product = first * second;
+                        if product < own_product || (product == own_product && k < target) {
                             better[1] += 1;
                         }
-                        let left_b = c as u64 * context_group.max(1) as u64
-                            + from_context[k] as u64;
-                        if left_b > own_b || (left_b == own_b && k < target) {
-                            better[2] += 1;
-                        }
-                        compared += 1;
                     }
-                    for f in 0..3 {
-                        ranks[f].push(better[f] + 1);
-                    }
+                    ranks[0].push(better[0] + 1);
+                    ranks[1].push(better[1] + 1);
                     scored += 1;
                 }
                 None => unranked += 1,
@@ -1446,11 +1295,8 @@ pub fn run() {
         unranked,
         count_of_words
     );
-    println!(
-        "EVIDENCE|{empty_positions} of {scored} positions have no evidence from the count at all|the candidate's group fills {filled_a} of them|the context word's group fills {filled_b} of them|measured"
-    );
-    let names = ["count_control", "group_of_candidate", "group_of_context"];
-    for f in 0..3 {
+    let names = ["row_on_demand", "two_step"];
+    for f in 0..2 {
         let mut sorted = ranks[f].clone();
         sorted.sort_unstable();
         let n = sorted.len().max(1);
@@ -1471,10 +1317,9 @@ pub fn run() {
         );
     }
     println!(
-        "COST|{compared} comparisons over {scored} positions in {:.1} s|M is {} bytes and the Gram matrix over the {SIMILAR_WORDS} words is {} bytes|measured",
+        "COST|{chamfers} chamfer computations over {scored} positions in {:.1} s, which is {:.2} s a position|nothing is stored beyond the vocabulary|measured",
         spent,
-        pairs.len() * 12,
-        SIMILAR_WORDS * SIMILAR_WORDS * 8
+        spent / scored.max(1) as f64
     );
 
 }
