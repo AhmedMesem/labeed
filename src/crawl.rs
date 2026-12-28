@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 use sigha_net::url::Url;
 
 use crate::fetch::{self, Options as FetchOptions};
-use crate::hex::Counter;
+use crate::counter::Counter;
 use crate::html::Reader;
 
 /// What a crawl is told to do.
@@ -58,8 +58,8 @@ impl Default for Plan {
             depth: 1,
             interval: Duration::from_millis(1000),
             held_out_every: 8,
-            order: crate::hex::STREAM_ORDER,
-            cap: crate::hex::STREAM_CAP,
+            order: crate::counter::STREAM_ORDER,
+            cap: crate::counter::STREAM_CAP,
             checkpoint: default_checkpoint("web"),
             save_every: 16,
             max_failures: 6,
