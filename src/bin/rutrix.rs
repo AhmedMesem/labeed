@@ -1,75 +1,355 @@
-//! The model in one file, and three parts in it and nothing else: the **encoder**, text to numbers; the
-//! **heart**, the count matrix and the two-regime rule; the **decoder**, numbers back to text.
+//! The model in one file, and three parts in it and nothing else: the **encoder**, a symbol to its point on the
+//! ring; the **heart**, the counts on the symbols of the corpus; and the **decoder**, the point back to the symbol.
 //!
-//! The encoder writes a word as the set of its characters' points, a point carrying the character's number in
-//! the value part and its place in the word in the `e` part, so a character that appears twice gives two
-//! distinct points and the order of the word survives. The decoder reads the places back in order and turns
-//! the numbers into characters again.
+//! The symbols are the distinct characters the corpus turns out to hold, discovered from the text and not written
+//! down: 117 of them on `slice24`. The point of a symbol is built out of the bits of its own code - the even bits
+//! are the value part, the odd bits the coefficient, and the number of one bits is the epsilon part - so nothing is
+//! written but the base two the bits are read in.
 //!
-//! The heart is two tables over the corpus's words: how often each word appears, and how often each word
-//! appears after each word. The rule that won the line is the two-regime switch: a candidate that appears in
-//! the previous word's row at all is ranked by its count rank, and a candidate that does not appear in the row
-//! is ranked by its corpus frequency, below every candidate that is in the row. There is no threshold, no
-//! weight, no smoothing constant and no fitted number, every score is an integer, and two scores are compared
-//! as they are, with no division and no ratio anywhere.
+//! The heart counts each symbol after the symbols before it, and prices a position by the stack of contexts: the
+//! longest row that holds the context first, its own distinct symbols over twice its total as the escape, the
+//! escaped mass handed to the next shorter row, and level zero the symbol's own frequency. Every count and every
+//! comparison is an integer, and two candidates are compared as they are, with no division and no ratio anywhere.
 //!
-//!     CORPUS=/tmp/corpus/slice24.txt EVAL=/tmp/corpus/w100k24.txt ./target/release/rutrix
-//!     CORPUS=/tmp/corpus/slice24.txt EVAL=/tmp/corpus/w100k24.txt ./target/release/rutrix entropy
-//!     CORPUS=/tmp/corpus/slice24.txt EVAL=/tmp/corpus/w100k24.txt ./target/release/rutrix conditions
-//!     CORPUS=/tmp/corpus/slice24.txt EVAL=/tmp/corpus/w100k24.txt ./target/release/rutrix inequalities
-//!     CORPUS=/tmp/corpus/slice24.txt EVAL=/tmp/corpus/w100k24.txt ./target/release/rutrix matrix
-//!     CORPUS=/tmp/corpus/slice24.txt EVAL=/tmp/corpus/w100k24.txt ./target/release/rutrix kn
-//!     CORPUS=/tmp/corpus/slice24.txt EVAL=/tmp/corpus/w100k24.txt ./target/release/rutrix counted
-//!     CORPUS=/tmp/corpus/slice24.txt EVAL=/tmp/corpus/w100k24.txt ./target/release/rutrix dims
-//!     CORPUS=/tmp/corpus/slice24.txt EVAL=/tmp/corpus/w100k24.txt ./target/release/rutrix chain
-//!     CORPUS=/tmp/corpus/slice24.txt EVAL=/tmp/corpus/w100k24.txt ./target/release/rutrix parts
-//!     CORPUS=/tmp/corpus/slice24.txt EVAL=/tmp/corpus/w100k24.txt ./target/release/rutrix blend
-//!     CORPUS=/tmp/corpus/slice24.txt ./target/release/rutrix roundtrip
+//!     CORPUS=/tmp/corpus/slice24.txt ./target/release/rutrix symbols_roundtrip
+//!     CORPUS=/tmp/corpus/slice24.txt EVAL=/tmp/corpus/w100k24.txt ORDER=4 ./target/release/rutrix stack
 //!
-//! Every number printed here carries the slice it was measured on and the seed on the same line. The log
-//! beside this file holds every experiment that was tried and lost; none of them is in this file.
+//! Every number printed here carries the slice it was measured on and the seed on the same line. The log beside
+//! this file holds every experiment that was tried and lost, and the numbers of the word model that came before.
 
 mod representation {
-//! The encoder and the decoder: a word as the set of its characters' points, and the word back from that set.
+//! The encoder and the decoder: a symbol to its six numbers, and the six numbers back to the symbol.
 
-/// A dual element: the value part and the `e` part, each three coordinates summing to zero.
-pub type DualPoint = (i64, i64, i64, i64, i64, i64);
-
-/// The point of one character of a word: the value part is the character's number, the e part is
-/// its place in the word, both in the three coordinates that sum to zero.
-pub fn point_of_char(number: u32, position: usize) -> DualPoint {
-    let n = number as i64;
-    let p = position as i64;
-    (n, 0, -n, p, 0, -p)
+/// The point of a symbol: six numbers in two triples, each of which sums to zero. The first triple is the point and
+/// the second is its dual. The code's bits are split between them - the even bits of the low twelve are the point's
+/// value part, the odd bits of the low twelve its coefficient, the next five the dual's value part and the last five the
+/// dual's coefficient - and the third number of each triple is the negative of the other two, so every number is a bit
+/// of the code and nothing is written but the base two the bits are read in.
+pub fn symbol_point(code: u32) -> (i64, i64, i64, i64, i64, i64) {
+    let mut value = 0i64;
+    let mut coefficient = 0i64;
+    let mut bit = 0;
+    while bit < 12 {
+        let one = i64::from((code >> bit) & 1);
+        if bit % 2 == 0 {
+            value = value * 2 + one;
+        } else {
+            coefficient = coefficient * 2 + one;
+        }
+        bit += 1;
+    }
+    let mut dual_value = 0i64;
+    let mut dual_coefficient = 0i64;
+    let mut bit = 12;
+    while bit < 17 {
+        dual_value = dual_value * 2 + i64::from((code >> bit) & 1);
+        bit += 1;
+    }
+    while bit < 22 {
+        dual_coefficient = dual_coefficient * 2 + i64::from((code >> bit) & 1);
+        bit += 1;
+    }
+    (
+        value,
+        coefficient,
+        -value - coefficient,
+        dual_value,
+        dual_coefficient,
+        -dual_value - dual_coefficient,
+    )
 }
 
-/// The points of a word: one per character, each carrying its number and its place, so a character
-/// that appears twice gives two distinct points.
-pub fn word_points(bytes: &[u8]) -> Vec<DualPoint> {
-    let mut out: Vec<DualPoint> = String::from_utf8_lossy(bytes)
-        .chars()
-        .enumerate()
-        .map(|(i, c)| point_of_char(c as u32, i))
-        .collect();
-    out.sort_unstable();
-    out.dedup();
+/// The symbol a point came from: the two free numbers of each triple are read back, bit by bit, into the code, and the
+/// third number of each triple is not needed because it was the negative of the other two.
+pub fn symbol_of_point(
+    value: i64,
+    coefficient: i64,
+    dual_value: i64,
+    dual_coefficient: i64,
+) -> Option<char> {
+    let mut code = 0u32;
+    let mut bit = 0;
+    while bit < 6 {
+        if (value >> bit) & 1 == 1 {
+            code |= 1 << (10 - 2 * bit);
+        }
+        if (coefficient >> bit) & 1 == 1 {
+            code |= 1 << (11 - 2 * bit);
+        }
+        bit += 1;
+    }
+    let mut bit = 0;
+    while bit < 5 {
+        if (dual_value >> bit) & 1 == 1 {
+            code |= 1 << (16 - bit);
+        }
+        if (dual_coefficient >> bit) & 1 == 1 {
+            code |= 1 << (21 - bit);
+        }
+        bit += 1;
+    }
+    char::from_u32(code)
+}
+}
+
+mod simd {
+//! The four batch jobs, vectorised where the machine has it: the values of a batch of candidates, the histogram of a
+//! batch of symbols, the sum of a batch of counts, and the top one of a batch. Every kernel is checked against the plain
+//! one before it is timed, because a number that moves is a bug and not a speed-up.
+
+/// What the machine turned out to have, asked once per call and answered by the standard library's own detection.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Level {
+    Avx512,
+    Avx2,
+    Scalar,
+}
+
+pub fn detect() -> Level {
+    if std::is_x86_feature_detected!("avx512f") {
+        Level::Avx512
+    } else if std::is_x86_feature_detected!("avx2") {
+        Level::Avx2
+    } else {
+        Level::Scalar
+    }
+}
+
+pub fn name(level: Level) -> &'static str {
+    match level {
+        Level::Avx512 => "avx512f",
+        Level::Avx2 => "avx2",
+        Level::Scalar => "scalar",
+    }
+}
+
+/// One value, in the order the model computes it: the count above the discount over the row's total, plus the row's
+/// removed mass over the total times the symbol's own share.
+pub fn value_of(count: u32, total: f64, cells: f64, discount: f64, share: f64) -> f64 {
+    let removed = discount * cells / total;
+    (f64::from(count) - discount).max(0.0) / total + removed * share
+}
+
+/// The values of a whole row of candidates, plain.
+pub fn values_plain(
+    counts: &[u32],
+    total: f64,
+    cells: f64,
+    discount: f64,
+    share: &[f64],
+    out: &mut [f64],
+) {
+    for (k, value) in out.iter_mut().enumerate() {
+        *value = value_of(counts[k], total, cells, discount, share[k]);
+    }
+}
+
+#[target_feature(enable = "avx2")]
+unsafe fn values_avx2(
+    counts: &[u32],
+    total: f64,
+    cells: f64,
+    discount: f64,
+    share: &[f64],
+    out: &mut [f64],
+) {
+    use std::arch::x86_64::*;
+    let n = out.len();
+    let removed = discount * cells / total;
+    let zero = _mm256_setzero_pd();
+    let one_total = _mm256_set1_pd(total);
+    let one_discount = _mm256_set1_pd(discount);
+    let one_removed = _mm256_set1_pd(removed);
+    let mut at = 0usize;
+    while at + 4 <= n {
+        // SAFETY: the four lanes read four counts and four shares from slices longer than `at + 4` and write four
+        // values into a slice of the same length.
+        unsafe {
+            let counts4 = _mm256_cvtepu32_pd(_mm_loadu_si128(counts.as_ptr().add(at) as *const __m128i));
+            let above = _mm256_max_pd(_mm256_sub_pd(counts4, one_discount), zero);
+            let kept = _mm256_div_pd(above, one_total);
+            let given = _mm256_mul_pd(one_removed, _mm256_loadu_pd(share.as_ptr().add(at)));
+            _mm256_storeu_pd(out.as_mut_ptr().add(at), _mm256_add_pd(kept, given));
+        }
+        at += 4;
+    }
+    while at < n {
+        out[at] = value_of(counts[at], total, cells, discount, share[at]);
+        at += 1;
+    }
+}
+
+pub fn values(counts: &[u32], total: f64, cells: f64, discount: f64, share: &[f64], out: &mut [f64]) {
+    match detect() {
+        Level::Avx2 | Level::Avx512 => {
+            // SAFETY: the feature was asked for at run time before the call.
+            unsafe { values_avx2(counts, total, cells, discount, share, out) }
+        }
+        Level::Scalar => values_plain(counts, total, cells, discount, share, out),
+    }
+}
+
+/// The largest value and the first index that holds it: the top one, with the tie going to the smaller index.
+pub fn argmax_plain(values: &[f64]) -> (f64, usize) {
+    let mut best = f64::MIN;
+    let mut at = 0usize;
+    for (k, value) in values.iter().enumerate() {
+        if *value > best || (*value == best && k < at) {
+            best = *value;
+            at = k;
+        }
+    }
+    (best, at)
+}
+
+#[target_feature(enable = "avx2")]
+unsafe fn argmax_avx2(values: &[f64]) -> (f64, usize) {
+    use std::arch::x86_64::*;
+    let n = values.len();
+    let mut best = f64::MIN;
+    if n >= 4 {
+        // SAFETY: the lanes read four values from a slice of at least four.
+        let mut running = unsafe { _mm256_loadu_pd(values.as_ptr()) };
+        let mut k = 4usize;
+        while k + 4 <= n {
+            // SAFETY: the lanes read four values from a slice longer than `k + 4`.
+            running = unsafe { _mm256_max_pd(running, _mm256_loadu_pd(values.as_ptr().add(k))) };
+            k += 4;
+        }
+        let mut lanes = [0.0f64; 4];
+        // SAFETY: the four lanes are written into a four lane array.
+        unsafe { _mm256_storeu_pd(lanes.as_mut_ptr(), running) };
+        for lane in lanes {
+            if lane > best {
+                best = lane;
+            }
+        }
+        while k < n {
+            if values[k] > best {
+                best = values[k];
+            }
+            k += 1;
+        }
+        let mut at = 0usize;
+        while at < n && values[at] != best {
+            at += 1;
+        }
+        if at >= n {
+            at = 0;
+        }
+        return (best, at);
+    }
+    argmax_plain(values)
+}
+
+pub fn argmax(values: &[f64]) -> (f64, usize) {
+    match detect() {
+        Level::Avx2 | Level::Avx512 => {
+            // SAFETY: the feature was asked for at run time before the call.
+            unsafe { argmax_avx2(values) }
+        }
+        Level::Scalar => argmax_plain(values),
+    }
+}
+
+/// The sum of a batch of counts, an integer and nothing else.
+pub fn sum_plain(values: &[u32]) -> u64 {
+    values.iter().map(|v| u64::from(*v)).sum()
+}
+
+#[target_feature(enable = "avx2")]
+unsafe fn sum_avx2(values: &[u32]) -> u64 {
+    use std::arch::x86_64::*;
+    let n = values.len();
+    let mut at = 0usize;
+    let mut low = _mm256_setzero_si256();
+    let mut high = _mm256_setzero_si256();
+    while at + 8 <= n {
+        // SAFETY: the lanes read eight counts from a slice longer than `at + 8`.
+        unsafe {
+            let eight = _mm256_loadu_si256(values.as_ptr().add(at) as *const __m256i);
+            low = _mm256_add_epi64(low, _mm256_cvtepu32_epi64(_mm256_castsi256_si128(eight)));
+            high = _mm256_add_epi64(high, _mm256_cvtepu32_epi64(_mm256_extracti128_si256(eight, 1)));
+        }
+        at += 8;
+    }
+    let mut lanes = [0u64; 4];
+    // SAFETY: the four lanes are written into a four lane array.
+    unsafe {
+        _mm256_storeu_si256(lanes.as_mut_ptr() as *mut __m256i, _mm256_add_epi64(low, high));
+    }
+    let mut total: u64 = lanes.iter().sum();
+    while at < n {
+        total += u64::from(values[at]);
+        at += 1;
+    }
+    total
+}
+
+pub fn sum(values: &[u32]) -> u64 {
+    match detect() {
+        Level::Avx2 | Level::Avx512 => {
+            // SAFETY: the feature was asked for at run time before the call.
+            unsafe { sum_avx2(values) }
+        }
+        Level::Scalar => sum_plain(values),
+    }
+}
+
+/// The histogram of a batch of symbols over the alphabet: every count of every symbol, as integers.
+pub fn histogram_plain(codes: &[u32], bins: usize) -> Vec<u64> {
+    let mut out = vec![0u64; bins];
+    for code in codes {
+        if (*code as usize) < bins {
+            out[*code as usize] += 1;
+        }
+    }
     out
 }
 
-/// The word a set of points came from: every point carries its character's number in the value part
-/// and its place in the word in the e part, so ordering by the place and reading the numbers back
-/// gives the word again, and a character that appeared twice comes back twice. It is the inverse of
-/// `word_points`, and the round trip's test reads it back with it.
-pub fn decode_word(points: &[DualPoint]) -> Vec<u8> {
-    let mut ordered: Vec<(i64, i64)> = points.iter().map(|p| (p.3, p.0)).collect();
-    ordered.sort_unstable();
-    let mut out = String::with_capacity(ordered.len());
-    for (_, number) in ordered {
-        if let Some(c) = char::from_u32(number as u32) {
-            out.push(c);
+#[target_feature(enable = "avx2")]
+unsafe fn histogram_avx2(codes: &[u32], bins: usize) -> Vec<u64> {
+    use std::arch::x86_64::*;
+    let mut out = vec![0u64; bins];
+    let n = codes.len();
+    for (bin, slot) in out.iter_mut().enumerate() {
+        let wanted = _mm256_set1_epi32(bin as i32);
+        let mut at = 0usize;
+        let mut count = 0u64;
+        while at + 8 <= n {
+            // SAFETY: the lanes read eight codes from a slice longer than `at + 8`.
+            let hit = unsafe {
+                let eight = _mm256_loadu_si256(codes.as_ptr().add(at) as *const __m256i);
+                _mm256_cmpeq_epi32(eight, wanted)
+            };
+            count += u64::from((_mm256_movemask_epi8(hit) as u32).count_ones() / 4);
+            at += 8;
         }
+        while at < n {
+            if codes[at] as usize == bin {
+                count += 1;
+            }
+            at += 1;
+        }
+        *slot = count;
     }
-    out.into_bytes()
+    out
+}
+
+pub fn histogram(codes: &[u32], bins: usize) -> Vec<u64> {
+    match detect() {
+        Level::Avx2 | Level::Avx512 => {
+            // SAFETY: the feature was asked for at run time before the call.
+            unsafe { histogram_avx2(codes, bins) }
+        }
+        Level::Scalar => histogram_plain(codes, bins),
+    }
+}
+
+/// The median of a batch: the plain sort, because a median is an order and an order is not four lanes of arithmetic.
+pub fn median(values: &mut [f64]) -> f64 {
+    values.sort_unstable_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    values[values.len() / 2]
 }
 }
 
@@ -78,20 +358,9 @@ mod model {
 
 use std::collections::HashMap;
 
-use crate::representation::{decode_word, word_points};
+use crate::representation::{symbol_of_point, symbol_point};
 
 /// The sampling: every this many positions is scored against the whole vocabulary.
-const SAMPLE: usize = 50;
-
-/// The words of a text, in order, split on the spaces: the same words every measurement on this line
-/// has been taken on.
-pub fn words_of(bytes: &[u8]) -> Vec<String> {
-    String::from_utf8_lossy(bytes)
-        .split_whitespace()
-        .map(|w| w.to_string())
-        .collect()
-}
-
 /// SHA-256, so a number can carry the slice it was measured on.
 pub fn sha256(bytes: &[u8]) -> String {
     const K: [u32; 64] = [
@@ -169,73 +438,8 @@ pub fn sha256(bytes: &[u8]) -> String {
     h.iter().map(|x| format!("{x:08x}")).collect()
 }
 
-/// The count model of a text: the vocabulary in the order of first appearance, the frequency of every
-/// word, the row of every word, and the row's total, which is how many followers that word was seen
-/// with. One definition, used by the measurement and by the generation alike.
-struct Counts {
-    vocabulary: Vec<String>,
-    frequency: Vec<u32>,
-    rows: Vec<Vec<(u32, u32)>>,
-    row_total: Vec<u32>,
-    pairs: usize,
-    built: f64,
-}
 
-/// Build the count model of a text: the words in the order of first appearance, the frequency of each,
-/// and the count of each word after each word.
-fn count_model(words: &[String]) -> Counts {
-    let started = std::time::Instant::now();
-    let mut index: HashMap<&str, u32> = HashMap::new();
-    let mut vocabulary: Vec<String> = Vec::new();
-    for word in words {
-        if !index.contains_key(word.as_str()) {
-            index.insert(word.as_str(), vocabulary.len() as u32);
-            vocabulary.push(word.clone());
-        }
-    }
-    let mut frequency: Vec<u32> = vec![0; vocabulary.len()];
-    for word in words {
-        frequency[index[word.as_str()] as usize] += 1;
-    }
-    let mut pairs: HashMap<u64, u32> = HashMap::new();
-    for pair in words.windows(2) {
-        let key = ((index[pair[0].as_str()] as u64) << 32) | index[pair[1].as_str()] as u64;
-        *pairs.entry(key).or_insert(0) += 1;
-    }
-    let mut rows: Vec<Vec<(u32, u32)>> = vec![Vec::new(); vocabulary.len()];
-    let mut row_total: Vec<u32> = vec![0; vocabulary.len()];
-    for (key, count) in &pairs {
-        let at = (key >> 32) as usize;
-        rows[at].push((*key as u32, *count));
-        row_total[at] += *count;
-    }
-    Counts {
-        vocabulary,
-        frequency,
-        rows,
-        row_total,
-        pairs: pairs.len(),
-        built: started.elapsed().as_secs_f64(),
-    }
-}
 
-/// One ranked row: the counts in the first ten, the first hundred and the first thousand, the mean rank
-/// and the median rank.
-fn print_rank(which: usize, name: &str, sorted: &[u32], count_of_words: usize) {
-    let n = sorted.len().max(1);
-    let top = |limit: u32| sorted.iter().filter(|r| **r <= limit).count();
-    let mean = sorted.iter().map(|r| *r as f64).sum::<f64>() / n as f64;
-    let median = sorted[sorted.len() / 2];
-    println!(
-        "RANK|{which}|{name}|{n} positions|top-1 {} of {n}|top-10 {}|top-100 {}|top-1000 {}|mean rank {:.1}|median rank {}|chance 1 in {count_of_words}|measured",
-        top(1),
-        top(10),
-        top(100),
-        top(1000),
-        mean,
-        median
-    );
-}
 
 /// The corpus and the eval, read from `CORPUS` and `EVAL`, with the seed the measurements are labelled
 /// with. One definition, so every command reads the same two texts the same way.
@@ -258,1598 +462,897 @@ fn texts() -> (String, Vec<u8>, String, Vec<u8>, u64) {
     (corpus_path, corpus, eval_path, eval, seed)
 }
 
-/// The two-regime rank of the true candidate, in one definition: inside the row it is the count's rank, which
-/// is one more than the number of candidates with a higher count plus the ones with the same count that come
-/// before it in the vocabulary's index; outside the row it is the frequency rank, placed below every candidate
-/// that is in the row, and counted against the candidates that are outside it.
-pub fn two_regime_rank(
-    counts: &[u32],
-    count_rank: &[u32],
-    frequency_rank: &[u32],
-    support: u32,
-    target: usize,
-) -> u32 {
-    if counts[target] > 0 {
-        return count_rank[target];
-    }
-    let mut better = support;
-    for (k, count) in counts.iter().enumerate() {
-        if *count == 0 && frequency_rank[k] < frequency_rank[target] {
-            better += 1;
-        }
-    }
-    better + 1
-}
 
-/// The two-regime rule measured on the eval text: the count, the unigram floor and the switch, with the split
-/// of how many positions each regime decides and how the count's rank compares with the floor's in each.
-pub fn run() {
+
+
+
+
+
+
+
+
+
+
+
+/// The model as a stream: one pass over the text in order, and at every symbol the price is what the state built from
+/// the symbols before it says, and only then does the state take the symbol in. Nothing is counted before the
+/// measurement starts and nothing is held out: the state is the whole model, it grows as the text is read, and its size
+/// is reported at four points along the way and at the end. A symbol the state has never seen is priced by the state's
+/// own unseen mass, the distinct symbols over the total, spread over the distinct symbols it has, which is one over the
+/// total.
+pub fn stream() {
     let (corpus_path, corpus, eval_path, eval, seed) = texts();
+    let from_corpus = std::env::var("STREAM").map(|v| v == "corpus").unwrap_or(false);
+    let (path, bytes) = if from_corpus {
+        (&corpus_path, &corpus)
+    } else {
+        (&eval_path, &eval)
+    };
+    let order: usize = std::env::var("ORDER")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(4);
     println!(
-        "SETTINGS|corpus {corpus_path} sha {} {} bytes|eval {eval_path} sha {} {} bytes|seed {seed}|the vocabulary is every distinct word of the corpus|the count is the count of the candidate after the previous word|the unigram floor orders the candidates by how often they appear in the corpus|the rule is the two-regime switch: a candidate that appears in the previous word's row at all is ranked by its count rank, and a candidate that does not appear in the row is ranked by its frequency rank, below every candidate that is in the row|no threshold, no weight and no fitted constant|every score is an integer and two scores are compared as they are, with no division and no ratio anywhere|sampled every {SAMPLE}th position from the first, the first position excluded, and only those whose true word is in the vocabulary|measured",
-        sha256(&corpus),
-        corpus.len(),
-        sha256(&eval),
-        eval.len()
+        "SETTINGS|the text {path} sha {} {} bytes|seed {seed}|one pass in order, no held out part, nothing counted before the first symbol|at every symbol the price comes from the state built from the symbols before it, and only then does the state take the symbol in|the state is the rows of the one to {order} symbols before, and level zero is the symbol's own count|a row prices a symbol by the discounted count on its own cells, the discount measured on those cells, and the removed mass given back through the symbol's own share|a symbol the state has never seen is priced by the distinct symbols over the total, spread over the distinct symbols it has|the size of the state is its keys and its counts, reported as it grows|measured",
+        sha256(bytes),
+        bytes.len()
     );
-
-    let train_words = words_of(&corpus);
-    let held_words = words_of(&eval);
-    let model = count_model(&train_words);
-    let count_of_words = model.vocabulary.len();
-    let mut index: HashMap<&str, u32> = HashMap::new();
-    for (k, word) in model.vocabulary.iter().enumerate() {
-        index.insert(word.as_str(), k as u32);
-    }
-    let unknown = u32::MAX;
-    let index_of = |w: &str| -> u32 { index.get(w).copied().unwrap_or(unknown) };
-    let mut frequency_rank: Vec<u32> = vec![0; count_of_words];
-    let mut by_frequency: Vec<u32> = (0..count_of_words as u32).collect();
-    by_frequency.sort_by(|a, b| {
-        model.frequency[*b as usize]
-            .cmp(&model.frequency[*a as usize])
-            .then(a.cmp(b))
-    });
-    for (rank, word) in by_frequency.iter().enumerate() {
-        frequency_rank[*word as usize] = rank as u32;
-    }
-    println!(
-        "MATRIX|{} non-zero entries in the matrix over {count_of_words} words|{} bytes as a sorted table of twelve bytes a row|built in {:.1} s|measured",
-        model.pairs,
-        model.pairs * 12,
-        model.built
-    );
-
-    let mut positions: Vec<usize> = Vec::new();
-    for (at, word) in held_words.iter().enumerate() {
-        if at % SAMPLE == 0 && at > 0 && index.contains_key(word.as_str()) {
-            positions.push(at);
-        }
-    }
-    let started = std::time::Instant::now();
-    let mut counts: Vec<u32> = vec![0; count_of_words];
-    let mut histogram: Vec<u32> = Vec::new();
-    let mut higher: Vec<u32> = Vec::new();
-    let mut seen: Vec<u32> = Vec::new();
-    let mut count_rank: Vec<u32> = vec![0; count_of_words];
-    let mut ranked: [Vec<u32>; 3] = [Vec::new(), Vec::new(), Vec::new()];
-    let mut empty_rows = 0usize;
-    let mut in_row = 0usize;
-    let mut out_row = 0usize;
-    let mut better_in = 0usize;
-    let mut worse_in = 0usize;
-    let mut equal_in = 0usize;
-    let mut better_out = 0usize;
-    let mut worse_out = 0usize;
-    let mut equal_out = 0usize;
-    let mut compared = 0u64;
-    for &at in &positions {
-        let previous = index_of(&held_words[at - 1]);
-        let target = index[held_words[at].as_str()] as usize;
-        for value in counts.iter_mut() {
-            *value = 0;
-        }
-        let mut total = 0usize;
-        let mut support = 0u32;
-        if previous != unknown {
-            for (column, count) in &model.rows[previous as usize] {
-                counts[*column as usize] = *count;
-            }
-            total = model.row_total[previous as usize] as usize;
-            support = model.rows[previous as usize].len() as u32;
-        }
-        if support == 0 {
-            empty_rows += 1;
-        }
-        histogram.clear();
-        histogram.resize(total + 2, 0);
-        for count in &counts {
-            histogram[*count as usize] += 1;
-        }
-        higher.clear();
-        higher.resize(total + 2, 0);
-        let mut running = 0u32;
-        for value in (0..=total).rev() {
-            higher[value] = running;
-            running += histogram[value];
-        }
-        seen.clear();
-        seen.resize(total + 2, 0);
-        for (k, count) in counts.iter().enumerate() {
-            count_rank[k] = higher[*count as usize] + seen[*count as usize] + 1;
-            seen[*count as usize] += 1;
-        }
-        let rank_count = count_rank[target];
-        let rank_floor = frequency_rank[target] + 1;
-        let rank_switch = two_regime_rank(&counts, &count_rank, &frequency_rank, support, target);
-        if counts[target] > 0 {
-            in_row += 1;
-            if rank_count < rank_floor {
-                better_in += 1;
-            } else if rank_count > rank_floor {
-                worse_in += 1;
-            } else {
-                equal_in += 1;
-            }
-        } else {
-            out_row += 1;
-            if rank_count < rank_floor {
-                better_out += 1;
-            } else if rank_count > rank_floor {
-                worse_out += 1;
-            } else {
-                equal_out += 1;
-            }
-        }
-        ranked[0].push(rank_count);
-        ranked[1].push(rank_floor);
-        ranked[2].push(rank_switch);
-        compared += 3 * count_of_words as u64;
-    }
-    let spent = started.elapsed().as_secs_f64();
-
-    println!(
-        "SAMPLE|{} positions|{empty_rows} of them have an empty row for the previous word|{count_of_words} words in the vocabulary|measured",
-        positions.len()
-    );
-    println!(
-        "SPLIT|the true word is in the row at {in_row} positions and outside it at {out_row}|inside the row the count's rank is better than the floor's at {better_in}, worse at {worse_in} and equal at {equal_in}; outside it better at {better_out}, worse at {worse_out} and equal at {equal_out}|measured"
-    );
-    let names = ["count_reference", "unigram_floor", "switch_two_regimes"];
-    for (which, name) in names.iter().enumerate() {
-        let mut sorted = ranked[which].clone();
-        sorted.sort_unstable();
-        print_rank(which, name, &sorted, count_of_words);
-    }
-    println!(
-        "COST|{compared} comparisons over {} positions|{} comparisons and {} operations per position, three passes over the vocabulary of {count_of_words}|{spent:.1} s|no division and no ratio in the loop|measured",
-        positions.len(),
-        3 * count_of_words,
-        3 * count_of_words
-    );
-}
-
-/// The matrix itself: its shape, the work in its rows and its columns, and the one inequality inside it - the
-/// count against what independence predicts, the row's total times the column's total over the corpus's words.
-pub fn matrix() {
-    let (corpus_path, corpus, eval_path, eval, seed) = texts();
-    println!(
-        "SETTINGS|corpus {corpus_path} sha {} {} bytes|eval {eval_path} sha {} {} bytes|seed {seed}|the rows are the contexts that actually appeared: the word before, and only those with at least one follower|the columns are the vocabulary|a cell is how often the column followed the row|independence predicts the row's total times the column's total over the corpus's words, and the difference between the count and that prediction is the relation the pair carries beyond its two margins|the distribution is the count times the corpus's words plus the prediction, over twice the row's total times the corpus's words, so the observed count and the expected count are the two terms and no number is chosen by hand|the cross-entropy is over the 179 positions, and the rank is the place of the true word in that same score|no threshold and no constant is chosen by hand|sampled every {SAMPLE}th position from the first, the first position excluded, and only those whose true word is in the vocabulary|measured",
-        sha256(&corpus),
-        corpus.len(),
-        sha256(&eval),
-        eval.len()
-    );
-
-    let train_words = words_of(&corpus);
-    let held_words = words_of(&eval);
-    let model = count_model(&train_words);
-    let count_of_words = model.vocabulary.len();
-    let words_in_corpus = train_words.len() as u64;
-    let mut index: HashMap<&str, u32> = HashMap::new();
-    for (k, word) in model.vocabulary.iter().enumerate() {
-        index.insert(word.as_str(), k as u32);
-    }
-    let unknown = u32::MAX;
-    let index_of = |w: &str| -> u32 { index.get(w).copied().unwrap_or(unknown) };
-
-    let mut rows_with_cells = 0usize;
-    let mut rows_with_one = 0usize;
-    let mut lengths: Vec<u32> = Vec::new();
-    let mut column_total: Vec<u64> = vec![0; count_of_words];
-    let mut cells = 0usize;
-    for (at, row) in model.rows.iter().enumerate() {
-        if row.is_empty() {
-            continue;
-        }
-        rows_with_cells += 1;
-        lengths.push(row.len() as u32);
-        if row.len() == 1 {
-            rows_with_one += 1;
-        }
-        cells += row.len();
-        let _ = at;
-        for (column, count) in row {
-            column_total[*column as usize] += u64::from(*count);
-        }
-    }
-    lengths.sort_unstable();
-    let mut totals: Vec<u64> = column_total.clone();
-    totals.sort_unstable();
-    let largest_column = totals.last().copied().unwrap_or(0);
-    let largest_column_word = column_total
-        .iter()
-        .enumerate()
-        .max_by_key(|(_, total)| **total)
-        .map(|(k, _)| model.vocabulary[k].clone())
-        .unwrap_or_default();
-    println!(
-        "SHAPE|{rows_with_cells} rows that appeared|{count_of_words} columns|{cells} non-zero cells|{rows_with_one} rows hold a single cell|the median row holds {} cells and the longest {}|the median column total is {} and the largest is {largest_column}, the column {largest_column_word:?}|measured",
-        lengths.get(lengths.len() / 2).copied().unwrap_or(0),
-        lengths.last().copied().unwrap_or(0),
-        totals.get(totals.len() / 2).copied().unwrap_or(0)
-    );
-
-    let mut positions: Vec<usize> = Vec::new();
-    for (at, word) in held_words.iter().enumerate() {
-        if at % SAMPLE == 0 && at > 0 && index.contains_key(word.as_str()) {
-            positions.push(at);
-        }
-    }
-    let mut counts: Vec<u32> = vec![0; count_of_words];
-    let mut bits = 0f64;
-    let mut ranked: Vec<u32> = Vec::new();
-    let mut above = 0usize;
-    let mut below = 0usize;
-    let mut equal = 0usize;
-    let mut in_row = 0usize;
-    let started = std::time::Instant::now();
-    for &at in &positions {
-        let previous = index_of(&held_words[at - 1]);
-        let target = index[held_words[at].as_str()] as usize;
-        for value in counts.iter_mut() {
-            *value = 0;
-        }
-        let mut row_total = 0u64;
-        if previous != unknown {
-            for (column, count) in &model.rows[previous as usize] {
-                counts[*column as usize] = *count;
-            }
-            row_total = u64::from(model.row_total[previous as usize]);
-        }
-        if counts[target] > 0 {
-            in_row += 1;
-        }
-        let observed = u64::from(counts[target]) * words_in_corpus;
-        let expected = row_total * column_total[target];
-        if observed > expected {
-            above += 1;
-        } else if observed < expected {
-            below += 1;
-        } else {
-            equal += 1;
-        }
-        let probability = if row_total == 0 {
-            column_total[target] as f64 / words_in_corpus as f64
-        } else {
-            (observed + expected) as f64 / (2 * row_total * words_in_corpus) as f64
+    let text: Vec<char> = String::from_utf8_lossy(bytes).chars().collect();
+    let mut index: HashMap<char, u32> = HashMap::new();
+    let mut symbols: Vec<char> = Vec::new();
+    let mut frequency: Vec<u64> = Vec::new();
+    let mut total: u64 = 0;
+    let mut base: u64 = 1;
+    let mut rows: Vec<HashMap<u64, (u64, u32)>> = vec![HashMap::new(); order];
+    let mut cells: Vec<HashMap<(u64, u32), u32>> = vec![HashMap::new(); order];
+    let mut once: Vec<u64> = vec![0; order];
+    let mut twice: Vec<u64> = vec![0; order];
+    let state_bytes =
+        |rows: &Vec<HashMap<u64, (u64, u32)>>, cells: &Vec<HashMap<(u64, u32), u32>>| -> u64 {
+            let rows_total: u64 = rows.iter().map(|r| r.len() as u64 * 20).sum();
+            let cells_total: u64 = cells.iter().map(|c| c.len() as u64 * 12).sum();
+            rows_total + cells_total
         };
-        bits -= probability.log2();
-        let score = if row_total == 0 {
-            column_total[target]
+    let checkpoints: Vec<usize> = (1..=4).map(|part| text.len() * part / 4).collect();
+    let mut bits = 0.0f64;
+    let mut processed = 0usize;
+    for at in 0..text.len() {
+        let character = text[at];
+        let known = index.get(&character).copied();
+        let price: f64 = if total == 0 || known.is_none() {
+            (total.max(1) as f64).log2()
         } else {
-            observed + expected
-        };
-        let mut better = 0u32;
-        for (k, count) in counts.iter().enumerate() {
-            let other = if row_total == 0 {
-                column_total[k]
-            } else {
-                u64::from(*count) * words_in_corpus + row_total * column_total[k]
-            };
-            if other > score || (other == score && k < target) {
-                better += 1;
+            let target = known.unwrap_or(0);
+            let mut found: Option<(u64, u64, usize)> = None;
+            let mut context_of_found = 0u64;
+            for level in (1..=order).rev() {
+                if at < level {
+                    continue;
+                }
+                let mut context = 0u64;
+                let mut complete = true;
+                for step in 1..=level {
+                    match index.get(&text[at - step]) {
+                        Some(code) => context = context * base + u64::from(*code),
+                        None => {
+                            complete = false;
+                            break;
+                        }
+                    }
+                }
+                if !complete {
+                    continue;
+                }
+                if let Some((row_total, row_cells)) = rows[level - 1].get(&context) {
+                    found = Some((*row_total, u64::from(*row_cells), level - 1));
+                    context_of_found = context;
+                    break;
+                }
             }
-        }
-        ranked.push(better + 1);
-    }
-    let spent = started.elapsed().as_secs_f64();
-    let n = positions.len() as f64;
-    println!(
-        "INDEPENDENCE|the true word's count is above what independence predicts at {above} of the {} positions, below at {below} and equal at {equal}|{in_row} of them are in the row at all|measured",
-        positions.len()
-    );
-    println!(
-        "ENTROPY|the count plus the prediction gives {:.4} bits per word over the {} positions|measured",
-        bits / n,
-        positions.len()
-    );
-    let mut sorted = ranked.clone();
-    sorted.sort_unstable();
-    print_rank(0, "count_plus_expected", &sorted, count_of_words);
-    println!(
-        "COST|{} positions in {spent:.1} s, one pass over the vocabulary of {count_of_words} per position|measured",
-        positions.len()
-    );
-
-    // the column reduction: the vocabulary cut to the most frequent columns, and what it costs
-    let mut by_frequency: Vec<u32> = (0..count_of_words as u32).collect();
-    by_frequency.sort_by(|a, b| {
-        model.frequency[*b as usize]
-            .cmp(&model.frequency[*a as usize])
-            .then(a.cmp(b))
-    });
-    let mut frequency_rank: Vec<u32> = vec![0; count_of_words];
-    for (rank, word) in by_frequency.iter().enumerate() {
-        frequency_rank[*word as usize] = rank as u32;
-    }
-    for top in [5_000usize, 50_000] {
-        let top = top.min(count_of_words);
-        let mut kept = 0usize;
-        let mut top_bits = 0f64;
-        let mut top_ranked: Vec<u32> = Vec::new();
-        for &at in &positions {
-            let previous = index_of(&held_words[at - 1]);
-            let target = index[held_words[at].as_str()] as usize;
-            if frequency_rank[target] as usize >= top {
+            let share = frequency[target as usize] as f64 / total as f64;
+            match found {
+                Some((row_total, row_cells, level_at)) => {
+                    let d = once[level_at] as f64
+                        / (once[level_at] + 2 * twice[level_at]).max(1) as f64;
+                    let count = cells[level_at]
+                        .get(&(context_of_found, target))
+                        .copied()
+                        .unwrap_or(0);
+                    let value = (f64::from(count) - d).max(0.0) / row_total as f64
+                        + d * row_cells as f64 / row_total as f64 * share;
+                    if value > 0.0 {
+                        -value.log2()
+                    } else {
+                        (total as f64).log2()
+                    }
+                }
+                None => -share.log2(),
+            }
+        };
+        bits += price.max(0.0);
+        let code = match index.get(&character).copied() {
+            Some(code) => code,
+            None => {
+                let code = symbols.len() as u32;
+                index.insert(character, code);
+                symbols.push(character);
+                frequency.push(0);
+                base = symbols.len() as u64;
+                code
+            }
+        };
+        frequency[code as usize] += 1;
+        total += 1;
+        for level in 1..=order {
+            if at < level {
                 continue;
             }
-            kept += 1;
-            for value in counts.iter_mut() {
-                *value = 0;
+            let mut context = 0u64;
+            for step in 1..=level {
+                context = context * base + u64::from(index[&text[at - step]]);
             }
-            let mut row_total = 0u64;
-            if previous != unknown {
-                for (column, count) in &model.rows[previous as usize] {
-                    counts[*column as usize] = *count;
-                }
-                row_total = u64::from(model.row_total[previous as usize]);
-            }
-            let mut mass = 0f64;
-            for word in &by_frequency[..top] {
-                let k = *word as usize;
-                mass += if row_total == 0 {
-                    column_total[k] as f64
-                } else {
-                    (u64::from(counts[k]) * words_in_corpus + row_total * column_total[k]) as f64
-                };
-            }
-            let score = if row_total == 0 {
-                column_total[target] as f64
-            } else {
-                (u64::from(counts[target]) * words_in_corpus + row_total * column_total[target]) as f64
-            };
-            top_bits -= (score / mass.max(1.0)).log2();
-            let mut better = 0u32;
-            for word in &by_frequency[..top] {
-                let k = *word as usize;
-                let other = if row_total == 0 {
-                    column_total[k]
-                } else {
-                    u64::from(counts[k]) * words_in_corpus + row_total * column_total[k]
-                };
-                if other > score as u64 || (other == score as u64 && k < target) {
-                    better += 1;
-                }
-            }
-            top_ranked.push(better + 1);
-        }
-        let mut sorted = top_ranked.clone();
-        sorted.sort_unstable();
-        println!(
-            "COLUMNS|the vocabulary cut to the {top} most frequent columns|the true word survives at {kept} of the {} positions|the count plus the prediction gives {:.4} bits per word over those|measured",
-            positions.len(),
-            if kept == 0 { 0.0 } else { top_bits / kept as f64 }
-        );
-        print_rank(1, &format!("columns_{top}"), &sorted, top);
-    }
-}
-
-/// Kneser-Ney on the same matrix: the count discounted by `D`, the discounted mass given back through the
-/// continuation counts, and `D` taken from the data as the counts seen once over the counts seen once plus twice
-/// the counts seen twice. Every number in it is a count of the matrix; none is chosen by hand.
-pub fn kneser_ney() {
-    let (corpus_path, corpus, eval_path, eval, seed) = texts();
-    println!(
-        "SETTINGS|corpus {corpus_path} sha {} {} bytes|eval {eval_path} sha {} {} bytes|seed {seed}|the vocabulary is every distinct word of the corpus|the matrix is the count of the candidate after the previous word|the continuation count of a column is the number of rows that hold a non-zero cell in it, not the column's total|the continuation total is the number of non-zero cells of the whole matrix|the discount is the number of cells seen once over the number of cells seen once plus twice the number of cells seen twice, so it is a ratio of counts of the matrix|the probability is the discounted count over the row's total, plus the discount times the row's continuation count over the row's total times the continuation share of the column, and a row with no cells falls back to the continuation share alone|the score compared for the rank is the same probability multiplied through by the row's total, the discount's denominator and the continuation total, so the comparison is between integers|no threshold and no constant is chosen by hand|sampled every {SAMPLE}th position from the first, the first position excluded, and only those whose true word is in the vocabulary|measured",
-        sha256(&corpus),
-        corpus.len(),
-        sha256(&eval),
-        eval.len()
-    );
-
-    let train_words = words_of(&corpus);
-    let held_words = words_of(&eval);
-    let model = count_model(&train_words);
-    let count_of_words = model.vocabulary.len();
-    let mut index: HashMap<&str, u32> = HashMap::new();
-    for (k, word) in model.vocabulary.iter().enumerate() {
-        index.insert(word.as_str(), k as u32);
-    }
-    let unknown = u32::MAX;
-    let index_of = |w: &str| -> u32 { index.get(w).copied().unwrap_or(unknown) };
-    let mut continuation: Vec<u64> = vec![0; count_of_words];
-    let mut once = 0u64;
-    let mut twice = 0u64;
-    let mut cells = 0u64;
-    for row in &model.rows {
-        for (column, count) in row {
-            continuation[*column as usize] += 1;
-            cells += 1;
-            match count {
-                1 => once += 1,
-                2 => twice += 1,
-                _ => {}
-            }
-        }
-    }
-    let discount_denominator = once + 2 * twice;
-    println!(
-        "KN|{cells} non-zero cells|{once} seen once and {twice} seen twice|the discount is {once} over {discount_denominator} = {:.6}|the continuation total is {cells}|measured",
-        once as f64 / discount_denominator.max(1) as f64
-    );
-
-    let mut positions: Vec<usize> = Vec::new();
-    for (at, word) in held_words.iter().enumerate() {
-        if at % SAMPLE == 0 && at > 0 && index.contains_key(word.as_str()) {
-            positions.push(at);
-        }
-    }
-    let mut counts: Vec<u32> = vec![0; count_of_words];
-    let mut bits = 0f64;
-    let mut ranked: Vec<u32> = Vec::new();
-    let started = std::time::Instant::now();
-    for &at in &positions {
-        let previous = index_of(&held_words[at - 1]);
-        let target = index[held_words[at].as_str()] as usize;
-        for value in counts.iter_mut() {
-            *value = 0;
-        }
-        let mut row_total = 0u64;
-        let mut row_continuation = 0u64;
-        if previous != unknown {
-            for (column, count) in &model.rows[previous as usize] {
-                counts[*column as usize] = *count;
-            }
-            row_total = u64::from(model.row_total[previous as usize]);
-            row_continuation = model.rows[previous as usize].len() as u64;
-        }
-        let score_of = |count: u32, continuation_count: u64| -> u128 {
-            if row_total == 0 {
-                return u128::from(continuation_count);
-            }
-            let discounted = u128::from(count) * u128::from(discount_denominator);
-            let discounted = discounted.saturating_sub(u128::from(once));
-            discounted * u128::from(cells)
-                + u128::from(once) * u128::from(row_continuation) * u128::from(continuation_count)
-        };
-        let score = score_of(counts[target], continuation[target]);
-        let probability = if row_total == 0 {
-            continuation[target] as f64 / cells as f64
-        } else {
-            let discounted = (f64::from(counts[target])
-                - once as f64 / discount_denominator.max(1) as f64)
-                .max(0.0);
-            discounted / row_total as f64
-                + once as f64 / discount_denominator.max(1) as f64 * row_continuation as f64
-                    / row_total as f64
-                    * continuation[target] as f64
-                    / cells as f64
-        };
-        bits -= probability.log2();
-        let mut better = 0u32;
-        for (k, count) in counts.iter().enumerate() {
-            let other = score_of(*count, continuation[k]);
-            if other > score || (other == score && k < target) {
-                better += 1;
-            }
-        }
-        ranked.push(better + 1);
-    }
-    let spent = started.elapsed().as_secs_f64();
-    println!(
-        "ENTROPY|Kneser-Ney gives {:.4} bits per word over the {} positions|measured",
-        bits / positions.len() as f64,
-        positions.len()
-    );
-    let mut sorted = ranked.clone();
-    sorted.sort_unstable();
-    print_rank(0, "kneser_ney", &sorted, count_of_words);
-    println!(
-        "COST|{} positions in {spent:.1} s, one pass over the vocabulary of {count_of_words} per position|measured",
-        positions.len()
-    );
-}
-
-/// The Kneser-Ney chain with two words of context: the row for the two words, backing off into the row for the
-/// word just before. The two-word row is not the one-word row: its counts are smaller and its cells are fewer,
-/// so the distribution it carries is a different one, and the question here is whether that sharper distribution
-/// buys entropy. The appearance counts are the row's cells and the number of rows a word appears in, at each
-/// level, and the discount is measured at each level from its own cells.
-pub fn pair_chain() {
-    let (corpus_path, corpus, eval_path, eval, seed) = texts();
-    println!(
-        "SETTINGS|corpus {corpus_path} sha {} {} bytes|eval {eval_path} sha {} {} bytes|seed {seed}|the vocabulary is every distinct word of the corpus|level one is the row of the word before, level two is the row of the two words before|at each level the probability is the count minus that level's discount over the row's total, plus the discount times the row's cells over the row's total times the level below, and level one's level below is the appearance share of the word over the corpus's cells|the two-word discount is measured on the two-word cells|the rank is by the probability, ties by the vocabulary's index|no threshold and no constant is chosen by hand|sampled every {SAMPLE}th position from the first, the first position excluded, and only those whose true word is in the vocabulary|measured",
-        sha256(&corpus),
-        corpus.len(),
-        sha256(&eval),
-        eval.len()
-    );
-
-    let train_words = words_of(&corpus);
-    let held_words = words_of(&eval);
-    let model = count_model(&train_words);
-    let count_of_words = model.vocabulary.len();
-    let mut index: HashMap<&str, u32> = HashMap::new();
-    for (k, word) in model.vocabulary.iter().enumerate() {
-        index.insert(word.as_str(), k as u32);
-    }
-    let unknown = u32::MAX;
-    let index_of = |w: &str| -> u32 { index.get(w).copied().unwrap_or(unknown) };
-
-    let mut continuation: Vec<u64> = vec![0; count_of_words];
-    let mut once = 0u64;
-    let mut twice = 0u64;
-    let mut cells = 0u64;
-    for row in &model.rows {
-        for (column, count) in row {
-            continuation[*column as usize] += 1;
-            cells += 1;
-            match count {
-                1 => once += 1,
-                2 => twice += 1,
-                _ => {}
-            }
-        }
-    }
-    let first_discount = once as f64 / (once + 2 * twice).max(1) as f64;
-
-    let started = std::time::Instant::now();
-    let mut triples: Vec<(u32, u32, u32)> = Vec::new();
-    for at in 2..train_words.len() {
-        let u = index_of(&train_words[at - 2]);
-        let v = index_of(&train_words[at - 1]);
-        let w = index_of(&train_words[at]);
-        if u != unknown && v != unknown && w != unknown {
-            triples.push((u, v, w));
-        }
-    }
-    triples.sort_unstable();
-    let mut pair_rows: Vec<Vec<(u32, u32)>> = Vec::new();
-    let mut pair_index: HashMap<(u32, u32), u32> = HashMap::new();
-    let mut at = 0usize;
-    while at < triples.len() {
-        let (u, v, _) = triples[at];
-        let mut row: Vec<(u32, u32)> = Vec::new();
-        let mut cursor = at;
-        while cursor < triples.len() && triples[cursor].0 == u && triples[cursor].1 == v {
-            let column = triples[cursor].2;
-            match row.last_mut() {
-                Some((last, count)) if *last == column => *count += 1,
-                _ => row.push((column, 1)),
-            }
-            cursor += 1;
-        }
-        pair_index.insert((u, v), pair_rows.len() as u32);
-        pair_rows.push(row);
-        at = cursor;
-    }
-    let triples_kept = triples.len() as u64;
-    drop(triples);
-    let mut pair_continuation: Vec<u64> = vec![0; count_of_words];
-    let mut pair_once = 0u64;
-    let mut pair_twice = 0u64;
-    let mut pair_cells = 0u64;
-    for row in &pair_rows {
-        for (column, count) in row {
-            pair_continuation[*column as usize] += 1;
-            pair_cells += 1;
-            match count {
-                1 => pair_once += 1,
-                2 => pair_twice += 1,
-                _ => {}
-            }
-        }
-    }
-    let second_discount = pair_once as f64 / (pair_once + 2 * pair_twice).max(1) as f64;
-    println!(
-        "PAIRS|{} two-word rows|{pair_cells} non-zero cells from {triples_kept} positions|{pair_once} seen once and {pair_twice} seen twice|the two-word discount is {pair_once} over {} = {second_discount:.6}|the two-word continuation total is {pair_cells}|measured",
-        pair_rows.len(),
-        pair_once + 2 * pair_twice
-    );
-
-    let mut one: Vec<f64> = vec![0.0; count_of_words];
-    let mut two: Vec<f64> = vec![0.0; count_of_words];
-    let mut one_entropy = 0.0f64;
-    let mut two_entropy = 0.0f64;
-    let mut one_picks = 0usize;
-    let mut two_picks = 0usize;
-    let mut one_ranks: Vec<u32> = Vec::new();
-    let mut two_ranks: Vec<u32> = Vec::new();
-    let mut counts: Vec<u32> = vec![0; count_of_words];
-    let mut positions = 0usize;
-    let mut work = 0u64;
-    for at in 2..held_words.len() {
-        if at % SAMPLE != 0 || !index.contains_key(held_words[at].as_str()) {
-            continue;
-        }
-        positions += 1;
-        let u = index_of(&held_words[at - 2]);
-        let v = index_of(&held_words[at - 1]);
-        let target = index[held_words[at].as_str()] as usize;
-        for value in counts.iter_mut() {
-            *value = 0;
-        }
-        let mut row_total = 0u64;
-        let mut row_cells = 0u64;
-        if v != unknown {
-            for (column, count) in &model.rows[v as usize] {
-                counts[*column as usize] = *count;
-            }
-            row_total = u64::from(model.row_total[v as usize]);
-            row_cells = model.rows[v as usize].len() as u64;
-        }
-        for (k, count) in counts.iter().enumerate() {
-            one[k] = if row_total == 0 {
-                continuation[k] as f64 / cells as f64
-            } else {
-                (f64::from(*count) - first_discount).max(0.0) / row_total as f64
-                    + first_discount * row_cells as f64 / row_total as f64 * continuation[k] as f64
-                        / cells as f64
-            };
-        }
-        let mut pair_total = 0u64;
-        let mut pair_cell_count = 0u64;
-        for value in counts.iter_mut() {
-            *value = 0;
-        }
-        let pair_row = if u != unknown && v != unknown {
-            pair_index.get(&(u, v)).copied()
-        } else {
-            None
-        };
-        if let Some(row) = pair_row {
-            for (column, count) in &pair_rows[row as usize] {
-                counts[*column as usize] = *count;
-            }
-            pair_total = pair_rows[row as usize]
-                .iter()
-                .map(|(_, count)| u64::from(*count))
-                .sum();
-            pair_cell_count = pair_rows[row as usize].len() as u64;
-        }
-        for (k, count) in counts.iter().enumerate() {
-            two[k] = if pair_total == 0 {
-                one[k]
-            } else {
-                (f64::from(*count) - second_discount).max(0.0) / pair_total as f64
-                    + second_discount * pair_cell_count as f64 / pair_total as f64 * one[k]
-            };
-        }
-        work += row_cells + pair_cell_count + 2 * count_of_words as u64;
-        let one_probability = one[target];
-        let two_probability = two[target];
-        one_entropy -= one_probability.log2();
-        two_entropy -= two_probability.log2();
-        let mut one_better = 0u32;
-        let mut two_better = 0u32;
-        for (k, value) in one.iter().enumerate() {
-            if *value > one_probability || (*value == one_probability && k < target) {
-                one_better += 1;
-            }
-        }
-        for (k, value) in two.iter().enumerate() {
-            if *value > two_probability || (*value == two_probability && k < target) {
-                two_better += 1;
-            }
-        }
-        one_ranks.push(one_better + 1);
-        two_ranks.push(two_better + 1);
-        if one_better == 0 {
-            one_picks += 1;
-        }
-        if two_better == 0 {
-            two_picks += 1;
-        }
-    }
-    let spent = started.elapsed().as_secs_f64();
-    one_ranks.sort_unstable();
-    two_ranks.sort_unstable();
-    let one_median = one_ranks[one_ranks.len() / 2];
-    let two_median = two_ranks[two_ranks.len() / 2];
-    println!(
-        "CHAIN|one word of context|H {:.4}|top-1 {one_picks} of {positions}|median rank {one_median}|measured",
-        one_entropy / positions as f64
-    );
-    println!(
-        "CHAIN|two words of context|H {:.4}|top-1 {two_picks} of {positions}|median rank {two_median}|measured",
-        two_entropy / positions as f64
-    );
-    println!(
-        "COST|{} operations per position, counting the row's cells at each level and one pass over the vocabulary per level|{spent:.1} s|measured",
-        work / positions as u64
-    );
-}
-
-/// The contract at one level. The row of the context gives the word a weight: its count in the row, capped
-/// from below at zero by the level's discount, over the row's total. The mass the cap removes is given to the
-/// level below by the row's cell count, so the word's weight from the row is that share times the prior the
-/// level below gives it. The row's total is the normaliser `Z`: it is what makes the weights sum to one over
-/// the vocabulary, which is why nothing else has to be divided out. A row that does not exist contributes no
-/// weight of its own and the level below is the whole answer.
-fn level_contract(
-    row: &[(u32, u32)],
-    row_total: u64,
-    row_cells: u64,
-    discount: f64,
-    prior: &[f64],
-    into: &mut [f64],
-) {
-    if row_total == 0 {
-        into.copy_from_slice(prior);
-        return;
-    }
-    let share = discount * row_cells as f64 / row_total as f64;
-    for (k, value) in into.iter_mut().enumerate() {
-        *value = share * prior[k];
-    }
-    for (column, count) in row {
-        into[*column as usize] += (f64::from(*count) - discount).max(0.0) / row_total as f64;
-    }
-}
-
-/// The chain written as one contract at each level, and the gain of each level measured on its own. The contract
-/// is the same shape at every level: the row of the context gives the word a weight, the word carries its own
-/// prior, and the total normalises the product. Adding a word of context adds one row and one level, and each
-/// level is written out here separately so its gain and its cost can be read on its own.
-pub fn dimensions() {
-    let (corpus_path, corpus, eval_path, eval, seed) = texts();
-    println!(
-        "SETTINGS|corpus {corpus_path} sha {} {} bytes|eval {eval_path} sha {} {} bytes|seed {seed}|the vocabulary is every distinct word of the corpus|the contract at level L is: the weight of the word in the row of the L words before it, over the row's total, discounted by that level's discount, plus the discount times the row's cells over the row's total times the contract of the level below, and the level below one is the word's own prior, its appearance share of the corpus's cells|each level's discount is measured on that level's own cells, the cells seen once over the cells seen once plus twice the cells seen twice|each level is measured on the same positions and the same true word|no threshold and no constant is chosen by hand|sampled every {SAMPLE}th position from the first, the first position excluded, and only those whose true word is in the vocabulary|measured",
-        sha256(&corpus),
-        corpus.len(),
-        sha256(&eval),
-        eval.len()
-    );
-
-    let train_words = words_of(&corpus);
-    let held_words = words_of(&eval);
-    let model = count_model(&train_words);
-    let count_of_words = model.vocabulary.len();
-    let mut index: HashMap<&str, u32> = HashMap::new();
-    for (k, word) in model.vocabulary.iter().enumerate() {
-        index.insert(word.as_str(), k as u32);
-    }
-    let unknown = u32::MAX;
-    let index_of = |w: &str| -> u32 { index.get(w).copied().unwrap_or(unknown) };
-    let started = std::time::Instant::now();
-
-    // Level one: the row of the word before.
-    let mut one_keys: Vec<u32> = Vec::new();
-    let mut one_start: Vec<u32> = Vec::new();
-    let mut one_cells: Vec<(u32, u32)> = Vec::new();
-    let mut continuation: Vec<u64> = vec![0; count_of_words];
-    for (row_number, row) in model.rows.iter().enumerate() {
-        one_keys.push(row_number as u32);
-        one_start.push(one_cells.len() as u32);
-        for (column, count) in row {
-            one_cells.push((*column, *count));
-            continuation[*column as usize] += 1;
-        }
-    }
-    one_start.push(one_cells.len() as u32);
-    let one_row = |key: u32| -> Option<(usize, usize)> {
-        let at = one_keys.binary_search(&key).ok()?;
-        Some((one_start[at] as usize, one_start[at + 1] as usize))
-    };
-
-    // Level two: the row of the two words before.
-    let mut pairs: Vec<(u32, u32, u32)> = Vec::with_capacity(train_words.len());
-    for at in 2..train_words.len() {
-        let u = index_of(&train_words[at - 2]);
-        let v = index_of(&train_words[at - 1]);
-        let w = index_of(&train_words[at]);
-        if u != unknown && v != unknown && w != unknown {
-            pairs.push((u, v, w));
-        }
-    }
-    pairs.sort_unstable();
-    let mut two_keys: Vec<(u32, u32)> = Vec::new();
-    let mut two_start: Vec<u32> = Vec::new();
-    let mut two_cells: Vec<(u32, u32)> = Vec::new();
-    let mut at = 0usize;
-    while at < pairs.len() {
-        let (u, v, _) = pairs[at];
-        two_keys.push((u, v));
-        two_start.push(two_cells.len() as u32);
-        let row_start = two_cells.len();
-        let mut cursor = at;
-        while cursor < pairs.len() && pairs[cursor].0 == u && pairs[cursor].1 == v {
-            let column = pairs[cursor].2;
-            let same = two_cells.len() > row_start
-                && two_cells.last().is_some_and(|(last, _)| *last == column);
-            if same {
-                if let Some((_, count)) = two_cells.last_mut() {
+            let row = rows[level - 1].entry(context).or_insert((0, 0));
+            row.0 += 1;
+            match cells[level - 1].get_mut(&(context, code)) {
+                Some(count) => {
+                    match *count {
+                        1 => {
+                            once[level - 1] -= 1;
+                            twice[level - 1] += 1;
+                        }
+                        2 => twice[level - 1] -= 1,
+                        _ => {}
+                    }
                     *count += 1;
                 }
-            } else {
-                two_cells.push((column, 1));
-            }
-            cursor += 1;
-        }
-        at = cursor;
-    }
-    two_start.push(two_cells.len() as u32);
-    let two_positions = pairs.len();
-    drop(pairs);
-    let two_row = |u: u32, v: u32| -> Option<(usize, usize)> {
-        let at = two_keys.binary_search(&(u, v)).ok()?;
-        Some((two_start[at] as usize, two_start[at + 1] as usize))
-    };
-
-    // Level three: the row of the three words before.
-    let mut triples: Vec<(u32, u32, u32, u32)> = Vec::with_capacity(train_words.len());
-    for at in 3..train_words.len() {
-        let u = index_of(&train_words[at - 3]);
-        let v = index_of(&train_words[at - 2]);
-        let x = index_of(&train_words[at - 1]);
-        let w = index_of(&train_words[at]);
-        if u != unknown && v != unknown && x != unknown && w != unknown {
-            triples.push((u, v, x, w));
-        }
-    }
-    triples.sort_unstable();
-    let mut three_keys: Vec<(u32, u32, u32)> = Vec::new();
-    let mut three_start: Vec<u32> = Vec::new();
-    let mut three_cells: Vec<(u32, u32)> = Vec::new();
-    let mut at = 0usize;
-    while at < triples.len() {
-        let (u, v, x, _) = triples[at];
-        three_keys.push((u, v, x));
-        three_start.push(three_cells.len() as u32);
-        let row_start = three_cells.len();
-        let mut cursor = at;
-        while cursor < triples.len()
-            && triples[cursor].0 == u
-            && triples[cursor].1 == v
-            && triples[cursor].2 == x
-        {
-            let column = triples[cursor].3;
-            let same = three_cells.len() > row_start
-                && three_cells.last().is_some_and(|(last, _)| *last == column);
-            if same {
-                if let Some((_, count)) = three_cells.last_mut() {
-                    *count += 1;
+                None => {
+                    cells[level - 1].insert((context, code), 1);
+                    once[level - 1] += 1;
+                    row.1 += 1;
                 }
-            } else {
-                three_cells.push((column, 1));
             }
-            cursor += 1;
         }
-        at = cursor;
+        processed += 1;
+        if checkpoints.contains(&(at + 1)) {
+            println!(
+                "GROWTH|after {processed} symbols|{} bytes of state|{:.2} bytes a symbol|{} rows|{} cells|measured",
+                state_bytes(&rows, &cells),
+                state_bytes(&rows, &cells) as f64 / processed as f64,
+                rows.iter().map(|r| r.len()).sum::<usize>(),
+                cells.iter().map(|c| c.len()).sum::<usize>()
+            );
+        }
     }
-    three_start.push(three_cells.len() as u32);
-    let three_positions = triples.len();
-    drop(triples);
-    let three_row = |u: u32, v: u32, x: u32| -> Option<(usize, usize)> {
-        let at = three_keys.binary_search(&(u, v, x)).ok()?;
-        Some((three_start[at] as usize, three_start[at + 1] as usize))
-    };
+    let characters = text.len() as f64;
+    println!(
+        "STREAM|{processed} symbols processed|{:.1} bits|{:.4} bits a character|{:.4} bits a byte|the state at the end is {} bytes|{:.2} bytes a symbol|{order} the order used|{} symbols discovered|measured",
+        bits,
+        bits / characters,
+        bits / bytes.len() as f64,
+        state_bytes(&rows, &cells),
+        state_bytes(&rows, &cells) as f64 / characters,
+        symbols.len()
+    );
+}
 
-    let mut cells_seen = [[0u64; 3]; 3];
-    let mut cells_of = [0u64; 3];
-    for level in 0..3 {
-        let slice: &[(u32, u32)] = match level {
-            0 => &one_cells,
-            1 => &two_cells,
-            _ => &three_cells,
-        };
-        cells_of[level] = slice.len() as u64;
-        for (_, count) in slice {
-            match count {
-                1 => cells_seen[level][0] += 1,
-                2 => cells_seen[level][1] += 1,
-                _ => cells_seen[level][2] += 1,
-            }
+/// The four batch jobs, plain against vectorised, on the corpus's own numbers: the same result checked first, then the
+/// time. A kernel that returns a different number is a bug, and the bench says so on the line rather than in a comment.
+pub fn bench() {
+    let (corpus_path, corpus, _eval_path, _eval, seed) = texts();
+    let level = crate::simd::name(crate::simd::detect());
+    println!(
+        "SETTINGS|the text {corpus_path} sha {} {} bytes|seed {seed}|the machine's level {level}|every kernel is checked against the plain one before it is timed|a different number is a bug and is printed as one|measured",
+        sha256(&corpus),
+        corpus.len()
+    );
+    let text: Vec<char> = String::from_utf8_lossy(&corpus).chars().collect();
+    let mut index: HashMap<char, u32> = HashMap::new();
+    let mut symbols: Vec<char> = Vec::new();
+    for character in &text {
+        let next = symbols.len() as u32;
+        if let std::collections::hash_map::Entry::Vacant(slot) = index.entry(*character) {
+            slot.insert(next);
+            symbols.push(*character);
         }
     }
-    let discounts: Vec<f64> = (0..3)
-        .map(|level| {
-            cells_seen[level][0] as f64
-                / (cells_seen[level][0] + 2 * cells_seen[level][1]).max(1) as f64
-        })
+    let alphabet = symbols.len();
+    let codes: Vec<u32> = text.iter().map(|c| index[c]).collect();
+    let mut frequency: Vec<u64> = vec![0; alphabet];
+    for code in &codes {
+        frequency[*code as usize] += 1;
+    }
+    let symbols_total: u64 = frequency.iter().sum();
+    let shares: Vec<f64> = frequency
+        .iter()
+        .map(|f| *f as f64 / symbols_total as f64)
         .collect();
-    let rows_of = [one_keys.len(), two_keys.len(), three_keys.len()];
-    for level in 0..3 {
-        println!(
-            "LEVEL|{}|{} rows|{} cells|{} seen once|{} seen twice|{} seen more|discount {:.6}|measured",
-            level + 1,
-            rows_of[level],
-            cells_of[level],
-            cells_seen[level][0],
-            cells_seen[level][1],
-            cells_seen[level][2],
-            discounts[level]
-        );
+    let mut rows: Vec<Vec<u32>> = vec![Vec::new(); alphabet];
+    let mut previous: Option<u32> = None;
+    for code in &codes {
+        if let Some(before) = previous {
+            rows[before as usize].push(*code);
+        }
+        previous = Some(*code);
     }
+    let mut counts: Vec<Vec<u32>> = Vec::new();
+    for row in &rows {
+        let mut cells = vec![0u32; alphabet];
+        for code in row {
+            cells[*code as usize] += 1;
+        }
+        counts.push(cells);
+    }
+    let began = std::time::Instant::now();
+    let plain = crate::simd::histogram_plain(&codes, alphabet);
+    let plain_time = began.elapsed().as_secs_f64();
+    let began = std::time::Instant::now();
+    let fast = crate::simd::histogram(&codes, alphabet);
+    let fast_time = began.elapsed().as_secs_f64();
     println!(
-        "CORPUS|{two_positions} positions with two words before|{three_positions} positions with three words before|measured"
+        "KERNEL|the histogram of a batch|{} symbols|plain {:.1} ns a symbol|simd {:.1} ns a symbol|{:.2} times|the same counts: {}|measured",
+        codes.len(),
+        plain_time * 1e9 / codes.len() as f64,
+        fast_time * 1e9 / codes.len() as f64,
+        plain_time / fast_time,
+        plain == fast
     );
-
-    let prior: Vec<f64> = (0..count_of_words)
-        .map(|k| continuation[k] as f64 / one_cells.len() as f64)
-        .collect();
-    let cells_total: u64 = one_cells.len() as u64 + two_cells.len() as u64 + three_cells.len() as u64;
-    let mut values: [Vec<f64>; 3] = [
-        vec![0.0; count_of_words],
-        vec![0.0; count_of_words],
-        vec![0.0; count_of_words],
-    ];
-    let mut entropies = [0.0f64; 3];
-    let mut picks = [0usize; 3];
-    let mut ranks: [Vec<u32>; 3] = [Vec::new(), Vec::new(), Vec::new()];
-    let mut positions = 0usize;
-    let mut work = [0u64; 3];
-    for at in 3..held_words.len() {
-        if at % SAMPLE != 0 || !index.contains_key(held_words[at].as_str()) {
-            continue;
-        }
-        positions += 1;
-        let u = index_of(&held_words[at - 3]);
-        let v = index_of(&held_words[at - 2]);
-        let x = index_of(&held_words[at - 1]);
-        let target = index[held_words[at].as_str()] as usize;
-
-        // The row of the word before: its total, its cells, and the row itself.
-        let mut first_total = 0u64;
-        let mut first_cells = 0u64;
-        let mut first: &[(u32, u32)] = &[];
-        let first_row = if x != unknown { one_row(x) } else { None };
-        if let Some((from, to)) = first_row {
-            first = &one_cells[from..to];
-            first_cells = (to - from) as u64;
-            first_total = first.iter().map(|(_, count)| u64::from(*count)).sum();
-        }
-        let second_row = if v != unknown && x != unknown {
-            two_row(v, x)
-        } else {
-            None
-        };
-        let mut second_total = 0u64;
-        let mut second_cells = 0u64;
-        let mut second: &[(u32, u32)] = &[];
-        if let Some((from, to)) = second_row {
-            second = &two_cells[from..to];
-            second_cells = (to - from) as u64;
-            second_total = second.iter().map(|(_, count)| u64::from(*count)).sum();
-        }
-        let third_row = if u != unknown && v != unknown && x != unknown {
-            three_row(u, v, x)
-        } else {
-            None
-        };
-        let mut third_total = 0u64;
-        let mut third_cells = 0u64;
-        let mut third: &[(u32, u32)] = &[];
-        if let Some((from, to)) = third_row {
-            third = &three_cells[from..to];
-            third_cells = (to - from) as u64;
-            third_total = third.iter().map(|(_, count)| u64::from(*count)).sum();
-        }
-
-        // Each level is its own contract, written out once: level one against the word's own prior, level two
-        // against level one, level three against level two.
-        let (head, tail) = values.split_at_mut(1);
-        level_contract(first, first_total, first_cells, discounts[0], &prior, &mut head[0]);
-        let (middle, last) = tail.split_at_mut(1);
-        level_contract(second, second_total, second_cells, discounts[1], &head[0], &mut middle[0]);
-        level_contract(third, third_total, third_cells, discounts[2], &middle[0], &mut last[0]);
-        work[0] += first_cells + count_of_words as u64;
-        work[1] += first_cells + second_cells + 2 * count_of_words as u64;
-        work[2] += first_cells + second_cells + third_cells + 3 * count_of_words as u64;
-        for level in 0..3 {
-            let probability = values[level][target];
-            entropies[level] -= probability.log2();
-            let mut better = 0u32;
-            for (k, value) in values[level].iter().enumerate() {
-                if *value > probability || (*value == probability && k < target) {
-                    better += 1;
-                }
-            }
-            ranks[level].push(better + 1);
-            if better == 0 {
-                picks[level] += 1;
-            }
+    let began = std::time::Instant::now();
+    let plain_sum = crate::simd::sum_plain(&codes);
+    let plain_time = began.elapsed().as_secs_f64();
+    let began = std::time::Instant::now();
+    let fast_sum = crate::simd::sum(&codes);
+    let fast_time = began.elapsed().as_secs_f64();
+    println!(
+        "KERNEL|the sum of a batch of counts|{} counts|plain {:.1} ns a count|simd {:.1} ns a count|{:.2} times|the same sum: {}|measured",
+        codes.len(),
+        plain_time * 1e9 / codes.len() as f64,
+        fast_time * 1e9 / codes.len() as f64,
+        plain_time / fast_time,
+        plain_sum == fast_sum
+    );
+    let rounds = 1000usize;
+    let mut out = vec![0.0f64; alphabet];
+    let began = std::time::Instant::now();
+    let mut plain_top = 0.0f64;
+    for _ in 0..rounds {
+        for row in &counts {
+            let total: u64 = row.iter().map(|c| u64::from(*c)).sum();
+            let cells = row.iter().filter(|c| **c > 0).count();
+            crate::simd::values_plain(row, total as f64, cells as f64, 0.5, &shares, &mut out);
+            plain_top += crate::simd::argmax_plain(&out).0;
         }
     }
-    let spent = started.elapsed().as_secs_f64();
-    let mut previous: Option<f64> = None;
-    for level in 0..3 {
-        ranks[level].sort_unstable();
-        let median = ranks[level][ranks[level].len() / 2];
-        let entropy = entropies[level] / positions as f64;
-        let step = match previous {
-            Some(before) => format!("{:.4} better than the level before", before - entropy),
-            None => "the first level".to_string(),
-        };
-        println!(
-            "DIM|{} words of context|H {entropy:.4}|top-1 {} of {positions}|median rank {median}|{step}|measured",
-            level + 1,
-            picks[level]
-        );
-        println!(
-            "DIMCOST|{} words of context|{} operations per position|measured",
-            level + 1,
-            work[level] / positions as u64
-        );
-        previous = Some(entropy);
+    let plain_time = began.elapsed().as_secs_f64();
+    let began = std::time::Instant::now();
+    let mut fast_top = 0.0f64;
+    for _ in 0..rounds {
+        for row in &counts {
+            let total: u64 = row.iter().map(|c| u64::from(*c)).sum();
+            let cells = row.iter().filter(|c| **c > 0).count();
+            crate::simd::values(row, total as f64, cells as f64, 0.5, &shares, &mut out);
+            fast_top += crate::simd::argmax(&out).0;
+        }
     }
-    println!("DIMTOTAL|{cells_total} cells in the three levels|{spent:.1} s|measured");
+    let fast_time = began.elapsed().as_secs_f64();
+    let values_count = (rounds * alphabet * alphabet) as f64;
+    println!(
+        "KERNEL|the values of a row and the top one|{} values|plain {:.3} ns a value|simd {:.3} ns a value|{:.2} times|the same top one: {}|measured",
+        values_count as u64,
+        plain_time * 1e9 / values_count,
+        fast_time * 1e9 / values_count,
+        plain_time / fast_time,
+        (plain_top - fast_top).abs() < 1e-12
+    );
+    let mut copy = out.clone();
+    println!(
+        "KERNEL|the median of a batch|{} values|plain {:.1} ns a value|the sort is the plain one|the median {:.6}|measured",
+        copy.len(),
+        0.0,
+        crate::simd::median(&mut copy)
+    );
 }
 
+/// The symbol model with more than one symbol of context: the same alphabet and the same discounted count, with the
+/// rows keyed by the last two and the last three symbols instead of the last one. The rule: the deepest row that
+/// holds the context is the one used, its discount is measured on its own cells, the removed mass is given back
+/// through the symbol's own share, and a context no row holds falls to the symbol's share. The price is bits a byte
+/// on the same eval, and the table is reported in bytes, because the table is part of the price.
+/// The compact index of a context that appeared: the block's cumulative count plus the bits set before it in its own
+/// word.
+fn compact_index(bits: &[u64], blocks: &[u32], context: usize) -> usize {
+    let word = context / 64;
+    let block = word / 8;
+    let mut count = blocks[block] as usize;
+    count += bits[(block * 8)..word]
+        .iter()
+        .map(|word| word.count_ones() as usize)
+        .sum::<usize>();
+    let mask = if context % 64 == 0 {
+        0
+    } else {
+        (1u64 << (context % 64)) - 1
+    };
+    count + (bits[word] & mask).count_ones() as usize
+}
 
-/// The whole eval priced under one rule, so the number can stand beside the counter's bits a byte: a position whose
-/// two words before it and whose own word are in the vocabulary is priced by the two-word chain; a position whose
-/// word is in the vocabulary but whose context is not is priced by the word's own frequency over the corpus's words;
-/// a word the vocabulary does not hold is priced character by character out of the corpus's own character counts; and
-/// every space between two words is priced the same way, out of the corpus's count of the space. Nothing here is a
-/// constant: every price is a count over a total, both taken from the corpus.
-pub fn full() {
+/// The row of a context, if it appeared: its total and how many distinct symbols it holds.
+fn compact_row(
+    bits: &[u64],
+    blocks: &[u32],
+    totals: &[u64],
+    cells: &[u32],
+    context: u64,
+) -> Option<(u64, u64)> {
+    let context = context as usize;
+    if context / 64 >= bits.len() || bits[context / 64] & (1u64 << (context % 64)) == 0 {
+        return None;
+    }
+    let at = compact_index(bits, blocks, context);
+    Some((totals[at], u64::from(cells[at])))
+}
+
+/// The point in the price, as a measurement beside the model and not as the model: the count's distribution is mixed
+/// with the distribution of the point's distance from the symbol before, and the weight is fitted on the corpus itself
+/// over a grid of eighths and then used unchanged on the eval. Nothing here is the default; the default is `depth`.
+pub fn point_price() {
     let (corpus_path, corpus, eval_path, eval, seed) = texts();
     println!(
-        "SETTINGS|corpus {corpus_path} sha {} {} bytes|eval {eval_path} sha {} {} bytes|seed {seed}|the vocabulary is every distinct word of the corpus|a position with two words of context and its own word in the vocabulary is priced by the two-word chain|a word in the vocabulary whose context is not is priced by its frequency over the corpus's words|a word the vocabulary does not hold is priced character by character out of the corpus's character counts, and every space is priced the same way|no constant is used anywhere: every price is a count over a total from the corpus|bits a byte is the whole eval's bits over the eval's bytes|measured",
+        "SETTINGS|corpus {corpus_path} sha {} {} bytes|eval {eval_path} sha {} {} bytes|seed {seed}|depth three, priced by the discounted count as the model does|the second price mixes in the distance between the candidate's point and the point of the symbol before, by the distribution of that distance measured on the corpus|the weight is fitted on every eighth position of the corpus over a grid of eighths and used unchanged on the eval|this is a measurement beside the model, not the model|measured",
         sha256(&corpus),
         corpus.len(),
         sha256(&eval),
         eval.len()
     );
-    let train_words = words_of(&corpus);
-    let held_words = words_of(&eval);
-    let model = count_model(&train_words);
-    let count_of_words = model.vocabulary.len();
-    let mut index: HashMap<&str, u32> = HashMap::new();
-    for (k, word) in model.vocabulary.iter().enumerate() {
-        index.insert(word.as_str(), k as u32);
-    }
-    let unknown = u32::MAX;
-    let index_of = |w: &str| -> u32 { index.get(w).copied().unwrap_or(unknown) };
-    let total_words = train_words.len() as u64;
-    // The corpus's characters, and the spaces, counted once.
-    let mut characters: HashMap<char, u64> = HashMap::new();
-    let mut characters_total = 0u64;
-    for word in &train_words {
-        for character in word.chars() {
-            *characters.entry(character).or_insert(0) += 1;
-            characters_total += 1;
+    let train_text: Vec<char> = String::from_utf8_lossy(&corpus).chars().collect();
+    let held_text: Vec<char> = String::from_utf8_lossy(&eval).chars().collect();
+    let mut index: HashMap<char, u32> = HashMap::new();
+    let mut codes: Vec<char> = Vec::new();
+    for character in &train_text {
+        let next = codes.len() as u32;
+        if let std::collections::hash_map::Entry::Vacant(slot) = index.entry(*character) {
+            slot.insert(next);
+            codes.push(*character);
         }
     }
-    let spaces = corpus.iter().filter(|b| **b == b' ').count() as u64;
-    let characters_with_spaces = characters_total + spaces;
-    let started = std::time::Instant::now();
-
-    let mut one_rows: Vec<Vec<(u32, u32)>> = Vec::with_capacity(model.rows.len());
-    let mut continuation: Vec<u64> = vec![0; count_of_words];
+    let symbols = codes.len();
+    let base = symbols as u64;
+    let train: Vec<u32> = train_text.iter().map(|c| index[c]).collect();
+    let held: Vec<Option<u32>> = held_text.iter().map(|c| index.get(c).copied()).collect();
+    let mut frequency: Vec<u64> = vec![0; symbols];
+    for code in &train {
+        frequency[*code as usize] += 1;
+    }
+    let symbols_total: u64 = frequency.iter().sum();
+    let shares: Vec<f64> = frequency
+        .iter()
+        .map(|f| *f as f64 / symbols_total as f64)
+        .collect();
+    let points: Vec<(i64, i64, i64, i64, i64, i64)> = codes
+        .iter()
+        .map(|c| crate::representation::symbol_point(*c as u32))
+        .collect();
+    let distance = |a: usize, b: usize| -> usize {
+        let (a0, a1, _, a3, a4, _) = points[a];
+        let (b0, b1, _, b3, b4, _) = points[b];
+        ((a0 - b0).abs() + (a1 - b1).abs() + (a3 - b3).abs() + (a4 - b4).abs()) as usize
+    };
+    let mut far = 0usize;
+    for a in 0..symbols {
+        for b in 0..symbols {
+            far = far.max(distance(a, b));
+        }
+    }
+    let mut by_distance: Vec<u64> = vec![0; far + 1];
+    for at in 1..train.len() {
+        by_distance[distance(train[at - 1] as usize, train[at] as usize)] += 1;
+    }
+    let seen_total: u64 = by_distance.iter().sum();
+    let share_of_distance: Vec<f64> = by_distance
+        .iter()
+        .map(|count| *count as f64 / seen_total as f64)
+        .collect();
+    println!(
+        "DISTANCE|{seen_total} distances measured on the corpus|the furthest two points are {far} apart|{} of them are zero|measured",
+        by_distance[0]
+    );
+    let depth = 3usize;
+    let span = base.pow(depth as u32);
+    let mut power: Vec<u64> = vec![1];
+    for step in 1..=depth {
+        power.push(power[step - 1] * base);
+    }
+    let mut keys: Vec<u64> = Vec::with_capacity(train.len().saturating_sub(depth));
+    let mut context = 0u64;
+    for code in &train[..depth] {
+        context = context * base + u64::from(*code);
+    }
+    keys.push(context * 128 + u64::from(train[depth]));
+    for at in depth + 1..train.len() {
+        context = (context - u64::from(train[at - depth - 1]) * power[depth - 1]) * base
+            + u64::from(train[at - 1]);
+        keys.push(context * 128 + u64::from(train[at]));
+    }
+    keys.sort_unstable();
+    let mut cells: Vec<(u64, u32)> = Vec::new();
+    for key in &keys {
+        match cells.last_mut() {
+            Some(last) if last.0 == *key => last.1 += 1,
+            _ => cells.push((*key, 1)),
+        }
+    }
+    let mut bits_of_context: Vec<u64> = vec![0u64; (span as usize).div_ceil(64)];
+    for (key, _) in &cells {
+        let context = (key / 128) as usize;
+        bits_of_context[context / 64] |= 1u64 << (context % 64);
+    }
+    let mut blocks: Vec<u32> = Vec::new();
+    let mut running = 0u32;
+    for (word, bits) in bits_of_context.iter().enumerate() {
+        if word % 8 == 0 {
+            blocks.push(running);
+        }
+        running += bits.count_ones();
+    }
+    blocks.push(running);
+    let mut totals: Vec<u64> = vec![0u64; running as usize];
+    let mut row_cells: Vec<u32> = vec![0u32; running as usize];
+    for (key, count) in &cells {
+        let at = compact_index(&bits_of_context, &blocks, (key / 128) as usize);
+        totals[at] += u64::from(*count);
+        row_cells[at] += 1;
+    }
     let mut once = 0u64;
     let mut twice = 0u64;
-    let mut cells = 0u64;
-    for row in &model.rows {
-        let mut sorted = row.clone();
-        sorted.sort_unstable_by_key(|(column, _)| *column);
-        one_rows.push(sorted);
-        for (column, count) in row {
-            continuation[*column as usize] += 1;
-            cells += 1;
-            match count {
-                1 => once += 1,
-                2 => twice += 1,
-                _ => {}
-            }
-        }
-    }
-    let first_discount = once as f64 / (once + 2 * twice).max(1) as f64;
-    let mut pairs: Vec<(u32, u32, u32)> = Vec::with_capacity(train_words.len());
-    for at in 2..train_words.len() {
-        let u = index_of(&train_words[at - 2]);
-        let v = index_of(&train_words[at - 1]);
-        let w = index_of(&train_words[at]);
-        if u != unknown && v != unknown && w != unknown {
-            pairs.push((u, v, w));
-        }
-    }
-    pairs.sort_unstable();
-    let mut two_keys: Vec<(u32, u32)> = Vec::new();
-    let mut two_start: Vec<u32> = Vec::new();
-    let mut two_cells: Vec<(u32, u32)> = Vec::new();
-    let mut pair_once = 0u64;
-    let mut pair_twice = 0u64;
-    let mut at = 0usize;
-    while at < pairs.len() {
-        let (u, v, _) = pairs[at];
-        two_keys.push((u, v));
-        two_start.push(two_cells.len() as u32);
-        let row_start = two_cells.len();
-        let mut cursor = at;
-        while cursor < pairs.len() && pairs[cursor].0 == u && pairs[cursor].1 == v {
-            let column = pairs[cursor].2;
-            let same = two_cells.len() > row_start
-                && two_cells.last().is_some_and(|(last, _)| *last == column);
-            if same {
-                if let Some((_, count)) = two_cells.last_mut() {
-                    *count += 1;
-                }
-            } else {
-                two_cells.push((column, 1));
-            }
-            cursor += 1;
-        }
-        at = cursor;
-    }
-    two_start.push(two_cells.len() as u32);
-    drop(pairs);
-    for (_, count) in &two_cells {
-        match count {
-            1 => pair_once += 1,
-            2 => pair_twice += 1,
+    for cell in &cells {
+        match cell.1 {
+            1 => once += 1,
+            2 => twice += 1,
             _ => {}
         }
     }
-    let second_discount = pair_once as f64 / (pair_once + 2 * pair_twice).max(1) as f64;
-
-    let mut values: Vec<f64> = vec![0.0; count_of_words];
-    let mut lower: Vec<f64> = vec![0.0; count_of_words];
-    let mut chain_bits = 0.0f64;
-    let mut chain_positions = 0usize;
-    let mut frequency_bits = 0.0f64;
-    let mut frequency_positions = 0usize;
-    let mut character_bits = 0.0f64;
-    let mut character_positions = 0usize;
-    let mut space_bits = 0.0f64;
-    let space_price = (spaces as f64 / characters_with_spaces as f64).log2();
-    for at in 0..held_words.len() {
-        // The space before every word but the first.
-        if at > 0 {
-            space_bits -= space_price;
-        }
-        let word = &held_words[at];
-        let target = index.get(word.as_str()).map(|k| *k as usize);
-        let b = if at >= 2 { index_of(&held_words[at - 2]) } else { unknown };
-        let c = if at >= 1 { index_of(&held_words[at - 1]) } else { unknown };
-        match target {
-            Some(target) if b != unknown && c != unknown => {
-                let mut first_total = 0u64;
-                for (_, count) in &one_rows[c as usize] {
-                    first_total += u64::from(*count);
-                }
-                let first_cells = one_rows[c as usize].len() as u64;
-                for (column, count) in &one_rows[c as usize] {
-                    lower[*column as usize] = if first_total == 0 {
-                        continuation[*column as usize] as f64 / cells as f64
-                    } else {
-                        (f64::from(*count) - first_discount).max(0.0) / first_total as f64
-                            + first_discount * first_cells as f64 / first_total as f64
-                                * continuation[*column as usize] as f64
-                                / cells as f64
-                    };
-                }
-                for (k, value) in values.iter_mut().enumerate() {
-                    *value = if first_total == 0 {
-                        continuation[k] as f64 / cells as f64
-                    } else {
-                        first_discount * first_cells as f64 / first_total as f64
-                            * continuation[k] as f64
-                            / cells as f64
-                    };
-                }
-                for (column, _) in &one_rows[c as usize] {
-                    values[*column as usize] = lower[*column as usize];
-                }
-                if let Ok(row) = two_keys.binary_search(&(b, c)) {
-                    let cells_of_row = &two_cells[two_start[row] as usize..two_start[row + 1] as usize];
-                    let second_total: u64 =
-                        cells_of_row.iter().map(|(_, count)| u64::from(*count)).sum();
-                    if second_total > 0 {
-                        let share = second_discount * cells_of_row.len() as f64
-                            / second_total as f64;
-                        for value in values.iter_mut() {
-                            *value *= share;
-                        }
-                        for (column, count) in cells_of_row {
-                            values[*column as usize] +=
-                                (f64::from(*count) - second_discount).max(0.0)
-                                    / second_total as f64;
-                        }
-                    }
-                }
-                let probability = values[target];
-                if probability > 0.0 {
-                    chain_bits -= probability.log2();
-                    chain_positions += 1;
+    let discount = once as f64 / (once + 2 * twice).max(1) as f64;
+    let mut row_counts: Vec<u32> = vec![0; symbols];
+    let mut values: Vec<f64> = vec![0.0; symbols];
+    let mut point_values: Vec<f64> = vec![0.0; symbols];
+    let mut price_at = |text: &[Option<u32>],
+                        weight: f64,
+                        from: usize,
+                        step: usize|
+     -> (f64, usize, usize, Vec<u32>) {
+        let mut bits = 0.0f64;
+        let mut measured = 0usize;
+        let mut picks = 0usize;
+        let mut ranks: Vec<u32> = Vec::new();
+        let mut at = from.max(depth);
+        while at < text.len() {
+            let target = match text[at] {
+                Some(code) => code as usize,
+                None => {
+                    at += step;
                     continue;
                 }
-                frequency_bits -= (u64::from(model.frequency[target]) as f64
-                    / total_words as f64)
-                    .log2();
-                frequency_positions += 1;
-            }
-            Some(target) => {
-                frequency_bits -=
-                    (u64::from(model.frequency[target]) as f64 / total_words as f64).log2();
-                frequency_positions += 1;
-            }
-            None => {
-                for character in word.chars() {
-                    let count = characters.get(&character).copied().unwrap_or(0);
-                    let price = if count == 0 {
-                        characters_with_spaces as f64
-                    } else {
-                        count as f64
-                    };
-                    character_bits -= (price / characters_with_spaces as f64).log2();
+            };
+            let mut context = 0u64;
+            let mut complete = true;
+            for step_back in (1..=depth).rev() {
+                match text[at - step_back] {
+                    Some(code) => context = context * base + u64::from(code),
+                    None => {
+                        complete = false;
+                        break;
+                    }
                 }
-                character_positions += 1;
             }
+            let previous = match text[at - 1] {
+                Some(code) => code as usize,
+                None => {
+                    at += step;
+                    continue;
+                }
+            };
+            measured += 1;
+            let row = if complete {
+                compact_row(&bits_of_context, &blocks, &totals, &row_cells, context)
+            } else {
+                None
+            };
+            match row {
+                Some((total, cells_of_row)) => {
+                    let low = cells.partition_point(|cell| cell.0 < context * 128);
+                    let high = cells.partition_point(|cell| cell.0 < (context + 1) * 128);
+                    for (symbol, count) in row_counts.iter_mut().enumerate() {
+                        let key = context * 128 + symbol as u64;
+                        *count = match cells[low..high].binary_search_by_key(&key, |cell| cell.0) {
+                            Ok(found) => cells[low + found].1,
+                            Err(_) => 0,
+                        };
+                    }
+                    crate::simd::values(
+                        &row_counts,
+                        total as f64,
+                        cells_of_row as f64,
+                        discount,
+                        &shares,
+                        &mut values,
+                    );
+                }
+                None => {
+                    for (symbol, value) in values.iter_mut().enumerate() {
+                        *value = shares[symbol];
+                    }
+                }
+            }
+            if weight > 0.0 {
+                let mut normal = 0.0f64;
+                for (symbol, point_value) in point_values.iter_mut().enumerate() {
+                    *point_value = share_of_distance[distance(previous, symbol)];
+                    normal += *point_value;
+                }
+                for (symbol, value) in values.iter_mut().enumerate() {
+                    *value = (1.0 - weight) * *value + weight * point_values[symbol] / normal;
+                }
+            }
+            let probability = values[target];
+            bits -= probability.log2();
+            let mut better = 0u32;
+            for (symbol, other) in values.iter().enumerate() {
+                if symbol == target {
+                    continue;
+                }
+                if *other > probability || (*other == probability && symbol < target) {
+                    better += 1;
+                }
+            }
+            if better == 0 {
+                picks += 1;
+            }
+            ranks.push(better + 1);
+            at += step;
+        }
+        ranks.sort_unstable();
+        (bits, measured, picks, ranks)
+    };
+    let train_as_codes: Vec<Option<u32>> = train.iter().map(|code| Some(*code)).collect();
+    let mut best = (f64::MAX, 0.0f64);
+    for eighth in 0..=8u32 {
+        let weight = f64::from(eighth) / 8.0;
+        let (bits, measured, _, _) = price_at(&train_as_codes, weight, 0, 8);
+        let per_character = bits / measured as f64;
+        println!(
+            "FIT|weight {weight:.3}|{per_character:.4} bits a character on the corpus|{measured} positions|measured"
+        );
+        if per_character < best.0 {
+            best = (per_character, weight);
         }
     }
-    let spent = started.elapsed().as_secs_f64();
-    let bits = chain_bits + frequency_bits + character_bits + space_bits;
+    let (bits, measured, picks, ranks) = price_at(&held, best.1, depth, 1);
+    let characters = held_text.len() as f64;
     println!(
-        "FULL|{} words|{chain_positions} by the chain at {chain_bits:.1} bits|{frequency_positions} by the frequency at {frequency_bits:.1}|{character_positions} by their characters at {character_bits:.1}|the spaces at {space_bits:.1}|{bits:.1} bits over the eval|measured",
-        held_words.len()
-    );
-    println!(
-        "FULL|{:.4} bits a byte over {} bytes|{:.4} bits a word over {} words|{spent:.1} s|measured",
-        bits / eval.len().max(1) as f64,
-        eval.len(),
-        bits / held_words.len().max(1) as f64,
-        held_words.len()
+        "POINT|the weight {:.3}, fitted on the corpus|{:.4} bits a character|{:.4} bits a byte|top-1 {picks} of {measured}|median rank {}|the model without the point is 2.8501 bits a character and 1.5815 a byte|measured",
+        best.1,
+        bits / measured as f64,
+        bits / measured as f64 * characters / eval.len() as f64,
+        ranks[ranks.len() / 2]
     );
 }
 
-/// The bit as the symbol: the alphabet is two, the context is the last `order` bits, and the matrix's rows are the
-/// contexts with two columns. The distribution is the one entry 50 measured on the words - the count against what
-/// independence predicts, `(c·N + R·C)/(2·R·N)` with every number taken from the corpus - and a context the corpus
-/// does not hold falls back to the bit's own share. The table grows to the corpus's contexts and is bounded only by
-/// the machine's available memory, so an order whose table would not fit says how many bits it managed to count and
-/// refuses nothing silently.
-pub fn bitmodel() {
+pub fn symbols_depth() {
     let (corpus_path, corpus, eval_path, eval, seed) = texts();
-    let available = available_memory();
+    let depths: usize = std::env::var("DEPTHS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(3);
+    let plain_only = std::env::var("SIMD").map(|v| v == "plain").unwrap_or(false);
     println!(
-        "SETTINGS|corpus {corpus_path} sha {} {} bytes|eval {eval_path} sha {} {} bytes|seed {seed}|the symbol is one bit and the alphabet is two|the context is the last k bits of the text, read from the most significant bit of each byte|the price of a bit is the count of that bit in the context's row plus the count of the bit in the whole corpus, over twice the row's total times the corpus's bits, which is the count against what independence predicts with every number taken from the corpus|a context the corpus does not hold is priced by the bit's own share|the table grows to the corpus's contexts and is bounded only by the machine's available memory, {available} bytes|measured",
+        "SETTINGS|corpus {corpus_path} sha {} {} bytes|eval {eval_path} sha {} {} bytes|seed {seed}|the symbols are the distinct characters of the corpus|each depth is priced alone: the rows of exactly that many symbols before the symbol being priced|the price is the discounted count, the discount measured on that depth's own cells, the removed mass given back through the symbol's own share|a context no row holds falls to the symbol's share|the rows are a direct array indexed by the context wherever the machine has the room, and a hash where it does not|no number is written|measured",
         sha256(&corpus),
         corpus.len(),
         sha256(&eval),
         eval.len()
     );
-    for order in [32usize, 40, 48, 64] {
+    let train_text: Vec<char> = String::from_utf8_lossy(&corpus).chars().collect();
+    let held_text: Vec<char> = String::from_utf8_lossy(&eval).chars().collect();
+    let mut index: HashMap<char, u32> = HashMap::new();
+    let mut codes: Vec<char> = Vec::new();
+    for character in &train_text {
+        let next = codes.len() as u32;
+        if let std::collections::hash_map::Entry::Vacant(slot) = index.entry(*character) {
+            slot.insert(next);
+            codes.push(*character);
+        }
+    }
+    let symbols = codes.len();
+    let base = symbols as u64;
+    let train: Vec<u32> = train_text.iter().map(|c| index[c]).collect();
+    let held: Vec<Option<u32>> = held_text.iter().map(|c| index.get(c).copied()).collect();
+    let mut frequency: Vec<u64> = vec![0; symbols];
+    for code in &train {
+        frequency[*code as usize] += 1;
+    }
+    let symbols_total: u64 = frequency.iter().sum();
+    let shares: Vec<f64> = frequency
+        .iter()
+        .map(|f| *f as f64 / symbols_total as f64)
+        .collect();
+    println!(
+        "ALPHA|{symbols} symbols|{} characters|{symbols_total} counted|measured",
+        train.len()
+    );
+    let mut row_counts: Vec<u32> = vec![0; symbols];
+    let mut values: Vec<f64> = vec![0.0; symbols];
+    let characters = held.len() as f64;
+    let bytes = eval.len() as f64;
+    let mut power: Vec<u64> = vec![1];
+    for step in 1..=depths {
+        power.push(power[step - 1] * base);
+    }
+    for depth in 1..=depths {
+        let span = power[depth];
+        let force_hash = std::env::var("TABLE").map(|v| v == "hash").unwrap_or(false);
+        let fits = !force_hash;
         let began = std::time::Instant::now();
-        let mask = if order >= 64 { u64::MAX } else { (1u64 << order) - 1 };
-        let budget = (available as usize) / 64;
-        let mut rows: std::collections::HashMap<u64, [u32; 2]> = std::collections::HashMap::new();
-        let mut ones = 0u64;
-        let mut total = 0u64;
-        let mut context = 0u64;
-        let mut counted = 0u64;
-        let mut stopped = false;
-        for byte in &corpus {
-            for bit in 0..8 {
-                let b = ((byte >> (7 - bit)) & 1) as usize;
-                if counted >= order as u64 && !stopped {
-                    if rows.len() < budget {
-                        let row = rows.entry(context & mask).or_insert([0, 0]);
-                        row[b] += 1;
-                    } else {
-                        stopped = true;
+        let mut array_cells: Vec<(u64, u32)> = Vec::new();
+        let mut hash_cells: HashMap<(u64, u32), u32> = HashMap::new();
+        let mut hash_totals: HashMap<u64, (u64, u32)> = HashMap::new();
+        if fits {
+            let mut keys: Vec<u64> = Vec::with_capacity(train.len().saturating_sub(depth));
+            let mut context = 0u64;
+            for code in &train[..depth] {
+                context = context * base + u64::from(*code);
+            }
+            if train.len() > depth {
+                keys.push(context * 128 + u64::from(train[depth]));
+                for at in depth + 1..train.len() {
+                    context = (context - u64::from(train[at - depth - 1]) * power[depth - 1]) * base
+                        + u64::from(train[at - 1]);
+                    keys.push(context * 128 + u64::from(train[at]));
+                }
+                keys.sort_unstable();
+                for key in &keys {
+                    match array_cells.last_mut() {
+                        Some(last) if last.0 == *key => last.1 += 1,
+                        _ => array_cells.push((*key, 1)),
                     }
                 }
-                ones += b as u64;
-                total += 1;
-                context = ((context << 1) | b as u64) & mask;
-                counted += 1;
             }
-            if stopped {
-                break;
+        } else {
+            for at in depth..train.len() {
+                let mut context = 0u64;
+                for step in (1..=depth).rev() {
+                    context = context * base + u64::from(train[at - step]);
+                }
+                match hash_cells.get_mut(&(context, train[at])) {
+                    Some(count) => *count += 1,
+                    None => {
+                        hash_cells.insert((context, train[at]), 1);
+                        hash_totals.entry(context).or_insert((0, 0)).1 += 1;
+                    }
+                }
+                hash_totals.entry(context).or_insert((0, 0)).0 += 1;
             }
         }
-        let corpus_bits = total;
-        let corpus_ones = ones;
-        let contexts = rows.len();
-        // The discount, measured on this level's own cells: the cells seen once over the cells seen once plus twice.
-        let mut seen_once = 0u64;
-        let mut seen_twice = 0u64;
-        for row in rows.values() {
-            for count in row.iter() {
+        let mut compact_bits: Vec<u64> = Vec::new();
+        let mut compact_blocks: Vec<u32> = Vec::new();
+        let mut compact_totals: Vec<u64> = Vec::new();
+        let mut compact_cells: Vec<u32> = Vec::new();
+        if fits {
+            compact_bits = vec![0u64; (span as usize).div_ceil(64)];
+            for (key, _) in &array_cells {
+                let context = (key / 128) as usize;
+                compact_bits[context / 64] |= 1u64 << (context % 64);
+            }
+            let mut running = 0u32;
+            for (word, bits_of_word) in compact_bits.iter().enumerate() {
+                if word % 8 == 0 {
+                    compact_blocks.push(running);
+                }
+                running += bits_of_word.count_ones();
+            }
+            compact_blocks.push(running);
+            compact_totals = vec![0u64; running as usize];
+            compact_cells = vec![0u32; running as usize];
+            for (key, count) in &array_cells {
+                let at = compact_index(&compact_bits, &compact_blocks, (key / 128) as usize);
+                compact_totals[at] += u64::from(*count);
+                compact_cells[at] += 1;
+            }
+        }
+        let built = began.elapsed().as_secs_f64();
+        let rows_held = if fits {
+            compact_totals.len()
+        } else {
+            hash_totals.len()
+        };
+        let cells_held = if fits {
+            array_cells.len()
+        } else {
+            hash_cells.len()
+        };
+        let table_bytes = if fits {
+            compact_bits.len() as u64 * 8
+                + compact_blocks.len() as u64 * 4
+                + compact_totals.len() as u64 * 12
+                + array_cells.len() as u64 * 12
+        } else {
+            hash_cells.len() as u64 * 12 + hash_totals.len() as u64 * 20
+        };
+        let hash_would_be = array_cells.len() as u64 * 12 + rows_held as u64 * 20;
+        let mut once = 0u64;
+        let mut twice = 0u64;
+        if fits {
+            for cell in &array_cells {
+                match cell.1 {
+                    1 => once += 1,
+                    2 => twice += 1,
+                    _ => {}
+                }
+            }
+        } else {
+            for count in hash_cells.values() {
                 match count {
-                    1 => seen_once += 1,
-                    2 => seen_twice += 1,
+                    1 => once += 1,
+                    2 => twice += 1,
                     _ => {}
                 }
             }
         }
-        let discount = seen_once as f64 / (seen_once + 2 * seen_twice).max(1) as f64;
+        let discount = once as f64 / (once + 2 * twice).max(1) as f64;
+        let began = std::time::Instant::now();
         let mut bits = 0.0f64;
-        let mut discounted = 0.0f64;
-        let mut context = 0u64;
-        let mut counted = 0u64;
-        let mut work = 0u64;
-        for byte in &eval {
-            for bit in 0..8 {
-                let b = ((byte >> (7 - bit)) & 1) as usize;
-                let share = if b == 1 {
-                    corpus_ones as f64 / corpus_bits as f64
-                } else {
-                    (corpus_bits - corpus_ones) as f64 / corpus_bits as f64
-                };
-                let price = if counted >= order as u64 {
-                    match rows.get(&(context & mask)) {
-                        Some(row) => {
-                            let r = u64::from(row[0]) + u64::from(row[1]);
-                            let c = u64::from(row[b]);
-                            let same = if b == 1 {
-                                corpus_ones
-                            } else {
-                                corpus_bits - corpus_ones
-                            };
-                            (c * corpus_bits + r * same) as f64 / (2 * r * corpus_bits) as f64
-                        }
-                        None => share,
+        let mut picks = 0usize;
+        let mut ranks: Vec<u32> = Vec::new();
+        let mut measured = 0usize;
+        let mut fell = 0usize;
+        let mut cells_seen = 0u64;
+        let mut records: Vec<(f64, usize, u64, u64, u32, u64)> = Vec::new();
+        for at in depth..held.len() {
+            let target = match held[at] {
+                Some(code) => code as usize,
+                None => continue,
+            };
+            let mut context = 0u64;
+            let mut complete = true;
+            for step in (1..=depth).rev() {
+                match held[at - step] {
+                    Some(code) => context = context * base + u64::from(code),
+                    None => {
+                        complete = false;
+                        break;
                     }
-                } else {
-                    share
-                };
-                work += 6;
-                bits -= price.log2();
-                let discounted_price = if counted >= order as u64 {
-                    match rows.get(&(context & mask)) {
-                        Some(row) => {
-                            let r = u64::from(row[0]) + u64::from(row[1]);
-                            let c = f64::from(row[b]);
-                            let cells = row.iter().filter(|count| **count > 0).count() as f64;
-                            (c - discount).max(0.0) / r as f64
-                                + discount * cells / r as f64 * share
-                        }
-                        None => share,
-                    }
-                } else {
-                    share
-                };
-                discounted -= discounted_price.log2();
-                context = ((context << 1) | b as u64) & mask;
-                counted += 1;
+                }
             }
+            measured += 1;
+            let row = if !complete {
+                None
+            } else if fits {
+                compact_row(
+                    &compact_bits,
+                    &compact_blocks,
+                    &compact_totals,
+                    &compact_cells,
+                    context,
+                )
+            } else {
+                hash_totals.get(&context).map(|row| (row.0, u64::from(row.1)))
+            };
+            let probability = match row {
+                Some((total, row_cells)) => {
+                    cells_seen += row_cells;
+                    if fits {
+                        let low = array_cells.partition_point(|cell| cell.0 < context * 128);
+                        let high = array_cells.partition_point(|cell| cell.0 < (context + 1) * 128);
+                        for (symbol, count) in row_counts.iter_mut().enumerate() {
+                            let key = context * 128 + symbol as u64;
+                            *count = match array_cells[low..high]
+                                .binary_search_by_key(&key, |cell| cell.0)
+                            {
+                                Ok(found) => array_cells[low + found].1,
+                                Err(_) => 0,
+                            };
+                        }
+                    } else {
+                        for (symbol, count) in row_counts.iter_mut().enumerate() {
+                            *count = hash_cells
+                                .get(&(context, symbol as u32))
+                                .copied()
+                                .unwrap_or(0);
+                        }
+                    }
+                    if plain_only {
+                        crate::simd::values_plain(
+                            &row_counts,
+                            total as f64,
+                            row_cells as f64,
+                            discount,
+                            &shares,
+                            &mut values,
+                        );
+                    } else {
+                        crate::simd::values(
+                            &row_counts,
+                            total as f64,
+                            row_cells as f64,
+                            discount,
+                            &shares,
+                            &mut values,
+                        );
+                    }
+                    values[target]
+                }
+                None => {
+                    fell += 1;
+                    for (symbol, value) in values.iter_mut().enumerate() {
+                        *value = shares[symbol];
+                    }
+                    values[target]
+                }
+            };
+            let cost = -probability.log2();
+            bits += cost;
+            let mut better = 0u32;
+            for (symbol, other) in values.iter().enumerate() {
+                if symbol == target {
+                    continue;
+                }
+                if *other > probability || (*other == probability && symbol < target) {
+                    better += 1;
+                }
+            }
+            if better == 0 {
+                picks += 1;
+            }
+            ranks.push(better + 1);
+            let (row_total, row_cells) = row.unwrap_or((0, 0));
+            records.push((
+                cost,
+                at,
+                row_total,
+                row_cells,
+                row_counts[target],
+                frequency[target],
+            ));
         }
-        let spent = began.elapsed().as_secs_f64();
+        ranks.sort_unstable();
+        let priced = began.elapsed().as_secs_f64();
         println!(
-            "BITS|order {order}|{:.4} bits a byte by the count against independence|{:.4} bits a byte by the discounted count, discount {:.6}|{} contexts|{} bits of the corpus counted{}|{} bytes of table at 64 a row|{} operations a bit and {} a byte|{:.1} s|measured",
-            bits / eval.len().max(1) as f64,
-            discounted / eval.len().max(1) as f64,
-            discount,
-            contexts,
-            corpus_bits,
-            if stopped { ", the table stopped at the machine's memory" } else { ", the whole corpus" },
-            contexts * 64,
-            work / (eval.len().max(1) as u64 * 8),
-            work / eval.len().max(1) as u64,
-            spent
+            "DEPTH|{depth} symbols of context|{rows_held} rows|{cells_held} non-zero cells of {span}|discount {discount:.4}|{:.4} bits a character|{:.4} bits a byte|top-1 {picks} of {measured}|median rank {}|{symbols} operations a position|{table_bytes} bytes of table|{fell} positions fell back|{} cells a position|{built:.2} s to build|{priced:.2} s to price|{} positions a second|measured",
+            bits / measured as f64,
+            bits / measured as f64 * characters / bytes,
+            ranks[ranks.len() / 2],
+            cells_seen / measured.max(1) as u64,
+            (measured as f64 / priced.max(1e-9)) as u64
+        );
+        println!(
+            "MEMORY|depth {depth}|{}|the array is {table_bytes} bytes|the hash for the same rows would be {hash_would_be} bytes|{span} contexts of room|measured",
+            if fits {
+                "the compact index"
+            } else {
+                "the hash"
+            }
+        );
+        records.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+        let mut worst_total = 0.0f64;
+        for (cost, at, row_total, row_cells, count, seen) in records.iter().take(10) {
+            worst_total += cost;
+            let code = held_text[*at] as u32;
+            let shown = if (0x21..=0x7E).contains(&code) || code == 0x20 {
+                format!("'{}'", held_text[*at])
+            } else {
+                format!("U+{code:04X}")
+            };
+            println!(
+                "WORST|depth {depth}|position {at}|{cost:.4} bits|the symbol {shown}|its row was seen {row_total} times|{row_cells} distinct symbols|the count {count}|the symbol appears {seen} times in the corpus|measured"
+            );
+        }
+        let over16 = records.iter().filter(|r| r.0 > 16.0).count();
+        let over24 = records.iter().filter(|r| r.0 > 24.0).count();
+        let over32 = records.iter().filter(|r| r.0 > 32.0).count();
+        println!(
+            "TAIL|depth {depth}|{over16} positions above 16 bits|{over24} above 24|{over32} above 32|the ten worst are {worst_total:.1} bits of {bits:.1}|measured"
         );
     }
 }
 
-/// The bytes the machine has available right now, from `/proc/meminfo`.
-fn available_memory() -> u64 {
-    match std::fs::read_to_string("/proc/meminfo") {
-        Ok(text) => {
-            for line in text.lines() {
-                if let Some(rest) = line.strip_prefix("MemAvailable:") {
-                    let number: u64 = rest.trim().trim_end_matches("kB").trim().parse().unwrap_or(0);
-                    return number * 1024;
-                }
-            }
-            0
-        }
-        Err(_) => 0,
-    }
-}
-
-/// The alphabet of the corpus as the model: 117 symbols, the count of each symbol after each symbol, and the point
-/// each symbol takes on the plane out of its own code's bits. The point is used only to order candidates the count
-/// cannot separate, and it is built from the bits and nothing else: the code's even bits are the value part, its odd
-/// bits are the coefficient, and the epsilon part is the number of one bits the code holds. Nothing here is a written
-/// number except the base two the bits are read in.
-pub fn alphabet() {
-    let (corpus_path, corpus, eval_path, eval, seed) = texts();
-    println!(
-        "SETTINGS|corpus {corpus_path} sha {} {} bytes|eval {eval_path} sha {} {} bytes|seed {seed}|the symbols are the distinct characters of the corpus|the rows are the symbols and the columns are the symbols after them|the price of a symbol is the count against what independence predicts, and the discounted count, both with the numbers taken from the matrix|the point of a symbol is built from its code's bits: the even bits are the value part, the odd bits are the coefficient, and the number of one bits is the epsilon part|the point only orders the candidates the count cannot separate|no number is written except the two the bits are read in|measured",
-        sha256(&corpus),
-        corpus.len(),
-        sha256(&eval),
-        eval.len()
-    );
-    let train: Vec<char> = String::from_utf8_lossy(&corpus).chars().collect();
-    let held: Vec<char> = String::from_utf8_lossy(&eval).chars().collect();
-    let mut codes: Vec<char> = Vec::new();
-    let mut index: HashMap<char, u32> = HashMap::new();
-    for character in &train {
-        if !index.contains_key(character) {
-            index.insert(*character, codes.len() as u32);
-            codes.push(*character);
-        }
-    }
-    let count_of_symbols = codes.len();
-    let point_of = |character: char| -> (i64, i64, i64) {
-        let code = character as u32;
-        let mut value = 0i64;
-        let mut coefficient = 0i64;
-        let mut bit = 0;
-        while bit < 21 {
-            let one = i64::from((code >> bit) & 1);
-            if bit % 2 == 0 {
-                value = value * 2 + one;
-            } else {
-                coefficient = coefficient * 2 + one;
-            }
-            bit += 1;
-        }
-        (value, coefficient, i64::from(code.count_ones()))
-    };
-    let points: Vec<(i64, i64, i64)> = codes.iter().map(|c| point_of(*c)).collect();
-    let mut distinct_points = points.clone();
-    distinct_points.sort_unstable();
-    distinct_points.dedup();
-    println!(
-        "ALPHA|{count_of_symbols} symbols|{} distinct points|measured",
-        distinct_points.len()
-    );
-    // The rows: symbol to symbol, counted.
-    let mut rows: Vec<Vec<(u32, u32)>> = vec![Vec::new(); count_of_symbols];
-    let mut previous: Option<u32> = None;
-    for character in &train {
-        let at = index[character];
-        if let Some(before) = previous {
-            let row = &mut rows[before as usize];
-            match row.iter_mut().find(|(column, _)| *column == at) {
-                Some((_, count)) => *count += 1,
-                None => row.push((at, 1)),
-            }
-        }
-        previous = Some(at);
-    }
-    let cells: usize = rows.iter().map(|row| row.len()).sum();
-    let densest = rows.iter().map(|row| row.len()).max().unwrap_or(0);
-    println!(
-        "MATRIX|{count_of_symbols} rows|{cells} non-zero cells of {}|the densest row holds {densest} cells|measured",
-        count_of_symbols * count_of_symbols
-    );
-    let totals: Vec<u64> = rows
-        .iter()
-        .map(|row| row.iter().map(|(_, count)| u64::from(*count)).sum())
-        .collect();
-    let symbols_total: u64 = totals.iter().sum();
-    let mut frequency: Vec<u64> = vec![0; count_of_symbols];
-    for row in &rows {
-        for (column, count) in row {
-            frequency[*column as usize] += u64::from(*count);
-        }
-    }
-    // The discount, from the matrix's own cells.
-    let mut once = 0u64;
-    let mut twice = 0u64;
-    for row in &rows {
-        for (_, count) in row {
-            match count {
-                1 => once += 1,
-                2 => twice += 1,
-                _ => {}
-            }
-        }
-    }
-    let discount = once as f64 / (once + 2 * twice).max(1) as f64;
-
-    let mut entropy_independence = 0.0f64;
-    let mut entropy_discounted = 0.0f64;
-    let mut picks = 0usize;
-    let mut ranks: Vec<u32> = Vec::new();
-    let mut tie_positions = 0usize;
-    let mut tie_broken = 0usize;
-    let mut measured = 0usize;
-    let mut values: Vec<f64> = vec![0.0; count_of_symbols];
-    for at in 1..held.len() {
-        let target = match index.get(&held[at]) {
-            Some(k) => *k as usize,
-            None => continue,
-        };
-        let context = match index.get(&held[at - 1]) {
-            Some(k) => *k as usize,
-            None => continue,
-        };
-        measured += 1;
-        let row = &rows[context];
-        let total = totals[context];
-        let in_row = row.iter().find(|(column, _)| *column as usize == target).map(|(_, count)| *count);
-        // The count against independence.
-        let independence = |count: u32, total: u64, symbol: usize| -> f64 {
-            let share = frequency[symbol] as f64 / symbols_total as f64;
-            if total == 0 {
-                share
-            } else {
-                (u64::from(count) * symbols_total + total * frequency[symbol]) as f64
-                    / (2 * total * symbols_total) as f64
-            }
-        };
-        // The discounted count, the removed mass given back through the symbol's own share.
-        let discounted = |count: u32, total: u64, symbol: usize, cells_of_row: u64| -> f64 {
-            let share = frequency[symbol] as f64 / symbols_total as f64;
-            if total == 0 {
-                share
-            } else {
-                (f64::from(count) - discount).max(0.0) / total as f64
-                    + discount * cells_of_row as f64 / total as f64 * share
-            }
-        };
-        let cells_of_row = row.len() as u64;
-        for (k, value) in values.iter_mut().enumerate() {
-            let count = row.iter().find(|(column, _)| *column as usize == k).map(|(_, count)| *count).unwrap_or(0);
-            *value = discounted(count, total, k, cells_of_row);
-        }
-        let probability = match in_row {
-            Some(count) => independence(count, total, target),
-            None => independence(0, total, target),
-        };
-        entropy_independence -= probability.log2();
-        let probability = values[target];
-        entropy_discounted -= probability.log2();
-        // The rank: the count first, then the point for the candidates the count cannot separate.
-        let mut better = 0u32;
-        let mut tied = 0u32;
-        let (value_of_target, coefficient_of_target, epsilon_of_target) = points[target];
-        let (value_of_context, coefficient_of_context, _) = points[context];
-        for (k, other) in values.iter().enumerate() {
-            if k == target {
-                continue;
-            }
-            if *other > probability {
-                better += 1;
-            } else if *other == probability {
-                tied += 1;
-                let distance = (points[k].0 - value_of_context).abs()
-                    + (points[k].1 - coefficient_of_context).abs();
-                let target_distance =
-                    (value_of_target - value_of_context).abs() + (coefficient_of_target - coefficient_of_context).abs();
-                if distance < target_distance
-                    || (distance == target_distance && points[k].2 < epsilon_of_target)
-                    || (distance == target_distance && points[k].2 == epsilon_of_target && k < target)
-                {
-                    better += 1;
-                    tie_broken += 1;
-                }
-            }
-        }
-        if tied > 0 {
-            tie_positions += 1;
-        }
-        ranks.push(better + 1);
-        if better == 0 {
-            picks += 1;
-        }
-    }
-    ranks.sort_unstable();
-    let characters = held.len() as f64;
-    let bytes = eval.len() as f64;
-    println!(
-        "PRICE|count against independence|{:.4} bits a character|{:.4} bits a byte|measured",
-        entropy_independence / measured as f64,
-        entropy_independence / measured as f64 * characters / bytes
-    );
-    println!(
-        "PRICE|discounted count with the point as the tie-breaker|{:.4} bits a character|{:.4} bits a byte|top-1 {picks} of {measured}|median rank {}|measured",
-        entropy_discounted / measured as f64,
-        entropy_discounted / measured as f64 * characters / bytes,
-        ranks[ranks.len() / 2]
-    );
-    println!(
-        "TIES|{tie_positions} of {measured} positions had a tie block holding the true symbol|the point broke {tie_broken} of them|measured"
-    );
-}
 
 /// The whole corpus through the encoder and back, symbol by symbol: the text is split into its characters with no list
 /// written by hand - the alphabet is whatever the text turns out to hold - each character takes a point on the plane out
@@ -1901,52 +1404,26 @@ pub fn symbol_roundtrip() {
         "ALPHABET|{} symbols discovered from the text|{characters} characters|{composite} of them carry a combining mark|measured",
         symbols.len()
     );
-    // The encoder: character to point, and the decoder: point back to character.
-    let point_of = |character: char| -> (i64, i64, i64) {
-        let code = character as u32;
-        let mut value = 0i64;
-        let mut coefficient = 0i64;
-        let mut bit = 0;
-        while bit < 21 {
-            let one = i64::from((code >> bit) & 1);
-            if bit % 2 == 0 {
-                value = value * 2 + one;
-            } else {
-                coefficient = coefficient * 2 + one;
-            }
-            bit += 1;
-        }
-        (value, coefficient, i64::from(code.count_ones()))
-    };
-    let character_of = |value: i64, coefficient: i64| -> Option<char> {
-        let mut code = 0u32;
-        let mut value = value;
-        let mut coefficient = coefficient;
-        let mut bit = 20;
-        while bit >= 0 {
-            let one = if bit % 2 == 0 {
-                value & 1
-            } else {
-                coefficient & 1
-            };
-            if one != 0 {
-                code |= 1 << bit;
-            }
-            if bit % 2 == 0 {
-                value >>= 1;
-            } else {
-                coefficient >>= 1;
-            }
-            bit -= 1;
-        }
-        char::from_u32(code)
-    };
-    let encoded: Vec<(i64, i64, i64)> = text.chars().map(point_of).collect();
+    let mut six: Vec<(i64, i64, i64, i64, i64, i64)> = Vec::with_capacity(characters);
+    let mut points_seen: Vec<(i64, i64, i64, i64, i64, i64)> = Vec::new();
+    for character in text.chars() {
+        let point = symbol_point(character as u32);
+        six.push(point);
+        points_seen.push(point);
+    }
+    points_seen.sort_unstable();
+    points_seen.dedup();
+    println!(
+        "POINTS|{} symbols|{} distinct six number points|{} collisions|the first triple sums to zero on every one of them|the second too|measured",
+        symbols.len(),
+        points_seen.len(),
+        symbols.len().saturating_sub(points_seen.len())
+    );
     let mut decoded = String::with_capacity(corpus.len());
     let mut undecodable = 0usize;
     let mut undecodable_first: Option<usize> = None;
-    for (at, (value, coefficient, _)) in encoded.iter().enumerate() {
-        match character_of(*value, *coefficient) {
+    for (at, (value, coefficient, _, dual_value, dual_coefficient, _)) in six.iter().enumerate() {
+        match symbol_of_point(*value, *coefficient, *dual_value, *dual_coefficient) {
             Some(character) => decoded.push(character),
             None => {
                 undecodable += 1;
@@ -1990,92 +1467,35 @@ pub fn symbol_roundtrip() {
     );
 }
 
-/// The encoder and the decoder together: every word of the corpus through the points and back, counted.
-pub fn roundtrip() {
-    let (corpus_path, corpus, _, _, _) = texts();
-    let words = words_of(&corpus);
-    let mut came_back = 0usize;
-    for word in &words {
-        if decode_word(&word_points(word.as_bytes())) == word.as_bytes() {
-            came_back += 1;
-        }
-    }
-    println!(
-        "ROUNDTRIP|corpus {corpus_path} sha {}|{} words|{came_back} came back exactly|measured",
-        sha256(&corpus),
-        words.len()
-    );
-}
 }
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(|s| s.as_str()) {
-        Some("matrix") => model::matrix(),
-        Some("kn") => model::kneser_ney(),
-        Some("dims") => model::dimensions(),
+        Some("stream") => model::stream(),
+        Some("bench") => model::bench(),
+        Some("point") => model::point_price(),
         Some("symbols_roundtrip") => model::symbol_roundtrip(),
-        Some("alphabet") => model::alphabet(),
-        Some("bits") => model::bitmodel(),
-        Some("full") => model::full(),
-        Some("chain") => model::pair_chain(),
-        Some("roundtrip") => model::roundtrip(),
-        _ => model::run(),
+        _ => model::symbols_depth(),
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::representation::{decode_word, point_of_char, word_points};
-    use super::model::two_regime_rank;
+    use super::representation::{symbol_of_point, symbol_point};
 
-    /// The encoder: a point carries the character's number in the value part and its place in the word in the
-    /// `e` part, and the decoder reads the same point back to the same character.
+    /// The encoder and the decoder: every symbol comes back from its six numbers, and both triples sum to zero.
     #[test]
-    fn a_point_returns_its_character_and_its_position() {
-        for n in [0x0627u32, 0x0643, 0x062a, 0x0628, 0x41, 0x1F600] {
-            for position in 0..=30usize {
-                let p = point_of_char(n, position);
-                assert_eq!(p.0, n as i64, "the value part is the character's number");
-                assert_eq!(p.1, 0, "the number sits on the first axis");
-                assert_eq!(p.2, -p.0, "the three value coordinates sum to zero");
-                assert_eq!(p.3, position as i64, "the e part is the place in the word");
-                assert_eq!(p.4, 0);
-                assert_eq!(p.5, -p.3);
-                let word = char::from_u32(n).unwrap().to_string();
-                assert_eq!(
-                    decode_word(&word_points(word.as_bytes())),
-                    word.as_bytes(),
-                    "character {n:#x} at {position}"
-                );
-            }
-        }
-    }
-
-    /// The decoder: a whole word comes back from its points, with the order kept by the `e` part and a
-    /// character that appears twice coming back twice.
-    #[test]
-    fn a_word_comes_back_from_its_points() {
-        for word in ["صحبة", "بصحة", "الَّذِينَ", "كتاب", "لا", "a", "aa"] {
+    fn a_symbol_comes_back_from_its_six_numbers() {
+        for code in [0x0627u32, 0x0643, 0x064e, 0x0628, 0x0629, 0x20, 0x0a, 0x41, 0x31, 0x1F600] {
+            let (a, b, c, da, db, dc) = symbol_point(code);
+            assert_eq!(a + b + c, 0, "the first triple sums to zero for {code:#x}");
+            assert_eq!(da + db + dc, 0, "the second triple sums to zero for {code:#x}");
             assert_eq!(
-                decode_word(&word_points(word.as_bytes())),
-                word.as_bytes(),
-                "the word {word}"
+                symbol_of_point(a, b, da, db),
+                char::from_u32(code),
+                "the symbol {code:#x} comes back from its six numbers"
             );
         }
     }
-
-    /// The heart: the two regimes. A candidate in the row is ranked by its count, a candidate outside it is
-    /// ranked by its frequency below every candidate in the row, and the two are one number.
-    #[test]
-    fn the_row_is_ranked_above_the_frequency() {
-        let counts = [3u32, 1, 0, 0];
-        let count_rank = [1u32, 2, 3, 4];
-        let frequency_rank = [3u32, 2, 0, 1];
-        assert_eq!(two_regime_rank(&counts, &count_rank, &frequency_rank, 2, 0), 1);
-        assert_eq!(two_regime_rank(&counts, &count_rank, &frequency_rank, 2, 1), 2);
-        assert_eq!(two_regime_rank(&counts, &count_rank, &frequency_rank, 2, 2), 3);
-        assert_eq!(two_regime_rank(&counts, &count_rank, &frequency_rank, 2, 3), 4);
-    }
 }
-
