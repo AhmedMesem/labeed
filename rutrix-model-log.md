@@ -331,7 +331,7 @@ number and the verdict. New experiments are appended here; this file is not repl
   numbers did not move: **4.1711 / 3.3911 / 2.8501 bits a character**, top-1 11,558 / 18,934 / 24,665, medians 5 / 3 / 2.
   The six numbers are cut out of the code's bits: the point takes the low nine, the dual the twelve above them plus their
   ones, **117 distinct points, 0 collisions**, and the round trip **23,900,000 in, 23,900,000 out, 0 differences**.
-- **Repo state:** `main` at `8831d0d` when this entry was written, which carries entries 50 to 70; entries 71 to 83's
+- **Repo state:** `main` at `8831d0d` when this entry was written, which carries entries 50 to 70; entries 71 to 84's
   patch is against it. Every experiment leaves as a patch against the main it was
   measured on, and the tree is returned to it. No branches are kept.
 - **The log domain (entry 75): no table, no division, and the cost is speed.** `ln2` from `2·atanh(1/3)` in 6 terms
@@ -2482,3 +2482,38 @@ Verdict: **the table was the fault, and fixing it made the depth a law.** The sh
 where the array carried 9.04, the bits a character do not move at all, the depth three comes out of the inequality
 instead of a constant, and the price is 2.83 times the time. The array stays in the tree behind `TABLE=array` for the
 comparison, and the default is the law's shape.
+
+- **The model as three rules, and the gap is generalisation (entry 84).** Law 8: the update rule (a count raised by
+  multiplying by `w`), the prediction rule (the discounted count with the mass given back as the alphabet's share), the
+  selection rule (the greatest weight, ties by symbol order). Priced in sample on the corpus (`IN_SAMPLE=1`) the model
+  reads **3.9878 / 3.1335 / 2.5201** against the floors 3.9878 / 3.1323 / 2.5059 - a gap of **0.0000 / 0.0012 / 0.0142** -
+  so the eval's 0.3442 is generalisation and not redundancy. Sharing the shorter context's counts costs 115,384 bytes and
+  923,072 bits of `J`, so it must save more than 0.07 of a bit a character to pay.
+### 84. The model as three rules, and where the gap to the floor really is
+Rule: the user's order after entry 83 - the next step is the algorithm, and it must be a law too: the update rule, the
+prediction rule and the selection rule written down, not scattered experiments; the gap to the floor reduced without
+adding a variable and without bringing back a large table; and everything measured on the 24 megabyte corpus with the
+number and its cost in size and speed.
+**Law 8, the model is three rules.** **The update rule**: seeing a symbol after a context raises that cell's count by one,
+which is multiplying the digit's triple by `w` (Law 1), and changes nothing else. **The prediction rule**: the price of a
+candidate is the row's discounted count with the removed mass given back as the alphabet's share (Law 3), and a row never
+seen falls to the alphabet's share alone. **The selection rule**: the candidate is the one with the greatest weight, ties
+broken by the symbol's own order, a comparison of two integers. Two things follow and the machine checks both: the
+prediction rule is a probability over the alphabet for every row (Law 3, 0 of 55,486 positions break it) and the update
+rule is the only place the state changes, so the model is a function of the counts and of nothing else. Everything else
+in the run is measurement: the discount is Law 3b's argmin, the depth Law 5's, the table Law 6's, the bits held above
+Law 7's floor.
+**The gap, measured in sample.** The floor of Law 7 is the corpus's own empirical conditional entropy, so comparing it
+with the eval's bits a character mixes two different things. Priced on the corpus itself with the corpus's own table
+(`IN_SAMPLE=1`), the model reads **3.9878, 3.1335 and 2.5201 bits a character** at the three depths against the floors
+**3.9878, 3.1323 and 2.5059**, which is a gap of **0.0000, 0.0012 and 0.0142 of a bit** - at depth one the model is the
+empirical distribution exactly.
+So the 0.3442 the eval pays at depth three is **not redundancy, it is generalisation**: the model is within 0.0142 of the
+best any distribution over its own rows could do, and the rest of the gap is that the eval's contexts are mostly new.
+The cost of the only change that can close it: an escape that shares the shorter context's counts needs the order two
+table beside the order three one - **115,384 bytes more**, which by Law 5 adds 923,072 bits to `J` at depth three, from
+43,410,471 to 44,333,543, still under depth two's 45,895,133. So the change is affordable in `J` if it saves more than
+923,072 bits on the data, which is 0.07 of a bit a character on the corpus: that is the number it has to beat.
+Verdict: **the price is not where the gap is.** The three rules are written and the machine holds them; the model is
+0.0142 of a bit from its floor in sample and 0.3442 away on held-out data, so what is left is not tuning the price but
+sharing statistics across contexts, and the law says what that sharing may cost before it stops paying.
