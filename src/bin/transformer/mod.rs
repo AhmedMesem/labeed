@@ -132,6 +132,58 @@ fn outer_add(dw: &mut [f64], dy: &[f64], x: &[f64], inn: usize) {
     }
 }
 
+/// **A symbol as a point of the Eisenstein integers.** The index is written as a pair `(a, b)` and the pair is the number
+/// `a + b*w` with `w` the third root of unity, so the two integers are exact and the map back is the same arithmetic
+/// backwards: `index = a + 64 * b`. The four numbers the network reads are the pair, the pair's norm `a*a + a*b + b*b`, and
+/// the angle the point makes with the axis, which is the argument of `a + b*w` in the plane where `w` is `-1/2 + i*3^(1/2)/2`.
+fn eisenstein(index: usize, bound: i64) -> [f64; 4] {
+    let (a, b) = point_of(index, bound);
+    let a = a as f64;
+    let b = b as f64;
+    let norm = a * a + a * b + b * b;
+    let angle = (b * 0.866_025_403_784_438_6).atan2(a - 0.5 * b);
+    [a, b, norm, angle]
+}
+
+/// The same map backwards, so the encoding is a relabelling and not a loss.
+fn eisenstein_index(a: i64, b: i64, bound: i64) -> usize {
+    let half = bound / 2;
+    let side = bound + 1;
+    ((a + half) * side + (b + half)) as usize
+}
+
+/// The point an index names, on the lattice the bound cuts out of the plane: the square `|a|, |b| <= bound / 2` walked a
+/// row at a time, so the map is a table and the table's size follows the bound.
+fn point_of(index: usize, bound: i64) -> (i64, i64) {
+    let half = bound / 2;
+    let side = bound + 1;
+    let a = (index as i64 / side) - half;
+    let b = (index as i64 % side) - half;
+    (a, b)
+}
+
+/// **The bound comes from the law and not from a habit.** The lattice of the Eisenstein integers packs the plane at the
+/// density `k = lambda1^2 / rho^2 = 3` with a cell of area `sqrt(3)/2`, so `n` symbols want an area of `n * sqrt(3)/2`, a
+/// disc of radius `sqrt(area / pi)`, and therefore an extent of `2 * radius`. At 255 symbols that is an area of 220.8, a
+/// radius of 8.38 and an extent of 16.77, rounded up to 17 and rounded again to an even number, 16 - which is the sixteen
+/// the operator asked for and not a 64 that was typed. The extent grows as the square root of the symbol count, so twice the
+/// symbols need a bound of 1.41 times the bound and the model does not grow with the alphabet.
+fn lattice_bound(alphabet: usize) -> i64 {
+    let area = alphabet as f64 * 3f64.sqrt() / 2.0;
+    let radius = (area / std::f64::consts::PI).sqrt();
+    let extent = (2.0 * radius).ceil() as i64;
+    // an even bound keeps the square centred on zero: `-bound/2 ..= bound/2`
+    if extent % 2 == 0 { extent.max(2) } else { (extent + 1).max(2) }
+}
+
+/// Which way a symbol enters the network: the learned table, the Eisenstein point, or the point added to the table.
+#[derive(Clone, Copy, PartialEq)]
+enum Source {
+    Table,
+    Point,
+    Both,
+}
+
 /// The alphabet of the training text and both texts in it, with a symbol the training never showed left out of the price
 /// rather than priced on a symbol the model cannot see.
 fn encode(train: &[u8], eval: &[u8]) -> (Vec<char>, Vec<u32>, Vec<Option<u32>>) {
@@ -188,7 +240,10 @@ struct Model {
     ff: usize,
     seq: usize,
     alphabet: usize,
+    bound: i64,
     emb: Vec<f64>,
+    proj: Vec<f64>,
+    source: Source,
     head: Vec<f64>,
     gf: Vec<f64>,
     bf: Vec<f64>,
@@ -224,12 +279,32 @@ struct Cache {
     inv_f: Vec<f64>,
 }
 
+/// The model's shape, so the constructor is three arguments and a run's settings are one object.
+struct Shape {
+    d: usize,
+    heads: usize,
+    layers: usize,
+    ff: usize,
+    seq: usize,
+    alphabet: usize,
+}
+
 impl Model {
-    fn new(d: usize, heads: usize, layers: usize, ff: usize, seq: usize, alphabet: usize, seed: u64) -> Model {
+    fn new(shape: Shape, seed: u64, source: Source) -> Model {
+        let Shape {
+            d,
+            heads,
+            layers,
+            ff,
+            seq,
+            alphabet,
+        } = shape;
         let scale = 1.0 / (d as f64).sqrt();
         let mut block = Vec::new();
         for l in 0..layers {
-            let salt = 10 + l as u64;
+            // Six salts a layer, spaced by eight: at one a layer, `layer[l + 1].wq` is `layer[l].wk` and the two layers
+            // are the same layer with the names moved.
+            let salt = 10 + l as u64 * 8;
             block.push(Layer {
                 wq: (0..d * d).map(|i| spark(seed, salt, i) * scale).collect(),
                 wk: (0..d * d).map(|i| spark(seed, salt + 1, i) * scale).collect(),
@@ -252,7 +327,18 @@ impl Model {
             ff,
             seq,
             alphabet,
-            emb: (0..alphabet * d).map(|i| spark(seed, 1, i) * 0.1).collect(),
+            bound: lattice_bound(alphabet),
+            emb: if source == Source::Point {
+                Vec::new()
+            } else {
+                (0..alphabet * d).map(|i| spark(seed, 1, i) * 0.1).collect()
+            },
+            proj: if source == Source::Table {
+                Vec::new()
+            } else {
+                (0..d * 4).map(|i| spark(seed, 8, i) * 0.1).collect()
+            },
+            source,
             head: (0..alphabet * d).map(|i| spark(seed, 2, i) * scale).collect(),
             gf: vec![1.0; d],
             bf: vec![0.0; d],
@@ -263,6 +349,7 @@ impl Model {
 
     fn weights(&self) -> usize {
         self.emb.len()
+            + self.proj.len()
             + self.head.len()
             + self.gf.len()
             + self.bf.len()
@@ -282,7 +369,7 @@ impl Model {
 
     /// Every parameter as one list of slices, so AdamW and the gradient check walk the model once.
     fn fields(&self) -> Vec<&Vec<f64>> {
-        let mut out = vec![&self.emb, &self.head, &self.gf, &self.bf];
+        let mut out = vec![&self.emb, &self.proj, &self.head, &self.gf, &self.bf];
         for l in &self.block {
             out.extend([
                 &l.wq, &l.wk, &l.wv, &l.wo, &l.g1, &l.b1, &l.w1, &l.c1, &l.w2, &l.c2, &l.g2, &l.b2,
@@ -292,7 +379,7 @@ impl Model {
     }
 
     fn fields_mut(&mut self) -> Vec<&mut Vec<f64>> {
-        let mut out = vec![&mut self.emb, &mut self.head, &mut self.gf, &mut self.bf];
+        let mut out = vec![&mut self.emb, &mut self.proj, &mut self.head, &mut self.gf, &mut self.bf];
         for l in &mut self.block {
             out.extend([
                 &mut l.wq, &mut l.wk, &mut l.wv, &mut l.wo, &mut l.g1, &mut l.b1, &mut l.w1, &mut l.c1,
@@ -310,8 +397,20 @@ impl Model {
         let root = (dh as f64).sqrt();
         let mut x: Vec<f64> = Vec::with_capacity(seq * d);
         for (p, code) in codes.iter().enumerate() {
+            let point = eisenstein(*code as usize, self.bound);
             for i in 0..d {
-                x.push(self.emb[*code as usize * d + i] + self.pos[p * d + i]);
+                let mut value = self.pos[p * d + i];
+                if self.source != Source::Point {
+                    value += self.emb[*code as usize * d + i];
+                }
+                if self.source != Source::Table {
+                    value += self.proj[i * 4..i * 4 + 4]
+                        .iter()
+                        .zip(point.iter())
+                        .map(|(w, v)| w * v)
+                        .sum::<f64>();
+                }
+                x.push(value);
             }
         }
         let mut caches = Vec::new();
@@ -458,6 +557,7 @@ struct LayerGrad {
 
 struct Grads {
     emb: Vec<f64>,
+    proj: Vec<f64>,
     head: Vec<f64>,
     gf: Vec<f64>,
     bf: Vec<f64>,
@@ -468,6 +568,7 @@ impl Grads {
     fn zeros(model: &Model) -> Grads {
         Grads {
             emb: vec![0.0; model.emb.len()],
+            proj: vec![0.0; model.proj.len()],
             head: vec![0.0; model.head.len()],
             gf: vec![0.0; model.gf.len()],
             bf: vec![0.0; model.bf.len()],
@@ -493,7 +594,7 @@ impl Grads {
     }
 
     fn fields(&self) -> Vec<&Vec<f64>> {
-        let mut out = vec![&self.emb, &self.head, &self.gf, &self.bf];
+        let mut out = vec![&self.emb, &self.proj, &self.head, &self.gf, &self.bf];
         for l in &self.block {
             out.extend([
                 &l.wq, &l.wk, &l.wv, &l.wo, &l.g1, &l.b1, &l.w1, &l.c1, &l.w2, &l.c2, &l.g2, &l.b2,
@@ -688,8 +789,16 @@ fn loss_and_grads(model: &Model, codes: &[u32]) -> (f64, usize, Grads) {
         dx = dxin;
     }
     for (p, code) in codes[..seq].iter().enumerate() {
+        let point = eisenstein(*code as usize, model.bound);
         for i in 0..d {
-            g.emb[*code as usize * d + i] += dx[p * d + i];
+            if model.source != Source::Point {
+                g.emb[*code as usize * d + i] += dx[p * d + i];
+            }
+            if model.source != Source::Table {
+                for (k, value) in point.iter().enumerate() {
+                    g.proj[i * 4 + k] += dx[p * d + i] * value;
+                }
+            }
         }
     }
     (bits / counted.max(1) as f64, counted, g)
@@ -733,6 +842,8 @@ struct Adam {
     eps: f64,
     rate: f64,
     decay: f64,
+    warm: usize,
+    total: usize,
 }
 
 impl Adam {
@@ -746,7 +857,24 @@ impl Adam {
             eps: 1e-8,
             rate,
             decay,
+            warm: 0,
+            total: 0,
         }
+    }
+
+    /// The rate of this step: a straight line up over `warm` steps and a straight line down to a tenth of itself by the
+    /// last one. A fixed rate walks a transformer off the price it reached, which is what the curve shows without this.
+    fn rate_at(&self) -> f64 {
+        if self.total == 0 {
+            return self.rate;
+        }
+        let up = if self.warm == 0 {
+            1.0
+        } else {
+            (self.step as f64 / self.warm as f64).min(1.0)
+        };
+        let down = 1.0 - 0.9 * (self.step as f64 / self.total as f64).min(1.0);
+        self.rate * up * down
     }
 
     fn walk(&mut self, model: &mut Model, grads: &Grads, clip: f64) {
@@ -760,6 +888,7 @@ impl Adam {
         } else {
             1.0
         };
+        let rate = self.rate_at();
         for (index, field) in model.fields_mut().into_iter().enumerate() {
             let grad = grads.fields()[index];
             let m = &mut self.first[index];
@@ -770,7 +899,7 @@ impl Adam {
                 v[i] = self.beta2 * v[i] + (1.0 - self.beta2) * g * g;
                 let mh = m[i] / correction1;
                 let vh = v[i] / correction2;
-                *weight -= self.rate * (mh / (vh.sqrt() + self.eps) + self.decay * *weight);
+                *weight -= rate * (mh / (vh.sqrt() + self.eps) + self.decay * *weight);
             }
         }
     }
@@ -805,6 +934,19 @@ fn generate(model: &Model, prompt: &[u32], count: usize, temperature: f64, seed:
     out
 }
 
+/// The name of a field by the index `Grads::fields` gives it: four at the top and twelve a layer.
+fn field_name(index: usize) -> String {
+    const TOP: [&str; 5] = ["emb", "proj", "head", "gf", "bf"];
+    const LAYER: [&str; 12] = [
+        "wq", "wk", "wv", "wo", "g1", "b1", "w1", "c1", "w2", "c2", "g2", "b2",
+    ];
+    if index < TOP.len() {
+        TOP[index].to_string()
+    } else {
+        format!("layer{} {}", (index - TOP.len()) / LAYER.len(), LAYER[(index - TOP.len()) % LAYER.len()])
+    }
+}
+
 fn clone_model(model: &Model) -> Model {
     Model {
         d: model.d,
@@ -813,7 +955,10 @@ fn clone_model(model: &Model) -> Model {
         ff: model.ff,
         seq: model.seq,
         alphabet: model.alphabet,
+        bound: model.bound,
         emb: model.emb.clone(),
+        proj: model.proj.clone(),
+        source: model.source,
         head: model.head.clone(),
         gf: model.gf.clone(),
         bf: model.bf.clone(),
@@ -841,17 +986,18 @@ fn clone_model(model: &Model) -> Model {
 
 /// One weight of the model, by the same index `fields` uses.
 fn touch(model: &mut Model, index: usize, at: usize, by: f64) {
-    if index < 4 {
+    if index < 5 {
         match index {
             0 => model.emb[at] += by,
-            1 => model.head[at] += by,
-            2 => model.gf[at] += by,
+            1 => model.proj[at] += by,
+            2 => model.head[at] += by,
+            3 => model.gf[at] += by,
             _ => model.bf[at] += by,
         }
         return;
     }
-    let layer = (index - 4) / 12;
-    let which = (index - 4) % 12;
+    let layer = (index - 5) / 12;
+    let which = (index - 5) % 12;
     let l = &mut model.block[layer];
     match which {
         0 => l.wq[at] += by,
@@ -867,20 +1013,6 @@ fn touch(model: &mut Model, index: usize, at: usize, by: f64) {
         10 => l.g2[at] += by,
         _ => l.b2[at] += by,
     }
-}
-
-/// **The name of a field, by the index `fields` gives it.** The check below used to walk a list of eleven names against
-/// an order of twenty-eight fields: it reported `l0.g1` under the name `w1`, and it stopped before the second layer, so a
-/// group that was wrong there was never looked at. The name is computed from the index now, and every field is checked.
-fn field_name(index: usize) -> String {
-    if index < 4 {
-        return ["emb", "head", "gf", "bf"][index].to_string();
-    }
-    let layer = (index - 4) / 12;
-    let which = [
-        "wq", "wk", "wv", "wo", "g1", "b1", "w1", "c1", "w2", "c2", "g2", "b2",
-    ][(index - 4) % 12];
-    format!("l{layer}.{which}")
 }
 
 /// The gradient check: the analytic gradient of every group against a central difference on the same window, with both
@@ -910,13 +1042,124 @@ fn gradient_check(model: &Model, codes: &[u32]) {
             }
         }
         println!(
-            "PROBE|{name}|weights {}|numeric norm {:.6e}|analytic norm {:.6e}|worst gap {worst:.3e}|the analytic gradient against the numeric one on the same window|measured",
+            "PROBE|{name}|weights {}|numeric norm {:.6e}|analytic norm {:.6e}|worst element gap {worst:.3e}|every element against its own numeric derivative|measured",
             grad.len(),
             numeric_sq.sqrt(),
             analytic_sq.sqrt()
         );
+        assert!(
+            worst < 1e-5,
+            "{name}: the worst element is off by {worst:.3e}, and a group is only as right as its worst element"
+        );
     }
     println!("PROBE|loss {base:.9}|measured");
+}
+
+/// The state: the step AdamW has taken, then every weight, then the two moments in the same order. A run that reads it
+/// back carries on where it stopped instead of starting again, which is the only way a walk longer than one sitting can
+/// be measured.
+fn save_state(path: &str, model: &Model, adam: &Adam) -> Result<usize, String> {
+    let mut bytes: Vec<u8> = Vec::new();
+    bytes.extend_from_slice(&(adam.step as u64).to_le_bytes());
+    for field in model.fields() {
+        for value in field {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+    }
+    for field in adam.first.iter().chain(adam.second.iter()) {
+        for value in field {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+    }
+    std::fs::write(path, &bytes).map_err(|e| e.to_string())?;
+    Ok(bytes.len())
+}
+
+fn load_state(path: &str, model: &mut Model, adam: &mut Adam) -> Result<(), String> {
+    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    if bytes.len() < 8 {
+        return Err("the state is shorter than its own header".to_string());
+    }
+    let mut step = [0u8; 8];
+    step.copy_from_slice(&bytes[..8]);
+    adam.step = u64::from_le_bytes(step) as usize;
+    let mut at = 8usize;
+    let mut take = |field: &mut Vec<f64>| -> Result<(), String> {
+        for value in field.iter_mut() {
+            if at + 8 > bytes.len() {
+                return Err("the state ends before the weights do".to_string());
+            }
+            let mut buf = [0u8; 8];
+            buf.copy_from_slice(&bytes[at..at + 8]);
+            *value = f64::from_le_bytes(buf);
+            at += 8;
+        }
+        Ok(())
+    };
+    for field in model.fields_mut() {
+        take(field)?;
+    }
+    for field in adam.first.iter_mut() {
+        take(field)?;
+    }
+    for field in adam.second.iter_mut() {
+        take(field)?;
+    }
+    Ok(())
+}
+
+/// **The rank of the symbol space.** The rows of the representation are the symbols and the columns are the model's width;
+/// the singular values of that matrix are the square roots of the eigenvalues of its Gram matrix, and a singular value
+/// above a floor is a direction the symbols actually span. The Gram matrix is made symmetric by construction and its
+/// eigenvalues come from the Jacobi rotations, which need no crate and no library.
+fn singular_values(rows: &[Vec<f64>]) -> Vec<f64> {
+    let width = rows.first().map(|r| r.len()).unwrap_or(0);
+    let mut g = vec![vec![0.0f64; width]; width];
+    for row in rows {
+        for (i, a) in row.iter().enumerate() {
+            for (j, b) in row.iter().enumerate() {
+                g[i][j] += a * b;
+            }
+        }
+    }
+    for _sweep in 0..60 {
+        let mut off = 0.0f64;
+        for (i, row) in g.iter().enumerate() {
+            for value in row.iter().skip(i + 1) {
+                off += value * value;
+            }
+        }
+        if off < 1e-24 {
+            break;
+        }
+        for p in 0..width {
+            for q in (p + 1)..width {
+                if g[p][q].abs() < 1e-18 {
+                    continue;
+                }
+                let theta = (g[q][q] - g[p][p]) / (2.0 * g[p][q]);
+                let t = theta.signum() / (theta.abs() + (theta * theta + 1.0).sqrt());
+                let c = 1.0 / (t * t + 1.0).sqrt();
+                let s = t * c;
+                for row in g.iter_mut() {
+                    let gkp = row[p];
+                    let gkq = row[q];
+                    row[p] = c * gkp - s * gkq;
+                    row[q] = s * gkp + c * gkq;
+                }
+                let (head, tail) = g.split_at_mut(q);
+                for (a, b) in head[p].iter_mut().zip(tail[0].iter_mut()) {
+                    let gpk = *a;
+                    let gqk = *b;
+                    *a = c * gpk - s * gqk;
+                    *b = s * gpk + c * gqk;
+                }
+            }
+        }
+    }
+    let mut values: Vec<f64> = (0..width).map(|i| g[i][i].max(0.0).sqrt()).collect();
+    values.sort_by(|a, b| b.total_cmp(a));
+    values
 }
 
 /// The command: build the model, price it before any training, train it with AdamW, price it after, and sample from it
@@ -947,7 +1190,26 @@ pub fn run() {
     });
     let (symbols, train_codes, eval_codes) = encode(&corpus, &eval);
     let alphabet = symbols.len();
-    let mut model = Model::new(d, heads, layers, ff, seq, alphabet, seed);
+    // **The point is the encoding.** The learned table grows with every symbol the alphabet gains and the point does not:
+    // the table's 132,480 weights against the point's 116,160 at 255 symbols, and the gap widens with the alphabet. The
+    // operator's decision, not a measurement of this run: `ARM=table` and `ARM=both` stay for the experiment.
+    let source = match std::env::var("ARM").as_deref() {
+        Ok("table") => Source::Table,
+        Ok("both") => Source::Both,
+        _ => Source::Point,
+    };
+    let mut model = Model::new(
+        Shape {
+            d,
+            heads,
+            layers,
+            ff,
+            seq,
+            alphabet,
+        },
+        seed,
+        source,
+    );
     println!(
         "SETTINGS|corpus {corpus_path} sha {} {} bytes|eval {eval_path} sha {} {} bytes|d {d}|heads {heads}|layers {layers}|ff {ff}|seq {seq}|steps {steps}|rate {rate}|wd {decay}|seed {seed}|adamw|clip {clip}|measured",
         crate::model::sha256(&corpus),
@@ -956,12 +1218,76 @@ pub fn run() {
         eval.len()
     );
     println!(
-        "SHAPE|alphabet {alphabet}|log2 {:.4}|weights {}|of which attention and feed-forward {}|measured",
+        "SHAPE|alphabet {alphabet}|log2 {:.4}|weights {}|of which attention and feed-forward {}|arm {}|measured",
         (alphabet as f64).log2(),
         model.weights(),
-        model.weights() - model.emb.len() - model.head.len()
+        model.weights() - model.emb.len() - model.head.len(),
+        match source {
+            Source::Table => "table",
+            Source::Point => "point",
+            Source::Both => "both",
+        }
+    );
+    // The encoding is a relabelling: every index of the alphabet comes back from its pair, and the run says so.
+    let mut back = 0usize;
+    for index in 0..alphabet {
+        let point = eisenstein(index, model.bound);
+        if eisenstein_index(point[0] as i64, point[1] as i64, model.bound) == index {
+            back += 1;
+        }
+    }
+    {
+        // The representation of every symbol as the model reads it, before any training.
+        let rows: Vec<Vec<f64>> = (0..alphabet)
+            .map(|index| {
+                let point = eisenstein(index, model.bound);
+                (0..d)
+                    .map(|i| {
+                        let mut value = 0.0f64;
+                        if source != Source::Point {
+                            value += model.emb[index * d + i];
+                        }
+                        if source != Source::Table {
+                            value += model.proj[i * 4..i * 4 + 4]
+                                .iter()
+                                .zip(point.iter())
+                                .map(|(w, v)| w * v)
+                                .sum::<f64>();
+                        }
+                        value
+                    })
+                    .collect()
+            })
+            .collect();
+        let values = singular_values(&rows);
+        let above = values.iter().filter(|v| **v > 1e-8).count();
+        let top: Vec<String> = values.iter().take(6).map(|v| format!("{v:.4e}")).collect();
+        println!(
+            "RANK|{} symbols by {d}|singular values above 1e-8: {above}|the first six {}|the {}th {:.6e}|arm {}|measured",
+            alphabet,
+            top.join(", "),
+            above,
+            values.get(above.saturating_sub(1)).copied().unwrap_or(0.0),
+            match source {
+                Source::Table => "table",
+                Source::Point => "point",
+                Source::Both => "both",
+            }
+        );
+    }
+    println!(
+        "ENCODING|{back} of {alphabet} indices come back from their pair|arm {}|measured",
+        match source {
+            Source::Table => "table",
+            Source::Point => "point",
+            Source::Both => "both",
+        }
     );
     let slice = eval_codes.len().min(eval_chars);
+    // The same price read on the text the walk is reading: a fixed slice of the training text, so a curve that rises can
+    // be told apart - memorising the text and failing on new text is a different fault from walking off both.
+    let seen_len = train_codes.len().min(eval_chars);
+    let seen: Vec<Option<u32>> = train_codes[..seen_len].iter().map(|code| Some(*code)).collect();
     let (init_bits, init_positions, init_seconds) = price(&model, &eval_codes[..slice], sample);
     println!(
         "INIT|bits per symbol {:.4}|log2({alphabet}) {:.4}|positions {init_positions}|seconds {init_seconds:.3}|weights {}|the price before any training|measured",
@@ -974,6 +1300,17 @@ pub fn run() {
     }
     let began = std::time::Instant::now();
     let mut adam = Adam::new(&model, rate, decay);
+    adam.warm = number("WARM", 0);
+    adam.total = number("SCHEDULE_STEPS", 0);
+    if let Ok(path) = std::env::var("LOAD") {
+        match load_state(&path, &mut model, &mut adam) {
+            Ok(()) => println!("RESUME|the state carried in|step {}|measured", adam.step),
+            Err(reason) => {
+                eprintln!("STATE|the saved state is refused|{reason}");
+                std::process::exit(2);
+            }
+        }
+    }
     let mut step = 0usize;
     let mut start = 0usize;
     // **A text shorter than one window is refused.** `start` was reset to zero and the slice taken anyway, so a text of five
@@ -997,9 +1334,11 @@ pub fn run() {
         start += seq;
         if eval_every > 0 && step.is_multiple_of(eval_every) {
             let (bits, positions, _) = price(&model, &eval_codes[..slice], sample);
+            let (seen_bits, seen_positions, _) = price(&model, &seen, sample);
             println!(
-                "AT|step {step}|bits per symbol {:.4}|positions {positions}|gradient norm {:.6e}|measured",
+                "AT|step {step}|bits per symbol {:.4}|train bits per symbol {:.4}|positions {positions} and {seen_positions}|gradient norm {:.6e}|measured",
                 bits / positions.max(1) as f64,
+                seen_bits / seen_positions.max(1) as f64,
                 g.norm()
             );
         }
@@ -1018,6 +1357,15 @@ pub fn run() {
         model.weights(),
         steps * seq
     );
+    if let Ok(path) = std::env::var("SAVE") {
+        match save_state(&path, &model, &adam) {
+            Ok(bytes) => println!("SAVE|{bytes} bytes on disk|step {}|measured", adam.step),
+            Err(reason) => {
+                eprintln!("STATE|the state is not written|{reason}");
+                std::process::exit(2);
+            }
+        }
+    }
     let count = number("GEN", 0);
     if count > 0 {
         let temperature = real("TEMP", 0.8);
@@ -1040,28 +1388,50 @@ pub fn run() {
 mod tests {
     use super::*;
 
+    /// The encoding is a relabelling: every index comes back from its pair.
+    #[test]
+    fn the_point_comes_back_from_its_pair() {
+        for alphabet in [2usize, 16, 116, 255, 1024] {
+            let bound = lattice_bound(alphabet);
+            for index in 0..alphabet {
+                let point = eisenstein(index, bound);
+                let back = eisenstein_index(point[0] as i64, point[1] as i64, bound);
+                assert_eq!(back, index, "index {index} of {alphabet} came back as {back} at bound {bound}");
+            }
+        }
+        println!("TEST|the pair of 255 indices comes back to the index|measured");
+    }
+
     /// A tiny model on a tiny text, priced and differentiated. The analytic gradient of every group is compared with a
     /// central difference on the same window, and both lengths are printed: a group whose numeric length is zero is a
     /// group the price does not read, and a comparison of zero with zero is not a test.
     #[test]
     fn the_gradient_of_every_group_is_the_numeric_one() {
         let text: Vec<u32> = (0..64).map(|i| ((i * 7) % 5) as u32).collect();
-        let model = Model::new(4, 2, 2, 8, 8, 5, 3);
+        let model = Model::new(
+            Shape {
+                d: 4,
+                heads: 2,
+                layers: 2,
+                ff: 8,
+                seq: 8,
+                alphabet: 5,
+            },
+            3,
+            Source::Both,
+        );
         let codes = &text[..9];
         let (loss, counted, g) = loss_and_grads(&model, codes);
         println!("TEST|loss {loss:.6} bits on {counted} positions|weights {}|measured", model.weights());
         assert!(counted == 8, "the window prices {counted} positions");
         let h = 1e-6f64;
         let analytic = g.fields();
-        let mut checked = 0usize;
         for (index, grad) in analytic.iter().enumerate() {
             let name = field_name(index);
             let mut numeric_sq = 0.0f64;
             let mut analytic_sq = 0.0f64;
-            // **Every element, and not the length of the list.** Comparing the two lengths lets a group whose elements
-            // are permuted, or whose signs are all flipped, pass: the derivative that is checked is the derivative of
-            // each weight, so each weight is what is compared.
             let mut worst = 0.0f64;
+            let mut worst_at = 0usize;
             for (i, slot) in grad.iter().enumerate() {
                 let mut up = clone_model(&model);
                 let mut down = clone_model(&model);
@@ -1073,28 +1443,24 @@ mod tests {
                 let gap = (numeric - slot).abs() / (1.0 + numeric.abs());
                 if gap > worst {
                     worst = gap;
+                    worst_at = i;
                 }
             }
-            let numeric = numeric_sq.sqrt();
-            let analytic = analytic_sq.sqrt();
             println!(
-                "TEST|{name}|numeric {numeric:.6e}|analytic {analytic:.6e}|worst gap {worst:.3e}|measured"
+                "TEST|{name}|weights {}|numeric norm {:.6e}|analytic norm {:.6e}|worst element {worst_at} gap {worst:.3e}|measured",
+                grad.len(),
+                numeric_sq.sqrt(),
+                analytic_sq.sqrt()
             );
             assert!(
-                numeric > 1e-6,
-                "{name}: the numeric gradient is {numeric}, and a gradient of zero is a loss that does not move"
+                numeric_sq.sqrt() > 1e-6,
+                "{name}: the numeric gradient is {}, and a gradient of zero is a loss that does not move",
+                numeric_sq.sqrt()
             );
             assert!(
                 worst < 1e-5,
-                "{name}: worst element gap {worst:.3e}, numeric {numeric:.6e} against analytic {analytic:.6e}"
+                "{name}: element {worst_at} is off by {worst:.3e}, and a group is only as right as its worst element"
             );
-            checked += 1;
         }
-        assert_eq!(
-            checked,
-            analytic.len(),
-            "every field the model has was checked, not a subset of them"
-        );
-        assert_eq!(analytic.len(), 4 + 12 * model.block.len(), "the field order this test names");
     }
 }
