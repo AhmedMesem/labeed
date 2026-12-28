@@ -239,44 +239,69 @@ pub fn backoff_price(
         }
     }
     // **The component probabilities of one position**, the first rank that knows the context and every shorter one after it.
-    let components = |buffer: &[Option<u32>], at: usize| -> Vec<f64> {
-        let mut out = Vec::with_capacity(order);
+    // The context is packed as the loop walks back instead of being collected into a vector, and the answer is written into
+    // the caller's buffer: a price is read once per position over the whole eval, and a vector per rank per position is
+    // the whole cost of the pass. `None` anywhere in a context is a symbol the learning text never showed, and a rank whose
+    // context holds one falls to the rank below.
+    let components_into = |buffer: &[Option<u32>], at: usize, out: &mut [f64]| {
         let mut carried = 0.0f64;
+        let mut packed = 0u64;
+        let mut power = 1u64;
+        let mut whole = true;
         for rank in 1..=order {
             if at + 1 < rank {
-                out.push(carried);
+                out[rank - 1] = carried;
                 continue;
             }
-            let window: Vec<u32> = (0..rank)
-                .map(|back| buffer[at - back].unwrap_or(u32::MAX))
-                .rev()
-                .collect();
-            if window.contains(&u32::MAX) && rank > 1 {
-                out.push(carried);
+            // The window is `buffer[at + 1 - rank..=at]`, so the new symbol is the low term of the key and the symbols
+            // already packed are shifted up by one place: `packed += code * base^(rank - 1)`.
+            match buffer[at + 1 - rank] {
+                Some(code) => packed += code as u64 * power,
+                None => whole = false,
+            }
+            power = power.wrapping_mul(base);
+            if !whole && rank > 1 {
+                out[rank - 1] = carried;
                 continue;
             }
             let price = if rank == 1 {
                 // **The floor is regular over the alphabet.** Every symbol, seen or not, keeps `smoothing` of the count before
                 // the division, so no symbol costs infinity and a symbol the corpus never showed costs the floor's own price
                 // instead of the clamp. `additive smoothing` with a small alpha, written once and used by every rank below.
-                let seen = if window[0] == u32::MAX {
-                    0.0
-                } else {
-                    unigrams[window[0] as usize] as f64
+                let seen = match buffer[at] {
+                    Some(code) => unigrams[code as usize] as f64,
+                    None => 0.0,
                 };
                 (seen + smoothing) / (total + smoothing * alphabet as f64)
             } else {
-                let seen = ranks[rank].get(&key(&window)).copied().unwrap_or(0);
-                let context = ranks[rank - 1].get(&key(&window[..rank - 1])).copied().unwrap_or(0);
+                // The rank's own context is the window without its last symbol - the `rank - 1` symbols ending at `at - 1` -
+                // so its key is the packed one with the symbol at `at` taken off the bottom and the rest shifted down.
+                let context = match buffer[at] {
+                    Some(last) if whole => ranks[rank - 1]
+                        .get(&((packed - last as u64) / base))
+                        .copied()
+                        .unwrap_or(0),
+                    _ => 0,
+                };
+                let seen = if whole {
+                    ranks[rank].get(&packed).copied().unwrap_or(0)
+                } else {
+                    0
+                };
                 if seen > 0 && context > 0 {
                     seen as f64 / context as f64
                 } else {
                     carried
                 }
             };
-            out.push(price);
+            out[rank - 1] = price;
             carried = price;
         }
+    };
+    let mut buffer_of_ranks = vec![0.0f64; order];
+    let components = |buffer: &[Option<u32>], at: usize| -> Vec<f64> {
+        let mut out = vec![0.0f64; order];
+        components_into(buffer, at, &mut out);
         out
     };
     let as_optional: Vec<Option<u32>> = train.iter().map(|code| Some(*code)).collect();
@@ -316,8 +341,8 @@ pub fn backoff_price(
         }
         steps += 1;
     }
-    let price_of = |buffer: &[Option<u32>], at: usize| -> f64 {
-        let probs = components(buffer, at);
+    let price_of = |buffer: &[Option<u32>], at: usize, probs: &mut [f64]| -> f64 {
+        components_into(buffer, at, probs);
         let mut mix = 0.0f64;
         for rank in 0..order {
             mix += weights[rank] * probs[rank];
@@ -342,7 +367,7 @@ pub fn backoff_price(
     let mut eval_bits = 0.0f64;
     let mut eval_counted = 0usize;
     for at in order..held.len() {
-        let price = price_of(held, at);
+        let price = price_of(held, at, &mut buffer_of_ranks);
         eval_bits += -price.max(1e-12).log2();
         eval_counted += 1;
     }
@@ -352,10 +377,10 @@ pub fn backoff_price(
     let mut initial_bits = 0.0f64;
     let mut initial_counted = 0usize;
     for at in order..held.len() {
-        let probs = components(held, at);
+        components_into(held, at, &mut buffer_of_ranks);
         let mut mix = 0.0f64;
         for rank in 0..order {
-            mix += flat[rank] * probs[rank];
+            mix += flat[rank] * buffer_of_ranks[rank];
         }
         initial_bits += -mix.max(1e-12).log2();
         initial_counted += 1;
