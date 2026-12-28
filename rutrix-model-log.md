@@ -331,7 +331,7 @@ number and the verdict. New experiments are appended here; this file is not repl
   numbers did not move: **4.1711 / 3.3911 / 2.8501 bits a character**, top-1 11,558 / 18,934 / 24,665, medians 5 / 3 / 2.
   The six numbers are cut out of the code's bits: the point takes the low nine, the dual the twelve above them plus their
   ones, **117 distinct points, 0 collisions**, and the round trip **23,900,000 in, 23,900,000 out, 0 differences**.
-- **Repo state:** `main` at `8831d0d` when this entry was written, which carries entries 50 to 70; entries 71 to 79's
+- **Repo state:** `main` at `8831d0d` when this entry was written, which carries entries 50 to 70; entries 71 to 80's
   patch is against it. Every experiment leaves as a patch against the main it was
   measured on, and the tree is returned to it. No branches are kept.
 - **The log domain (entry 75): no table, no division, and the cost is speed.** `ln2` from `2·atanh(1/3)` in 6 terms
@@ -2313,3 +2313,52 @@ html, fetch, train - are out of the tree, and the lock file carries rutrix alone
   are - never a ratio and never a real number.
 - Reading a count out of its digits costs one multiplication by three and one addition a digit, and that is the only
   place the shape needs either.
+
+- **The laws in the tree (entry 80).** Law 1, the counter, as the test `law_one` (3^12 raises each read back, the
+  three states distinct, fifteen digits the least the corpus needs). Law 2, the state: the rows partition the corpus -
+  117 / 3,362 / 51,981 rows whose totals sum to 13,150,018 / 13,150,017 / 13,150,016, 0 rows broken - and the partitions
+  refine with depth, 3,362 and 51,981 rows checked against their suffixes, 0 larger. Law 3, the price is a probability:
+  the weights of a row sum to its denominator exactly, **0 of 55,486 / 55,485 / 55,484 positions** differ. The discount
+  `p/q = n_1/(n_1 + 2·n_2)` is computed from each depth's own cells (265/551, 9283/18513, 108344/196224) and the law
+  holds for any `p < q`; **the factor two is the one number with no proof**. The model's numbers did not move: 2.8501
+  bits a character, 1.5815 a byte, top-1 24,665 of 55,484, median 2. Two tests in the tree, both pass.
+### 80. The laws, written in the tree and checked by the machine: the state and the price
+Rule: the user's order - the algebra and the logic come before any algorithm, every step is a law, the laws are written
+in the model itself and not in burhan, each one proven mathematically and checked by the machine on the same
+representation the code uses, and no entry opens except for a law. Law 1 (the counter) is entry 79's; this entry writes
+Laws 2 and 3 and puts all three under the machine.
+**Law 2, the state.** The state at a position is the `d` symbols before it, and the model reads the state only through
+the row it addresses. (a) **The rows partition the corpus**: every position after the first `d` belongs to exactly one
+row and to exactly one cell of it, so the row totals sum to the number of positions and each row's cells sum to its own
+total with the number of non-zero cells equal to `D`. Proof: the map from a position to (its `d` symbols, the symbol
+after them) is a function, and grouping by the first coordinate gives the rows, by both the cells. (b) **The partitions
+refine with depth**: an occurrence of a context of `d` symbols is an occurrence of its suffix of `d - 1`, so
+`T_(d) <= T_(d-1)`. Proof: inject the longer context's occurrences into the shorter one's by forgetting the first
+symbol.
+Number, printed by the run: at depth one **117 rows and 3,362 cells whose totals sum to 13,150,018, which is the corpus's
+13,150,019 characters less the one the first context spends**, at depth two **3,362 rows, 51,981 cells, 13,150,017**, at
+depth three **51,981 rows, 332,078 cells, 13,150,016**; **0 rows whose cells do not sum to their own total** at every
+depth. The refinement: **3,362 rows checked at depth two and 51,981 at depth three against the row of their suffix, 0 of
+them larger**.
+**Law 3, the price is a probability.** For a row of total `T`, `D` distinct symbols, and an alphabet of `N` symbols with
+frequencies `f`, the weights `w(x) = (q·c(x) - p)·N + p·D·f(x)` for the seen `x` and `w(x) = p·D·f(x)` for the unseen
+sum to exactly `q·T·N`, the row's denominator, for every `p` and `q` with `0 <= p < q`. Proof: summing over the
+alphabet gives `q·N·sum c(x) - p·N·D + p·D·sum f(x)`; `sum c(x) = T` over the seen symbols and `sum f(x) = N` over all of
+them, so the two discount terms are `-p·N·D` and `+p·D·N` and cancel, leaving `q·N·T`. The cancellation is the whole
+reason for the escape term's shape: the mass a row removes, `p·D`, comes back as `p·D·f(x)/N` a symbol, a share of the
+alphabet's frequencies, which sums to `p·D`. A row never seen has no `D` and no `T` and falls to the frequencies, whose
+sum is `N`.
+Number: **0 of 55,486 positions at depth one, 0 of 55,485 at two and 0 of 55,484 at three** whose weights do not sum to
+the row's denominator.
+**Law 1, the counter**, in the tree as the test `law_one`: the triple sums to zero for the three states, turning by `w`
+gives the next state, the three states are distinct, **3^12 = 531,441 raises each read back as the number of raises**,
+and the fifteen digits are the least that hold the corpus by the inequality `3^14 - 1 < 13,150,019 <= 3^15 - 1`.
+The discount: `p/q = n_1/(n_1 + 2·n_2)`, where `n_1` is the number of cells seen once and `n_2` the number seen twice,
+**computed from each depth's own cells** - the three fractions the run prints are 265/551, 9283/18513 and
+108344/196224, which is why they differ. Law 3 makes the price a probability for any `p < q`, and `q > p` holds by the
+inequality `n_1 + 2·n_2 > n_1` whenever `n_2 > 0`, so a cell seen once never loses all its mass. What is not a law is
+**the factor two**: `n_1 + 2·n_2` is the classical count-of-counts discount and nothing in the tree derives it.
+Verdict: the model now has three laws, each written in the tree with its proof and each checked by the machine on the
+real corpus, and the numbers did not move - 4.1711, 3.3911, 2.8501 bits a character, 2.3145, 1.8817, 1.5815 a byte,
+top-1 11,558, 18,934, 24,665, medians 5, 3, 2 - because a law that is already obeyed changes nothing but what can be
+claimed. The tree carries two tests now, and both pass.
