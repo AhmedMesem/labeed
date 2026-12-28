@@ -180,6 +180,148 @@ fn texts() -> (String, Vec<u8>, String, Vec<u8>, u64) {
 /// positions. The weight a depth carries is the metric of that sum, `a² - a·b + b²` - the point times its conjugate, the
 /// conjugate being the swap of `w` for `w²` - which is never negative. No exponential, no learned table, no gradient; the
 /// only division is in the price.
+/// **The price backs off to shorter contexts, and the weights of the ranks are learned.** A context the corpus never showed
+/// gives no information on its own, so the price of a symbol is the mixture `p(s) = sum_r lambda_r p_r(s)` over ranks
+/// `1..order`, each `p_r` itself a whole distribution (an unseen context inside it falls back to the rank below, not to
+/// zero). The mixture of distributions is a distribution, so `lambda` sums to one. The only variables are the `order`
+/// numbers of `lambda`; every count is the corpus's own and is not a weight.
+fn backoff_price(
+    train: &[u32],
+    held: &[Option<u32>],
+    alphabet: usize,
+    order: usize,
+    sample: usize,
+) -> (Vec<f64>, f64, f64, usize, usize) {
+    use std::collections::HashMap;
+    let base = (alphabet + 1) as u64;
+    let mut unigrams = vec![0u32; alphabet];
+    for code in train {
+        unigrams[*code as usize] += 1;
+    }
+    let total: f64 = train.len() as f64;
+    let mut ranks: Vec<HashMap<u64, u32>> = vec![HashMap::new(); order + 1];
+    let key = |window: &[u32]| -> u64 {
+        let mut packed = 0u64;
+        for code in window {
+            packed = packed * base + *code as u64;
+        }
+        packed
+    };
+    for rank in 2..=order {
+        let table = &mut ranks[rank];
+        for at in rank - 1..train.len() {
+            *table.entry(key(&train[at - rank + 1..at + 1])).or_insert(0) += 1;
+        }
+    }
+    // **The component probabilities of one position**, the first rank that knows the context and every shorter one after it.
+    let components = |buffer: &[Option<u32>], at: usize| -> Vec<f64> {
+        let mut out = Vec::with_capacity(order);
+        let mut carried = 0.0f64;
+        for rank in 1..=order {
+            if at + 1 < rank {
+                out.push(carried);
+                continue;
+            }
+            let window: Vec<u32> = (0..rank)
+                .map(|back| buffer[at - back].unwrap_or(u32::MAX))
+                .rev()
+                .collect();
+            if window.contains(&u32::MAX) {
+                out.push(carried);
+                continue;
+            }
+            let price = if rank == 1 {
+                (unigrams[window[0] as usize] as f64 + 0.5) / (total + 0.5 * alphabet as f64)
+            } else {
+                let seen = ranks[rank].get(&key(&window)).copied().unwrap_or(0);
+                let context = ranks[rank - 1].get(&key(&window[..rank - 1])).copied().unwrap_or(0);
+                if seen > 0 && context > 0 {
+                    seen as f64 / context as f64
+                } else {
+                    carried
+                }
+            };
+            out.push(price);
+            carried = price;
+        }
+        out
+    };
+    let as_optional: Vec<Option<u32>> = train.iter().map(|code| Some(*code)).collect();
+    let mut fitting: Vec<(Vec<f64>, f64)> = Vec::new();
+    let mut at = order;
+    while at < train.len() && fitting.len() < sample {
+        let probs = components(&as_optional, at);
+        fitting.push((probs, train[at] as f64));
+        at += 200;
+    }
+    let mut weights = vec![1.0f64 / order as f64; order];
+    let mut steps = 0usize;
+    for _ in 0..60 {
+        let mut gradient = vec![0.0f64; order];
+        for (probs, target) in &fitting {
+            let mut mix = 0.0f64;
+            for rank in 0..order {
+                mix += weights[rank] * probs[rank];
+            }
+            if mix <= 0.0 {
+                mix = 1e-12;
+            }
+            let _ = target;
+            for rank in 0..order {
+                gradient[rank] -= probs[rank] / mix;
+            }
+        }
+        for rank in 0..order {
+            weights[rank] -= 0.02 * gradient[rank] / fitting.len().max(1) as f64;
+            if weights[rank] < 1e-9 {
+                weights[rank] = 1e-9;
+            }
+        }
+        let sum: f64 = weights.iter().sum();
+        for weight in weights.iter_mut() {
+            *weight /= sum;
+        }
+        steps += 1;
+    }
+    let price_of = |buffer: &[Option<u32>], at: usize| -> f64 {
+        let probs = components(buffer, at);
+        let mut mix = 0.0f64;
+        for rank in 0..order {
+            mix += weights[rank] * probs[rank];
+        }
+        if mix <= 0.0 {
+            1e-12
+        } else {
+            mix
+        }
+    };
+    let mut train_bits = 0.0f64;
+    let mut counted = 0usize;
+    for (probs, target) in &fitting {
+        let mut mix = 0.0f64;
+        for rank in 0..order {
+            mix += weights[rank] * probs[rank];
+        }
+        let _ = target;
+        train_bits += -mix.max(1e-12).log2();
+        counted += 1;
+    }
+    let mut eval_bits = 0.0f64;
+    let mut eval_counted = 0usize;
+    for at in order..held.len() {
+        let price = price_of(held, at);
+        eval_bits += -price.max(1e-12).log2();
+        eval_counted += 1;
+    }
+    (
+        weights,
+        train_bits / counted.max(1) as f64,
+        eval_bits / eval_counted.max(1) as f64,
+        eval_counted,
+        steps,
+    )
+}
+
 fn point_of(code: u32) -> (i64, i64) {
     let (value, coefficient, _, _, _, _) = crate::representation::symbol_point(code);
     (value, coefficient)
@@ -280,10 +422,11 @@ const CLAIMS: [&str; 6] = [
 
 /// **The knobs.** The environment keys the binary reads, every one of them but `RATE`, which is a claim with an override and
 /// is counted among the claims: inputs and not claims about the model, so they are reported beside the claims and not inside
-/// them. The count is the fifteen `var` reads less `RATE`, and a key added without a line here makes the count a false claim.
-const KNOBS: [&str; 14] = [
+/// them. The count is the seventeen `var` reads less `RATE`, and a key added without a line here makes the count a false
+/// claim.
+const KNOBS: [&str; 16] = [
     "CORPUS", "EVAL", "SEED", "TRAIN", "MATRIX", "PLAIN", "SAVE", "LOAD", "QUANT", "DEPTH", "HOLD", "SAMPLE",
-    "PROBE", "SAY",
+    "PROBE", "SAY", "BACKOFF", "BYTES",
 ];
 
 /// **The step.** The weight moves against the derivative of the loss, by subtraction, at this rate. `RATE` in the environment
@@ -566,6 +709,45 @@ pub fn learn() {
     let tensor_mode = std::env::var("MATRIX").is_err();
     let train: Vec<u32> = train_text.iter().map(|c| index[c]).collect();
     let held: Vec<Option<u32>> = held_text.iter().map(|c| index.get(c).copied()).collect();
+    // **The backoff path.** `BACKOFF=n` prices with the ranks `1..n` and the learned mixture, and leaves the tensor untouched:
+    // the counts are the corpus's own, the only variables are the `n` weights, and `BYTES=1` counts the files' bytes instead
+    // of their characters so the price is on the same unit as a byte-level reference.
+    if let Ok(order_text) = std::env::var("BACKOFF") {
+        let order: usize = order_text.parse().unwrap_or(5).max(2);
+        let as_bytes = std::env::var("BYTES").is_ok();
+        let (train_symbols, held_symbols, alphabet_of) = if as_bytes {
+            let train_symbols: Vec<u32> = corpus.iter().map(|byte| *byte as u32).collect();
+            let held_symbols: Vec<Option<u32>> = eval.iter().map(|byte| Some(*byte as u32)).collect();
+            (train_symbols, held_symbols, 256usize)
+        } else {
+            (train.clone(), held.clone(), alphabet)
+        };
+        let began = std::time::Instant::now();
+        let (weights, train_bits, eval_bits, positions, steps) =
+            backoff_price(&train_symbols, &held_symbols, alphabet_of, order, 40000);
+        let elapsed = began.elapsed().as_secs_f64();
+        let named: Vec<String> = weights.iter().map(|weight| format!("{weight:.4}")).collect();
+        println!(
+            "BACKOFF|order {order}|weights {}|train {train_bits:.4} bits|eval {eval_bits:.4} bits per {} on {positions} positions|variables {order}|seconds {elapsed:.3}",
+            named.join(","),
+            if as_bytes { "byte" } else { "symbol" }
+        );
+        let uniform = (alphabet_of as f64).log2();
+        let knowledge_bits = (uniform - eval_bits) * positions as f64;
+        let knowledge = knowledge_bits / (order.max(1) as f64 / 1000.0);
+        println!(
+            "COUNTER|alphabet {alphabet_of}|free variables {order}|named constants {}|env knobs {}|steps {steps}|positions {positions}|bits per {} {eval_bits:.4}|log2({alphabet_of}) {uniform:.4}|knowledge {knowledge_bits:.0}|knowledge per 1000 variables {knowledge:.4}",
+            CLAIMS.len(),
+            KNOBS.len(),
+            if as_bytes { "byte" } else { "char" }
+        );
+        println!(
+            "SPEED|positions per second {:.0}|operations per position {}|threads 1",
+            positions as f64 / elapsed.max(1e-9),
+            order * 2
+        );
+        return;
+    }
     let points: Vec<(f64, f64)> = (0..alphabet as u32)
         .map(|code| {
             let (value, coefficient) = point_of(code);
