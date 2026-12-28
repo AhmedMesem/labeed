@@ -331,7 +331,7 @@ number and the verdict. New experiments are appended here; this file is not repl
   numbers did not move: **4.1711 / 3.3911 / 2.8501 bits a character**, top-1 11,558 / 18,934 / 24,665, medians 5 / 3 / 2.
   The six numbers are cut out of the code's bits: the point takes the low nine, the dual the twelve above them plus their
   ones, **117 distinct points, 0 collisions**, and the round trip **23,900,000 in, 23,900,000 out, 0 differences**.
-- **Repo state:** `main` at `8831d0d` when this entry was written, which carries entries 50 to 70; entries 71 to 76's
+- **Repo state:** `main` at `8831d0d` when this entry was written, which carries entries 50 to 70; entries 71 to 78's
   patch is against it. Every experiment leaves as a patch against the main it was
   measured on, and the tree is returned to it. No branches are kept.
 - **The log domain (entry 75): no table, no division, and the cost is speed.** `ln2` from `2·atanh(1/3)` in 6 terms
@@ -2218,3 +2218,48 @@ approximated: the five symbols and the three discount fractions are the plain on
 table: 4,613,512 bytes against 4,821,436 at depth three, **207,924 bytes less, 4.3 per cent**, since a row's total
 fits four bytes. What it costs is nothing measurable: 24,512 positions a second against 24,452. The shape's real
 weight is elsewhere - the price still multiplies and subtracts integers, and the counting is the cheap half.
+- **The log domain out of the price (entry 78): the reference numbers, 1.4 million positions a second.** The price is
+  the integer weight compared as it is again, the count is the omega counter, and 222 lines leave the binary (1,877 to
+  1,655): `ln2`'s series, the `2^-g` series, `exponent_of`, `log_add`, `Price`, `price_exponent`, the rounding check and
+  the `FUNCTIONS` line. Depth three reads **2.8501 bits a character, 1.5815 a byte, top-1 24,665 of 55,484, median 2**,
+  the tables 41,304 / 652,492 / 4,613,512 bytes, and the price runs **1,324,449 / 1,386,332 / 1,443,907 positions a
+  second** against the 810,653 of entry 68, because the row's own 28 cells are read instead of all 117 symbols searched.
+### 77. The series once a row, not once a candidate: five and a half times, and not a bit moved
+Rule: entry 75's own verdict named the cost - the series ran per candidate - so it is run per row now: the exponents of
+the discount, of the symbol total and of each symbol's own frequency are made once at the start of a depth, the row's
+own exponent once per row, and what is left per candidate is one exponent for its own count and one sum of two
+exponents. Same slice, eval and seed; main `f9e787b`.
+Number, printed by the run: the numbers do not move - depth one **4.1708 bits a character, 2.3143 a byte**, top-1
+11,558, median 5; depth two **3.3910, 1.8816**, top-1 18,933, median 3; depth three **2.8503, 1.5816**, top-1 **24,665
+of 55,484**, median **2**. What moves is the time: the price of depth three falls from **2.26 s to 0.40 s**, and the
+positions a second go **19,912 to 77,783 at depth one (3.9 times), 24,908 to 91,929 at two (3.7 times), 24,512 to
+137,246 at three (5.6 times)**. The build is untouched at 0.24, 0.26 and 0.30 s, and the tables are the same 41,304,
+652,492 and 4,613,512 bytes.
+Verdict: **the series belonged to the row, not the candidate.** Six exponentiations a candidate became one, and the
+price of depth three fell by 1.86 s - the whole of what entry 75 said was wasted. The numbers are identical to the
+unit, which is the proof that nothing but the order of the work changed. The integer price is still 5.9 times faster
+(810,653 against 137,246), so the log domain is not yet free: what is left is the 160 terms of `ln(1+y)` at `y` near
+one, which is the next thing to shrink.
+Note: the hoisting this entry measured lived inside the log path, and it went out of the tree with it in entry 78.
+
+### 78. The log domain out of the price: the reference numbers exactly, and 1.44 million positions a second
+Rule: the user's order - no log in the pricing path at all. The price goes back to the integer weight compared as it
+is, the count stays the omega counter of entry 76, and everything the log domain brought - `ln2`'s series, the `2^-g`
+series, the conversion of a weight into an exponent - leaves the tree. Same slice, eval and seed; main `9175a7f`.
+Number, printed by the run: depth one **4.1711 bits a character, 2.3145 a byte**, top-1 11,558 of 55,486, median 5;
+depth two **3.3911, 1.8817**, top-1 18,934, median 3; depth three **2.8501, 1.5816 - 1.5815 to four places - top-1
+24,665 of 55,484, median 2**, the reference to the digit. The tables: **41,304, 652,492 and 4,613,512 bytes**. The
+speed: **1,324,449, 1,386,332 and 1,443,907 positions a second** at the three depths, and at depth three three runs of
+the same binary read 1,443,907, 1,548,823 and 1,544,777, against the 810,653 entry 68 recorded for the same price.
+Lines: the binary goes from **1,877 to 1,655 - 222 lines out**, and what went is the log machinery entire: `FRACTION`,
+`FIXED`, `Logs`, `reciprocals`, `ln2_fixed`, `ln_one_plus`, `log2_one_plus`, `exponent_of`, `log_add`, `Price`,
+`price_exponent`, the rounding check against the exact price, and the `FUNCTIONS` line. Entry 77's hoisting went with
+them, since it was inside the path that left.
+One more change, and it is where the speed comes from: the price used to look up all 117 symbols of the alphabet for
+every position. It now reads the row's own cells - **28 a position at depth three, 63 at depth one** - and clears the
+counts it set before the next row. That is 117 binary searches a position turned into 28 reads.
+Verdict: **the log domain was 222 lines and thirty three times the speed for two ten-thousandths of a bit.** With it
+gone the model reads exactly the reference - 4.1711, 3.3911, 2.8501 bits a character, 2.3145, 1.8817, 1.5815 a byte,
+top-1 11,558, 18,934, 24,665, medians 5, 3, 2 - and the price runs **1.78 times faster than the 810,653** entry 68
+recorded, because the row's own cells are read instead of the whole alphabet searched. What remains in the tree is the
+encoder, the omega counter, the integer comparison and the decoder, and one test, which passes.
