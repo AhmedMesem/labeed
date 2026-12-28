@@ -3451,3 +3451,107 @@ row by 0.3483 bits and the floor did not touch it.
 
 **Checked.** Build, `cargo clippy --all-targets -- -D warnings` 0 errors, `cargo test --release`, and the four runs above:
 plain and unseen files, each at the character level and at the byte level, on the binary before and after.
+
+## 120 - the block: one tensor in three dimensions, the backoff as a loss, and five comparisons at one budget
+
+**The shape.** `block` is a new command in the binary and `src/bin/block/mod.rs` its file. The parameters are one
+tensor `T[c][i][j]` of `cells by width by width` and the block around it: an embedding, a positional encoding that is
+the ring's turn written into the width and costs no weight, an attention whose score is the tensor's own slices, a
+value projection, two feed-forward layers with a hyperbolic tangent between them, a residual and a normalisation at
+each of the three, a head, and the cycle. The three modes read that one tensor: the **2D slice** is one cell,
+`T[c][..][..]`, a matrix, and it is the determination mode; the **3D form** contracts the tensor with the window,
+`y_i = (1/K) sum_k sum_j T[c_k][i][j] h[q-c_k]_j`, and it is the home mode; the **5D extension** composes the tensor
+with itself, `F[i][j][c][l][c'] = T[c][i][j] T[c'][j][l]` with `j` summed, five indices and not one weight the tensor
+did not already hold. A cycle is 3D, 2D, 5D and back to 3D, and repeating it is deeper thinking over the same weights,
+so zero, one and three cycles carry the same 28,960 weights to the last one. Depth is ordinary deepening and not a
+dimension: the fifth dimension is a wider relation on the same points, never a fourth axis of layers.
+
+**The ceiling of the fifth dimension, from the covering law.** A neighbourhood of reach `r` and cell size `h` in `n`
+dimensions holds `(2r/h + 1)^n` cells, so at a fixed reach the count grows as `rho^-n`: reach one is 9 cells in 2D, 27
+in 3D and 243 in 5D, which is why the second dimension determines and the fifth searches relations. At a fixed weight
+budget `B` a tensor of order `n` over `D` points costs `D^n`, so the points per axis are `B^(1/n)`: at the run's
+`B = 16,384` that is **6.9** at order five and **5.0** at order six, and the ring's turn needs six values on the axis to
+keep the six positions of a context apart. Order five is therefore the last one that still indexes the turn, and it is
+the ceiling the run uses and not a preference.
+
+**The loss.** The block's own cross-entropy plus the Kullback-Leibler divergence to the backoff mixture at a weight
+that falls linearly to zero over the run. The mixture is the ranks and the floor of the price path, fitted the same
+way, and it is a teacher here and not an initialisation: its own numbers are small, and a weight of zero would leave
+the block with nothing to move. The derivative of the divergence against the logits is `p (ln p - ln q)` less the
+row's own mean, so the two terms step through one softmax.
+
+**The corpus, and the command that cuts it.** `rutrix corpus` reads the pairs file and writes the two texts, `CUT`
+pairs in a hundred to the learning and the rest to the price, each pair's two sides on their own line. The text is
+Tatoeba English-Portuguese, `por.txt` sha `8f6ccaf1f12d26d8c36ebac3b606d05a79831fdf6ae87fced9bab77fa58e8563`,
+28,836,971 bytes, **197,147 pairs**; at 90 in a hundred the learning text is 177,432 pairs, **10,556,329 bytes**, sha
+`561399f986d3e77e45fdb356d16b0fe147b1d02c14b67225c6eaf8d0b0939828`, and the price text is 19,715 pairs, **2,224,430
+bytes**, sha `5ad7ee6202e0cf0b1ca2e576bbfa097b3768169897d0a84ccdb18bf6d06f0244`. The Duolingo en_pt of the brief is not
+on this network: the Harvard Dataverse DOI `10.7910/DVN/38OJR6` answers **403** from Akamai on every route tried
+(`api/access/datafile`, `api/datasets`, `doi.org`, and the fetch tool), and the HuggingFace mirror of it is a loader
+that points back at the same Dataverse. So the fallback the brief named is the corpus here and the Duolingo numbers
+are not measured.
+
+**Every number from here to the end of this entry is void, and this is why.** They were produced by a backward pass
+that did not differentiate the residual `h = x + wo·o` against `x`, that overwrote the nearest window's gradient at the
+last position instead of adding to it, and that fed the state's gradient into the 5D hop, whose output never reaches the
+state. The entry's own gradient test could not see any of it: its tiny net gave every head row the same four numbers, so
+every logit was equal, the price was uniform whatever the weights were, and the numeric derivative was exactly zero in six
+of the seven groups - an assertion of `1e-5` passed on `1e-17` against `0`. With the head rows made distinct the test
+failed on `e` (0.0332 analytic against 0.1941 numeric), `t` (0.5667 against 0.4311), `wo` (0.2273 against 0.2130) and
+`gain` (0.1301 against 0.1305). The three defects are fixed on this commit; the figures below are kept as the record of
+what ran and not as evidence for anything.
+
+**The numbers, one budget, three seeds.** Every run: 40,000 positions of the learning text, `SAMPLE=100` over the
+price text, **21,929 positions** priced, rate 0.01, `INIT` **6.8580** = `log2(116)` on every arm, 28,960 weights on
+every arm. Zero cycles reads **4.5488, 4.4511, 4.5717** bits a symbol, mean **4.5239**; one cycle **4.5013, 4.4896,
+4.3794**, mean **4.4568**; three cycles **4.4003, 4.4234, 4.4856**, mean **4.4364**. One tensor with three
+neighbourhoods against three separate tensors, one cycle: the split arm reads **4.3454, 4.5557, 4.2561**, mean
+**4.3857**. Ordinary attention against the tensor's own: ordinary reads **4.6882, 5.2923, 5.4654**, mean **5.1486**.
+The divergence at `LAMBDA=0.5` falling to zero against no divergence at all: no divergence reads **4.6139, 4.2574,
+4.2898**, mean **4.3870**.
+
+**No verdict is drawn from them.** The cycle looked like it paid 0.067 and 0.088 bits, the split tensor 0.071, ordinary
+attention lost by 0.690, and the divergence 0.070 - but a price read off a gradient that is not the derivative says
+nothing about the shape that produced it, and none of these five comparisons is settled by this run. What does survive is
+the cost, because it counts work and not values: the ordering of the arms by positions a second is a fact about the code
+and not about the gradient.
+
+**The cost, on one thread.** 1,262 to 1,298 positions a second with one cycle, 1,022 to 1,031 with three, 1,967 to
+1,972 for the split arm, 2,082 to 2,089 for ordinary attention and 6,608 to 6,735 with no cycle; the price over the
+21,929 positions takes 1.15 s with one cycle against 0.65 s with none. The tensor is alive and not a decoration: its
+mean absolute weight is **0.0204** after one cycle's 40,000 positions against **0.0145** with none.
+
+**Checked.** `cargo build --release`, `cargo clippy --all-targets -- -D warnings` 0 errors and no `#[allow(`, and
+`cargo test --release`: three tests. The gradient test runs on a net whose head rows are distinct, prints each group's
+numeric length, and fails on a group whose numeric derivative is zero instead of passing on `1e-17` against `0`; all
+seven groups match at `1e-10` - `e` 0.1941, `t` 0.4311, `w1` 0.0987, `w2` 0.1600, `wo` 0.2130, `head` 1.2793 and
+`gain` 0.1305, analytic against numeric, each with a length that is not zero. The second test is the first price being
+the uniform price exactly, and `rutrix corpus` reproduces both shas above from `por.txt` byte for byte.
+
+**Still open.** The Duolingo en_pt download; a longer run than 40,000 positions, since the arms are still moving at
+the end of it; more seeds than three, because two of the five comparisons sit inside the spread; and the divergence's
+weight, which this run does not choose.
+
+**The cut, the clip, and two loops.** The backward pass now reads at most `KEPT` steps of the cycle (eight by
+default), so a prediction's memory and work are bounded by that number and not by how many times the cycle is
+repeated: a step further back than `KEPT` is a constant to that prediction and carries no gradient. The gradient's
+whole norm is cut at `CLIP` (one by default) before the step. On seed 11 the clip never fired: one cycle with the cut
+and the clip reads **4.5013**, the same number as without them, so the gradient's norm stayed under one on this text.
+Two full loops read **4.2682** on the same seed against one loop's 4.5013 and three loops' 4.4003, which is the
+direction the search on loops found: two is the arm to measure next, and one seed is not the measurement.
+
+**The three defects, fixed on this commit.** *The residual was not differentiated.* `h = x + wo·o`, and `x` reached the
+loss only through the row's normalisation, so `g.e` was filled from `drow` alone and the residual's own term was dropped:
+on a net with `wo = 0` and no cycle, where the only path from the embedding to the loss is `x -> the last normalisation ->
+head`, the analytic gradient of `e` was **exactly zero** against a numeric 0.2688. `g.e` now takes `drow + dh`. *The last
+position's `h` was overwritten.* `dh[(l-1)·d ..]` was written with the feed-forward's gradient by `copy_from_slice`, which
+replaced whatever the cycle's nearest window had already put there; it adds now. *The 5D hop took the state's gradient.*
+Every step's `dy` started from `dstate`, but the hop's output feeds only the step after it and never the state, so its
+gradient was counted once too often - a uniform factor of about 1.5 on every cell of the tensor. `Step` carries
+`to_state` now, and a step that did not write to the state takes its gradient from the step that read it. With the three
+fixed the seven groups agree to `1e-10` and the price moves the right way on a small run of this machine's own pairs
+file: `INIT 5.2854 = log2(39)` and `BLOCK 5.0765` after 100 positions.
+**The counter, and a comment.** `SEEDS` was listed as a knob that nothing reads, `CUT`, `EVAL_OUT`, `PAIRS` and
+`TRAIN_OUT` are read by `corpus` and were not counted, and `RATE`, `ORDER` and `SMOOTH` were counted twice - once as
+claims and once as knobs. `KNOBS` is the twenty-three reads less those three claims, and reads twenty. The comment on
+`mod block;` named `src/bin/block.rs` where the file is `src/bin/block/mod.rs`.
