@@ -17,6 +17,17 @@
 //! Every number printed here carries the slice it was measured on and the seed on the same line. The log beside
 //! this file holds every experiment that was tried and lost, and the numbers of the word model that came before.
 
+/// The bits a symbol takes in a cell's key. A key is `context * stride + symbol` with `stride` the smallest power of two
+/// that holds the alphabet, so the symbol is the key's low bits and the context is the rest. The number is derived from the
+/// alphabet and never written in: with a hundred and seventeen symbols it is seven, with thirty eight it is six.
+fn symbol_bits(symbols: usize) -> u32 {
+    let mut bits = 0u32;
+    while (1usize << bits) < symbols.max(2) {
+        bits += 1;
+    }
+    bits
+}
+
 mod packed {
 //! **The table that holds only what Law 6 says it must hold.** Two things and no more: which row each cell belongs to,
 //! and how many times each cell was seen. No hash, no bitmap over the context space, no array of keys. The rows are
@@ -120,10 +131,12 @@ pub struct Table {
     pub blocks: Vec<Block>,
     pub rows: u64,
     pub cells: u64,
+    pub shift: u32,
 }
 
 /// Build the table from the sorted cells: `(context << 7) | symbol` and its count, in that order.
-pub fn build(cells: &[(u64, u64)]) -> Table {
+pub fn build(cells: &[(u64, u64)], shift: u32) -> Table {
+    let mask = (1u64 << shift) - 1;
     let mut bits = Bits::new();
     let mut blocks: Vec<Block> = Vec::new();
     let mut rows = 0u64;
@@ -131,7 +144,7 @@ pub fn build(cells: &[(u64, u64)]) -> Table {
     let mut at = 0usize;
     let mut previous: u64 = 0;
     while at < cells.len() {
-        let context = cells[at].0 >> 7;
+        let context = cells[at].0 >> shift;
         if rows % 8 == 0 {
             // the context before this block's first row, so the reader can start from it and apply the first gap
             blocks.push(Block {
@@ -141,7 +154,7 @@ pub fn build(cells: &[(u64, u64)]) -> Table {
         }
         let start = at;
         let mut total = 0u64;
-        while at < cells.len() && cells[at].0 >> 7 == context {
+        while at < cells.len() && cells[at].0 >> shift == context {
             total += cells[at].1;
             at += 1;
         }
@@ -149,7 +162,7 @@ pub fn build(cells: &[(u64, u64)]) -> Table {
         bits.gamma((at - start) as u64);
         bits.gamma(total);
         for cell in &cells[start..at] {
-            bits.push(cell.0 & 127, 7);
+            bits.push(cell.0 & mask, shift);
             bits.gamma(cell.1);
         }
         previous = context;
@@ -161,6 +174,7 @@ pub fn build(cells: &[(u64, u64)]) -> Table {
         blocks,
         rows,
         cells: held,
+        shift,
     }
 }
 
@@ -187,7 +201,7 @@ impl Table {
             let total = read.gamma();
             if at == context {
                 for _ in 0..cells {
-                    let symbol = read.take(7) as usize;
+                    let symbol = read.take(self.shift) as usize;
                     let count = read.gamma();
                     out.push((symbol, count as u32));
                 }
@@ -197,7 +211,7 @@ impl Table {
                 return None;
             }
             for _ in 0..cells {
-                read.take(7);
+                read.take(self.shift);
                 read.gamma();
             }
         }
@@ -636,6 +650,308 @@ fn texts() -> (String, Vec<u8>, String, Vec<u8>, u64) {
 /// is reported at four points along the way and at the end. A symbol the state has never seen is priced by the state's
 /// own unseen mass, the distinct symbols over the total, spread over the distinct symbols it has, which is one over the
 /// total.
+/// Talk: the model takes a prompt from stdin, takes it in as text of its own, and carries on. One character at a time, the
+/// next symbol is the one the state prices highest, and the state takes in each symbol it has just said. No new rule: the
+/// price is the stream's own - the deepest row the state holds, its discounted counts, the removed mass given back through
+/// the symbol's own share - and a symbol no row holds is priced by its share alone.
+fn speak(prompt: &str, order: usize, say: usize) -> String {
+    let (_, corpus, _, _, _) = texts();
+    let text: Vec<char> = String::from_utf8_lossy(&corpus).chars().collect();
+    let mut index: HashMap<char, u32> = HashMap::new();
+    let mut symbols: Vec<char> = Vec::new();
+    let mut frequency: Vec<u64> = Vec::new();
+    let mut total: u64 = 0;
+    let mut base: u64 = 1;
+    let mut rows: Vec<HashMap<u64, (u64, u32)>> = vec![HashMap::new(); order];
+    let mut cells: Vec<HashMap<(u64, u32), u32>> = vec![HashMap::new(); order];
+    let mut once: Vec<u64> = vec![0; order];
+    let mut twice: Vec<u64> = vec![0; order];
+    for at in 0..text.len() {
+        let character = text[at];
+        let code = match index.get(&character).copied() {
+            Some(code) => code,
+            None => {
+                let code = symbols.len() as u32;
+                index.insert(character, code);
+                symbols.push(character);
+                frequency.push(0);
+                base = symbols.len() as u64;
+                code
+            }
+        };
+        frequency[code as usize] += 1;
+        total += 1;
+        for level in 1..=order {
+            if at < level {
+                continue;
+            }
+            let mut context = 0u64;
+            for step in 1..=level {
+                context = context * base + u64::from(index[&text[at - step]]);
+            }
+            let row = rows[level - 1].entry(context).or_insert((0, 0));
+            row.0 += 1;
+            match cells[level - 1].get_mut(&(context, code)) {
+                Some(count) => {
+                    match *count {
+                        1 => {
+                            once[level - 1] -= 1;
+                            twice[level - 1] += 1;
+                        }
+                        2 => twice[level - 1] -= 1,
+                        _ => {}
+                    }
+                    *count += 1;
+                }
+                None => {
+                    cells[level - 1].insert((context, code), 1);
+                    once[level - 1] += 1;
+                    row.1 += 1;
+                }
+            }
+        }
+    }
+    let mut history: Vec<u32> = Vec::new();
+    for character in prompt.chars() {
+        let code = match index.get(&character).copied() {
+            Some(code) => code,
+            None => {
+                let code = symbols.len() as u32;
+                index.insert(character, code);
+                symbols.push(character);
+                frequency.push(0);
+                base = symbols.len() as u64;
+                code
+            }
+        };
+        frequency[code as usize] += 1;
+        total += 1;
+        for level in 1..=order {
+            if history.len() < level {
+                continue;
+            }
+            let mut context = 0u64;
+            for step in 1..=level {
+                context = context * base + u64::from(history[history.len() - step]);
+            }
+            let row = rows[level - 1].entry(context).or_insert((0, 0));
+            row.0 += 1;
+            match cells[level - 1].get_mut(&(context, code)) {
+                Some(count) => {
+                    match *count {
+                        1 => {
+                            once[level - 1] -= 1;
+                            twice[level - 1] += 1;
+                        }
+                        2 => twice[level - 1] -= 1,
+                        _ => {}
+                    }
+                    *count += 1;
+                }
+                None => {
+                    cells[level - 1].insert((context, code), 1);
+                    once[level - 1] += 1;
+                    row.1 += 1;
+                }
+            }
+        }
+        history.push(code);
+    }
+    let mut said = String::new();
+    for _ in 0..say {
+        let mut found: Option<(u64, u64, usize, u64)> = None;
+        for level in (1..=order).rev() {
+            if history.len() < level {
+                continue;
+            }
+            let mut context = 0u64;
+            for step in 1..=level {
+                context = context * base + u64::from(history[history.len() - step]);
+            }
+            if let Some((row_total, row_cells)) = rows[level - 1].get(&context) {
+                found = Some((*row_total, u64::from(*row_cells), level - 1, context));
+                break;
+            }
+        }
+        let mut best = 0usize;
+        let mut best_value = -1.0f64;
+        for (symbol, seen) in frequency.iter().enumerate() {
+            let share = *seen as f64 / total.max(1) as f64;
+            let value = match found {
+                Some((row_total, row_cells, level_at, context)) => {
+                    let d = once[level_at] as f64
+                        / (once[level_at] + 2 * twice[level_at]).max(1) as f64;
+                    let count = cells[level_at]
+                        .get(&(context, symbol as u32))
+                        .copied()
+                        .unwrap_or(0);
+                    (f64::from(count) - d).max(0.0) / row_total as f64
+                        + d * row_cells as f64 / row_total as f64 * share
+                }
+                None => share,
+            };
+            if value > best_value {
+                best_value = value;
+                best = symbol;
+            }
+        }
+        let character = symbols[best];
+        said.push(character);
+        history.push(best as u32);
+        frequency[best] += 1;
+        total += 1;
+        for level in 1..=order {
+            if history.len() < level {
+                continue;
+            }
+            let mut context = 0u64;
+            for step in 1..=level {
+                context = context * base + u64::from(history[history.len() - step]);
+            }
+            let row = rows[level - 1].entry(context).or_insert((0, 0));
+            row.0 += 1;
+            match cells[level - 1].get_mut(&(context, best as u32)) {
+                Some(count) => {
+                    match *count {
+                        1 => {
+                            once[level - 1] -= 1;
+                            twice[level - 1] += 1;
+                        }
+                        2 => twice[level - 1] -= 1,
+                        _ => {}
+                    }
+                    *count += 1;
+                }
+                None => {
+                    cells[level - 1].insert((context, best as u32), 1);
+                    once[level - 1] += 1;
+                    row.1 += 1;
+                }
+            }
+        }
+    }
+    said
+}
+
+/// The command line that speaks: a prompt on stdin, the model's continuation on stdout.
+pub fn talk() {
+    let (corpus_path, corpus, _, _, _) = texts();
+    let order: usize = std::env::var("ORDER")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(4);
+    let say: usize = std::env::var("SAY")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(200);
+    println!(
+        "SETTINGS|the text {corpus_path} sha {} {} bytes|{order} symbols of context at most|the prompt comes from stdin|measured",
+        sha256(&corpus),
+        corpus.len()
+    );
+    let mut prompt = String::new();
+    if std::io::Read::read_to_string(&mut std::io::stdin(), &mut prompt).is_err() {
+        return;
+    }
+    println!("SAID|{}", speak(&prompt, order, say));
+}
+
+/// The agent loop: a request on stdin, an action chosen by rules and not by training, the action's result put back into the
+/// context, and a reply in the model's own words. Three actions and no more - read a file, run a command, reply - and the
+/// rule that picks one is a word in the request: `read` or `اقرأ` takes the word after it as a path, `run` or `شغّل` takes
+/// the rest of the line as a command. Whatever comes back joins the context, and the model speaks from the whole of it.
+pub fn agent() {
+    let (_, corpus, _, _, _) = texts();
+    let order: usize = std::env::var("ORDER")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(4);
+    let say: usize = std::env::var("SAY")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(200);
+    let mut request = String::new();
+    if std::io::Read::read_to_string(&mut std::io::stdin(), &mut request).is_err() {
+        return;
+    }
+    let request = request.trim().to_string();
+    println!(
+        "SETTINGS|the text sha {} {} bytes|{order} symbols of context at most|the request comes from stdin|the action is chosen by a rule and the words come from the model|measured",
+        sha256(&corpus),
+        corpus.len()
+    );
+    let lower = request.to_lowercase();
+    let mut context = request.clone();
+    let mut step = 0usize;
+    let mut asked_read: Option<String> = None;
+    for needle in ["read ", "اقرأ "] {
+        if let Some(at) = lower.find(needle) {
+            let rest = &request[at + needle.len()..];
+            let path = rest.split_whitespace().next().unwrap_or("").to_string();
+            if !path.is_empty() {
+                asked_read = Some(path);
+            }
+            break;
+        }
+    }
+    if let Some(path) = asked_read {
+        step += 1;
+        match std::fs::read(&path).map(|bytes| String::from_utf8_lossy(&bytes).to_string()) {
+            Ok(content) => {
+                let kept: String = content.chars().take(2000).collect();
+                println!(
+                    "STEP|{step}|the rule read the file {path}|{} bytes came back, {} characters kept",
+                    content.len(),
+                    kept.chars().count()
+                );
+                context.push_str("\n[read ");
+                context.push_str(&path);
+                context.push_str("] ");
+                context.push_str(&kept);
+            }
+            Err(error) => {
+                println!("STEP|{step}|the rule read the file {path}|it could not be read: {error}");
+                context.push_str("\n[read ");
+                context.push_str(&path);
+                context.push_str("] nothing");
+            }
+        }
+    }
+    let mut asked_run: Option<String> = None;
+    for needle in ["run ", "شغّل "] {
+        if let Some(at) = lower.find(needle) {
+            asked_run = Some(request[at + needle.len()..].trim().to_string());
+            break;
+        }
+    }
+    if let Some(command) = asked_run {
+        step += 1;
+        match std::process::Command::new("sh").arg("-c").arg(&command).output() {
+            Ok(output) => {
+                let text = String::from_utf8_lossy(&output.stdout).to_string();
+                let kept: String = text.chars().take(2000).collect();
+                println!(
+                    "STEP|{step}|the rule ran the command {command}|{} bytes came back, {} of them stdout",
+                    output.stdout.len() + output.stderr.len(),
+                    output.stdout.len()
+                );
+                context.push_str("\n[run ");
+                context.push_str(&command);
+                context.push_str("] ");
+                context.push_str(&kept);
+            }
+            Err(error) => {
+                println!("STEP|{step}|the rule ran the command {command}|it could not run: {error}");
+            }
+        }
+    }
+    if step == 0 {
+        println!("STEP|1|no rule found an action in the request|the model replies on its own");
+    }
+    context.push_str("\nقال: ");
+    let reply = speak(&context, order, say);
+    println!("SAID|{reply}");
+}
 pub fn stream() {
     let (corpus_path, corpus, eval_path, eval, seed) = texts();
     let from_corpus = std::env::var("STREAM").map(|v| v == "corpus").unwrap_or(false);
@@ -952,6 +1268,62 @@ impl Matrix {
     }
 }
 
+/// Law 13: **attention by multiplication in the ring and nothing else.** Every position is a point of the ring - the two
+/// free numbers of its symbol's six - and the score between two positions is their product in the ring,
+/// `(a + b·w)(a' + b'·w) = (a·a' - b·b') + (a·b' + b·a' - b·b')·w`, aggregated by summing the products over the context's
+/// positions. The weight a depth carries is the metric of that sum, `a² - a·b + b²` - the point times its conjugate, the
+/// conjugate being the swap of `w` for `w²` - which is never negative. No exponential, no learned table, no gradient; the
+/// only division is in the price.
+fn point_of(code: u32) -> (i64, i64) {
+    let (value, coefficient, _, _, _, _) = crate::representation::symbol_point(code);
+    (value, coefficient)
+}
+
+/// The product of two points in the ring.
+fn point_product(first: (i64, i64), second: (i64, i64)) -> (i64, i64) {
+    (
+        first.0 * second.0 - first.1 * second.1,
+        first.0 * second.1 + first.1 * second.0 - first.1 * second.1,
+    )
+}
+
+/// The metric of a point: the point times its conjugate, `a² - a·b + b²`, which is zero only at the origin.
+fn point_metric(point: (i64, i64)) -> u128 {
+    let value = i128::from(point.0);
+    let coefficient = i128::from(point.1);
+    let metric = value * value - value * coefficient + coefficient * coefficient;
+    metric.max(0) as u128
+}
+
+/// Law 12: **a depth's view of the table, for the mixture.** The matrix it multiplies, the presence map that says which
+/// contexts have a row, and the discount it was measured with.
+struct View {
+    matrix: Matrix,
+    bits: Vec<u64>,
+    blocks: Vec<u32>,
+}
+
+/// One depth's counts for a context into `counts`, with the row's own total and cell count; nothing when the context has
+/// no row, which is a row of zeros.
+fn view_row(view: &View, context: u64, counts: &mut [u32]) -> Option<(u64, u64)> {
+    let at = view.matrix.find(&view.bits, &view.blocks, context)?;
+    counts.copy_from_slice(view.matrix.row(at));
+    Some((
+        u64::from(view.matrix.totals[at]),
+        u64::from(view.matrix.cells[at]),
+    ))
+}
+
+/// The context of a position at one depth: the `depth` symbols before it, as the table's own number, or nothing when the
+/// position cannot be completed.
+fn context_of(held: &[Option<u32>], at: usize, depth: usize, base: u64) -> Option<u64> {
+    let mut context = 0u64;
+    for step in (1..=depth).rev() {
+        context = context * base + u64::from(held[at - step]?);
+    }
+    Some(context)
+}
+
 fn compact_index(bits: &[u64], blocks: &[u32], context: usize) -> usize {
     let word = context >> 6;
     let block = word >> 3;
@@ -1009,6 +1381,8 @@ pub fn point_price() {
     }
     let symbols = codes.len();
     let base = symbols as u64;
+    let shift = crate::symbol_bits(symbols);
+    let stride = 1u64 << shift;
     let train: Vec<u32> = train_text.iter().map(|c| index[c]).collect();
     let held: Vec<Option<u32>> = held_text.iter().map(|c| index.get(c).copied()).collect();
     let mut frequency: Vec<u64> = vec![0; symbols];
@@ -1059,11 +1433,11 @@ pub fn point_price() {
     for code in &train[..depth] {
         context = context * base + u64::from(*code);
     }
-    keys.push(context * 128 + u64::from(train[depth]));
+    keys.push(context * stride + u64::from(train[depth]));
     for at in depth + 1..train.len() {
         context = (context - u64::from(train[at - depth - 1]) * power[depth - 1]) * base
             + u64::from(train[at - 1]);
-        keys.push(context * 128 + u64::from(train[at]));
+        keys.push(context * stride + u64::from(train[at]));
     }
     keys.sort_unstable();
     let mut cells: Vec<(u64, u32)> = Vec::new();
@@ -1075,7 +1449,7 @@ pub fn point_price() {
     }
     let mut bits_of_context: Vec<u64> = vec![0u64; (span as usize).div_ceil(64)];
     for (key, _) in &cells {
-        let context = (key >> 7) as usize;
+        let context = (key >> shift) as usize;
         bits_of_context[context >> 6] |= 1u64 << (context & 63);
     }
     let mut blocks: Vec<u32> = Vec::new();
@@ -1090,7 +1464,7 @@ pub fn point_price() {
     let mut totals: Vec<u64> = vec![0u64; running as usize];
     let mut row_cells: Vec<u32> = vec![0u32; running as usize];
     for (key, count) in &cells {
-        let at = compact_index(&bits_of_context, &blocks, (key >> 7) as usize);
+        let at = compact_index(&bits_of_context, &blocks, (key >> shift) as usize);
         totals[at] += u64::from(*count);
         row_cells[at] += 1;
     }
@@ -1151,10 +1525,10 @@ pub fn point_price() {
             };
             match row {
                 Some((total, cells_of_row)) => {
-                    let low = cells.partition_point(|cell| cell.0 < context * 128);
-                    let high = cells.partition_point(|cell| cell.0 < (context + 1) * 128);
+                    let low = cells.partition_point(|cell| cell.0 < context * stride);
+                    let high = cells.partition_point(|cell| cell.0 < (context + 1) * stride);
                     for (symbol, count) in row_counts.iter_mut().enumerate() {
-                        let key = context * 128 + symbol as u64;
+                        let key = context * stride + symbol as u64;
                         *count = match cells[low..high].binary_search_by_key(&key, |cell| cell.0) {
                             Ok(found) => cells[low + found].1,
                             Err(_) => 0,
@@ -1432,6 +1806,71 @@ pub fn powers() {
 /// `P` the expected code length is at least the empirical entropy of the data: `sum c·log2(T/c) <= the bits the model
 /// spends`, with equality exactly when the model's estimate is the empirical one. So the empirical conditional entropy at
 /// the depth is a floor under the bits a character, and the gap between them is what the discount and the escape cost.
+/// Law 17: **the score is a multiplication, the exponential is repeated squaring, and the row is normalised by its own
+/// conjugate.** A position's aggregate is the sum of the ring products of the positions before it with the one just seen.
+/// The score of a symbol is its row's count times the aggregate's product with the symbol's own point: a multiplication.
+/// The exponential is `(1 + y/2^shift)^(2^shift)` at a fixed scale of 2^40, built by squaring `shift` times and shifting
+/// back each time - multiplication and shifts only, no table and no library - applied to each of the point's two numbers.
+/// The sum of the exponentials is a point of the ring, and multiplying it by its conjugate gives the single integer
+/// `a² - a·b + b²`: the row's one denominator, and every probability is a multiplication by the conjugate.
+fn exp_scaled(y: i64, shift: u32, scale_shift: u32) -> u128 {
+    if y >= 0 {
+        return 1u128 << scale_shift;
+    }
+    if y <= -(1i64 << shift) {
+        return 0;
+    }
+    let scale: i128 = 1i128 << scale_shift;
+    let mut value: i128 = scale + ((i128::from(y)) << scale_shift >> shift);
+    for _ in 0..shift {
+        value = (value * value) >> scale_shift;
+        if value == 0 {
+            return 0;
+        }
+    }
+    value.max(0) as u128
+}
+
+/// The conjugate of a point: `w` becomes `w²`, which is `-1 - w`, so `a + b·w` becomes `(a - b) - b·w`.
+fn point_conjugate(point: (i64, i64)) -> (i64, i64) {
+    (point.0 - point.1, -point.1)
+}
+
+/// The row of the ring's softmax: the exponentials of the scores into `out`, and the sum of those exponentials as a point
+/// of the ring.
+fn w_row(
+    counts: &[u32],
+    aggregate: (i64, i64),
+    points: &[(i64, i64)],
+    shift: u32,
+    scale_shift: u32,
+    out: &mut [(u128, u128)],
+) -> (i64, i64) {
+    let mut best = (i64::MIN, i64::MIN);
+    let mut scores: Vec<(i64, i64)> = vec![(0, 0); out.len()];
+    for (symbol, point) in points.iter().enumerate() {
+        let product = point_product(aggregate, *point);
+        let count = i64::from(counts[symbol]);
+        scores[symbol] = (product.0 * count, product.1 * count);
+        if scores[symbol].0 > best.0 {
+            best.0 = scores[symbol].0;
+        }
+        if scores[symbol].1 > best.1 {
+            best.1 = scores[symbol].1;
+        }
+    }
+    let mut sum = (0u128, 0u128);
+    for (symbol, score) in scores.iter().enumerate() {
+        out[symbol] = (
+            exp_scaled(score.0 - best.0, shift, scale_shift),
+            exp_scaled(score.1 - best.1, shift, scale_shift),
+        );
+        sum.0 += out[symbol].0;
+        sum.1 += out[symbol].1;
+    }
+    (sum.0 as i64, sum.1 as i64)
+}
+
 pub fn symbols_depth() {
     let (corpus_path, corpus, eval_path, eval, seed) = texts();
     let depths: usize = std::env::var("DEPTHS")
@@ -1458,6 +1897,9 @@ pub fn symbols_depth() {
     }
     let symbols = codes.len();
     let base = symbols as u64;
+    let shift = crate::symbol_bits(symbols);
+    let stride = 1u64 << shift;
+    let mask = stride - 1;
     let train: Vec<u32> = train_text.iter().map(|c| index[c]).collect();
     let held: Vec<Option<u32>> = held_text.iter().map(|c| index.get(c).copied()).collect();
     let held_chars: Vec<char> = if std::env::var("IN_SAMPLE").is_ok() {
@@ -1498,6 +1940,7 @@ pub fn symbols_depth() {
     for step in 1..=depths {
         power.push(power[step - 1] * base);
     }
+    let mut views: Vec<View> = Vec::new();
     for depth in 1..=depths {
         let span = power[depth];
         let force_hash = std::env::var("TABLE").map(|v| v == "hash").unwrap_or(false);
@@ -1517,15 +1960,15 @@ pub fn symbols_depth() {
                 context = context * base + u64::from(*code);
             }
             if train.len() > depth {
-                keys.push(context * 128 + u64::from(train[depth]));
+                keys.push(context * stride + u64::from(train[depth]));
                 for at in depth + 1..train.len() {
                     context = (context - u64::from(train[at - depth - 1]) * power[depth - 1]) * base
                         + u64::from(train[at - 1]);
-                    keys.push(context * 128 + u64::from(train[at]));
+                    keys.push(context * stride + u64::from(train[at]));
                 }
                 keys.sort_unstable();
                 for key in &keys {
-                    let context = key >> 7;
+                    let context = key >> shift;
                     match row_tallies.last_mut() {
                         Some(last) if last.0 == context => last.1.raise(),
                         _ => {
@@ -1569,7 +2012,7 @@ pub fn symbols_depth() {
         if fits {
             compact_bits = vec![0u64; (span as usize).div_ceil(64)];
             for (key, _) in &array_cells {
-                let context = (key >> 7) as usize;
+                let context = (key >> shift) as usize;
                 compact_bits[context >> 6] |= 1u64 << (context & 63);
             }
             let mut running = 0u32;
@@ -1587,7 +2030,7 @@ pub fn symbols_depth() {
                 compact_totals[at] = *tally;
             }
             for (key, _) in &array_cells {
-                let at = compact_index(&compact_bits, &compact_blocks, (key >> 7) as usize);
+                let at = compact_index(&compact_bits, &compact_blocks, (key >> shift) as usize);
                 compact_cells[at] += 1;
             }
         }
@@ -1603,10 +2046,10 @@ pub fn symbols_depth() {
             let symbol_bits = (symbols as f64).log2();
             while at < array_cells.len() {
                 let start = at;
-                let context = array_cells[at].0 >> 7;
+                let context = array_cells[at].0 >> shift;
                 let mut sum = 0u64;
                 let mut cells = 0u64;
-                while at < array_cells.len() && array_cells[at].0 >> 7 == context {
+                while at < array_cells.len() && array_cells[at].0 >> shift == context {
                     sum += array_cells[at].1.value();
                     cells += 1;
                     at += 1;
@@ -1663,7 +2106,7 @@ pub fn symbols_depth() {
             for (key, tally) in &array_cells {
                 cells.push((*key, tally.value()));
             }
-            let table = crate::packed::build(&cells);
+            let table = crate::packed::build(&cells, shift);
             println!(
                 "PACKED|{} rows|{} cells|{} words|{} blocks|{} bytes|the information the law asks for|measured",
                 table.rows,
@@ -1689,8 +2132,8 @@ pub fn symbols_depth() {
                 opened.totals[at] = tally.value() as u32;
             }
             for (key, tally) in &array_cells {
-                let at = compact_index(&compact_bits, &compact_blocks, (key >> 7) as usize);
-                let symbol = (key & 127) as usize;
+                let at = compact_index(&compact_bits, &compact_blocks, (key >> shift) as usize);
+                let symbol = (key & mask) as usize;
                 opened.counts[at * symbols + symbol] = tally.value() as u32;
                 opened.cells[at] += 1;
             }
@@ -1765,17 +2208,17 @@ pub fn symbols_depth() {
             let mut held: Vec<(u64, u64, u64, u64)> = Vec::with_capacity(array_cells.len());
             let mut walk = 0usize;
             while walk < array_cells.len() {
-                let context = array_cells[walk].0 >> 7;
+                let context = array_cells[walk].0 >> shift;
                 let mut above = 0u64;
                 let mut cells = 0u64;
                 let start = walk;
-                while walk < array_cells.len() && array_cells[walk].0 >> 7 == context {
+                while walk < array_cells.len() && array_cells[walk].0 >> shift == context {
                     above += array_cells[walk].1.value();
                     cells += 1;
                     walk += 1;
                 }
                 for cell in &array_cells[start..walk] {
-                    let symbol = (cell.0 & 127) as usize;
+                    let symbol = (cell.0 & mask) as usize;
                     held.push((cell.1.value(), above, cells, frequency[symbol]));
                 }
             }
@@ -1887,13 +2330,13 @@ pub fn symbols_depth() {
                             touched.push(*symbol);
                         }
                     } else if fits {
-                        let low = array_cells.partition_point(|cell| cell.0 < context * 128);
-                        let high = array_cells.partition_point(|cell| cell.0 < (context + 1) * 128);
+                        let low = array_cells.partition_point(|cell| cell.0 < context * stride);
+                        let high = array_cells.partition_point(|cell| cell.0 < (context + 1) * stride);
                         for symbol in touched.drain(..) {
                             row_counts[symbol] = 0;
                         }
                         for cell in &array_cells[low..high] {
-                            let symbol = (cell.0 & 127) as usize;
+                            let symbol = (cell.0 & mask) as usize;
                             row_counts[symbol] = cell.1.value() as u32;
                             touched.push(symbol);
                         }
@@ -2059,9 +2502,299 @@ pub fn symbols_depth() {
         println!(
             "TAIL|depth {depth}|{over16} positions above 16 bits|{over24} above 24|{over32} above 32|the ten worst are {worst_total:.1} bits of {bits:.1}|measured"
         );
+        if let Some(opened) = matrix.take() {
+            views.push(View {
+                matrix: opened,
+                bits: compact_bits.clone(),
+                blocks: compact_blocks.clone(),
+            });
+        }
+    }
+    // Law 17: the attention and the softmax on the eval - the score a multiplication, the exponential by repeated squaring,
+    // the normalisation a multiplication by the row's conjugate, and one integer denominator.
+    if std::env::var("W").map(|v| v == "1").unwrap_or(false) {
+        let shift: u32 = std::env::var("SHIFT")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(16);
+        let scale_shift: u32 = 40;
+        let points: Vec<(i64, i64)> = codes.iter().map(|code| point_of(*code as u32)).collect();
+        let mut out = vec![(0u128, 0u128); symbols];
+        let mut counts = vec![0u32; symbols];
+        let mut numerator = vec![0u128; symbols];
+        let mut bits = 0.0f64;
+        let mut measured = 0usize;
+        let mut picks = 0usize;
+        let mut divisions = 0u64;
+        let mut floored = 0u64;
+        let began = std::time::Instant::now();
+        for at in views.len()..held.len() {
+            let target = match held[at] {
+                Some(code) => code as usize,
+                None => continue,
+            };
+            let query = match held[at - 1] {
+                Some(code) => point_of(code),
+                None => continue,
+            };
+            let mut aggregate = (0i64, 0i64);
+            let mut complete = true;
+            for step in 1..=views.len() {
+                match held[at - step] {
+                    Some(code) => {
+                        let product = point_product(query, point_of(code));
+                        aggregate = (aggregate.0 + product.0, aggregate.1 + product.1);
+                    }
+                    None => {
+                        complete = false;
+                        break;
+                    }
+                }
+            }
+            if !complete {
+                continue;
+            }
+            let context = match context_of(&held, at, views.len(), base) {
+                Some(context) => context,
+                None => continue,
+            };
+            let row = views
+                .last()
+                .and_then(|view| view_row(view, context, &mut counts));
+            measured += 1;
+            let (sum, fell) = match row {
+                Some((row_total, _)) if row_total > 0 => (
+                    w_row(&counts, aggregate, &points, shift, scale_shift, &mut out),
+                    false,
+                ),
+                _ => {
+                    let frequency_counts: Vec<u32> =
+                        frequency.iter().map(|count| *count as u32).collect();
+                    (
+                        w_row(&frequency_counts, aggregate, &points, shift, scale_shift, &mut out),
+                        true,
+                    )
+                }
+            };
+            if fell {
+                floored += 1;
+            }
+            let norm = point_metric(sum);
+            let conjugate = point_conjugate(sum);
+            let reciprocal = ((1u128 << scale_shift) << scale_shift)
+                .checked_div(norm)
+                .unwrap_or(0);
+            divisions += 1;
+            for (symbol, exponential) in out.iter().enumerate() {
+                let product = point_product((exponential.0 as i64, exponential.1 as i64), conjugate);
+                numerator[symbol] = (product.0.max(0) as u128 * reciprocal) >> scale_shift;
+            }
+            let probability = numerator[target];
+            let cost = if probability > 0 {
+                (norm as f64).log2() - (probability as f64).log2()
+            } else {
+                (symbols_total as f64).log2()
+            };
+            bits += cost;
+            let mut best = 0usize;
+            for symbol in 1..numerator.len() {
+                if numerator[symbol] > numerator[best] {
+                    best = symbol;
+                }
+            }
+            if best == target {
+                picks += 1;
+            }
+        }
+        let priced = began.elapsed().as_secs_f64();
+        println!(
+            "W|shift {shift}|the score is a multiplication in the ring|the exponential is repeated squaring at a fixed scale|the normalisation is a multiplication by the row's conjugate|the eval {:.4} bits a character|{:.4} bits a byte|top-1 {picks} of {measured}|{divisions} divisions for {measured} positions|{floored} positions fell back|{} positions a second|measured",
+            bits / measured.max(1) as f64,
+            bits / measured.max(1) as f64 * characters / bytes,
+            (measured as f64 / priced.max(1e-9)) as u64
+        );
+    }
+    // Law 14: the second reading the owner asked for - the aggregate point is the state, and the price comes straight out
+    // of it: the count of a symbol over one plus the metric between the aggregate and that symbol's own point, divided by
+    // the same over the whole alphabet. No row of the table is read, no weight is carried, and the division is the price.
+    if std::env::var("ATT2").map(|v| v == "1").unwrap_or(false) {
+        let points: Vec<(i64, i64)> = codes.iter().map(|code| point_of(*code as u32)).collect();
+        let windows: usize = std::env::var("K")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(4);
+        let mut terms: Vec<f64> = vec![0.0f64; symbols];
+        for window in 1..=windows {
+            let began = std::time::Instant::now();
+            let mut bits = 0.0f64;
+            let mut measured = 0usize;
+            let mut picks = 0usize;
+            for at in window..held.len() {
+                let target = match held[at] {
+                    Some(code) => code as usize,
+                    None => continue,
+                };
+                let query = match held[at - 1] {
+                    Some(code) => point_of(code),
+                    None => continue,
+                };
+                let mut aggregate = (0i64, 0i64);
+                let mut complete = true;
+                for step in 1..=window {
+                    match held[at - step] {
+                        Some(code) => {
+                            let product = point_product(query, point_of(code));
+                            aggregate = (aggregate.0 + product.0, aggregate.1 + product.1);
+                        }
+                        None => {
+                            complete = false;
+                            break;
+                        }
+                    }
+                }
+                if !complete {
+                    continue;
+                }
+                let mut denominator = 0.0f64;
+                let mut best = 0usize;
+                for (symbol, point) in points.iter().enumerate() {
+                    let difference = (aggregate.0 - point.0, aggregate.1 - point.1);
+                    terms[symbol] = frequency[symbol] as f64 / (1.0 + point_metric(difference) as f64);
+                    denominator += terms[symbol];
+                    if terms[symbol] > terms[best] {
+                        best = symbol;
+                    }
+                }
+                let numerator = terms[target];
+                measured += 1;
+                if numerator > 0.0 {
+                    bits += denominator.log2() - numerator.log2();
+                } else {
+                    bits += (symbols_total as f64).log2() - (frequency[target] as f64).log2();
+                }
+                if best == target {
+                    picks += 1;
+                }
+            }
+            let priced = began.elapsed().as_secs_f64();
+            println!(
+                "ATT2|window {window}|the state is the sum of the ring products of the last {window} positions with the one before them|the price is the count over one plus the metric between the aggregate and the symbol's point|the eval {:.4} bits a character|{:.4} bits a byte|top-1 {picks} of {measured}|the state adds no table|{} positions a second|measured",
+                bits / measured.max(1) as f64,
+                bits / measured.max(1) as f64 * characters / bytes,
+                (measured as f64 / priced.max(1e-9)) as u64
+            );
+        }
+    }
+    // Law 13: the attention the owner specified, priced on the eval. The weight of depth d at a position is the metric of
+    // the sum of the ring products between the position just seen and the d positions before it, and the price is the
+    // weighted sum of the depths' own prices over the sum of the weights of the depths that have a row - the division the
+    // law allows, and nothing else.
+    if std::env::var("ATT").map(|v| v == "1").unwrap_or(false) && views.len() >= 2 {
+        let began = std::time::Instant::now();
+        let scale: u128 = 1 << 40;
+        let mut counts: Vec<Vec<u32>> = views.iter().map(|_| vec![0u32; symbols]).collect();
+        let mut bits = 0.0f64;
+        let mut measured = 0usize;
+        let mut picks = 0usize;
+        let mut floored = 0u64;
+        let mut mixed = vec![0u128; symbols];
+        let mut weight: Vec<u128> = vec![0; views.len()];
+        let mut contributing: Vec<usize> = Vec::with_capacity(views.len());
+        for at in views.len()..held.len() {
+            let target = match held[at] {
+                Some(code) => code as usize,
+                None => continue,
+            };
+            let query = match held[at - 1] {
+                Some(code) => point_of(code),
+                None => continue,
+            };
+            let mut aggregate = (0i64, 0i64);
+            let mut complete = true;
+            for (index, _) in views.iter().enumerate() {
+                match held[at - index - 1] {
+                    Some(code) => {
+                        let step = point_product(query, point_of(code));
+                        aggregate = (aggregate.0 + step.0, aggregate.1 + step.1);
+                        weight[index] = point_metric(aggregate);
+                    }
+                    None => {
+                        complete = false;
+                        break;
+                    }
+                }
+            }
+            if !complete {
+                continue;
+            }
+            measured += 1;
+            contributing.clear();
+            for (index, view) in views.iter().enumerate() {
+                let context = match context_of(&held, at, index + 1, base) {
+                    Some(context) => context,
+                    None => continue,
+                };
+                if let Some((row_total, _)) = view_row(view, context, &mut counts[index])
+                    && row_total > 0
+                {
+                    contributing.push(index);
+                }
+            }
+            let weight_total: u128 = contributing.iter().map(|index| weight[*index]).sum();
+            if weight_total == 0 {
+                floored += 1;
+                bits += (symbols_total as f64).log2() - (frequency[target] as f64).log2();
+                continue;
+            }
+            for value in mixed.iter_mut() {
+                *value = 0;
+            }
+            for index in &contributing {
+                let view = &views[*index];
+                let context = match context_of(&held, at, index + 1, base) {
+                    Some(context) => context,
+                    None => continue,
+                };
+                let row_total = match view_row(view, context, &mut counts[*index]) {
+                    Some((row_total, _)) => row_total,
+                    None => continue,
+                };
+                for (symbol, count) in counts[*index].iter().enumerate() {
+                    mixed[symbol] +=
+                        weight[*index] * u128::from(*count) * scale / u128::from(row_total);
+                }
+            }
+            let numerator = mixed[target];
+            let total: u128 = weight_total * scale;
+            let cost = if numerator > 0 {
+                (total as f64).log2() - (numerator as f64).log2()
+            } else {
+                floored += 1;
+                (symbols_total as f64).log2() - (frequency[target] as f64).log2()
+            };
+            bits += cost;
+            let mut better = 0u32;
+            for (symbol, value) in mixed.iter().enumerate() {
+                if symbol == target {
+                    continue;
+                }
+                if *value > numerator || (*value == numerator && symbol < target) {
+                    better += 1;
+                }
+            }
+            if better == 0 {
+                picks += 1;
+            }
+        }
+        let priced = began.elapsed().as_secs_f64();
+        println!(
+            "ATT|the ring's product is the score and the sum is the aggregate|the weight is the metric a2-ab+b2|the eval {:.4} bits a character|{:.4} bits a byte|top-1 {picks} of {measured}|{floored} positions fell back|the state adds no table|{} positions a second|measured",
+            bits / measured.max(1) as f64,
+            bits / measured.max(1) as f64 * characters / bytes,
+            (measured as f64 / priced.max(1e-9)) as u64
+        );
     }
 }
-
 
 /// The whole corpus through the encoder and back, symbol by symbol: the text is split into its characters with no list
 /// written by hand - the alphabet is whatever the text turns out to hold - each character takes a point on the plane out
@@ -2306,6 +3039,8 @@ mod law_one {
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(|s| s.as_str()) {
+        Some("talk") => model::talk(),
+        Some("agent") => model::agent(),
         Some("stream") => model::stream(),
         Some("bench") => model::bench(),
         Some("point") => model::point_price(),
