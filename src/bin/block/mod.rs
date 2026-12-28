@@ -40,17 +40,30 @@ use crate::model::sha256;
 const EPS: f64 = 1e-5;
 /// The scale the deterministic starting weights are drawn at: small enough that the first price is
 /// the uniform price, large enough that the feed-forward's second matrix has a gradient.
+/// **Assumed, not measured.** What would measure it: the first price and the feed-forward's own gradient at three other
+/// scales, which is a run of the initialisation alone and costs one pass a scale.
 const SPARK: f64 = 0.05;
 /// How far apart the head's rows start, each from its own salt. A head whose rows are one vector gives the block below a
 /// gradient of exactly zero - softmax's derivative sums to zero over the alphabet, so `dstate = (sum of dz) v = 0` - and the
 /// price before any training is `log2(alphabet)` exactly. The rows are moved apart by this much instead, and the exact rule
 /// is given up on purpose because it was worth exactly zero gradient: at one, the derivative under the head is 0.127 where it
 /// was 1e-6, and `INIT` reads 8.0283 against `log2(257)` 8.0056 - 0.023 bits for a gradient that exists.
+/// **Assumed, not measured.** What would measure it: the price after the same steps at a spread of a half, one and two,
+/// on the same ground, which is three runs of the initialisation and its first thousand steps.
 const HEAD_SPREAD: f64 = 1.0;
 /// The number of cell ranges the neighbourhood is cut into.
+/// **Assumed, not measured.** What would measure it: two and eight bands on the same ground and the same steps, and the
+/// price each one reaches.
 const BANDS: usize = 4;
 /// The claims: every named constant here whose value is a choice.
 const CLAIMS: [&str; 6] = ["EPS", "SPARK", "BANDS", "ORDER", "SMOOTH", "DEFAULT_RATE"];
+/// **The assumed.** Every name here is a value the model depends on that no run has picked: the doc at each one says so
+/// and says what would measure it. Kept apart from `CLAIMS` so the counter can print how much of the model is believed
+/// and how much is known. A name moves out of this list when a run picks its value.
+const ASSUMED: [&str; 17] = [
+    "SPARK", "BANDS", "ORDER", "SMOOTH", "DEFAULT_RATE", "LAMBDA", "FLOOR", "WARM", "BIAS_RATE", "CUT", "KEPT",
+    "HEAD_SCALE", "HEAD_SPREAD", "D", "HIDDEN", "WINDOW", "CYCLES",
+];
 /// The knobs: every environment key this path reads, the fifty-six reads less the three that are claims with an
 /// override - `RATE`, `ORDER` and `SMOOTH` - which are counted among the claims and not twice. A key read without a line
 /// here, or a line for a key nothing reads, makes the counter's count a false claim.
@@ -63,10 +76,16 @@ const KNOBS: [&str; 56] = [
     "BIAS_RATE", "BIAS_DECAY", "BIAS_CAP", "BIAS_FADE", "CLIP_AUTO", "RATE_AUTO",
 ];
 /// The ranks of the backoff mixture the teacher is built from.
+/// **Assumed, not measured.** The module's covering law argues the order from the index, not from the price. What would
+/// measure it: the teacher's own price at orders three, five and seven on the same eval.
 const ORDER: usize = 5;
 /// The additive floor of the unigram rank.
+/// **Assumed, not measured.** What would measure it: the mixture's price at 0.1 and at 2.0 on the same eval, which is a
+/// run of the teacher alone.
 const SMOOTH: f64 = 0.5;
 /// The step the weights move by unless the environment names another.
+/// **Assumed, not measured.** What would measure it: a rate sweep at the same steps against the price, with `SCHEDULE`
+/// off so the sweep reads the rate and not the schedule's shape.
 const DEFAULT_RATE: f64 = 0.01;
 
 /// One tensor, three axes, and the weights of the block around it.
@@ -1935,6 +1954,8 @@ pub fn corpus() {
     let pairs_path = crate::model::required("PAIRS");
     let train_out = crate::model::required("TRAIN_OUT");
     let eval_out = crate::model::required("EVAL_OUT");
+    // **Assumed, not measured.** The evaluation's cut. What would measure it: the price at two cuts on the same eval, which
+    // says whether the number is the ground's or the cut's.
     let cut: usize = std::env::var("CUT")
         .ok()
         .and_then(|v| v.parse().ok())
@@ -2160,9 +2181,15 @@ pub fn run() {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(11);
+    // **Assumed, not measured.** What would measure it: the price at 16, 32 and 64 on the same ground, which the log has
+    // for 16 and 32 on one arm only.
     let d = number("D", 32);
+    // **Assumed, not measured.** What would measure it: the price at two window lengths at the same weight count.
     let window = number("WINDOW", 16);
+    // **Assumed, not measured.** What would measure it: the price at two widths of the feed-forward at the same steps.
     let hidden = number("HIDDEN", 64);
+    // **Assumed, not measured.** What would measure it: the price at one cycle and at two, which is the only way to say
+    // whether the second pass of the tensor buys anything.
     let cycles = number("CYCLES", 1);
     let split = std::env::var("SPLIT").is_ok();
     let ordinary = std::env::var("ORDINARY").is_ok();
@@ -2175,6 +2202,8 @@ pub fn run() {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(DEFAULT_RATE);
+    // **Assumed, not measured.** The weight of the KL term against the block's own cross-entropy. What would measure it:
+    // the price at three weights on the same ground, with the same steps.
     let lambda: f64 = std::env::var("LAMBDA")
         .ok()
         .and_then(|v| v.parse().ok())
@@ -2191,6 +2220,8 @@ pub fn run() {
     // **The step is the mean of a batch.** At one window a step the gradient was 6% signal and 94% the noise of the
     // single window it read; at sixty-four the signal is 56% of the step, and the rate did not move.
     let batch: usize = number("BATCH", 64).max(1);
+    // **Assumed, not measured.** The symbol bias's own step. What would measure it: the price at two rates for the bias
+    // alone, the rest of the weights held.
     let bias_rate: f64 = std::env::var("BIAS_RATE")
         .ok()
         .and_then(|value| value.parse().ok())
@@ -2198,12 +2229,12 @@ pub fn run() {
     let cap_setting = number("CAP", 0);
     // **The cut.** How many steps of the cycle the backward pass reads, so a step's memory and work
     // are bounded by this number and not by how many times the cycle is repeated.
-    // **The cut covers the cycle.** A cycle is five steps, so `KEPT=8` with two cycles left the second cycle outside
-    // the backward pass and its steps carried no gradient at all: the run trained half a block and priced all of it.
     // **A cycle is eight steps.** The five modes push eight: the 2D, 4D and 5D steps push a hop and a second step each.
     // `kept` is counted in steps and the backward pass stops after it, so a cycle counted as five cut the first cycle's
     // gradient short by three steps at `CYCLES=2`, which is the cut this line exists to prevent.
     let per_cycle = if std::env::var("MODE").is_ok() { 1 } else { 8 };
+    // **Assumed, not measured.** How many steps of the cycle the backward pass reads. What would measure it: the price at
+    // two depths at the same steps, which the gradient test does not answer because it holds the depth fixed.
     let kept = number("KEPT", 8).max(1).max(per_cycle * cycles);
     // **The clip.** The gradient's norm is cut at this value before the step, so one position cannot
     // move the weights by more than the clip allows.
@@ -2218,7 +2249,10 @@ pub fn run() {
         .and_then(|value| value.parse().ok())
         .unwrap_or(0.0);
     let normed = std::env::var("NORM").is_ok();
+    // **Assumed, not measured.** The warm-up's length. What would measure it: the price at two warm-ups with `SCHEDULE` on.
     let warm: usize = number("WARM", 500).max(1);
+    // **Assumed, not measured.** Where the rate decays to. What would measure it: the price at two floors with `SCHEDULE`
+    // on, at the same steps.
     let floor: f64 = std::env::var("FLOOR")
         .ok()
         .and_then(|value| value.parse().ok())
@@ -2261,6 +2295,8 @@ pub fn run() {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(1.0);
+    // **Assumed, not measured.** What would measure it: the price at 0.5 and at 2.0, which is the block's own share of the
+    // logits against the mixture's, and that share is already known to be about a twentieth.
     let head_scale: f64 = std::env::var("HEAD_SCALE")
         .ok()
         .and_then(|v| v.parse().ok())
@@ -2900,9 +2936,10 @@ pub fn run() {
         reference_bits / reference_positions.max(1) as f64
     );
     println!(
-        "COUNTER|alphabet {alphabet}|free variables {}|named constants {}|env knobs {}|steps {done}|positions {measured}|bits per symbol {per:.4}|log2({alphabet}) {uniform:.4}|knowledge {knowledge:.0}|knowledge per 1000 variables {:.4}",
+        "COUNTER|alphabet {alphabet}|free variables {}|named constants {}|assumed {}|env knobs {}|steps {done}|positions {measured}|bits per symbol {per:.4}|log2({alphabet}) {uniform:.4}|knowledge {knowledge:.0}|knowledge per 1000 variables {:.4}",
         net.nonzero(),
         CLAIMS.len(),
+        ASSUMED.len(),
         KNOBS.len(),
         knowledge / (net.nonzero().max(1) as f64 / 1000.0)
     );
