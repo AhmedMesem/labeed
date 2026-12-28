@@ -969,10 +969,16 @@ fn load_memory(
             for _ in 0..count {
                 let cell = read.varint()?;
                 symbol = symbol.wrapping_add((cell >> 1) as u32);
+                // The count is at least one, always: one is the low bit's own reading, and the second number is two or more
+                // and never a wrap. A byte gone bad in the file lands here, so the reading is checked and not assumed.
                 let seen = if cell & 1 == 0 {
                     1
                 } else {
-                    read.varint()? as u32 + 2
+                    let more = read.varint()?;
+                    if more > u64::from(u32::MAX) - 2 {
+                        return None;
+                    }
+                    more as u32 + 2
                 };
                 row_total += u64::from(seen);
                 if keep {
@@ -988,8 +994,12 @@ fn load_memory(
             }
         }
     }
-    // The file is trusted only if every cell it carries names a symbol the alphabet it carries actually has: a cell that
-    // names a symbol outside it is a file that cannot be read, and the run reads it as no memory at all.
+    // The file is trusted only if it was read to its last byte and every cell it carries names a symbol the alphabet it
+    // carries actually has. A file that ends early, or a byte gone bad that pushes a symbol past the alphabet, is a file that
+    // cannot be read, and the run reads it as no memory at all.
+    if read.pos != bytes.len() {
+        return None;
+    }
     let outside = built_cells
         .iter()
         .chain(std::iter::once(&spare_cells))
