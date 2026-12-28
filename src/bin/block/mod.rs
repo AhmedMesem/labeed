@@ -51,14 +51,14 @@ const HEAD_SPREAD: f64 = 1.0;
 const BANDS: usize = 4;
 /// The claims: every named constant here whose value is a choice.
 const CLAIMS: [&str; 6] = ["EPS", "SPARK", "BANDS", "ORDER", "SMOOTH", "DEFAULT_RATE"];
-/// The knobs: every environment key this path reads, the forty reads less the three that are claims with an
+/// The knobs: every environment key this path reads, the forty-one reads less the three that are claims with an
 /// override - `RATE`, `ORDER` and `SMOOTH` - which are counted among the claims and not twice. A key read without a line
 /// here, or a line for a key nothing reads, makes the counter's count a false claim.
-const KNOBS: [&str; 37] = [
+const KNOBS: [&str; 38] = [
     "CORPUS", "EVAL", "SEED", "D", "HIDDEN", "WINDOW", "CYCLES", "SPLIT", "ORDINARY", "LAMBDA", "STEPS",
     "SAMPLE", "CAP", "FORWARD", "KEPT", "CLIP", "MODE", "CUT", "EVAL_OUT", "PAIRS", "TRAIN_OUT", "SQUASH",
     "SCHEDULE", "NORM", "WARM", "FLOOR", "EVAL_EVERY", "NORMSTATE", "DECAY", "SAVE", "LOAD", "PRIOR",
-    "TEACHER_IN", "TEACHER_OUT", "EVAL_POSITIONS", "HEAD_SPREAD", "WRAP",
+    "TEACHER_IN", "TEACHER_OUT", "EVAL_POSITIONS", "HEAD_SPREAD", "WRAP", "HEAD_SCALE",
 ];
 /// The ranks of the backoff mixture the teacher is built from.
 const ORDER: usize = 5;
@@ -1605,6 +1605,13 @@ pub fn run() {
     // `WRAP=1` sends the position back to the first window after the cap instead of stopping, so a run of two thousand
     // steps over sixteen positions is sixteen positions seen a hundred and twenty-five times.
     let wrap = std::env::var("WRAP").is_ok();
+    // **The scale of the head.** The head's entries start at 0.025 and the row entering it is normalised, so the logits
+    // start at a tenth of a nat: the softmax is nearly flat and the price sits at `log2(alphabet)` however right the
+    // ranking is. `HEAD_SCALE` multiplies the initialisation, and the run prints the logits it produced.
+    let head_scale: f64 = std::env::var("HEAD_SCALE")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1.0);
     // The ordinary arm pays for its two projections with two cells of the tensor, so the two arms
     // carry the same number of weights to the last one.
     let cells = if ordinary { window.saturating_sub(2).max(4) } else { window };
@@ -1638,7 +1645,7 @@ pub fn run() {
         // costs: each row carries its own offset at that scale, `INIT` is `log2(alphabet)` to a thousandth, and the
         // derivative through the head is real from the first step.
         head: (0..alphabet * d)
-            .map(|i| spark(seed, 4, i % d) + spread * spark(seed, 7, i))
+            .map(|i| head_scale * (spark(seed, 4, i % d) + spread * spark(seed, 7, i)))
             .collect(),
         gain: (0..d).map(|i| 1.0 + spark(seed, 5, i)).collect(),
         t: (0..cells * d * d).map(|i| spark(seed, 6, i)).collect(),
@@ -1758,6 +1765,21 @@ pub fn run() {
     // and their difference is not the training.
     let eval_positions = number("EVAL_POSITIONS", 5000).max(2);
     let stride = (eval_codes.len() / eval_positions).max(1);
+    if let Some(window_at) = (0..eval_codes.len()).find(|at| {
+        *at >= window && *at + 1 < eval_codes.len() && eval_codes[*at + 1 - window..=*at].iter().all(|c| c.is_some())
+    }) {
+        let mut first: Vec<u32> = Vec::with_capacity(window);
+        for code in &eval_codes[window_at + 1 - window..=window_at] {
+            first.push(code.unwrap_or(0));
+        }
+        let cache = forward(&net, &first, None);
+        let top = cache.logits.iter().cloned().fold(f64::MIN, f64::max);
+        let bottom = cache.logits.iter().cloned().fold(f64::MAX, f64::min);
+        println!(
+            "LOGITS|head scale {head_scale}|max {top:.4}|min {bottom:.4}|range {:.4}|the logits the initialisation produced at one position|measured",
+            top - bottom
+        );
+    }
     let (init_bits, init_positions, _, _, init_seconds) = if prior_on {
         price(&net, &eval_codes, &eval_flat, &teacher, stride, window)
     } else {
