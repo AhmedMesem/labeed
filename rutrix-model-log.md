@@ -19,8 +19,12 @@ number and the verdict. New experiments are appended here; this file is not repl
   `w100k24` sha `ed7693256dbfad8ed6c65b6930d0600dc3d6c5c53253272016e582c06eea0bee`, 100,000 bytes;
   seed 11; 10,098 positions (the count-only entry has 10,097, because the first word has nothing
   before it); chance 0.3333; three-way pick, a pick counts only when it is the strict winner.
-- **Repo state:** `main` at `7bb8b3d`; every experiment leaves as a patch against that commit and the
-  tree is returned to it. No branches are kept.
+- **At full vocabulary scale (entries 20 and 21):** neither shape reaches top-1 among the corpus's
+  360,361 words. The epsilon shape's median rank of the true word is **94,678** with the whole context
+  (entry 21) and **97,103** with only the last stored point (entry 20); chance is about 180,180, and the
+  baseline's median is **189,938**. The signal is real in the rank and too weak for top-1.
+- **Repo state:** `main` at `35a549e` when this entry was written; every experiment leaves as a patch
+  against the main it was measured on, and the tree is returned to it. No branches are kept.
 
 ## Entries
 
@@ -172,3 +176,32 @@ lands in the Arabic block at 10,070 of 10,098 positions and is a character the c
 one position of 10,098 has no output at all.
 Verdict: **won by 0.0359 over the list baseline**, the first weight on the line that does; the epsilon
 (place in the word) carries signal the older shapes did not use.
+
+### 20. The whole vocabulary, and the rank of the true word
+Rule: the candidates are every distinct word of the corpus, 360,361 of them, scored at every sampled
+position (every 50th position from the first, 180 positions); the rank of the true word is counted with
+ties going against it.
+Number: baseline, 179 rankable positions: top-1 **0**, top-10 0, top-100 2, top-1000 5, mean rank
+184,992.1, median rank **189,938**. Epsilon, the same 179: top-1 **0**, top-10 0, top-100 0, top-1000
+0, mean rank **148,251.4**, median rank **97,103**. 22 of the 180 sampled positions have a true word
+that is not in the vocabulary at all. Cost 258,018,118 candidate scores in 78.5 s, with the 360,361
+candidate point sets built in 0.1 s; about 0.44 s a position.
+Verdict: the 0.4415 three-way win does not survive as top-1 (0 for both), but the epsilon does carry
+signal in the rank: its median 97,103 beats chance (about 180,180) while the baseline's 189,938 is
+worse than chance.
+
+### 21. The epsilon weight over the whole context
+Rule: stated before measuring. The agreement of a stored point with the whole context is the mean, over
+every context point counted with how often it is stored, of the epsilon distance
+`|e1-c1| + |e2-c2| + |e3-c3|` on the e parts; the weight is `1/(1+agreement)`, and the output is the
+weighted mean of the stored points divided by the sum of the weights. The mean rather than the plain
+sum because the sum grows with the context, so a fixed scale would mean a different weight at every
+position; the mean keeps the weight's scale fixed, so the same weight means the same thing at position
+ten and at position ten thousand.
+Number: 179 rankable positions out of the 180 sampled (every 50th position, as in entry 20): top-1
+**0**, top-10 0, top-100 0, top-1000 0, mean rank **144,872.8**, median rank **94,678**. The baseline
+in the same run, unchanged: median 189,938, mean 184,992.1. Cost 258,018,118 candidate scores and
+34,500,002 agreements over the 180 positions in 75.6 s.
+Verdict: the whole context is very slightly better than the single neighbour (median 94,678 against
+97,103, mean 144,872.8 against 148,251.4) and still nowhere near top-1; the gain is 2,425 ranks out of
+a vocabulary of 360,361.
