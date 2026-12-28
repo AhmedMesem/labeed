@@ -45,13 +45,13 @@ const SPARK: f64 = 0.05;
 const BANDS: usize = 4;
 /// The claims: every named constant here whose value is a choice.
 const CLAIMS: [&str; 6] = ["EPS", "SPARK", "BANDS", "ORDER", "SMOOTH", "DEFAULT_RATE"];
-/// The knobs: every environment key this path reads, the thirty-four reads less the three that are claims with an
+/// The knobs: every environment key this path reads, the thirty-five reads less the three that are claims with an
 /// override - `RATE`, `ORDER` and `SMOOTH` - which are counted among the claims and not twice. A key read without a line
 /// here, or a line for a key nothing reads, makes the counter's count a false claim.
-const KNOBS: [&str; 31] = [
+const KNOBS: [&str; 32] = [
     "CORPUS", "EVAL", "SEED", "D", "HIDDEN", "WINDOW", "CYCLES", "SPLIT", "ORDINARY", "LAMBDA", "STEPS",
     "SAMPLE", "CAP", "FORWARD", "KEPT", "CLIP", "MODE", "CUT", "EVAL_OUT", "PAIRS", "TRAIN_OUT", "SQUASH",
-    "SCHEDULE", "NORM", "WARM", "FLOOR", "EVAL_EVERY", "NORMSTATE", "DECAY", "SAVE", "LOAD",
+    "SCHEDULE", "NORM", "WARM", "FLOOR", "EVAL_EVERY", "NORMSTATE", "DECAY", "SAVE", "LOAD", "PRIOR",
 ];
 /// The ranks of the backoff mixture the teacher is built from.
 const ORDER: usize = 5;
@@ -447,7 +447,7 @@ fn mode_range(mode: usize, cells: usize, split: bool) -> (usize, usize) {
 }
 
 /// The forward pass: the block over the window, the cycle on the last position, and the head.
-fn forward(net: &Net, codes: &[u32]) -> Cache {
+fn forward(net: &Net, codes: &[u32], prior: Option<&[f64]>) -> Cache {
     let d = net.d;
     let l = codes.len();
     let mut x = vec![0.0f64; l * d];
@@ -673,6 +673,11 @@ fn forward(net: &Net, codes: &[u32]) -> Cache {
     for (a, slot) in logits.iter_mut().enumerate() {
         let row = &net.head[a * d..a * d + d];
         *slot = row.iter().zip(hn.iter()).map(|(x, y)| x * y).sum();
+        // **The mixture starts the row.** The logits are `log(q) + f(state)`, so at a zero head the price is the
+        // mixture's own price at that position and the block is a correction on it and not a model beside it.
+        if let Some(q) = prior {
+            *slot += q[a].max(1e-30).ln();
+        }
     }
     Cache {
         codes: codes.to_vec(),
@@ -712,10 +717,11 @@ fn loss_and_grads(
     teacher: &[f64],
     lambda: f64,
     kept: usize,
+    prior: Option<&[f64]>,
 ) -> (f64, Grads) {
     let d = net.d;
     let l = codes.len();
-    let cache = forward(net, codes);
+    let cache = forward(net, codes, prior);
     let p = softmax(&cache.logits);
     let mut loss = -p[target].max(1e-30).ln();
     let mut terms = vec![0.0f64; net.alphabet];
@@ -1304,7 +1310,14 @@ fn encode(train: &[u8], eval: &[u8]) -> (Vec<char>, Vec<u32>, Vec<Option<u32>>) 
 
 /// The price of the eval's positions, every `sample`th of them, with the block as it stands: bits a
 /// symbol, the positions it was read on, the picks, and the seconds.
-fn price(net: &Net, codes: &[Option<u32>], sample: usize, window: usize) -> (f64, usize, usize, usize, f64) {
+fn price(
+    net: &Net,
+    codes: &[Option<u32>],
+    flat: &[u32],
+    teacher: &Backoff,
+    sample: usize,
+    window: usize,
+) -> (f64, usize, usize, usize, f64) {
     let began = std::time::Instant::now();
     let mut bits = 0.0f64;
     let mut measured = 0usize;
@@ -1326,7 +1339,8 @@ fn price(net: &Net, codes: &[Option<u32>], sample: usize, window: usize) -> (f64
         if !whole {
             skipped += 1;
         } else if let Some(target) = codes[at + 1] {
-            let cache = forward(net, &win);
+            let prior = teacher.distribution(flat, at + 1);
+            let cache = forward(net, &win, Some(&prior));
             let p = softmax(&cache.logits);
             bits += -p[target as usize].max(1e-30).log2();
             measured += 1;
@@ -1443,6 +1457,54 @@ pub fn corpus() {
         eval.len(),
         sha256(eval.as_bytes())
     );
+}
+
+/// The price on the arm that does not start its row from the mixture: the same block, the same positions, the head
+/// alone.
+fn price_without_prior(
+    net: &Net,
+    codes: &[Option<u32>],
+    sample: usize,
+    window: usize,
+) -> (f64, usize, usize, usize, f64) {
+    let began = std::time::Instant::now();
+    let mut bits = 0.0f64;
+    let mut measured = 0usize;
+    let mut picks = 0usize;
+    let mut skipped = 0usize;
+    let mut at = window;
+    while at + 1 < codes.len() {
+        let mut win: Vec<u32> = Vec::with_capacity(window);
+        let mut whole = true;
+        for code in &codes[at + 1 - window..=at] {
+            match code {
+                Some(code) => win.push(*code),
+                None => {
+                    whole = false;
+                    break;
+                }
+            }
+        }
+        if !whole {
+            skipped += 1;
+        } else if let Some(target) = codes[at + 1] {
+            let cache = forward(net, &win, None);
+            let p = softmax(&cache.logits);
+            bits += -p[target as usize].max(1e-30).log2();
+            measured += 1;
+            let mut better = 0usize;
+            for (symbol, chance) in p.iter().enumerate() {
+                if symbol != target as usize && *chance > p[target as usize] {
+                    better += 1;
+                }
+            }
+            if better == 0 {
+                picks += 1;
+            }
+        }
+        at += sample.max(1);
+    }
+    (bits, measured, picks, skipped, began.elapsed().as_secs_f64())
 }
 
 /// The whole run: the settings, the price before any learning, the learning, and the price after.
@@ -1623,7 +1685,19 @@ pub fn run() {
             _ => "none, the cycle is linear",
         }
     );
-    let (init_bits, init_positions, _, _, init_seconds) = price(&net, &eval_codes, sample, window);
+    let limit = cap.min(train_codes.len().saturating_sub(1));
+    // **The mixture is built from the whole training text**, because it is the ground the block is measured against and
+    // not a property of the slice this sitting happens to read.
+    let teacher = Backoff::new(&train_codes, alphabet, order, smoothing, 40000);
+    // The price text as the mixture reads it: a symbol the training never showed is one index the mixture treats as a
+    // word it does not know, and the window around it is skipped by the price.
+    let eval_flat: Vec<u32> = eval_codes.iter().map(|code| code.unwrap_or(0)).collect();
+    let prior_on = !std::env::var("PRIOR").is_ok_and(|v| v == "0");
+    let (init_bits, init_positions, _, _, init_seconds) = if prior_on {
+        price(&net, &eval_codes, &eval_flat, &teacher, sample, window)
+    } else {
+        price_without_prior(&net, &eval_codes, sample, window)
+    };
     println!(
         "INIT|bits per symbol {:.4}|log2({alphabet}) {:.4}|positions {init_positions}|seconds {init_seconds:.3}|weights sha {}|the price before any training|measured",
         init_bits / init_positions.max(1) as f64,
@@ -1631,8 +1705,7 @@ pub fn run() {
         net.fingerprint()
     );
     let began = std::time::Instant::now();
-    let limit = cap.min(train_codes.len().saturating_sub(1));
-    let mut teacher = Backoff::new(&train_codes[..limit], alphabet, order, smoothing, 4000);
+    let mut teacher = teacher;
     if let Some(mixture) = saved_teacher {
         if mixture.alphabet != alphabet || mixture.order != order {
             eprintln!(
@@ -1672,7 +1745,7 @@ pub fn run() {
         // The mixture's distribution for the symbol at `at + 1` is the one with the context ending at `at`, so the index
         // is the target's and not the last symbol read: at `at` it taught the block the symbol it had already seen.
         let mix = teacher.distribution(&train_codes[..=at + 1], at + 1);
-        let (here_loss, g) = loss_and_grads(&net, codes, target, &mix, lambda_t, kept);
+        let (here_loss, g) = loss_and_grads(&net, codes, target, &mix, lambda_t, kept, Some(&mix));
         last_lambda = lambda_t;
         // **The gradient reaches every weight.** Once, on the first step, each field's gradient is
         // printed by its length, so a weight that is never moved is a number in the open and not a
@@ -1747,7 +1820,8 @@ pub fn run() {
         // turned instead of leaving it to be found by re-running with a different `STEPS`.
         if eval_every > 0 && done.is_multiple_of(eval_every) {
             let slice = (window + 8 * 512).min(eval_codes.len());
-            let (curve_bits, curve_positions, _, _, _) = price(&net, &eval_codes[..slice], 8, window);
+            let (curve_bits, curve_positions, _, _, _) =
+                price(&net, &eval_codes[..slice], &eval_flat[..slice], &teacher, 8, window);
             println!(
                 "AT|step {done}|bits per symbol {:.4}|positions {curve_positions}|measured",
                 curve_bits / curve_positions.max(1) as f64
@@ -1784,14 +1858,23 @@ pub fn run() {
             "SPIKE|gradient {norm:.4}|at {at}|loss {loss:.4}|the text `{text}`|measured"
         );
     }
-    let (bits, measured, picks, skipped, seconds) = price(&net, &eval_codes, sample, window);
+    let (bits, measured, picks, skipped, seconds) = if prior_on {
+        price(&net, &eval_codes, &eval_flat, &teacher, sample, window)
+    } else {
+        price_without_prior(&net, &eval_codes, sample, window)
+    };
     let per = bits / measured.max(1) as f64;
     // **The same price on the text it learned.** One number on the eval cannot tell learning from memorising: a block that
     // reads 4.5 a symbol on a corpus of repeated pairs may be reading 0.4 on its own positions and 4.5 on new ones, and
     // the two are different objects. The training side is priced over the positions the run actually read, at the same
     // stride, so the pair is read on the same rule.
     let learned: Vec<Option<u32>> = train_codes[..limit].iter().map(|code| Some(*code)).collect();
-    let (train_bits, train_measured, _, _, _) = price(&net, &learned, sample, window);
+    let learned_flat: Vec<u32> = learned.iter().map(|code| code.unwrap_or(0)).collect();
+    let (train_bits, train_measured, _, _, _) = if prior_on {
+        price(&net, &learned, &learned_flat, &teacher, sample, window)
+    } else {
+        price_without_prior(&net, &learned, sample, window)
+    };
     let uniform = (alphabet as f64).log2();
     let knowledge = (uniform - per) * measured as f64;
     let tensor_mean = if net.t.is_empty() {
@@ -1823,7 +1906,7 @@ pub fn run() {
             }
         }
         if whole {
-            let cache = forward(&net, &win);
+            let cache = forward(&net, &win, None);
             for (slot, distance) in moved.iter_mut().zip(cache.drift.iter()) {
                 *slot += distance;
             }
@@ -1851,7 +1934,7 @@ pub fn run() {
     let (teacher_bits, teacher_positions, teacher_picks) =
         teacher_price(&teacher, &eval_codes, sample, window);
     println!(
-        "TEACHER|bits per symbol {:.4}|top-1 {teacher_picks} of {teacher_positions}|positions {teacher_positions}|the mixture the block is trained against, fitted on the {limit} symbols the run reads|measured",
+        "TEACHER|bits per symbol {:.4}|top-1 {teacher_picks} of {teacher_positions}|positions {teacher_positions}|the mixture the block is trained against, fitted on the whole learning text|measured",
         teacher_bits / teacher_positions.max(1) as f64
     );
     let reference = Backoff::new(
@@ -1991,7 +2074,7 @@ mod tests {
     fn loss_of(net: &Net) -> f64 {
         let codes = [0u32, 1, 2, 0];
         let teacher = [0.5, 0.3, 0.2];
-        let (loss, _) = loss_and_grads(net, &codes, 1, &teacher, 0.3, usize::MAX);
+        let (loss, _) = loss_and_grads(net, &codes, 1, &teacher, 0.3, usize::MAX, None);
         loss
     }
 
@@ -2043,7 +2126,7 @@ mod tests {
     fn check_net(net: &Net, ordinary: bool) {
         let codes = [0u32, 1, 2, 0];
         let teacher = [0.5, 0.3, 0.2];
-        let (_, g) = loss_and_grads(net, &codes, 1, &teacher, 0.3, usize::MAX);
+        let (_, g) = loss_and_grads(net, &codes, 1, &teacher, 0.3, usize::MAX, None);
         let mut worst: f64 = 0.0;
         worst = worst.max(probe(net, "e", &g.e, |n, i, d| n.e[i] += d));
         worst = worst.max(probe(net, "w1", &g.w1, |n, i, d| n.w1[i] += d));
@@ -2086,7 +2169,7 @@ mod tests {
         net.cycles = 0;
         let codes = [0u32, 1, 2, 0];
         let teacher = [0.5, 0.3, 0.2];
-        let (_, g) = loss_and_grads(&net, &codes, 1, &teacher, 0.3, usize::MAX);
+        let (_, g) = loss_and_grads(&net, &codes, 1, &teacher, 0.3, usize::MAX, None);
         let worst = probe(&net, "tensor no cycle", &g.t, |n, i, d| n.t[i] += d);
         assert!(worst < 1e-5, "the worst relative gap is {worst:.3e}");
         let worst = probe(&net, "e no cycle", &g.e, |n, i, d| n.e[i] += d);
@@ -2106,7 +2189,7 @@ mod tests {
             net.mode = Some(mode);
             let codes = [0u32, 1, 2, 0];
             let teacher = [0.5, 0.3, 0.2];
-            let (_, g) = loss_and_grads(&net, &codes, 1, &teacher, 0.3, usize::MAX);
+            let (_, g) = loss_and_grads(&net, &codes, 1, &teacher, 0.3, usize::MAX, None);
             let name = format!("tensor mode {mode} alone");
             let worst = probe(&net, &name, &g.t, |n, i, d| n.t[i] += d);
             assert!(worst < 1e-5, "mode {mode}: the worst relative gap is {worst:.3e}");
@@ -2127,7 +2210,7 @@ mod tests {
             }
         }
         let codes = [0u32, 1, 2, 0];
-        let cache = forward(&net, &codes);
+        let cache = forward(&net, &codes, None);
         let p = softmax(&cache.logits);
         for chance in p.iter() {
             assert!((chance - 1.0 / 3.0).abs() < 1e-12, "every symbol starts at one third");
@@ -2166,7 +2249,7 @@ mod tests {
         net.wk = (0..net.d * net.d).map(|i| 0.09 * ((i % 3) as f64 - 1.0)).collect();
         let codes = [0u32, 1, 2, 0];
         let teacher = [0.5, 0.3, 0.2];
-        let (_, g) = loss_and_grads(&net, &codes, 1, &teacher, 0.3, usize::MAX);
+        let (_, g) = loss_and_grads(&net, &codes, 1, &teacher, 0.3, usize::MAX, None);
         let h = 1e-6;
         let mut numeric = vec![0.0f64; net.wq.len()];
         for (i, slot) in numeric.iter_mut().enumerate() {
