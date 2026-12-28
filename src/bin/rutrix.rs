@@ -487,10 +487,29 @@ const RATE: f64 = 0.001;
 /// cannot be written, or cannot be read, or is not this model's, is **refused with the file and the reason and the run leaves by
 /// exit code two** - never a panic, because a saved file is an input and an input can be wrong.
 pub fn save_state(path: &str, tensor: &[f64], trained: usize, rate: f64) -> Result<u64, String> {
-    let mut bytes = format!("RUTRIX1 {trained} {rate} {}\n", tensor.len()).into_bytes();
+    save_state_extra(path, tensor, trained, rate, &[])
+}
+
+/// The same state with a section of the caller's own bytes after the weights, so a run can carry the thing it learned
+/// against as well as the thing it learned: a mixture fitted on a prefix is not a function of the weights, and a state
+/// that leaves it out resumes against a different teacher.
+pub fn save_state_extra(
+    path: &str,
+    tensor: &[f64],
+    trained: usize,
+    rate: f64,
+    extra: &[u8],
+) -> Result<u64, String> {
+    let mut bytes = format!(
+        "RUTRIX2 {trained} {rate} {} {}\n",
+        tensor.len(),
+        extra.len()
+    )
+    .into_bytes();
     for weight in tensor {
         bytes.extend_from_slice(&weight.to_le_bytes());
     }
+    bytes.extend_from_slice(extra);
     std::fs::write(path, bytes).map_err(|error| format!("{path}: {error}"))?;
     std::fs::metadata(path)
         .map(|data| data.len())
@@ -499,6 +518,12 @@ pub fn save_state(path: &str, tensor: &[f64], trained: usize, rate: f64) -> Resu
 
 /// The state read back: the weights, the positions learned, and the rate, or the reason it is refused.
 pub fn load_state(path: &str) -> Result<(Vec<f64>, usize, f64), String> {
+    let (tensor, trained, rate, _) = load_state_extra(path)?;
+    Ok((tensor, trained, rate))
+}
+
+/// The state read back with the caller's own section, which is empty in a `RUTRIX1` file.
+pub fn load_state_extra(path: &str) -> Result<(Vec<f64>, usize, f64, Vec<u8>), String> {
     let bytes = std::fs::read(path).map_err(|error| format!("{path}: {error}"))?;
     let end = bytes
         .iter()
@@ -506,8 +531,11 @@ pub fn load_state(path: &str) -> Result<(Vec<f64>, usize, f64), String> {
         .ok_or_else(|| format!("{path}: the file has no header line"))?;
     let header = String::from_utf8_lossy(&bytes[..end]).to_string();
     let parts: Vec<&str> = header.split(' ').collect();
-    if parts.len() != 4 || parts[0] != "RUTRIX1" {
-        return Err(format!("{path}: {header:?} is not a RUTRIX1 header of four fields"));
+    let two = parts.len() == 5 && parts[0] == "RUTRIX2";
+    if !two && (parts.len() != 4 || parts[0] != "RUTRIX1") {
+        return Err(format!(
+            "{path}: {header:?} is not a RUTRIX1 header of four fields or a RUTRIX2 header of five"
+        ));
     }
     let trained: usize = parts[1]
         .parse()
@@ -518,11 +546,18 @@ pub fn load_state(path: &str) -> Result<(Vec<f64>, usize, f64), String> {
     let length: usize = parts[3]
         .parse()
         .map_err(|error| format!("{path}: the length {parts:?}: {error}"))?;
+    let extra_length: usize = if two {
+        parts[4]
+            .parse()
+            .map_err(|error| format!("{path}: the extra length {parts:?}: {error}"))?
+    } else {
+        0
+    };
     let body = &bytes[end + 1..];
-    if body.len() != length * 8 {
+    if body.len() != length * 8 + extra_length {
         return Err(format!(
-            "{path}: {length} weights want {} bytes and the file has {} after the header",
-            length * 8,
+            "{path}: {length} weights and {extra_length} extra bytes want {} bytes and the file has {} after the header",
+            length * 8 + extra_length,
             body.len()
         ));
     }
@@ -532,7 +567,8 @@ pub fn load_state(path: &str) -> Result<(Vec<f64>, usize, f64), String> {
         word.copy_from_slice(&body[at * 8..at * 8 + 8]);
         tensor.push(f64::from_le_bytes(word));
     }
-    Ok((tensor, trained, rate))
+    let extra = body[length * 8..].to_vec();
+    Ok((tensor, trained, rate, extra))
 }
 
 /// The fingerprint of the weights as they stand: the same bytes the state is written from, hashed, so a run that carries a state
