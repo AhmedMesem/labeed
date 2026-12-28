@@ -253,8 +253,17 @@ number and the verdict. New experiments are appended here; this file is not repl
   67 per cent of the words and not over the bytes. The tree: **6,125 lines before, 1,377 after, 4,748 deleted**;
   `counter.rs`, `crawl.rs`, `fetch.rs`, `html.rs` and `train.rs` are gone, and the binary keeps the three parts and
   `matrix`, `kn`, `chain` and `dims`.
+- **The whole eval under one rule (entry 56): 1.7914 bits a byte, and the spaces are 0.268 of it.** The two-word
+  chain prices 6,743 words at 76,550.2 bits, the frequency 2,024 at 26,560.9, the characters 1,331 at 49,192.5, and
+  the 10,097 spaces at **26,831.8** - 179,135.5 bits over 100,000 bytes. Against the counter's 1.5004 on the same
+  bytes, the word model is **0.2910 worse**, and the spaces alone are most of the reason.
+- **The boundary inside the symbol (entry 57): 1.5277 bits a byte, and the counter is 0.0273 ahead.** The separator
+  between two words has exactly two values in this corpus - one space or one newline, one byte each - so it is a
+  single bit of information and not a letter: 2,080,937 spaces and 21,424 newlines in the corpus, 10,049 and 48 in
+  the eval. Priced from the corpus's counts the eval's 10,097 separators cost **465.9** bits, not 26,831.8, and the
+  whole eval is **152,769.3 bits over 100,000 bytes, 1.5277 bits a byte**.
 - **Repo state:** `main` at `f1722f68` when this entry was written, which carries entries 50 to 53 (PR #121 to
-  #125); entries 54 and 55's patch is against it. Every experiment leaves as a patch against the main it was
+  #125); entries 54 to 56's patches are against it. Every experiment leaves as a patch against the main it was
   measured on, and the tree is returned to it. No branches are kept.
 
 ### 51. The blend, the discount and the backoff, and two words of context
@@ -1676,3 +1685,43 @@ Verdict: **the tree is the three parts and the measurements that carry the curre
 was deleted is not lost: every number it printed is in this log with the slice, the eval and the seed it was measured
 under, so any of it can be rebuilt from its entry. The one thing the deletion costs is the counter's ladder as a
 command: entry 53 holds its numbers, and printing them again means rebuilding the counter from that entry.
+
+
+### 56. The whole eval under one rule, and the price of the spaces
+Rule: stated before measuring. Every one of the eval's words priced under one rule, so the number can stand beside
+the counter's bits a byte: a word with two words of context and its own word in the vocabulary is priced by the
+two-word chain of entry 52; a word in the vocabulary whose context is not is priced by its frequency over the
+corpus's words; a word the vocabulary does not hold is priced character by character out of the corpus's character
+counts; and every space is priced the same way, out of the corpus's count of the space. No constant anywhere: every
+price is a count over a total from the corpus. Same slice, eval and seed; main `f1722f68`.
+Number: **10,098 words**: **6,743 by the chain at 76,550.2 bits**, **2,024 by the frequency at 26,560.9**, **1,331
+by their characters at 49,192.5**, and the **10,097 spaces at 26,831.8 bits**. The whole eval: **179,135.5 bits over
+100,000 bytes, 1.7914 bits a byte and 17.7397 bits a word**, in 3.5 s.
+Verdict: **on the same bytes the counter wins, and the spaces are most of the reason.** 1.7914 against the counter's
+1.5004 is 0.2910 worse for the word model. The spaces alone are 26,831.8 bits, 0.2683 of the 1.7914 - 2.66 bits a
+space - because the corpus's character counts put a space at one chance in eleven, while a byte counter that has
+seen the last eight bytes pays almost nothing for the space before a word it is about to name. The word model is not
+losing on the words it prices: 6,743 words at 11.35 bits each is the 1.1464 of entry 54, better than the counter's
+rate. It loses on the boundary between the words, which it does not model at all.
+
+
+### 57. The boundary inside the symbol
+Rule: stated before measuring. The symbol is the word and the separator that follows it, so no separator stands outside
+the model. The word is priced exactly as in entry 56; the separator is priced from how often that word was followed by
+each separator the corpus uses, and from the corpus's own separator counts when the word is not held. The separators are
+measured, not assumed: the corpus and the eval are scanned for what stands between one word and the next.
+Number: the separator has **exactly two values** in both texts, one space or one newline, one byte each: **2,080,937
+spaces and 21,424 newlines** in the corpus, **10,049 and 48** in the eval, 2,102,361 and 10,097 separators. From the
+corpus's counts a space costs **0.01476** bits and a newline **6.6167**, so the eval's separators cost **465.9** bits
+where entry 56 charged 26,831.8 for them. The words are entry 56's **152,303.4** bits (76,550.2 by the chain, 26,560.9
+by the frequency, 49,192.5 by their characters). The whole eval: **152,769.3 bits over 100,000 bytes, 1.5277 bits a
+byte**, 15.1330 bits a symbol. The symbols are the vocabulary's 360,361 words, each with the two separators, of which
+the ones that occur are the words and the words that end a line; the separator costs one count of each kind per word,
+360,361 pairs of counts; the tables are the chain's 1,235,743 and 1,669,327 cells, 2,905,070 cells, 23.2 MB as pairs
+of four-byte numbers; the work is the chain's 720,738 operations a word, **72,779 a byte** at 9.9030 bytes a word.
+Verdict: **folding the boundary into the symbol takes the word model from 1.7914 to 1.5277 bits a byte, and the counter
+is still ahead - by 0.0273.** The whole of the 0.2910 gap that entry 56 measured was the separators being priced as if
+they were letters; priced as what they are, a single bit of information between two words, they cost 0.0047 bits a byte
+and the two models are within two per cent of each other on the same 100,000 bytes. **The word model is no longer losing
+on the boundary. What is left is the two thirds of the words it prices at 11.35 bits and the counter's eight bytes of
+context pricing the same text at 1.5004 without knowing what a word is.**
