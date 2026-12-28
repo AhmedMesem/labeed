@@ -331,7 +331,7 @@ number and the verdict. New experiments are appended here; this file is not repl
   numbers did not move: **4.1711 / 3.3911 / 2.8501 bits a character**, top-1 11,558 / 18,934 / 24,665, medians 5 / 3 / 2.
   The six numbers are cut out of the code's bits: the point takes the low nine, the dual the twelve above them plus their
   ones, **117 distinct points, 0 collisions**, and the round trip **23,900,000 in, 23,900,000 out, 0 differences**.
-- **Repo state:** `main` at `8831d0d` when this entry was written, which carries entries 50 to 70; entries 71 to 85's
+- **Repo state:** `main` at `8831d0d` when this entry was written, which carries entries 50 to 70; entries 71 to 86's
   patch is against it. Every experiment leaves as a patch against the main it was
   measured on, and the tree is returned to it. No branches are kept.
 - **The log domain (entry 75): no table, no division, and the cost is speed.** `ln2` from `2·atanh(1/3)` in 6 terms
@@ -2544,3 +2544,28 @@ bit on the eval, 115,384 bytes, 923,072 bits of `J` and two thirds of the speed.
 and the switch does not ship. What the measurement says about the gap: it is not the escape's shape either - the escape
 is already the right size, and the gap of 0.3442 at depth three is what the eval's new contexts cost, which no
 re-arrangement of the same rows can pay.
+- **Softmax on the same weights (entry 86): it cannot win, by arithmetic.** With `exp` from its own series and the same
+  weights, depth three reads **7.7121 bits a character at beta = 1, 91.9216 at 100, 677.2314 at 1,000, infinite at
+  10,000** against the linear price's 2.8501; top-1 and the median do not move. The linear price is already the normalised
+  exponential of the log-weight, so a softmax over probabilities either flattens to uniform or collapses to one candidate.
+  A softmax needs scores that are not already normalised: a learned matrix, not a re-arrangement. Nothing ships.
+### 86. Softmax on the same weights: measured, and it cannot win
+Rule: the project owner asked for a matrix and a softmax, and the cheap experiment first - the same table and the same
+counts, with the price a softmax over the same weights instead of the weight itself, `exp` by its own series and no
+table and no library, normalised by the row's own denominator, measured on the eval at depth three with the speed cost,
+and the old shape left as the default until the number came out.
+**The shape.** `p(x) = exp(beta·w(x)/D) / sum over the alphabet of the same`, with `D` the row's denominator, the
+largest weight factored out so the series only sees a number at most zero, and `exp` the sum of `x^k/k!` stopped when a
+term falls under 1e-18.
+Number, printed by the run at depth three: **7.7121 bits a character at beta = 1, 91.9216 at 100, 677.2314 at 1,000,
+and infinite at 10,000**, against the linear price's **2.8501**. The ranking does not move - top-1 stays 24,665 and the
+median stays 2 - because the ranking is the weights' own order and the softmax only re-weights the prices.
+Verdict: **it cannot win, and the reason is arithmetic, not a bad choice of beta.** The linear price is already the
+normalised exponential of the log-weight: `w(x)/sum w = exp(ln w(x)) / sum exp(ln w(y))`. So a softmax over the same
+weights with any other score is a different model, and the weights are not scores that want a temperature - they are
+probabilities, spread over several orders of magnitude, and exponentiating a probability that is already the answer
+either flattens it toward uniform (beta = 1, 7.7121 against the alphabet's own 6.9) or sharpens it into a single
+candidate and prices everything else at tens of bits (beta = 100 and up). A softmax can only pay if the numbers it
+exponentiates are **scores that are not already normalised**, which is exactly a learned matrix - the next step the owner
+named, and this measurement says the step is not a re-arrangement of the price but a new set of scores.
+Nothing ships: the switch stays out of the tree and the default is the linear price, as ordered.
