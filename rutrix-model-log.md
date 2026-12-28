@@ -331,7 +331,7 @@ number and the verdict. New experiments are appended here; this file is not repl
   numbers did not move: **4.1711 / 3.3911 / 2.8501 bits a character**, top-1 11,558 / 18,934 / 24,665, medians 5 / 3 / 2.
   The six numbers are cut out of the code's bits: the point takes the low nine, the dual the twelve above them plus their
   ones, **117 distinct points, 0 collisions**, and the round trip **23,900,000 in, 23,900,000 out, 0 differences**.
-- **Repo state:** `main` at `21cea76` when this entry was written, which carries entries 50 to 99; entry 100's
+- **Repo state:** `main` at `187efac` when this entry was written, which carries entries 50 to 100; entry 101's
   patch is against it. Every experiment leaves as a patch against the main it was
   measured on, and the tree is returned to it. No branches are kept.
 - **The log domain (entry 75): no table, no division, and the cost is speed.** `ln2` from `2·atanh(1/3)` in 6 terms
@@ -2840,3 +2840,42 @@ with an older time, which today is a file's own writing time. Across days the me
 this run does not keep it: the date is carried and printed, and nothing yet is older than the moment the run started.
 **Checked.** Build, `cargo clippy --all-targets -- -D warnings` 0 errors, three tests, the default run 4.1711 / 3.3911 / 2.8501,
 `memory` at the default price, and the three requests above.
+
+### 101. The memory between the runs, packed to what the next run cannot work out for itself
+Rule: three things the owner asked for. The memory is written to disk with the moment each row was last seen and read back at
+the start of the next run, so what was learned is not learned again, and a row older than three days that does not pay for
+itself is dropped at the read while a row that pays stays with its date. The file is to be small. And `WINDOW`, which had been
+left accepted and ignored, is to be read rather than swallowed.
+**What was built.** `MEMORY_PATH`, `/tmp/rutrix-memory.bin`, or the path the run is given in `MEMORY`; `load_memory` checks the
+four bytes and the version and reads the state back; `save_memory` writes it, stamping a row that carries no time with the
+moment of the write; `NOW` lets a run be shown a later day; and `price_of_a_day` reads `CHARACTERS_A_DAY`, or `WINDOW` as a
+price of a day - `WINDOW=90000` is a day of 30,000 - and the run prints which of the three it used.
+**What was taken out of the file.** The row's total, because it is the sum of the row's cells. The place the row was last seen,
+because no row that carries a time is ever judged by it. The widths: every number is written seven bits at a time, a context is
+written as the gap from the row before it, a cell as one number holding the gap from the symbol before with the low bit saying
+whether the count is one or whether a second number follows, and the moments as gaps from the oldest row written. Nothing the
+next run needs was removed, and no count and no word changed.
+**The numbers.**
+- the first run counted 1,206,992 rows and 3,469,285 cells from the text, kept 169,500 rows and 1,197,342 cells after the two
+  tiers, and wrote **2,661,778 bytes** - against **15,682,180** for the same state written at fixed widths, so the file is
+  **5.89 times** smaller.
+- the second run read the same **169,500 rows and 1,197,342 cells** back, dropped nothing, and answered the same eighty
+  characters: ` المعنى المعنى ...`, byte for byte. It took **745 ms** against **6,659 ms** to count the text.
+- the same run ten days later: 106 / 3,855 / 14,723 rows dropped at levels two to four, **18,684 rows gone**, 150,816 left,
+  and the file **2,453,364 bytes**. The answer did not change.
+- the default run does not move: **4.1711 / 3.3911 / 2.8501 bits a character**, and `memory` at the default price reads
+  **2.8708** with 499,960 bytes of the 701,704.
+**Checked.** Build, `cargo clippy --all-targets -- -D warnings` 0 errors, three tests, the default run 4.1711 / 3.3911 / 2.8501,
+`memory` 2.8708, the three runs above, and a diff of the run before the packing against the run after it: the only lines that
+move are the clock and the byte count of the file.
+**The half-written file, and the two repairs.** A memory file that is cut in the middle is the state a run leaves when it is
+killed while writing, and it was a crash: `load_memory` wrote into the caller's rows and cells as it read, so a file that ran
+out in the middle returned nothing while leaving the part that had arrived, the text was then counted on top of that part, and
+`tiers_in_place` panicked on a cell naming symbol 38 of an alphabet of 38 - exit 101, on every truncated length tried, and
+`std::fs::write` truncates before it writes so the state was reachable. Two repairs, both in the code: `load_memory` reads into
+rows and cells of its own and hands them over only when the whole file has been read and every cell's symbol is inside the
+alphabet the file itself carries, so a file that fails leaves no memory at all; and `save_memory` writes beside the name and
+moves the file onto it, so the memory on the disk is always a whole file, the one before the write or the one after it. The
+`MEMORY` lines also print where the path came from, so the run says when it is writing the default file. Truncated at 1,000 /
+10,000 / 50,000 / 100,000 / 200,000 / 224,100 bytes: exit 0 at every length, and the build that follows reads 47,446 rows and
+127,796 cells on my corpus, the same as a first run with no file at all.
