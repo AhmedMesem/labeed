@@ -3922,3 +3922,23 @@ Mean of the last three: 7.1239 on `main`, 7.1759 here, against a unigram at 5.23
 the difference is 0.052 against ranges of 0.028 and 0.072, so it is **not measured**, and it is certainly not the
 1.88 bits that separate the block from a unigram. A model that can only say "this symbol repeats" is not a count of
 symbols.
+
+## 136 - the clip from the gradient's own distribution, and why the fixed one is not arbitrary
+
+`CLIP_AUTO` sets the clip from the norms of the first thousand steps instead of from a number chosen before the run:
+`CLIP_AUTO=1` takes the ninety-ninth percentile, `CLIP_AUTO=median` takes three times the median.
+
+| rule | the clip it chose | the price at 100,000 | 200,000 | 300,000 |
+| --- | --- | --- | --- | --- |
+| `CLIP_AUTO=1` | 2.39e11 | 17.0384 | 19.7821 | 25.0185 |
+| `CLIP_AUTO=median` | 167.702 | 17.0384 | 19.7821 | 25.0185 |
+| `CLIP=1` (the fixed one) | 1 | 6.7507 | 6.3304 | 6.2040 |
+
+The first thousand steps produce gradient norms with a median of **55.9**, a ninety-ninth percentile of **2.39e11** and a
+largest of **1.2e31**. Both rules choose a clip far above one, and both runs leave the price at seventeen bits and rising:
+the walk diverges.
+
+**So the fixed `CLIP=1` is not an arbitrary constant.** The gradient's own scale is fifty-six times it, and the clip is
+what makes the step a fifty-sixth of the gradient. Any rule that reads the clip off the distribution reproduces the
+scale that diverges. The number that needs explaining is the rate, not the clip: at `RATE=1` with `CLIP=1` the step is
+`1/56` of the gradient, which is the rate the run actually uses.
