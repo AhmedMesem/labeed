@@ -77,6 +77,21 @@ const KEPT_CHARACTERS: usize = 2000;
 /// The divisor that keeps a timing from dividing by zero.
 const TINY: f64 = 1e-9;
 
+/// **A path the run needs, and no default.** A default under `/tmp` is a file that is gone the next
+/// day, so a run that names nothing is told which variable is missing and leaves instead of reading a
+/// corpus the tree does not carry.
+pub fn required(key: &str) -> String {
+    match std::env::var(key) {
+        Ok(value) if !value.is_empty() => value,
+        _ => {
+            eprintln!(
+                "{key} is not set: this binary carries no default path, because a file under /tmp is not a corpus the tree can reproduce. Set {key}=/path/to/text and run again."
+            );
+            std::process::exit(2);
+        }
+    }
+}
+
 pub fn sha256(bytes: &[u8]) -> String {
     const K: [u32; 64] = [
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
@@ -156,9 +171,8 @@ pub fn sha256(bytes: &[u8]) -> String {
 /// The corpus and the eval, read from `CORPUS` and `EVAL`, with the seed the measurements are labelled
 /// with. One definition, so every command reads the same two texts the same way.
 fn texts() -> (String, Vec<u8>, String, Vec<u8>, u64) {
-    let corpus_path =
-        std::env::var("CORPUS").unwrap_or_else(|_| "/tmp/corpus/slice24.txt".to_string());
-    let eval_path = std::env::var("EVAL").unwrap_or_else(|_| "/tmp/corpus/w100k24.txt".to_string());
+    let corpus_path = crate::model::required("CORPUS");
+    let eval_path = crate::model::required("EVAL");
     let seed: u64 = std::env::var("SEED")
         .ok()
         .and_then(|v| v.parse().ok())
@@ -1316,11 +1330,18 @@ pub fn agent() {
 
 
 }
+
+/// The block: one tensor in three dimensions, the slices and the extension it carries, and the
+/// backoff mixture as a loss. `block` is its command and `src/bin/block.rs` its file.
+mod block;
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(|s| s.as_str()) {
         Some("talk") => model::talk(),
         Some("agent") => model::agent(),
+        Some("block") => block::run(),
+        Some("corpus") => block::corpus(),
         _ => model::learn(),
     }
 
