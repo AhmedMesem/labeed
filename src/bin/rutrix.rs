@@ -581,6 +581,7 @@ mod checks {
 //! word sets' collisions, the smallest distance between two words, and the size of a set.
 //!
 //!     EVAL=/tmp/corpus/w100k24.txt ./target/release/setcheck
+use super::model::words_of;
 use super::representation::{
     byte_and_position, chamfer, chamfer_with_cap, distance, point_at, size, spiral,
     spiral_index, symmetric_difference, union, word_set,
@@ -591,32 +592,6 @@ use std::collections::HashMap;
 /// they both land on.
 type Clash = ((u8, usize), (u8, usize), (i64, i64, i64));
 
-fn is_word_char(c: char) -> bool {
-    let code = c as u32;
-    let punctuation = matches!(code, 0x060c | 0x060d | 0x061b | 0x061c | 0x061e | 0x061f | 0x06d4)
-        || (0x066a..=0x066d).contains(&code);
-    (0x0600..=0x06ff).contains(&code) && !punctuation
-}
-
-fn words_of(text: &[u8]) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut current = String::new();
-    for c in String::from_utf8_lossy(text).chars() {
-        if is_word_char(c) {
-            current.push(c);
-        } else if !current.is_empty() {
-            if current.chars().count() >= 3 {
-                out.push(std::mem::take(&mut current));
-            } else {
-                current.clear();
-            }
-        }
-    }
-    if current.chars().count() >= 3 {
-        out.push(current);
-    }
-    out
-}
 
 pub fn run() {
     let path = std::env::var("EVAL").unwrap_or_else(|_| "/tmp/corpus/w100k24.txt".to_string());
@@ -1379,7 +1354,21 @@ fn word_char(c: char) -> bool {
     (0x0600..=0x06ff).contains(&code) && !punctuation
 }
 
-fn words_of(text: &[u8]) -> Vec<String> {
+/// The function words: the determiners, the pronouns, the prepositions and the copula. They carry
+/// no meaning a set of points can hold, so with FILTER_WORDS set they leave the text before
+/// anything counts them.
+const FUNCTION_WORDS: [&str; 18] = [
+    "الذي", "التي", "الذين", "هذا", "هذه", "ذلك", "كان", "كانت", "إن", "أن", "ما", "من", "في",
+    "على", "إلى", "هو", "هي", "و",
+];
+
+fn filtering() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("FILTER_WORDS").is_ok())
+}
+
+/// Every word of the text, with nothing dropped.
+fn words_all(text: &[u8]) -> Vec<String> {
     let mut out = Vec::new();
     let mut current = String::new();
     for c in String::from_utf8_lossy(text).chars() {
@@ -1397,6 +1386,17 @@ fn words_of(text: &[u8]) -> Vec<String> {
         out.push(current);
     }
     out
+}
+
+/// The words the model sees: the same list with the function words dropped when the filter is on.
+pub fn words_of(text: &[u8]) -> Vec<String> {
+    let all = words_all(text);
+    if !filtering() {
+        return all;
+    }
+    all.into_iter()
+        .filter(|w| !FUNCTION_WORDS.contains(&w.as_str()))
+        .collect()
 }
 
 fn vocabulary(text: &[u8], vocab: usize) -> Vec<String> {
@@ -1620,6 +1620,22 @@ pub fn run() {
     };
     let train = encode(&corpus);
     let held = encode(&eval);
+    if filtering() {
+        let all_train = words_all(&corpus).len();
+        let all_held = words_all(&eval).len();
+        println!(
+            "FILTER|{} function words|corpus {} words dropped of {}|{} kept|eval {} dropped of {}|{} kept|{} bytes sha {}|measured",
+            FUNCTION_WORDS.len(),
+            all_train - train.len(),
+            all_train,
+            train.len(),
+            all_held - held.len(),
+            all_held,
+            held.len(),
+            corpus.len(),
+            sha256(&corpus)
+        );
+    }
 
     // every candidate word's set comes from its bytes by formula, and the unknown carries the
     // structure of a real word: the average length, built from the rarest byte values
