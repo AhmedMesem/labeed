@@ -1851,6 +1851,145 @@ pub fn alphabet() {
     );
 }
 
+/// The whole corpus through the encoder and back, symbol by symbol: the text is split into its characters with no list
+/// written by hand - the alphabet is whatever the text turns out to hold - each character takes a point on the plane out
+/// of its own code's bits, and the decoder rebuilds the character from the point and the text from the characters. The
+/// test is the bytes: what went in, what came out, how many places differ and where the first one is. Anything that
+/// cannot be decoded is named and counted, never skipped.
+pub fn symbol_roundtrip() {
+    let (corpus_path, corpus, eval_path, eval, seed) = texts();
+    let _ = (eval_path, eval, seed);
+    println!(
+        "SETTINGS|corpus {corpus_path} sha {} {} bytes|the text is split into its characters by the standard's own decoding, so the alphabet is whatever the text holds and no list is written|a character's point is its code's bits: the even bits packed are the value part, the odd bits packed are the coefficient, and the number of one bits is the epsilon part|the decoder reads the two parts back into the code and the code back into the character|the test is the bytes, in and out, with every difference counted and the first one named|measured",
+        sha256(&corpus),
+        corpus.len()
+    );
+    let began = std::time::Instant::now();
+    // The text as characters. Anything that is not valid UTF-8 is named here rather than skipped.
+    let text = match std::str::from_utf8(&corpus) {
+        Ok(text) => text,
+        Err(error) => {
+            println!(
+                "INVALID|the corpus is not valid UTF-8 at byte {}|{error}|measured",
+                error.valid_up_to()
+            );
+            return;
+        }
+    };
+    let mut symbols: Vec<char> = Vec::new();
+    let mut seen: HashMap<char, usize> = HashMap::new();
+    for character in text.chars() {
+        let next = symbols.len();
+        if let std::collections::hash_map::Entry::Vacant(slot) = seen.entry(character) {
+            slot.insert(next);
+            symbols.push(character);
+        }
+    }
+    // A composite symbol is a character that carries one or more combining marks: a letter and its diacritics.
+    let mut composite = 0usize;
+    let mut previous_mark = false;
+    for character in text.chars() {
+        let code = character as u32;
+        let mark = (0x0610..=0x061A).contains(&code) || (0x064B..=0x065F).contains(&code);
+        if mark && !previous_mark {
+            composite += 1;
+        }
+        previous_mark = mark;
+    }
+    let characters = text.chars().count();
+    println!(
+        "ALPHABET|{} symbols discovered from the text|{characters} characters|{composite} of them carry a combining mark|measured",
+        symbols.len()
+    );
+    // The encoder: character to point, and the decoder: point back to character.
+    let point_of = |character: char| -> (i64, i64, i64) {
+        let code = character as u32;
+        let mut value = 0i64;
+        let mut coefficient = 0i64;
+        let mut bit = 0;
+        while bit < 21 {
+            let one = i64::from((code >> bit) & 1);
+            if bit % 2 == 0 {
+                value = value * 2 + one;
+            } else {
+                coefficient = coefficient * 2 + one;
+            }
+            bit += 1;
+        }
+        (value, coefficient, i64::from(code.count_ones()))
+    };
+    let character_of = |value: i64, coefficient: i64| -> Option<char> {
+        let mut code = 0u32;
+        let mut value = value;
+        let mut coefficient = coefficient;
+        let mut bit = 20;
+        while bit >= 0 {
+            let one = if bit % 2 == 0 {
+                value & 1
+            } else {
+                coefficient & 1
+            };
+            if one != 0 {
+                code |= 1 << bit;
+            }
+            if bit % 2 == 0 {
+                value >>= 1;
+            } else {
+                coefficient >>= 1;
+            }
+            bit -= 1;
+        }
+        char::from_u32(code)
+    };
+    let encoded: Vec<(i64, i64, i64)> = text.chars().map(point_of).collect();
+    let mut decoded = String::with_capacity(corpus.len());
+    let mut undecodable = 0usize;
+    let mut undecodable_first: Option<usize> = None;
+    for (at, (value, coefficient, _)) in encoded.iter().enumerate() {
+        match character_of(*value, *coefficient) {
+            Some(character) => decoded.push(character),
+            None => {
+                undecodable += 1;
+                if undecodable_first.is_none() {
+                    undecodable_first = Some(at);
+                }
+            }
+        }
+    }
+    let out = decoded.as_bytes();
+    let mut differences = 0usize;
+    let mut first_difference: Option<usize> = None;
+    for (at, byte) in corpus.iter().enumerate() {
+        let other = out.get(at).copied().unwrap_or(0);
+        if *byte != other || at >= out.len() {
+            differences += 1;
+            if first_difference.is_none() {
+                first_difference = Some(at);
+            }
+        }
+    }
+    if out.len() > corpus.len() {
+        differences += out.len() - corpus.len();
+        if first_difference.is_none() {
+            first_difference = Some(corpus.len());
+        }
+    }
+    let spent = began.elapsed().as_secs_f64();
+    println!(
+        "ROUNDTRIP|{} bytes in|{} bytes out|{differences} differences|the first at {}|{undecodable} points had no character{}|{spent:.1} s|measured",
+        corpus.len(),
+        out.len(),
+        match first_difference {
+            Some(at) => at.to_string(),
+            None => "none".to_string(),
+        },
+        match undecodable_first {
+            Some(at) => format!(", the first at position {at}"),
+            None => String::new(),
+        }
+    );
+}
+
 /// The encoder and the decoder together: every word of the corpus through the points and back, counted.
 pub fn roundtrip() {
     let (corpus_path, corpus, _, _, _) = texts();
@@ -1875,6 +2014,7 @@ fn main() {
         Some("matrix") => model::matrix(),
         Some("kn") => model::kneser_ney(),
         Some("dims") => model::dimensions(),
+        Some("symbols_roundtrip") => model::symbol_roundtrip(),
         Some("alphabet") => model::alphabet(),
         Some("bits") => model::bitmodel(),
         Some("full") => model::full(),
