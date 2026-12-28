@@ -331,7 +331,7 @@ number and the verdict. New experiments are appended here; this file is not repl
   numbers did not move: **4.1711 / 3.3911 / 2.8501 bits a character**, top-1 11,558 / 18,934 / 24,665, medians 5 / 3 / 2.
   The six numbers are cut out of the code's bits: the point takes the low nine, the dual the twelve above them plus their
   ones, **117 distinct points, 0 collisions**, and the round trip **23,900,000 in, 23,900,000 out, 0 differences**.
-- **Repo state:** `main` at `8831d0d` when this entry was written, which carries entries 50 to 70; entries 71 to 95's
+- **Repo state:** `main` at `8831d0d` when this entry was written, which carries entries 50 to 70; entries 71 to 96's
   patch is against it. Every experiment leaves as a patch against the main it was
   measured on, and the tree is returned to it. No branches are kept.
 - **The log domain (entry 75): no table, no division, and the cost is speed.** `ln2` from `2·atanh(1/3)` in 6 terms
@@ -2722,3 +2722,25 @@ are, not by how often they followed this context: top-1 falls from 24,665 to 18,
 15.4901, and the second reading shows the same thing at the level of the rows, its weight being the aggregate's own metric and
 its best window still 2.36 bits behind the single depth it is trying to beat. A weight that is to steer a price has to be
 measured against what happened; the metric of a point measures the point.
+
+### 96. The score on the counts: the attention closes, and the count keeps the price
+Rule: the last attempt before closing the attention - the score between two positions taken from their counts in the table, the
+counts multiplied, so the magnitude measures how often a symbol followed a context and not how large its code is. If it loses,
+the attention path closes behind its switch and the count keeps the price.
+**The shape as built.** The score of a symbol is its cell's count times the row's own total - a multiplication of the two
+counts the table already holds - the exponential is repeated squaring, and the price is the difference of the logarithms of the
+row's sum and the symbol's own. No reciprocal and no division: **0 divisions for 55,484 positions**.
+**The numbers.** `W=1`: **13.0943 bits a character** and 7.2658 bits a byte, top-1 **24,663 of 55,484** - the model's own
+24,665, because the largest count is the model's own choice - 65 positions fell back, 0 divisions, and the shift does not
+rescue it: 8 gives 13.0950, 16 gives 13.0943, 24 gives 13.0943, 36 and 40 give 13.0943, 44 gives 13.1141, and 48 to 56 give
+13.1144.
+Beside the model's **2.8501**: the first reading 2.9917, the second 5.2066 at its third window, the coordinates 15.4901, and
+the counts 13.0943.
+**The verdict.** It loses by 10.24 bits a character while its top-1 is the model's own, and that pair says what is wrong: the
+order of the counts is right and their spacing is not. The model's price is the count over the row's total, which is a
+probability; a softmax over the count times the total multiplies the row's total into every score, so the exponential sees
+numbers around ten to the tenth and collapses to a spike whatever the shift, and the price then charges the whole alphabet for
+every symbol that is not the spike. A softmax cannot improve a distribution that is already the normalised exponential of the
+log-weight; it can only re-space it, and this spacing is worse. The attention path is closed: `ATT`, `ATT2` and `W` stay
+behind their switches, the default run is the counts, and the log keeps the four measurements so the door is shut with the
+numbers in hand.

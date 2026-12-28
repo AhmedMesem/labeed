@@ -1836,21 +1836,17 @@ fn exp_scaled(y: i64, shift: u32, scale_shift: u32) -> u128 {
 /// of the ring.
 fn w_row(
     counts: &[u32],
-    aggregate: (i64, i64),
-    points: &[(i64, i64)],
+    row_total: u64,
     shift: u32,
     scale_shift: u32,
     out: &mut [u128],
 ) -> u128 {
+    // the score is the multiplication of the row's own counts: the cell's count times the row's total, which is the count of
+    // the position itself - the magnitude measures how often a symbol followed the context, not how large its code is
     let mut scores: Vec<i64> = vec![0; out.len()];
     let mut best = i64::MIN;
-    for (symbol, point) in points.iter().enumerate() {
-        let product = point_product(aggregate, *point);
-        // the point's three coordinates sum to zero, and the score is the sum of their squares: the third coordinate is the
-        // negative of the other two as a coordinate of its own, not a sign, and the sum of squares is twice the metric
-        let third = -product.0 - product.1;
-        let squared = product.0 * product.0 + product.1 * product.1 + third * third;
-        scores[symbol] = squared.saturating_mul(i64::from(counts[symbol]));
+    for (symbol, count) in counts.iter().enumerate() {
+        scores[symbol] = i64::from(*count).saturating_mul(row_total as i64);
         if scores[symbol] > best {
             best = scores[symbol];
         }
@@ -2511,7 +2507,6 @@ pub fn symbols_depth() {
             .and_then(|value| value.parse().ok())
             .unwrap_or(16);
         let scale_shift: u32 = 40;
-        let points: Vec<(i64, i64)> = codes.iter().map(|code| point_of(*code as u32)).collect();
         let mut out = vec![0u128; symbols];
         let mut counts = vec![0u32; symbols];
         let mut bits = 0.0f64;
@@ -2556,13 +2551,13 @@ pub fn symbols_depth() {
             measured += 1;
             let sum = match row {
                 Some((row_total, _)) if row_total > 0 => {
-                    w_row(&counts, aggregate, &points, shift, scale_shift, &mut out)
+                    w_row(&counts, row_total, shift, scale_shift, &mut out)
                 }
                 _ => {
                     floored += 1;
                     let frequency_counts: Vec<u32> =
                         frequency.iter().map(|count| *count as u32).collect();
-                    w_row(&frequency_counts, aggregate, &points, shift, scale_shift, &mut out)
+                    w_row(&frequency_counts, symbols_total, shift, scale_shift, &mut out)
                 }
             };
             let numerator = out[target];
@@ -2584,7 +2579,7 @@ pub fn symbols_depth() {
         }
         let priced = began.elapsed().as_secs_f64();
         println!(
-            "W|shift {shift}|the score is the sum of squares of the product's three coordinates times the row's count|the exponential is repeated squaring at a fixed scale|the price is the difference of the logarithms of the row's sum and the symbol's own|the eval {:.4} bits a character|{:.4} bits a byte|top-1 {picks} of {measured}|{divisions} divisions for {measured} positions|{floored} positions fell back|{} positions a second|measured",
+            "W|shift {shift}|the score is the row's count times the row's total|the exponential is repeated squaring at a fixed scale|the price is the difference of the logarithms of the row's sum and the symbol's own|the eval {:.4} bits a character|{:.4} bits a byte|top-1 {picks} of {measured}|{divisions} divisions for {measured} positions|{floored} positions fell back|{} positions a second|measured",
             bits / measured.max(1) as f64,
             bits / measured.max(1) as f64 * characters / bytes,
             (measured as f64 / priced.max(1e-9)) as u64
