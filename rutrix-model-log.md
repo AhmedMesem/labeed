@@ -191,7 +191,21 @@ number and the verdict. New experiments are appended here; this file is not repl
   medians per signature run from 1 to 141 against the count's 1,342 - but the group is fixed by the count, so
   what moves them is the count. The count holds more than one candidate at **33** positions and at **0** of
   them do two candidates differ in signature, so the factorization cannot order a count tie.
-- **Repo state:** `main` at `f75457a` when this entry was written; every experiment leaves as a patch
+- **The signature over every number (entry 46): it does not generalize.** 1,405 distinct signatures over
+  360,361 words from 5,897 distinct word numbers, so about 256 words share a signature. In the **109**
+  positions where the count has nothing, the frequency fallback puts the true word at median rank **2,832** and
+  in the top 1,000 at 40; the signature puts it at median **329,976** and in the top 1,000 at **0**, moving the
+  rank the wrong way at **105 of 109**. Inside the row the signature tie loses too (top-1 20 against 21,
+  median 6 against 5). The factorization of the shape is another form of the shape, and the shape has failed
+  as a predictor since entry 20.
+- **The count as a dual number (entry 47): the epsilon orders the tie block best of the three orders.** At the
+  **33** positions with a tie block the winner changes at 14 for the class tie, 9 for the tenth slope and 7 for
+  the hundredth. Ranks: index **22/45/69/105**, 16,055.2, median **299**; class 20/44/68/105, 16,055.9, **258**;
+  tenth slope 21/45/**71**/105, **16,005.1**, **258**; hundredth slope **23**/**46**/69/105, 16,058.4, 299.
+  Direction: the tenth slope moves the true word's rank toward it at **15** positions and away at **8**, the
+  class at 12 against 16. The head moves by one position, which is not a verdict on 179; the mean and top-100
+  are the solid part.
+- **Repo state:** `main` at `3efc1a7` when this entry was written; every experiment leaves as a patch
   against the main it was measured on, and the tree is returned to it. No branches are kept.
 
 ## Entries
@@ -1287,3 +1301,75 @@ the count and breaking ties by the signature is ordering by the count, because t
 can see. Entry 46 measures that combination and prints its numbers, but its outcome follows from this
 definition, and this entry states it plainly: the factorization of the count is not a second opinion on the
 count, it is a lossy copy of it.
+
+### 46. The signature over every number of the representation
+Rule: stated before measuring. The signature is built over every number of the representation: **the word's
+own number**, which is the sum of its bytes and the first coordinate of the value part of its point set, so it
+exists for a word whether or not that word was ever seen in a context; **the count** of the candidate after the
+context word; and **the corpus frequency**. Each is factored by trial division, every prime classified by its
+residue modulo three, and the signature is the multiset of class and exponent, sorted and packed into one
+`u128`, fifteen slots at most. The count's factorization is **not** added, because inside a block of equal
+counts it is the same for every candidate (entry 45) and across blocks the count itself already orders. The
+test is the one that matters: the **109** positions where the true word is not in the row, reported apart from
+the **70** where it is. Without the signature the fallback is the unigram floor; with it, the candidates
+outside the row are ordered by the signature key, then by the frequency rank, then by the vocabulary's index.
+Inside the row the count orders and the index breaks a tie, and the 70 are also measured with the signature
+breaking the count block. Same sample as entries 20 to 45, on `main` `f75457a`.
+Number: **1,405 distinct signatures** over 360,361 words, against **5,897 distinct word numbers** whose largest
+is 14,679; the most slots one signature holds is 8, and the key packs fifteen; 5,765,776 bytes of keys. The
+**109**: without the signature the median rank is **2,832** and top-1 1, top-10 3, top-100 13, top-1000 40;
+with the signature the median rank is **329,976** and top-1 0, top-10 0, top-100 0, top-1000 **0**. The
+signature moves the true word's rank at **109 of the 109**, toward it at **4** and away at **105**. The **70**:
+the count's own median rank is **5** and top-1 **21**, top-10 42, top-100 56, top-1000 65; with the signature
+breaking the count block the median is **6** and top-1 **20**, top-10 43, top-100 55, top-1000 65. Ranks over
+all 179: **count** 21/42/60/87, mean 55,047.2, median 1,342; **floor** 4/14/50/96, 19,155.6, 848; **switch with
+the frequency fallback** **22/45/69/105**, mean **16,055.2**, median **299**; **switch with the signature
+fallback** 21/42/56/65, mean **178,763.9**, median **223,500**; **switch with the signature tie inside the
+row** 21/46/68/105, mean 16,066.7, median 258. Cost: 258,018,476 comparisons over the 179 positions,
+**1,441,444 comparisons and 1,441,444 operations per position**, four passes over the vocabulary, in 0.4 s.
+Verdict: **the signature does not generalize, and it is not close.** In the 109 positions where the count has
+nothing the frequency fallback puts the true word at a median rank of **2,832** and inside the top 1,000 at
+**40** of them; the signature puts it at a median of **329,976** - 116 times worse - and inside the top 1,000 at
+**0**, inside the top 100 at **0**. It moves the rank the wrong way at **105 of 109**. The reason is the number
+it is built on: the word's own number is the sum of its bytes, which is a property of the word's shape, and
+**5,897 distinct word numbers** collapse into signatures of which there are **1,405** in the whole vocabulary,
+so about 256 words share a signature and the order the signature induces has nothing to do with how often a
+word is used. That is the same wall the shape has hit all night: the epsilon shape, the tensor, the triangles
+and the layer stacks (entries 20 to 28) all lost to the count, and the factorization of the shape is another
+form of the shape. Inside the row the signature tie loses too: top-1 **20 against 21**, median **6 against 5**,
+with top-10 43 against 42 and top-100 55 against 56 the only places it is ahead. So the signature is not a
+second opinion on any number of the representation; where the count is blind it is blind as well.
+
+### 47. The count as a dual number: the slope breaks the tie
+Rule: stated before measuring. The count is carried as a **dual number**: the count is the **value part** and the
+**slope** is the **epsilon part**, the slope being the candidate's count in the last tenth of the corpus over
+its count over the whole corpus, with the last hundredth measured beside it. A candidate whose count in the
+window is **zero has a slope of zero** and comes below every candidate whose window count is above zero, and
+the zero-slope candidates among themselves keep the vocabulary's index. The denominator is the word's
+frequency, floored at one so a word with no occurrences cannot divide by zero, and the floor never fires. Two
+slopes are compared by **cross multiplication**, the window count of one times the frequency of the other, with
+no division anywhere. The order is the count, then the slope, then the index. The rule is the switch of
+entries 40 to 42 read below the row, with the count and the slope as one number; the index tie and the class
+tie of entry 44 are recomputed beside it. Same sample as entries 20 to 46, on `main` `f75457a`.
+Number: the corpus is **2,102,362** words; the last tenth holds **210,236** words and **55,988** distinct, the
+last hundredth **21,023** words and **8,796** distinct. The true word's count block holds more than one
+candidate at **33** of the 179 positions; the winner changes against the index tie at **14** of the 179 for the
+class tie-break, **9** for the tenth slope and **7** for the hundredth slope. Over all 179 positions the true
+word's rank moves toward it at **12** and away at **16** for the class tie, toward at **15** and away at **8**
+for the tenth slope, toward at **10** and away at **14** for the hundredth slope. Ranks: **index tie**
+**22/45/69/105**, mean **16,055.2**, median **299**; **class tie** **20/44/68/105**, mean 16,055.9, median
+**258**; **tenth slope** 21/**45**/**71**/105, mean **16,005.1**, median **258**; **hundredth slope**
+**23**/**46**/69/105, mean 16,058.4, median 299. Cost: 387,027,714 comparisons over the 179 positions,
+**2,162,166 comparisons and 2,162,166 operations per position**, six passes over the vocabulary, in 0.4 s.
+Verdict: **the epsilon orders the tie block best of the three, and the window decides where it wins.** The
+tenth window wins the body: top-100 **71** against the index's 69 and the class's 68, the mean **16,005.1**
+against 16,055.2 and 16,055.9 (50 and 51 ranks better), and it ties the class at the median, **258** against
+the index's 299 (41 ranks better); it loses the head by one position, 21 against 22. The hundredth window wins
+the head: top-1 **23** against the index's 22 and the class's 20, top-10 **46** against 45 and 44, but it is the
+index's equal at top-100 (69) and at the median (299) and 3.2 ranks worse on the mean. The class tie is
+dominated: it loses the head by 2 and 1 and only ties the tenth window's median. The direction counts agree
+with that reading: the tenth slope moves the true word's rank toward it at **15** positions against **8** away,
+the class at 12 against 16, the hundredth at 10 against 14. The honest qualification: the tie can speak at only
+33 of the 179 positions, and the head moves by **one position**, which on this sample is not a verdict; the
+mean and the top-100 moves are the solid part of the result. So of the three orders, the tie block is best
+ordered by the **epsilon part**, and the tenth window is the better of the two slopes.
