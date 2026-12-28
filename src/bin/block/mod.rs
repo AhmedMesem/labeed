@@ -51,14 +51,15 @@ const HEAD_SPREAD: f64 = 1.0;
 const BANDS: usize = 4;
 /// The claims: every named constant here whose value is a choice.
 const CLAIMS: [&str; 6] = ["EPS", "SPARK", "BANDS", "ORDER", "SMOOTH", "DEFAULT_RATE"];
-/// The knobs: every environment key this path reads, the forty-three reads less the three that are claims with an
+/// The knobs: every environment key this path reads, the forty-four reads less the three that are claims with an
 /// override - `RATE`, `ORDER` and `SMOOTH` - which are counted among the claims and not twice. A key read without a line
 /// here, or a line for a key nothing reads, makes the counter's count a false claim.
-const KNOBS: [&str; 40] = [
+const KNOBS: [&str; 44] = [
     "CORPUS", "EVAL", "SEED", "D", "HIDDEN", "WINDOW", "CYCLES", "SPLIT", "ORDINARY", "LAMBDA", "STEPS",
     "SAMPLE", "CAP", "FORWARD", "KEPT", "CLIP", "MODE", "CUT", "EVAL_OUT", "PAIRS", "TRAIN_OUT", "SQUASH",
     "SCHEDULE", "NORM", "WARM", "FLOOR", "EVAL_EVERY", "NORMSTATE", "DECAY", "SAVE", "LOAD", "PRIOR",
     "TEACHER_IN", "TEACHER_OUT", "EVAL_POSITIONS", "HEAD_SPREAD", "WRAP", "HEAD_SCALE", "STATE_PROBE", "INJECT",
+    "PREHEAD", "EMB", "METRICS", "EVEN",
 ];
 /// The ranks of the backoff mixture the teacher is built from.
 const ORDER: usize = 5;
@@ -92,6 +93,11 @@ struct Net {
     head: Vec<f64>,
     /// The normalisation's gain, `d`.
     gain: Vec<f64>,
+    /// **What one cell of the tensor is worth.** The contraction divided by the number of cells the step read, so a
+    /// cell's weight was decided by how wide its band is and not by the text: the four- and five-dimensional steps,
+    /// which read more cells, added 0.2% and 0.05% of the state. Each cell carries its own weight now, started at one
+    /// over its band's width so the first step is the one the division gave, and learned from there.
+    wcell: Vec<f64>,
     /// The tensor, `cells by d by d`: the only place the three modes get a weight.
     t: Vec<f64>,
     /// The ordinary attention's two projections, `d by d` each; empty on the inter-dimensional arm.
@@ -101,9 +107,8 @@ struct Net {
     /// state it is added to is the same size or larger, so the state barely moves with the window; above one the window can
     /// move it.
     inject: f64,
-    /// Whether every step's output is re-measured to one length before it is added, so the five steps of a cycle move
-    /// the state by the same amount instead of one by 1.75 and the next by 0.009.
-    unit: bool,
+    /// Whether the head reads the state as it stands. Off puts a second measure back before the head.
+    prehead: bool,
     /// Whether the state is normalised between two cycles, with the gain the block already holds.
     norm_state: bool,
     /// Where the nonlinearity stands in the cycle. 0: nowhere, so the cycle is a linear map of the window and n cycles
@@ -122,6 +127,7 @@ impl Net {
             + self.gain.len()
             + self.t.len()
             + self.wq.len()
+            + self.wcell.len()
             + self.wk.len()
     }
     /// The fingerprint of the weights as they stand, so a run's first line names the point it started
@@ -129,8 +135,8 @@ impl Net {
     fn fingerprint(&self) -> String {
         let mut bytes = Vec::new();
         for field in [
-            &self.e, &self.w1, &self.w2, &self.wo, &self.head, &self.gain, &self.t, &self.wq,
-            &self.wk,
+            &self.e, &self.w1, &self.w2, &self.wo, &self.head, &self.gain, &self.wcell, &self.t,
+            &self.wq, &self.wk,
         ] {
             for w in field {
                 bytes.extend_from_slice(&w.to_le_bytes());
@@ -142,8 +148,8 @@ impl Net {
     fn flat(&self) -> Vec<f64> {
         let mut out = Vec::new();
         for field in [
-            &self.e, &self.w1, &self.w2, &self.wo, &self.head, &self.gain, &self.t, &self.wq,
-            &self.wk,
+            &self.e, &self.w1, &self.w2, &self.wo, &self.head, &self.gain, &self.wcell, &self.t,
+            &self.wq, &self.wk,
         ] {
             out.extend_from_slice(field);
         }
@@ -166,6 +172,7 @@ impl Net {
             &mut self.wo,
             &mut self.head,
             &mut self.gain,
+            &mut self.wcell,
             &mut self.t,
             &mut self.wq,
             &mut self.wk,
@@ -178,8 +185,8 @@ impl Net {
     }
     fn nonzero(&self) -> usize {
         [
-            &self.e, &self.w1, &self.w2, &self.wo, &self.head, &self.gain, &self.t, &self.wq,
-            &self.wk,
+            &self.e, &self.w1, &self.w2, &self.wo, &self.head, &self.gain, &self.wcell, &self.t,
+            &self.wq, &self.wk,
         ]
         .iter()
         .map(|v| v.iter().filter(|w| **w != 0.0).count())
@@ -195,6 +202,7 @@ struct Grads {
     wo: Vec<f64>,
     head: Vec<f64>,
     gain: Vec<f64>,
+    wcell: Vec<f64>,
     t: Vec<f64>,
     wq: Vec<f64>,
     wk: Vec<f64>,
@@ -209,6 +217,7 @@ impl Grads {
             wo: vec![0.0; net.wo.len()],
             head: vec![0.0; net.head.len()],
             gain: vec![0.0; net.gain.len()],
+            wcell: vec![0.0; net.wcell.len()],
             t: vec![0.0; net.t.len()],
             wq: vec![0.0; net.wq.len()],
             wk: vec![0.0; net.wk.len()],
@@ -239,10 +248,6 @@ struct Step {
     added: bool,
     /// Whether the step multiplies its taps together instead of contracting the tensor with them.
     product: bool,
-    /// What this step added to the state, at one length, and the reciprocal of the length it was measured from. The
-    /// backward needs both: the measure is not the identity, so the gradient comes back through `(I - yhat yhat^T)`.
-    unit: Vec<f64>,
-    inv: f64,
 }
 
 impl Step {
@@ -254,8 +259,6 @@ impl Step {
             out: Vec::new(),
             added: true,
             product: false,
-            unit: Vec::new(),
-            inv: 1.0,
         }
     }
     fn push(&mut self, cell: usize, row: &[f64], source: Source) {
@@ -339,8 +342,8 @@ fn conv_forward(net: &Net, step: &Step) -> Vec<f64> {
         return y;
     }
     let mut y = vec![0.0f64; d];
-    let scale = 1.0 / step.len().max(1) as f64;
     for (k, row) in step.rows.iter().enumerate() {
+        let scale = net.wcell[step.cells[k]];
         let base = step.cells[k] * d * d;
         for (i, out) in y.iter_mut().enumerate() {
             let w = &net.t[base + i * d..base + i * d + d];
@@ -357,7 +360,14 @@ fn conv_forward(net: &Net, step: &Step) -> Vec<f64> {
 }
 
 /// The same step backwards: the tensor's gradient and one gradient per tap.
-fn conv_backward(net: &Net, step: &Step, dy: &[f64], dt: &mut [f64], dtaps: &mut [Vec<f64>]) {
+fn conv_backward(
+    net: &Net,
+    step: &Step,
+    dy: &[f64],
+    dt: &mut [f64],
+    dtaps: &mut [Vec<f64>],
+    dwcell: &mut [f64],
+) {
     let d = net.d;
     if step.product {
         for (k, tap) in dtaps.iter_mut().enumerate() {
@@ -375,11 +385,19 @@ fn conv_backward(net: &Net, step: &Step, dy: &[f64], dt: &mut [f64], dtaps: &mut
         }
         return;
     }
-    let scale = 1.0 / step.len().max(1) as f64;
     for (k, row) in step.rows.iter().enumerate() {
+        let scale = net.wcell[step.cells[k]];
         let base = step.cells[k] * d * d;
         let tap = &mut dtaps[k];
+        let mut dscale = 0.0f64;
         for (i, dyi) in dy.iter().enumerate() {
+            // The weight's own gradient is the contraction before the weight scaled it.
+            let raw: f64 = net.t[base + i * d..base + i * d + d]
+                .iter()
+                .zip(row.iter())
+                .map(|(a, b)| a * b)
+                .sum();
+            dscale += dyi * raw;
             let moved = dyi * scale;
             if moved == 0.0 {
                 continue;
@@ -389,6 +407,7 @@ fn conv_backward(net: &Net, step: &Step, dy: &[f64], dt: &mut [f64], dtaps: &mut
                 tap[j] += moved * net.t[base + i * d + j];
             }
         }
+        dwcell[step.cells[k]] += dscale;
     }
 }
 
@@ -472,23 +491,6 @@ fn mode_range(mode: usize, cells: usize, split: bool) -> (usize, usize) {
 fn tracing() -> bool {
     static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *TRACE.get_or_init(|| std::env::var("METRICS").is_ok())
-}
-
-/// **A step's output at one length.** The five steps of a cycle read the same tensor but not the same rows, so their
-/// outputs come out at wildly different sizes: the two-dimensional step added 1.75 to the state and the four- and
-/// five-dimensional steps added 0.027 and 0.009, which is no contribution at all. Re-measuring each step to unit
-/// length before the injection makes every step move the state by the same amount, and leaves the size of the move to
-/// `INJECT`, where it is a knob and not an accident of a contraction's row count.
-fn measure_step(step: &mut Step, y: &[f64], on: bool) -> Vec<f64> {
-    if !on {
-        step.inv = 1.0;
-        step.unit = y.to_vec();
-        return step.unit.clone();
-    }
-    let inv = 1.0 / norm_of(y).max(1e-12);
-    step.inv = inv;
-    step.unit = y.iter().map(|value| value * inv).collect();
-    step.unit.clone()
 }
 
 /// Whether the input row is built from two parts re-measured to one length each. Read once, so the backward reads the
@@ -694,7 +696,7 @@ fn forward(net: &Net, codes: &[u32], prior: Option<&[f64]>) -> Cache {
                     }
                     let y = conv_forward(net, &two);
                     let before_step = norm_of(&state);
-                    let added = measure_step(&mut two, &y, net.unit);
+                    let added = y.clone();
                     let injection = added
                         .iter()
                         .map(|b| (net.inject * b) * (net.inject * b))
@@ -730,7 +732,7 @@ fn forward(net: &Net, codes: &[u32], prior: Option<&[f64]>) -> Cache {
                     }
                     let y = conv_forward(net, &four);
                     let before_step = norm_of(&state);
-                    let added = measure_step(&mut four, &y, net.unit);
+                    let added = y.clone();
                     let injection = added
                         .iter()
                         .map(|b| (net.inject * b) * (net.inject * b))
@@ -776,7 +778,7 @@ fn forward(net: &Net, codes: &[u32], prior: Option<&[f64]>) -> Cache {
                     }
                     let y = conv_forward(net, &five);
                     let before_step = norm_of(&state);
-                    let added = measure_step(&mut five, &y, net.unit);
+                    let added = y.clone();
                     let injection = added
                         .iter()
                         .map(|b| (net.inject * b) * (net.inject * b))
@@ -806,7 +808,7 @@ fn forward(net: &Net, codes: &[u32], prior: Option<&[f64]>) -> Cache {
                     }
                     let y = conv_forward(net, &three);
                     let before_step = norm_of(&state);
-                    let added = measure_step(&mut three, &y, net.unit);
+                    let added = y.clone();
                     let injection = added
                         .iter()
                         .map(|b| (net.inject * b) * (net.inject * b))
@@ -855,7 +857,14 @@ fn forward(net: &Net, codes: &[u32], prior: Option<&[f64]>) -> Cache {
             norm_of(&state)
         );
     }
-    let (hn, hn_inv) = norm_forward(&state, &net.gain);
+    // **The state as it stands, or measured once more.** The row is normalised on the way in, and the state before the
+    // head is measured again. Skipping the second measure was the candidate: on 2,191 positions it prices 8.3926 after
+    // 4,000 steps against 7.8905 with it, so the measure stays and `PREHEAD=1` is the arm that leaves it out.
+    let (hn, hn_inv) = if net.prehead {
+        (state.clone(), 1.0)
+    } else {
+        norm_forward(&state, &net.gain)
+    };
     if tracing() {
         println!(
             "METRICS|after the normalisation before the head|{:.4}|measured",
@@ -956,9 +965,11 @@ fn loss_and_grads(
         }
     }
     let mut dstate = mat_tvec(&net.head, &dz, d);
-    let mut dhn = vec![0.0f64; d];
-    norm_backward(&dstate, &cache.hn, &net.gain, cache.hn_inv, &mut dhn, &mut g.gain);
-    dstate = dhn;
+    if !net.prehead {
+        let mut dhn = vec![0.0f64; d];
+        norm_backward(&dstate, &cache.hn, &net.gain, cache.hn_inv, &mut dhn, &mut g.gain);
+        dstate = dhn;
+    }
     // The cycle backwards, one step at a time.
     let mut dstep: Vec<Vec<f64>> = vec![vec![0.0f64; d]; cache.steps.len()];
     let mut dh = vec![0.0f64; l * d];
@@ -982,24 +993,7 @@ fn loss_and_grads(
         }
         // The step's output went into the state at `inject`, so the gradient comes back at the same factor.
         let mut dy = if cache.steps[t].added {
-            let step = &cache.steps[t];
-            if net.unit {
-                // The step was added at unit length, so the gradient comes back through `(I - yhat yhat^T) / |y|`:
-                // the part of the gradient along the step's own direction does not move it, only what is across.
-                let along: f64 = dstate
-                    .iter()
-                    .zip(step.unit.iter())
-                    .map(|(d, u)| d * u)
-                    .sum();
-                let scale = net.inject * step.inv;
-                dstate
-                    .iter()
-                    .zip(step.unit.iter())
-                    .map(|(d, u)| scale * (d - u * along))
-                    .collect()
-            } else {
-                dstate.iter().map(|d| d * net.inject).collect()
-            }
+            dstate.iter().map(|d| d * net.inject).collect()
         } else {
             vec![0.0f64; d]
         };
@@ -1007,7 +1001,7 @@ fn loss_and_grads(
             *slot += v;
         }
         let mut dtaps = vec![vec![0.0f64; d]; cache.steps[t].len()];
-        conv_backward(net, &cache.steps[t], &dy, &mut g.t, &mut dtaps);
+        conv_backward(net, &cache.steps[t], &dy, &mut g.t, &mut dtaps, &mut g.wcell);
         for (k, source) in cache.steps[t].sources.iter().enumerate() {
             match source {
                 Source::Window(c) => {
@@ -1885,7 +1879,10 @@ pub fn run() {
     let cap_setting = number("CAP", 0);
     // **The cut.** How many steps of the cycle the backward pass reads, so a step's memory and work
     // are bounded by this number and not by how many times the cycle is repeated.
-    let kept = number("KEPT", 8).max(1);
+    // **The cut covers the cycle.** A cycle is five steps, so `KEPT=8` with two cycles left the second cycle outside
+    // the backward pass and its steps carried no gradient at all: the run trained half a block and priced all of it.
+    let per_cycle = if std::env::var("MODE").is_ok() { 1 } else { 5 };
+    let kept = number("KEPT", 8).max(1).max(per_cycle * cycles);
     // **The clip.** The gradient's norm is cut at this value before the step, so one position cannot
     // move the weights by more than the clip allows.
     // **The schedule and the norm.** A fixed rate on thirty thousand weights walks the model off the price it started
@@ -1923,7 +1920,7 @@ pub fn run() {
     // **The scale of the head.** The head's entries start at 0.025 and the row entering it is normalised, so the logits
     // start at a tenth of a nat: the softmax is nearly flat and the price sits at `log2(alphabet)` however right the
     // ranking is. `HEAD_SCALE` multiplies the initialisation, and the run prints the logits it produced.
-    let unit: bool = std::env::var("UNIT").map_or(true, |value| value != "0");
+    let prehead: bool = std::env::var("PREHEAD").is_ok_and(|value| value != "0");
     let inject: f64 = std::env::var("INJECT")
         .ok()
         .and_then(|v| v.parse().ok())
@@ -1968,11 +1965,21 @@ pub fn run() {
             .map(|i| head_scale * (spark(seed, 4, i % d) + spread * spark(seed, 7, i)))
             .collect(),
         gain: (0..d).map(|i| 1.0 + spark(seed, 5, i)).collect(),
+        wcell: {
+            let mut w = vec![0.0f64; cells];
+            for (from, to) in ranges(cells) {
+                let one = 1.0 / (to - from).max(1) as f64;
+                for slot in w.iter_mut().take(to).skip(from) {
+                    *slot = one;
+                }
+            }
+            w
+        },
         t: (0..cells * d * d).map(|i| spark(seed, 6, i)).collect(),
         wq: if ordinary { vec![0.0f64; d * d] } else { Vec::new() },
         wk: if ordinary { vec![0.0f64; d * d] } else { Vec::new() },
         inject,
-        unit,
+        prehead,
         norm_state,
         squash,
     };
@@ -2181,6 +2188,7 @@ pub fn run() {
         if done == 1 {
             let lengths = [
                 ("e", &g.e),
+                ("wcell", &g.wcell),
                 ("w1", &g.w1),
                 ("w2", &g.w2),
                 ("wo", &g.wo),
@@ -2201,7 +2209,7 @@ pub fn run() {
         }
         // The clip: the norm of the whole gradient, cut at `clip` before anything moves.
         let mut norm = 0.0f64;
-        for field in [&g.e, &g.w1, &g.w2, &g.wo, &g.head, &g.gain, &g.t, &g.wq, &g.wk] {
+        for field in [&g.e, &g.w1, &g.w2, &g.wo, &g.head, &g.gain, &g.wcell, &g.t, &g.wq, &g.wk] {
             norm += field.iter().map(|d| d * d).sum::<f64>();
         }
         let norm = norm.sqrt();
@@ -2232,6 +2240,7 @@ pub fn run() {
             (&mut net.wo, &g.wo),
             (&mut net.head, &g.head),
             (&mut net.gain, &g.gain),
+            (&mut net.wcell, &g.wcell),
             (&mut net.t, &g.t),
             (&mut net.wq, &g.wq),
             (&mut net.wk, &g.wk),
@@ -2444,6 +2453,7 @@ mod tests {
                 .map(|i| 0.19 * ((i % 7) as f64 - 3.0) + 0.13 * (i as f64))
                 .collect(),
             gain: (0..d).map(|i| 0.9 + 0.1 * i as f64).collect(),
+            wcell: vec![1.0; cells],
             t: (0..cells * d * d)
                 .map(|i| 0.07 * ((i % 11) as f64 - 5.0) + 0.01 * (i as f64))
                 .collect(),
@@ -2458,7 +2468,7 @@ mod tests {
                 Vec::new()
             },
             inject: 1.0,
-            unit: false,
+            prehead: false,
             norm_state: false,
             squash: 0,
         }
