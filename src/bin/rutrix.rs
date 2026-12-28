@@ -19,6 +19,7 @@
 //!     CORPUS=/tmp/corpus/slice24.txt EVAL=/tmp/corpus/w100k24.txt ./target/release/rutrix inequalities
 //!     CORPUS=/tmp/corpus/slice24.txt EVAL=/tmp/corpus/w100k24.txt ./target/release/rutrix matrix
 //!     CORPUS=/tmp/corpus/slice24.txt EVAL=/tmp/corpus/w100k24.txt ./target/release/rutrix kn
+//!     CORPUS=/tmp/corpus/slice24.txt EVAL=/tmp/corpus/w100k24.txt ./target/release/rutrix dims
 //!     CORPUS=/tmp/corpus/slice24.txt EVAL=/tmp/corpus/w100k24.txt ./target/release/rutrix chain
 //!     CORPUS=/tmp/corpus/slice24.txt EVAL=/tmp/corpus/w100k24.txt ./target/release/rutrix parts
 //!     CORPUS=/tmp/corpus/slice24.txt EVAL=/tmp/corpus/w100k24.txt ./target/release/rutrix blend
@@ -1975,6 +1976,322 @@ pub fn pair_chain() {
     );
 }
 
+/// The contract at one level. The row of the context gives the word a weight: its count in the row, capped
+/// from below at zero by the level's discount, over the row's total. The mass the cap removes is given to the
+/// level below by the row's cell count, so the word's weight from the row is that share times the prior the
+/// level below gives it. The row's total is the normaliser `Z`: it is what makes the weights sum to one over
+/// the vocabulary, which is why nothing else has to be divided out. A row that does not exist contributes no
+/// weight of its own and the level below is the whole answer.
+fn level_contract(
+    row: &[(u32, u32)],
+    row_total: u64,
+    row_cells: u64,
+    discount: f64,
+    prior: &[f64],
+    into: &mut [f64],
+) {
+    if row_total == 0 {
+        into.copy_from_slice(prior);
+        return;
+    }
+    let share = discount * row_cells as f64 / row_total as f64;
+    for (k, value) in into.iter_mut().enumerate() {
+        *value = share * prior[k];
+    }
+    for (column, count) in row {
+        into[*column as usize] += (f64::from(*count) - discount).max(0.0) / row_total as f64;
+    }
+}
+
+/// The chain written as one contract at each level, and the gain of each level measured on its own. The contract
+/// is the same shape at every level: the row of the context gives the word a weight, the word carries its own
+/// prior, and the total normalises the product. Adding a word of context adds one row and one level, and each
+/// level is written out here separately so its gain and its cost can be read on its own.
+pub fn dimensions() {
+    let (corpus_path, corpus, eval_path, eval, seed) = texts();
+    println!(
+        "SETTINGS|corpus {corpus_path} sha {} {} bytes|eval {eval_path} sha {} {} bytes|seed {seed}|the vocabulary is every distinct word of the corpus|the contract at level L is: the weight of the word in the row of the L words before it, over the row's total, discounted by that level's discount, plus the discount times the row's cells over the row's total times the contract of the level below, and the level below one is the word's own prior, its appearance share of the corpus's cells|each level's discount is measured on that level's own cells, the cells seen once over the cells seen once plus twice the cells seen twice|each level is measured on the same positions and the same true word|no threshold and no constant is chosen by hand|sampled every {SAMPLE}th position from the first, the first position excluded, and only those whose true word is in the vocabulary|measured",
+        sha256(&corpus),
+        corpus.len(),
+        sha256(&eval),
+        eval.len()
+    );
+
+    let train_words = words_of(&corpus);
+    let held_words = words_of(&eval);
+    let model = count_model(&train_words);
+    let count_of_words = model.vocabulary.len();
+    let mut index: HashMap<&str, u32> = HashMap::new();
+    for (k, word) in model.vocabulary.iter().enumerate() {
+        index.insert(word.as_str(), k as u32);
+    }
+    let unknown = u32::MAX;
+    let index_of = |w: &str| -> u32 { index.get(w).copied().unwrap_or(unknown) };
+    let started = std::time::Instant::now();
+
+    // Level one: the row of the word before.
+    let mut one_keys: Vec<u32> = Vec::new();
+    let mut one_start: Vec<u32> = Vec::new();
+    let mut one_cells: Vec<(u32, u32)> = Vec::new();
+    let mut continuation: Vec<u64> = vec![0; count_of_words];
+    for (row_number, row) in model.rows.iter().enumerate() {
+        one_keys.push(row_number as u32);
+        one_start.push(one_cells.len() as u32);
+        for (column, count) in row {
+            one_cells.push((*column, *count));
+            continuation[*column as usize] += 1;
+        }
+    }
+    one_start.push(one_cells.len() as u32);
+    let one_row = |key: u32| -> Option<(usize, usize)> {
+        let at = one_keys.binary_search(&key).ok()?;
+        Some((one_start[at] as usize, one_start[at + 1] as usize))
+    };
+
+    // Level two: the row of the two words before.
+    let mut pairs: Vec<(u32, u32, u32)> = Vec::with_capacity(train_words.len());
+    for at in 2..train_words.len() {
+        let u = index_of(&train_words[at - 2]);
+        let v = index_of(&train_words[at - 1]);
+        let w = index_of(&train_words[at]);
+        if u != unknown && v != unknown && w != unknown {
+            pairs.push((u, v, w));
+        }
+    }
+    pairs.sort_unstable();
+    let mut two_keys: Vec<(u32, u32)> = Vec::new();
+    let mut two_start: Vec<u32> = Vec::new();
+    let mut two_cells: Vec<(u32, u32)> = Vec::new();
+    let mut at = 0usize;
+    while at < pairs.len() {
+        let (u, v, _) = pairs[at];
+        two_keys.push((u, v));
+        two_start.push(two_cells.len() as u32);
+        let row_start = two_cells.len();
+        let mut cursor = at;
+        while cursor < pairs.len() && pairs[cursor].0 == u && pairs[cursor].1 == v {
+            let column = pairs[cursor].2;
+            let same = two_cells.len() > row_start
+                && two_cells.last().is_some_and(|(last, _)| *last == column);
+            if same {
+                if let Some((_, count)) = two_cells.last_mut() {
+                    *count += 1;
+                }
+            } else {
+                two_cells.push((column, 1));
+            }
+            cursor += 1;
+        }
+        at = cursor;
+    }
+    two_start.push(two_cells.len() as u32);
+    let two_positions = pairs.len();
+    drop(pairs);
+    let two_row = |u: u32, v: u32| -> Option<(usize, usize)> {
+        let at = two_keys.binary_search(&(u, v)).ok()?;
+        Some((two_start[at] as usize, two_start[at + 1] as usize))
+    };
+
+    // Level three: the row of the three words before.
+    let mut triples: Vec<(u32, u32, u32, u32)> = Vec::with_capacity(train_words.len());
+    for at in 3..train_words.len() {
+        let u = index_of(&train_words[at - 3]);
+        let v = index_of(&train_words[at - 2]);
+        let x = index_of(&train_words[at - 1]);
+        let w = index_of(&train_words[at]);
+        if u != unknown && v != unknown && x != unknown && w != unknown {
+            triples.push((u, v, x, w));
+        }
+    }
+    triples.sort_unstable();
+    let mut three_keys: Vec<(u32, u32, u32)> = Vec::new();
+    let mut three_start: Vec<u32> = Vec::new();
+    let mut three_cells: Vec<(u32, u32)> = Vec::new();
+    let mut at = 0usize;
+    while at < triples.len() {
+        let (u, v, x, _) = triples[at];
+        three_keys.push((u, v, x));
+        three_start.push(three_cells.len() as u32);
+        let row_start = three_cells.len();
+        let mut cursor = at;
+        while cursor < triples.len()
+            && triples[cursor].0 == u
+            && triples[cursor].1 == v
+            && triples[cursor].2 == x
+        {
+            let column = triples[cursor].3;
+            let same = three_cells.len() > row_start
+                && three_cells.last().is_some_and(|(last, _)| *last == column);
+            if same {
+                if let Some((_, count)) = three_cells.last_mut() {
+                    *count += 1;
+                }
+            } else {
+                three_cells.push((column, 1));
+            }
+            cursor += 1;
+        }
+        at = cursor;
+    }
+    three_start.push(three_cells.len() as u32);
+    let three_positions = triples.len();
+    drop(triples);
+    let three_row = |u: u32, v: u32, x: u32| -> Option<(usize, usize)> {
+        let at = three_keys.binary_search(&(u, v, x)).ok()?;
+        Some((three_start[at] as usize, three_start[at + 1] as usize))
+    };
+
+    let mut cells_seen = [[0u64; 3]; 3];
+    let mut cells_of = [0u64; 3];
+    for level in 0..3 {
+        let slice: &[(u32, u32)] = match level {
+            0 => &one_cells,
+            1 => &two_cells,
+            _ => &three_cells,
+        };
+        cells_of[level] = slice.len() as u64;
+        for (_, count) in slice {
+            match count {
+                1 => cells_seen[level][0] += 1,
+                2 => cells_seen[level][1] += 1,
+                _ => cells_seen[level][2] += 1,
+            }
+        }
+    }
+    let discounts: Vec<f64> = (0..3)
+        .map(|level| {
+            cells_seen[level][0] as f64
+                / (cells_seen[level][0] + 2 * cells_seen[level][1]).max(1) as f64
+        })
+        .collect();
+    let rows_of = [one_keys.len(), two_keys.len(), three_keys.len()];
+    for level in 0..3 {
+        println!(
+            "LEVEL|{}|{} rows|{} cells|{} seen once|{} seen twice|{} seen more|discount {:.6}|measured",
+            level + 1,
+            rows_of[level],
+            cells_of[level],
+            cells_seen[level][0],
+            cells_seen[level][1],
+            cells_seen[level][2],
+            discounts[level]
+        );
+    }
+    println!(
+        "CORPUS|{two_positions} positions with two words before|{three_positions} positions with three words before|measured"
+    );
+
+    let prior: Vec<f64> = (0..count_of_words)
+        .map(|k| continuation[k] as f64 / one_cells.len() as f64)
+        .collect();
+    let cells_total: u64 = one_cells.len() as u64 + two_cells.len() as u64 + three_cells.len() as u64;
+    let mut values: [Vec<f64>; 3] = [
+        vec![0.0; count_of_words],
+        vec![0.0; count_of_words],
+        vec![0.0; count_of_words],
+    ];
+    let mut entropies = [0.0f64; 3];
+    let mut picks = [0usize; 3];
+    let mut ranks: [Vec<u32>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+    let mut positions = 0usize;
+    let mut work = [0u64; 3];
+    for at in 3..held_words.len() {
+        if at % SAMPLE != 0 || !index.contains_key(held_words[at].as_str()) {
+            continue;
+        }
+        positions += 1;
+        let u = index_of(&held_words[at - 3]);
+        let v = index_of(&held_words[at - 2]);
+        let x = index_of(&held_words[at - 1]);
+        let target = index[held_words[at].as_str()] as usize;
+
+        // The row of the word before: its total, its cells, and the row itself.
+        let mut first_total = 0u64;
+        let mut first_cells = 0u64;
+        let mut first: &[(u32, u32)] = &[];
+        let first_row = if x != unknown { one_row(x) } else { None };
+        if let Some((from, to)) = first_row {
+            first = &one_cells[from..to];
+            first_cells = (to - from) as u64;
+            first_total = first.iter().map(|(_, count)| u64::from(*count)).sum();
+        }
+        let second_row = if v != unknown && x != unknown {
+            two_row(v, x)
+        } else {
+            None
+        };
+        let mut second_total = 0u64;
+        let mut second_cells = 0u64;
+        let mut second: &[(u32, u32)] = &[];
+        if let Some((from, to)) = second_row {
+            second = &two_cells[from..to];
+            second_cells = (to - from) as u64;
+            second_total = second.iter().map(|(_, count)| u64::from(*count)).sum();
+        }
+        let third_row = if u != unknown && v != unknown && x != unknown {
+            three_row(u, v, x)
+        } else {
+            None
+        };
+        let mut third_total = 0u64;
+        let mut third_cells = 0u64;
+        let mut third: &[(u32, u32)] = &[];
+        if let Some((from, to)) = third_row {
+            third = &three_cells[from..to];
+            third_cells = (to - from) as u64;
+            third_total = third.iter().map(|(_, count)| u64::from(*count)).sum();
+        }
+
+        // Each level is its own contract, written out once: level one against the word's own prior, level two
+        // against level one, level three against level two.
+        let (head, tail) = values.split_at_mut(1);
+        level_contract(first, first_total, first_cells, discounts[0], &prior, &mut head[0]);
+        let (middle, last) = tail.split_at_mut(1);
+        level_contract(second, second_total, second_cells, discounts[1], &head[0], &mut middle[0]);
+        level_contract(third, third_total, third_cells, discounts[2], &middle[0], &mut last[0]);
+        work[0] += first_cells + count_of_words as u64;
+        work[1] += first_cells + second_cells + 2 * count_of_words as u64;
+        work[2] += first_cells + second_cells + third_cells + 3 * count_of_words as u64;
+        for level in 0..3 {
+            let probability = values[level][target];
+            entropies[level] -= probability.log2();
+            let mut better = 0u32;
+            for (k, value) in values[level].iter().enumerate() {
+                if *value > probability || (*value == probability && k < target) {
+                    better += 1;
+                }
+            }
+            ranks[level].push(better + 1);
+            if better == 0 {
+                picks[level] += 1;
+            }
+        }
+    }
+    let spent = started.elapsed().as_secs_f64();
+    let mut previous: Option<f64> = None;
+    for level in 0..3 {
+        ranks[level].sort_unstable();
+        let median = ranks[level][ranks[level].len() / 2];
+        let entropy = entropies[level] / positions as f64;
+        let step = match previous {
+            Some(before) => format!("{:.4} better than the level before", before - entropy),
+            None => "the first level".to_string(),
+        };
+        println!(
+            "DIM|{} words of context|H {entropy:.4}|top-1 {} of {positions}|median rank {median}|{step}|measured",
+            level + 1,
+            picks[level]
+        );
+        println!(
+            "DIMCOST|{} words of context|{} operations per position|measured",
+            level + 1,
+            work[level] / positions as u64
+        );
+        previous = Some(entropy);
+    }
+    println!("DIMTOTAL|{cells_total} cells in the three levels|{spent:.1} s|measured");
+}
+
 /// The encoder and the decoder together: every word of the corpus through the points and back, counted.
 pub fn roundtrip() {
     let (corpus_path, corpus, _, _, _) = texts();
@@ -2001,6 +2318,7 @@ fn main() {
         Some("inequalities") => model::inequalities(),
         Some("matrix") => model::matrix(),
         Some("kn") => model::kneser_ney(),
+        Some("dims") => model::dimensions(),
         Some("chain") => model::pair_chain(),
         Some("parts") => model::discount_parts(),
         Some("blend") => model::blend(),
