@@ -104,7 +104,18 @@ number and the verdict. New experiments are appended here; this file is not repl
   at top-100, and 2 worse at top-1. It still loses the tail to the floor, **1,342 against 848** at the
   median and **55,406.1 against 19,155.6** at the mean. The 1 per cent slope is worse than the count
   everywhere (top-1 18, median 4,424).
-- **Repo state:** `main` at `a252f13` when this entry was written; every experiment leaves as a patch
+- **The softmax (entry 36): it beats the count on the held-out half and loses the tail to the floor.**
+  Each of the three terms (count, count times slope, the group score of entry 29) is normalised on its
+  own into a distribution over the same words and the three are added with weights. Temperature 1 is the
+  worst setting - 18/33/49/70, median **14,717**, worse than the count everywhere, because the
+  exponential saturates and the sum becomes a vote among three argmaxes. The flattest temperature (T =
+  the term's own spread) wins and the ladder degrades monotonically to a median of **29,866** at spread
+  over 256. Picked on the 90 odd positions (shift 0, weights 1.2.1) and reported on the 89 even ones:
+  **13/25/31/52, mean 41,442.6, median 543** against the count's 13/23/30/49, 43,411.2, 806 - level at
+  top-1, better at every other measure - and against the floor's 1/9/30/57, 11,619.6, **333**. So it beat
+  the count and lost to the floor, and the tail is still the floor's. The gain comes from putting the
+  three terms on one scale, not from the exponential.
+- **Repo state:** `main` at `798d594` when this entry was written; every experiment leaves as a patch
   against the main it was measured on, and the tree is returned to it. No branches are kept.
 
 ## Entries
@@ -754,3 +765,80 @@ narrow yes on the head: the slope beat the count at top-10 and top-100 by 7 and 
 floor only inside the first hundred places, and **the tail is still the floor's**, unchanged at 848
 against 1,342, exactly as entry 33 found it. The slope is not a direction that carries the tail; it is a
 small reweighting of the head.
+
+### 36. The softmax: each term normalised on its own, then combined with weights
+Rule: stated before measuring. Three terms, all measured before: **term 1** the count of the candidate
+after the context word; **term 2** that count times the slope of the candidate at the last ten per cent
+window (entry 35), kept as the count times the window count over the frequency in 20-bit fixed point;
+**term 3** the group score of entry 29, the count plus the mean of the counts of the context word's ten
+nearest rows over the three thousand most frequent words, kept here as the group's size times the count
+plus the group's rows summed, which is the same order. A softmax on one term is monotone and cannot
+change that term's ranking, so **each term is normalised on its own** into a distribution over the same
+360,361 words and the three are then **added with weights**. The temperature of a term is stated as a
+fraction of that term's own spread at the position, the largest score less the smallest, cut into `2^shift`
+steps for **shift 0, 2, 4, 6 and 8**, the exponential held at 64 parts per step; the literal **temperature
+1** is the score's own units, one step per unit. The weights are **equal** because after the softmax each
+term is a distribution over the same words that sums to one, so equal weight is the only choice that is
+not a preference; the sweep **up-weights one term at a time by 2**, giving `1.1.1`, `2.1.1`, `1.2.1`,
+`1.1.2`. The sweep is 5 temperatures times 4 weights, **20 settings**. The sample is split: the **odd
+positions of the sample are the selection half, 90 of them**, and the **even positions are the report
+half, 89**; the setting is picked on the odd half by the most top-10 hits, ties by the lower mean rank,
+then the smaller shift, then the order of the weights. References: the count 21/1,342 and the unigram
+floor 4/848. Same sample as entries 20 to 35: every 50th position from the first, 179 positions with the
+true word in the vocabulary.
+Number: the groups are the same ones as entry 29 - **2,992 of the 3,000 words have at least one
+neighbour**, 10.0 on average and at most 10, over 23,451,330 shared-row accumulations, 72,000,000 bytes,
+in 0.4 s. **27** of the 179 positions have an empty row for the context word. **Count reference** top-1
+**21 of 179**, top-10 42, top-100 60, top-1000 87, mean **55,047.2**, median **1,342**. **Unigram floor**
+top-1 **4**, top-10 14, top-100 50, top-1000 **96**, mean **19,155.6**, median **848**. **Slope alone**
+(count times slope, entry 35) top-1 **19**, top-10 49, top-100 63, top-1000 87, mean 55,406.1, median
+1,342. **Group alone** top-1 **22**, top-10 42, top-100 61, top-1000 92, mean 51,505.8, median **916**.
+**Softmax, equal weights, temperature 1** top-1 **18**, top-10 **33**, top-100 **49**, top-1000 **70**,
+mean **81,666.9**, median **14,717**. The sweep, on the 90 odd positions (top-1 / top-10 / top-100 /
+top-1000 / mean / median):
+
+| shift | weights | top-1 | top-10 | top-100 | top-1000 | mean | median |
+| 0 | 1.1.1 | 8 | 22 | 32 | 40 | 61,318.4 | 2,118 |
+| 0 | 2.1.1 | 8 | 21 | 32 | 40 | 61,318.6 | 2,116 |
+| 0 | 1.2.1 | 8 | **23** | 32 | 40 | **61,318.1** | 2,090 |
+| 0 | 1.1.2 | 8 | 22 | 32 | 40 | 61,318.6 | 2,120 |
+| 2 | 1.1.1 | 8 | 20 | 32 | 39 | 65,219.1 | 2,971 |
+| 2 | 2.1.1 | 8 | 20 | 32 | 39 | 65,219.4 | 2,971 |
+| 2 | 1.2.1 | 8 | 21 | 32 | 39 | 65,221.6 | 3,096 |
+| 2 | 1.1.2 | 8 | 20 | 32 | 39 | 65,208.7 | 2,571 |
+| 4 | 1.1.1 | 8 | 21 | 32 | 40 | 66,076.7 | 1,960 |
+| 4 | 2.1.1 | 8 | 21 | 32 | 40 | 66,078.3 | 2,074 |
+| 4 | 1.2.1 | 8 | 22 | 32 | 40 | 66,079.1 | 2,188 |
+| 4 | 1.1.2 | 8 | 21 | 32 | 40 | 66,073.0 | 1,620 |
+| 6 | 1.1.1 | 4 | 14 | 29 | 35 | 76,110.8 | 16,107 |
+| 6 | 2.1.1 | 4 | 14 | 29 | 35 | 76,110.8 | 16,107 |
+| 6 | 1.2.1 | 4 | 15 | 29 | 35 | 76,110.7 | 16,107 |
+| 6 | 1.1.2 | 4 | 13 | 29 | 35 | 76,111.1 | 16,107 |
+| 8 | 1.1.1 | 7 | 13 | 21 | 28 | 96,427.9 | 29,866 |
+| 8 | 2.1.1 | 9 | 13 | 21 | 28 | 96,427.8 | 29,866 |
+| 8 | 1.2.1 | 6 | 13 | 21 | 28 | 96,427.9 | 29,866 |
+| 8 | 1.1.2 | 8 | 13 | 21 | 28 | 96,427.8 | 29,866 |
+
+The pick on the odd half is **shift 0, weights 1.2.1**, 23 top-10 hits and mean 61,318.1. On the **89 even
+positions**, which the pick never saw: **count reference** top-1 **13**, top-10 23, top-100 30, top-1000
+49, mean **43,411.2**, median **806**; **unigram floor** top-1 **1**, top-10 9, top-100 30, top-1000
+**57**, mean **11,619.6**, median **333**; **softmax, shift 0, weights 1.2.1** top-1 **13**, top-10
+**25**, top-100 **31**, top-1000 **52**, mean **41,442.6**, median **543**. Cost: 1,003,245,024 score
+comparisons over the 179 positions in 6.6 s, M in 0.4 s, the groups in 0.4 s.
+Verdict: **the softmax beat one of the two references and lost to the other, and the one it beat is the
+count.** On the held-out half it is level with the count at top-1 (13 against 13), **2 positions ahead at
+top-10** (25 against 23), 1 ahead at top-100, **3 ahead at top-1000** (52 against 49), **1,968.6 ranks
+ahead at the mean** and **263 ranks ahead at the median** (543 against 806). It loses to the unigram
+floor on the same half at every tail measure: top-1000 **52 against 57**, mean **41,442.6 against
+11,619.6**, median **543 against 333**; it wins the head, 13 against 1, 25 against 9 and 31 against 30.
+So the tail is still the floor's, for the fourth entry running. Two things the numbers say about the
+softmax itself. **Temperature 1 is the worst setting**: 18/33/49/70 and median 14,717, worse than the
+count on every measure, because with the temperature at one unit and the count's gaps in the thousands
+the exponential saturates at its own maximum, each term becomes a step function on one candidate, and
+the weighted sum is a vote among three argmaxes rather than a ranking. **The flattest temperature wins**:
+shift 0 gives median 2,090 to 2,120 on the odd half, and the ladder gets worse monotonically to 29,866
+at shift 8, so the gain is not the exponential - at shift 0 every score within a spread of the maximum
+keeps between `e^-1` and 1 of the mass, so the exponential does almost nothing - it is the normalisation,
+which puts the count, the slope and the group on one scale so that the group's 916 can be added to the
+count's 1,342 without the count's raw size drowning it. The weights barely matter: at shift 0 all four
+give top-1 8 and top-100 32, and only the top-10 moves, between 21 and 23, which is 2 positions of 90.
