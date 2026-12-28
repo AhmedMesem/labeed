@@ -3406,3 +3406,48 @@ come out here too: `0.0839,0.0839,0.2037,0.2690,0.3595` on characters against th
 
 **Checked.** Build, `cargo clippy --all-targets -- -D warnings` 0 errors, `cargo test --release`, the Arabic pair on bytes
 and on characters, `abcd` on the forward eval, `abab`, and the same pair at order three.
+
+## 119 - the floor is regular: no symbol costs infinity
+
+**The shape.** The unigram's price becomes `(count + smoothing) / (total + smoothing * alphabet)`, and a symbol the corpus
+never showed reads the same formula with a count of zero instead of skipping the rank. The higher ranks keep their own
+backoff, so a context that contains the unseen symbol falls to the rank below until the floor answers it. `SMOOTH` sets the
+alpha and defaults to 0.5, which is the constant the unigram already carried, so the floor changes nothing on a file whose
+symbols are all in the training alphabet. Every run of this path now prints `INIT`, the price with the weights flat at `1/order`
+before any learning, so movement is read against where it started.
+
+**The numbers, order five, five variables.** Arabic at the character level (`slice24` into `w100k24`, 55,483 positions):
+**2.7969 bits a symbol before this entry and 2.7966 after**, weights unchanged at
+`0.0794,0.0794,0.2016,0.2743,0.3653`, and `INIT` reads **3.1335**. At the byte level (`BYTES=1`, 99,995 positions) the
+price is **2.1550 bits a byte** before and after, `INIT` reads **2.4737**, and the weights are
+`0.0816,0.0816,0.2372,0.2649,0.3347` - the byte path has no unseen symbol at all, since every byte of 0..255 is a symbol
+and the floor was already regular there.
+
+**The file with symbols the training never showed.** `/downloads/arabic_unseen.txt` is `w100k24` with one character the
+corpus does not contain (`Ω`, absent from the training alphabet) written every hundredth character: 555 of 55,483
+positions. At the character level it read **3.2170** before this entry and **3.0645** after. The difference over the plain
+file is 0.4201 bits a position before and 0.2679 after, spread over 555 positions, so one unseen symbol cost **42.0 bits**
+before and costs **26.8 bits** now - the clamp at `1e-12`, which is 39.86 bits, replaced by the floor's own price of
+`log2(23900000 / 0.5) = 25.5` bits plus the mixture's share. `INIT` on that file reads 3.3897.
+
+**Still open.** The floor is regular but the alpha is a knob and not yet chosen by measurement; a larger alpha makes an
+unseen symbol cheaper and a seen one dearer, and this entry does not sweep it. A symbol outside the training alphabet is not
+counted in the denominator's own alphabet, so the rank's row sums to one over that alphabet and carries the floor outside it -
+1.3e-6 of mass on this pair - which moves no printed digit, and is written here so that "the mixture is a distribution" is
+read with its one exception.
+**The counter line, on the pair this machine holds** - the `slice24` figures above are the lane's run, which this machine
+cannot repeat. `SMOOTH` is the seventeenth key, so the knob count reads 17 from this entry and the lines of entry 118 read 16
+because that was the count then:
+`COUNTER|alphabet 38|free variables 5|named constants 6|env knobs 17|steps 60|positions 13584|bits per char 2.5727|log2(38) 5.2479|knowledge 36340|knowledge per 1000 variables 7268042.2823`
+`COUNTER|alphabet 256|free variables 5|named constants 6|env knobs 17|steps 60|positions 24586|bits per byte 1.9520|log2(256) 8.0000|knowledge 148696|knowledge per 1000 variables 29739161.0478`
+`COUNTER|alphabet 38|free variables 5|named constants 6|env knobs 17|steps 60|positions 13719|bits per char 2.7815|log2(38) 5.2479|knowledge 33837|knowledge per 1000 variables 6767332.9212`
+**The floor costs nothing where there is no unseen symbol**, which is the check that the constant did not move: on
+`arabic_clean` the plain pair reads **2.5727** on characters and **1.9520** on bytes before this entry and the same after,
+with `INIT` at 2.8616 and 2.2434. The same pair with `Ω` every hundredth character (135 of 13,719 positions) reads **2.9811**
+before and **2.7815** after. `abcd` on the forward eval still reads 0.1663, with `INIT` at 0.5146, so the learning moves that
+row by 0.3483 bits and the floor did not touch it.
+**`INIT` is printed on this path only.** The tensor path prints none, so "every run" in the paragraph above is every run of
+`BACKOFF`.
+
+**Checked.** Build, `cargo clippy --all-targets -- -D warnings` 0 errors, `cargo test --release`, and the four runs above:
+plain and unseen files, each at the character level and at the byte level, on the binary before and after.
