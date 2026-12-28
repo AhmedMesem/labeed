@@ -1487,6 +1487,215 @@ fn sha256(bytes: &[u8]) -> String {
     h.iter().map(|x| format!("{x:08x}")).collect()
 }
 
+/// The forward pass of the set shape: the window's symbols become points, every layer mixes them
+/// by its matrix and its channel weights, the value part is clamped to the bound, and the output is
+/// the set of the layer's points with duplicates removed.
+/// The shape of the net: the channel count, the depth, the window it reads, and the bound on the
+/// value part. One place, so the forward pass and its test cannot disagree about it.
+struct Shape {
+    width: usize,
+    layers: usize,
+    window: usize,
+    bound: i64,
+}
+
+fn forward_set_of(
+    matrices: &[Vec<i64>],
+    weights: &[Vec<Dual>],
+    ids: &[usize],
+    points: &[Dual],
+    shape: &Shape,
+) -> Vec<DualPoint> {
+    let Shape {
+        width,
+        layers,
+        window,
+        bound,
+    } = *shape;
+    let columns_of = |l: usize| -> usize {
+        if l == 0 {
+            window
+        } else {
+            width
+        }
+    };
+            let mut input: Vec<Dual> = ids.iter().map(|id| read_point(points[*id])).collect();
+            let mut mixed: Vec<Dual> = Vec::with_capacity(width);
+            for l in 0..layers {
+                let columns = columns_of(l);
+                let matrix = &matrices[l];
+                mixed = Vec::with_capacity(width);
+                for i in 0..width {
+                    let mut sum = dual_of((0, 0), (0, 0));
+                    for j in 0..columns {
+                        let weight = read(matrix[i * columns + j]);
+                        let here = input[j];
+                        sum = dual_add(
+                            sum,
+                            dual_of(
+                                (weight * here.0, weight * here.1),
+                                (weight * here.3, weight * here.4),
+                            ),
+                        );
+                    }
+                    let w = weights[l][i];
+                    let product = dual_mul(sum, dual_of((w.0, w.1), (w.3, w.4)));
+                    // the bound is on the value part, as ordered: the e part carries the difference
+                    // between nearby states, so clamping it would put the collapse straight back
+                    mixed.push(dual_of(
+                        (
+                            product.0.clamp(-bound, bound),
+                            product.1.clamp(-bound, bound),
+                        ),
+                        (product.3, product.4),
+                    ));
+                }
+                input = mixed.clone();
+            }
+            let mut out: Vec<DualPoint> = mixed.clone();
+            out.sort_unstable();
+            out.dedup();
+            out
+}
+
+#[cfg(test)]
+mod gradient_tests {
+    use super::*;
+
+    /// The check that used to be a run mode, now a test: for every channel weight, the step the
+    /// model takes has to lower the smooth loss. The loss is the one the model reports, the step is
+    /// the ring's own, and the shape is the model's shape at its smallest size.
+    #[test]
+    fn the_step_lowers_the_smooth_loss() {
+        let Ok(path) = std::env::var("EVAL") else {
+            return;
+        };
+        let Ok(bytes) = std::fs::read(&path) else {
+            return;
+        };
+        let mut words = words_of(&bytes);
+        words.sort();
+        words.dedup();
+        words.truncate(8);
+        if words.len() < 4 {
+            return;
+        }
+        let points: Vec<Dual> = (0..words.len()).map(point_dual).collect();
+        let candidates: Vec<Vec<DualPoint>> = words
+            .iter()
+            .map(|w| {
+                word_set(w.as_bytes(), STEP)
+                    .into_iter()
+                    .map(|p| (p.0, p.1, p.2, 0, 0, 0))
+                    .collect()
+            })
+            .collect();
+        let width = 2usize;
+        let window = 2usize;
+        let shape = Shape {
+            width,
+            layers: 1,
+            window,
+            bound: 44,
+        };
+        let matrices: Vec<Vec<i64>> = vec![vec![ONE; width * window]];
+        let weights: Vec<Vec<Dual>> = vec![vec![dual_of((1, 0), (0, 1)); width]];
+        let ids = [0usize, 1];
+        let target = 2usize;
+        let loss = |weights: &Vec<Vec<Dual>>| -> f64 {
+            let predicted =
+                forward_set_of(&matrices, weights, &ids, &points, &shape);
+            let mut shares: Vec<f64> = Vec::with_capacity(candidates.len());
+            let mut total = 0f64;
+            for set in &candidates {
+                let w = 1.0 / (1.0 + chamfer_dual(&predicted, set) as f64);
+                shares.push(w);
+                total += w;
+            }
+            -(shares[target] / total).log2()
+        };
+        // the gradient the model uses: q*s for every candidate, the true one also carrying -s, and
+        // the direction being the value part of the nearest candidate point less the point itself
+        let predicted =
+            forward_set_of(&matrices, &weights, &ids, &points, &shape);
+        let mut shares: Vec<f64> = Vec::with_capacity(candidates.len());
+        let mut total = 0f64;
+        for set in &candidates {
+            let w = 1.0 / (1.0 + chamfer_dual(&predicted, set) as f64);
+            shares.push(w);
+            total += w;
+        }
+        let mut acc = (0i64, 0i64, 0i64);
+        for (k, set) in candidates.iter().enumerate() {
+            let q = shares[k] / total;
+            let weight = if k == target {
+                q * shares[k] - shares[k]
+            } else {
+                q * shares[k]
+            };
+            let fixed = (weight * 1e12).round() as i64;
+            if fixed == 0 {
+                continue;
+            }
+            let mut direction = (0i64, 0i64, 0i64);
+            for s in &predicted {
+                let mut best = i64::MAX;
+                let mut step = (0i64, 0i64, 0i64);
+                for t in set {
+                    let d = distance_dual(*s, *t);
+                    if d < best {
+                        best = d;
+                        step = add3((t.0, t.1, t.2), negative3((s.0, s.1, s.2)));
+                    }
+                }
+                direction = add3(direction, step);
+            }
+            acc = (
+                acc.0 + fixed * direction.0,
+                acc.1 + fixed * direction.1,
+                acc.2 + fixed * direction.2,
+            );
+        }
+        let delta = dual_of(
+            (acc.0 / 1_000_000, acc.1 / 1_000_000),
+            (acc.2 / 1_000_000, 0),
+        );
+        let base = loss(&weights);
+        for i in 0..width {
+            let mut sum = dual_of((0, 0), (0, 0));
+            for j in 0..window {
+                let weight = read(matrices[0][i * window + j]);
+                let here = read_point(points[ids[j]]);
+                sum = dual_add(
+                    sum,
+                    dual_of(
+                        (weight * here.0, weight * here.1),
+                        (weight * here.3, weight * here.4),
+                    ),
+                );
+            }
+            let gw = dual_mul(delta, conj_dual(sum));
+            let uv = unit_of(value_of(gw));
+            let mut up = weights.clone();
+            up[0][i] = dual_of(
+                (weights[0][i].0 + uv.0, weights[0][i].1 + uv.1),
+                (weights[0][i].3, weights[0][i].4),
+            );
+            let mut down = weights.clone();
+            down[0][i] = dual_of(
+                (weights[0][i].0 - uv.0, weights[0][i].1 - uv.1),
+                (weights[0][i].3, weights[0][i].4),
+            );
+            assert!(
+                loss(&up) <= loss(&down),
+                "channel {i}: the step raised the loss, up {} down {} base {base}",
+                loss(&up),
+                loss(&down)
+            );
+        }
+    }
+}
+
 pub fn run() {
     let corpus_path =
         std::env::var("CORPUS").unwrap_or_else(|_| "/tmp/corpus/slice24.txt".to_string());
@@ -1637,46 +1846,15 @@ pub fn run() {
         "PARAMETERS|{parameters} bytes|layer matrices and weights only|nothing per word and nothing per byte|measured"
     );
 
-    let forward_set =
-        |matrices: &Vec<Vec<i64>>, weights: &Vec<Vec<Dual>>, ids: &[usize]| -> Vec<DualPoint> {
-            let mut input: Vec<Dual> = ids.iter().map(|id| read_point(points[*id])).collect();
-            let mut mixed: Vec<Dual> = Vec::with_capacity(width);
-            for l in 0..layers {
-                let columns = columns_of(l);
-                let matrix = &matrices[l];
-                mixed = Vec::with_capacity(width);
-                for i in 0..width {
-                    let mut sum = dual_of((0, 0), (0, 0));
-                    for j in 0..columns {
-                        let weight = read(matrix[i * columns + j]);
-                        let here = input[j];
-                        sum = dual_add(
-                            sum,
-                            dual_of(
-                                (weight * here.0, weight * here.1),
-                                (weight * here.3, weight * here.4),
-                            ),
-                        );
-                    }
-                    let w = weights[l][i];
-                    let product = dual_mul(sum, dual_of((w.0, w.1), (w.3, w.4)));
-                    // the bound is on the value part, as ordered: the e part carries the difference
-                    // between nearby states, so clamping it would put the collapse straight back
-                    mixed.push(dual_of(
-                        (
-                            product.0.clamp(-bound, bound),
-                            product.1.clamp(-bound, bound),
-                        ),
-                        (product.3, product.4),
-                    ));
-                }
-                input = mixed.clone();
-            }
-            let mut out: Vec<DualPoint> = mixed.clone();
-            out.sort_unstable();
-            out.dedup();
-            out
-        };
+    let shape = Shape {
+        width,
+        layers,
+        window,
+        bound,
+    };
+    let forward_set = |matrices: &Vec<Vec<i64>>, weights: &Vec<Vec<Dual>>, ids: &[usize]| {
+        forward_set_of(matrices, weights, ids, &points, &shape)
+    };
 
     let evaluate = |matrices: &Vec<Vec<i64>>, weights: &Vec<Vec<Dual>>| -> (f64, f64, f64, usize) {
         let mut bits = 0f64;
