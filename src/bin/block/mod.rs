@@ -828,14 +828,18 @@ fn forward(net: &Net, codes: &[u32], prior: Option<&[f64]>) -> Cache {
     for cycle in 0..net.cycles {
         let before = state.clone();
         let only = net.mode;
-        for mode in [1usize, 0, 2, 3, 1] {
+        // **The cycle is eight steps and the closing one is the fifth mode.** A cycle pushes eight steps, and the
+        // closing 3D step is the last of the five modes; the condition below used to ask `steps.len() % 5 == 4`, which
+        // is a position inside the cycle and not the end of it, so the step that was meant to read the state read the
+        // window in the first cycle and the answer moved from cycle to cycle.
+        for (place, mode) in [1usize, 0, 2, 3, 1].into_iter().enumerate() {
             if let Some(one) = only
                 && mode != one
             {
                 continue;
             }
             let (from, to) = mode_range(mode, net.cells, net.split);
-            let back_to_three = mode == 1 && only.is_none() && steps.len() % 5 == 4;
+            let back_to_three = mode == 1 && only.is_none() && place == 4;
             match mode {
                 0 => {
                     let held = state.clone();
@@ -1484,6 +1488,34 @@ impl Backoff {
     }
 
     fn new(train: &[u32], alphabet: usize, order: usize, smoothing: f64, sample: usize) -> Backoff {
+        // **The weights are fitted on text the counts did not see.** `lambda` was fitted by the likelihood of the same
+        // text the n-gram tables were counted from, so a context that occurs once pulls its own weight up: the fit always
+        // walked toward the highest rank and the mixture was priced as if every context had been seen twice. The tables
+        // are counted from the first nine tenths of the learning text, the weights are fitted on the last tenth, and the
+        // tables are then counted again over the whole text with the fitted weights kept.
+        let cut = if train.len() > order * 8 {
+            train.len() * 9 / 10
+        } else {
+            train.len()
+        };
+        let mut backoff = Backoff::counts(&train[..cut], alphabet, order, smoothing);
+        let mut fitting: Vec<(Vec<f64>, usize)> = Vec::new();
+        let span = train.len().saturating_sub(cut).max(1);
+        let step = (span / sample.max(1)).max(1);
+        let mut at = cut.max(order);
+        while at < train.len() && fitting.len() < sample {
+            fitting.push((backoff.components(train, at), train[at] as usize));
+            at += step;
+        }
+        backoff.fit(&fitting);
+        let fitted = backoff.weights.clone();
+        let mut full = Backoff::counts(train, alphabet, order, smoothing);
+        full.weights = fitted;
+        full
+    }
+
+    /// The counts, and no weights: the tables a price reads, built from a text.
+    fn counts(train: &[u32], alphabet: usize, order: usize, smoothing: f64) -> Backoff {
         let base = (alphabet + 1) as u64;
         let mut unigrams = vec![0u32; alphabet];
         for code in train {
@@ -1511,7 +1543,7 @@ impl Backoff {
                     .or_insert(0) += 1;
             }
         }
-        let mut backoff = Backoff {
+        Backoff {
             alphabet,
             order,
             smoothing,
@@ -1520,37 +1552,34 @@ impl Backoff {
             ranks,
             weights: vec![1.0 / order as f64; order],
             base,
-        };
-        // The weights are fitted the way the price path fits them: the gradient of the mixture's own
-        // price, one step at a time, renormalised after each.
-        let mut fitting: Vec<(Vec<f64>, usize)> = Vec::new();
-        let mut at = order;
-        while at < train.len() && fitting.len() < sample {
-            fitting.push((backoff.components(train, at), train[at] as usize));
-            at += 200;
         }
+    }
+
+    /// The weights, fitted the way the price path fits them: the gradient of the mixture's own price, one step at a
+    /// time, renormalised after each. The samples are handed in, so what they were counted from is the caller's choice.
+    fn fit(&mut self, fitting: &[(Vec<f64>, usize)]) {
+        let order = self.order;
         for _ in 0..60 {
             let mut gradient = vec![0.0f64; order];
-            for (rows, target) in &fitting {
-                let mix: f64 = (0..order).map(|r| backoff.weights[r] * rows[r]).sum();
+            for (rows, target) in fitting {
+                let mix: f64 = (0..order).map(|r| self.weights[r] * rows[r]).sum();
                 let mix = mix.max(1e-12);
                 for (r, grad) in gradient.iter_mut().enumerate() {
                     *grad -= rows[r] / mix;
                 }
                 let _ = target;
             }
-            for (r, weight) in backoff.weights.iter_mut().enumerate() {
+            for (r, weight) in self.weights.iter_mut().enumerate() {
                 *weight -= 0.02 * gradient[r] / fitting.len().max(1) as f64;
                 if *weight < 1e-9 {
                     *weight = 1e-9;
                 }
             }
-            let sum: f64 = backoff.weights.iter().sum();
-            for weight in backoff.weights.iter_mut() {
+            let sum: f64 = self.weights.iter().sum();
+            for weight in self.weights.iter_mut() {
                 *weight /= sum;
             }
         }
-        backoff
     }
 
     /// The price of the symbol that came next at each rank: a whole distribution per rank, backed off
@@ -1578,8 +1607,14 @@ impl Backoff {
                     .get(&(packed * self.base + target as u64))
                     .copied()
                     .unwrap_or(0);
-                if context > 0 && cell > 0 {
-                    cell as f64 / context as f64
+                // **The rank below is the smoothing, not a fallback.** Handing the lower rank's probability over whole for
+                // a symbol this context never showed leaves the rank's own probabilities summing to one over the symbols it
+                // did show *and* the lower rank's mass for the rest: `p_2` summed to 1.53 over the alphabet on the audit's
+                // own text, and `lambda` was then fitted on components that were not distributions. `(count + p_lower) /
+                // (context + 1)` is a distribution whenever the rank below is one, and a context with no count falls back
+                // to the lower rank exactly as before.
+                if context > 0 {
+                    (cell as f64 + carried) / (context as f64 + 1.0)
                 } else {
                     carried
                 }
@@ -1738,11 +1773,9 @@ impl Backoff {
                             .get(&(packed * self.base + s as u64))
                             .copied()
                             .unwrap_or(0);
-                        *slot = if seen > 0 {
-                            seen as f64 / denom
-                        } else {
-                            carried[s]
-                        };
+                        // The same rule as `components`, so the mixture the weights are fitted on and the mixture a
+                        // price is read from are one function and not two.
+                        *slot = (seen as f64 + carried[s]) / (denom + 1.0);
                     }
                 } else {
                     here.copy_from_slice(&carried);
@@ -1810,7 +1843,13 @@ fn price(
                 }
             }
         }
-        if !whole {
+        // **The same window the model never saw.** `CLEAN=1` was checked in `price_without_prior` and not here, so a
+        // run priced with the prior on counted every position including the ones the model was trained on, and its
+        // `skipped` was zero however much of the eval the training text covered.
+        let seen = CLEAN_WINDOWS
+            .get()
+            .is_some_and(|windows| windows.contains(&window_hash(&win)));
+        if !whole || seen {
             skipped += 1;
         } else if let Some(target) = codes[at + 1] {
             let prior = teacher.distribution(flat, at + 1);
@@ -1820,7 +1859,7 @@ fn price(
             measured += 1;
             let mut better = 0usize;
             for (symbol, chance) in p.iter().enumerate() {
-                if symbol != target as usize && *chance > p[target as usize] {
+                if beaten(symbol, *chance, target as usize, p[target as usize]) {
                     better += 1;
                 }
             }
@@ -1831,6 +1870,13 @@ fn price(
         at += sample.max(1);
     }
     (bits, measured, picks, skipped, began.elapsed().as_secs_f64())
+}
+
+/// **A tie is not a win.** `top-1` counted a symbol as beaten only when it was strictly less likely, so a uniform
+/// distribution scored a hundred per cent on every position. The pick is the most likely symbol and the smaller index
+/// when two are equally likely, which is how `rutrix.rs` breaks the same tie, so the two files count the same thing.
+fn beaten(symbol: usize, chance: f64, target: usize, at_target: f64) -> bool {
+    symbol != target && (chance > at_target || (chance == at_target && symbol < target))
 }
 
 /// The mixture's own price on the same eval positions, so the block's number stands beside the baseline it is measured
@@ -1857,7 +1903,13 @@ fn teacher_price(
     let mut at = window;
     while at + 1 < codes.len() {
         let from = (at + 1).saturating_sub(reach);
-        if (from..=at + 1).all(|i| shown[i]) {
+        // **The mixture is priced on the block's own positions.** Its window is the block's window, and a position the
+        // block skipped is a position the mixture is not measured on: two numbers over two position sets are not a
+        // comparison, and `CLEAN=1` was only skipping them on one side.
+        let seen = CLEAN_WINDOWS.get().is_some_and(|windows| {
+            windows.contains(&window_hash(&plain[at + 1 - window..=at]))
+        });
+        if (from..=at + 1).all(|i| shown[i]) && !seen {
             let mix = teacher.distribution(&plain, at + 1);
             let target = plain[at + 1] as usize;
             bits += -mix[target].max(1e-30).log2();
@@ -1865,7 +1917,7 @@ fn teacher_price(
             let better = mix
                 .iter()
                 .enumerate()
-                .filter(|(symbol, chance)| *symbol != target && **chance > mix[target])
+                .filter(|(symbol, chance)| beaten(*symbol, **chance, target, mix[target]))
                 .count();
             if better == 0 {
                 picks += 1;
@@ -2081,7 +2133,7 @@ fn price_without_prior(
             measured += 1;
             let mut better = 0usize;
             for (symbol, chance) in p.iter().enumerate() {
-                if symbol != target as usize && *chance > p[target as usize] {
+                if beaten(symbol, *chance, target as usize, p[target as usize]) {
                     better += 1;
                 }
             }
@@ -2148,7 +2200,10 @@ pub fn run() {
     // are bounded by this number and not by how many times the cycle is repeated.
     // **The cut covers the cycle.** A cycle is five steps, so `KEPT=8` with two cycles left the second cycle outside
     // the backward pass and its steps carried no gradient at all: the run trained half a block and priced all of it.
-    let per_cycle = if std::env::var("MODE").is_ok() { 1 } else { 5 };
+    // **A cycle is eight steps.** The five modes push eight: the 2D, 4D and 5D steps push a hop and a second step each.
+    // `kept` is counted in steps and the backward pass stops after it, so a cycle counted as five cut the first cycle's
+    // gradient short by three steps at `CYCLES=2`, which is the cut this line exists to prevent.
+    let per_cycle = if std::env::var("MODE").is_ok() { 1 } else { 8 };
     let kept = number("KEPT", 8).max(1).max(per_cycle * cycles);
     // **The clip.** The gradient's norm is cut at this value before the step, so one position cannot
     // move the weights by more than the clip allows.
@@ -2322,27 +2377,35 @@ pub fn run() {
                 }
             }
         }
-        if let Ok(teacher_path) = std::env::var("TEACHER_IN") {
-            let bytes = match std::fs::read(&teacher_path) {
-                Ok(bytes) => bytes,
-                Err(reason) => {
-                    eprintln!("STATE|the teacher is refused|{teacher_path}: {reason}");
-                    std::process::exit(2);
-                }
-            };
-            match Backoff::from_bytes(&bytes) {
-                Ok(mixture) => saved_teacher = Some(mixture),
-                Err(reason) => {
-                    eprintln!("STATE|the teacher is refused|{teacher_path}: {reason}");
-                    std::process::exit(2);
-                }
-            }
-        }
         println!(
             "RESUME|{positions} positions carried in from the saved state|learned at rate {saved_rate}|weights sha {}|mixture {}|measured",
             net.fingerprint(),
             if extra.is_empty() { "absent".to_string() } else { format!("{} bytes", extra.len()) }
         );
+    }
+    // **The mixture, whether or not there is a state beside it.** `TEACHER_IN` was read inside the `LOAD` branch, so a run
+    // that named a mixture and no state was trained against the one it built for itself and said nothing about it.
+    if let Ok(teacher_path) = std::env::var("TEACHER_IN") {
+        let bytes = match std::fs::read(&teacher_path) {
+            Ok(bytes) => bytes,
+            Err(reason) => {
+                eprintln!("STATE|the teacher is refused|{teacher_path}: {reason}");
+                std::process::exit(2);
+            }
+        };
+        match Backoff::from_bytes(&bytes) {
+            Ok(mixture) => {
+                println!(
+                    "TEACHER|{teacher_path}|{} bytes|the mixture this run is taught by|measured",
+                    bytes.len()
+                );
+                saved_teacher = Some(mixture);
+            }
+            Err(reason) => {
+                eprintln!("STATE|the teacher is refused|{teacher_path}: {reason}");
+                std::process::exit(2);
+            }
+        }
     }
     // **The cap counts the positions the run will read.** A step reads `batch` positions now, so the walk's reach is
     // `steps * batch` and not `steps`: with a batch of sixty-four the old count stopped the walk after a sixty-fourth of
@@ -2495,7 +2558,11 @@ pub fn run() {
             // The mixture's distribution for the symbol at `at_b + 1` is the one with the context ending at `at_b`, so
             // the index is the target's and not the last symbol read: at `at_b` it taught the symbol it had seen.
             let mix = teacher.distribution(&train_codes[..=at_b + 1], at_b + 1);
-            let (one_loss, one) = loss_and_grads(&net, codes, target, &mix, lambda_t, kept, Some(&mix));
+            // **The prior, only on the arm that has one.** `PRIOR=0` was checked at the init, at every `AT` line and at
+            // both final prices, and not here: the training pass put `log(q)` on the logits anyway and the run was then
+            // priced on the block alone, so every `PRIOR=0` arm was trained on one function and measured on another.
+            let prior = if prior_on { Some(mix.as_slice()) } else { None };
+            let (one_loss, one) = loss_and_grads(&net, codes, target, &mix, lambda_t, kept, prior);
             here_loss += one_loss;
             g.add_scaled(&one, 1.0);
             last_lambda = lambda_t;
@@ -3198,6 +3265,89 @@ mod tests {
             let worst = probe(&net, &name, &g.e, |n, i, d| n.e[i] += d);
             assert!(worst < 1e-5, "mode {mode}: the worst relative gap is {worst:.3e}");
         }
+    }
+
+    /// **A tie is not a win.** The top-1 count asked whether any symbol was strictly more likely than the target, so a
+    /// distribution with no favourite scored a hundred per cent on every position. The pick is the most likely symbol and
+    /// the smaller index when two are equal, which is `rutrix.rs`'s rule, so a uniform alphabet over five symbols picks
+    /// the target on the one position where it is the first and not on the other four.
+    #[test]
+    fn a_tie_is_not_a_win() {
+        let uniform = [0.2f64; 5];
+        let picks = (0..5)
+            .filter(|target| {
+                !(0..5).any(|symbol| beaten(symbol, uniform[symbol], *target, uniform[*target]))
+            })
+            .count();
+        assert_eq!(picks, 1, "a uniform alphabet over five symbols picks the target once, not five times");
+        assert!(beaten(0, 0.5, 1, 0.5), "a tie at the smaller index beats the target");
+        assert!(!beaten(3, 0.5, 1, 0.5), "a tie at the larger index does not");
+        assert!(beaten(2, 0.51, 1, 0.5), "a strictly more likely symbol beats the target");
+        assert!(!beaten(1, 0.9, 1, 0.5), "the target is not its own rival");
+    }
+
+    /// **The mixture of ranks is a distribution.** A rank handed the lower rank's probability over whole for a symbol it
+    /// never showed, so its own probabilities summed to one over the symbols it did show and kept the lower rank's mass for
+    /// the rest: on the audit's text the second rank summed to 1.53 over the alphabet, and `lambda` was fitted on
+    /// components that were not distributions. Every symbol is asked for its price at every rank here, and the mixture has
+    /// to come to one.
+    #[test]
+    fn the_mixture_of_ranks_is_a_distribution() {
+        // `a` is followed by `b` and by nothing else; `c` and `d` stand alone, so the second rank has a context with one
+        // continuation and three symbols it never showed.
+        let mut text: Vec<u32> = Vec::new();
+        for _ in 0..50 {
+            text.extend([0u32, 1]);
+        }
+        text.extend([2u32, 3]);
+        let backoff = Backoff::new(&text, 4, 3, 0.5, 64);
+        let weight: f64 = backoff.weights.iter().sum();
+        assert!((weight - 1.0).abs() < 1e-9, "the weights sum to {weight}");
+        let context = [0u32];
+        let mut total = 0.0f64;
+        for symbol in 0..4u32 {
+            let mut buffer = context.to_vec();
+            buffer.push(symbol);
+            let at = buffer.len() - 1;
+            let parts = backoff.components(&buffer, at);
+            total += parts
+                .iter()
+                .zip(backoff.weights.iter())
+                .map(|(p, w)| p * w)
+                .sum::<f64>();
+        }
+        assert!(
+            (total - 1.0).abs() < 1e-9,
+            "the mixture over the alphabet sums to {total}, not one"
+        );
+    }
+
+    /// **The counts cover the whole text, and the weights are fitted on its end.** `lambda` was fitted by the likelihood
+    /// of the same text the tables were counted from, which pulls the weight toward the highest rank for every context
+    /// that occurs once. The tables are counted twice here: once from the first nine tenths to fit the weights, and once
+    /// over everything for the price. The symbols of the last tenth must be counted, and the weights must not be the
+    /// uniform ones the fit starts from.
+    #[test]
+    fn the_weights_are_fitted_on_text_the_counts_did_not_see() {
+        // `a b` for the first nine tenths and `c d` for the last, so a fit that saw the suffix would put its weight where
+        // the prefix never reaches.
+        let mut text: Vec<u32> = Vec::new();
+        for _ in 0..90 {
+            text.extend([0u32, 1]);
+        }
+        for _ in 0..10 {
+            text.extend([2u32, 3]);
+        }
+        let backoff = Backoff::new(&text, 4, 2, 0.5, 64);
+        assert!(backoff.unigrams[2] > 0 && backoff.unigrams[3] > 0, "the tables cover the whole text");
+        let uniform = 1.0 / backoff.order as f64;
+        assert!(
+            backoff.weights.iter().any(|w| (w - uniform).abs() > 1e-6),
+            "the weights are the uniform ones, so nothing was fitted: {:?}",
+            backoff.weights
+        );
+        let sum: f64 = backoff.weights.iter().sum();
+        assert!((sum - 1.0).abs() < 1e-9, "the weights sum to {sum}");
     }
 
     /// The price before any learning is the uniform price exactly, which is what the first line of
