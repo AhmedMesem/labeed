@@ -331,7 +331,7 @@ number and the verdict. New experiments are appended here; this file is not repl
   numbers did not move: **4.1711 / 3.3911 / 2.8501 bits a character**, top-1 11,558 / 18,934 / 24,665, medians 5 / 3 / 2.
   The six numbers are cut out of the code's bits: the point takes the low nine, the dual the twelve above them plus their
   ones, **117 distinct points, 0 collisions**, and the round trip **23,900,000 in, 23,900,000 out, 0 differences**.
-- **Repo state:** `main` at `8831d0d` when this entry was written, which carries entries 50 to 70; entries 71 to 82's
+- **Repo state:** `main` at `8831d0d` when this entry was written, which carries entries 50 to 70; entries 71 to 83's
   patch is against it. Every experiment leaves as a patch against the main it was
   measured on, and the tree is returned to it. No branches are kept.
 - **The log domain (entry 75): no table, no division, and the cost is speed.** `ln2` from `2·atanh(1/3)` in 6 terms
@@ -2444,3 +2444,41 @@ hold, the law gives **depth three** - 4,084,259 bits of table instead of 36,908,
 41,881,098 against depth two's 50,191,997. So `d = 3` is derivable after all, but only as the argmin of an inequality
 whose table term the model has not yet earned: the table is nine times its own information, and that waste is what makes
 the depth look like a choice. The next step the laws point at is the table, not the depth.
+
+- **The table that holds only its information (entry 83), and the depth becomes three.** Rows in context order, gaps in
+  Elias gamma, a symbol in seven bits, a count in gamma, one index entry a block of eight rows: the tables fall to
+  **9,792 / 115,384 / 701,704 / 2,610,680 bytes** and Law 6's ratio from 9.04 to **1.37 times** the information at depth
+  three. The bits a character do not move (4.1711 / 3.3911 / 2.8501 / 2.7173), the speed falls to **234,065 / 316,742 /
+  510,397 / 746,071 positions a second** against the array's 1,444,629 at depth three, and `J` on the corpus's scale reads
+  55,393,171 / 45,895,133 / **43,410,471** / 54,930,875 - **argmin 3**, so the depth is derived. `TABLE=array` keeps the
+  old shape for the comparison.
+### 83. The table that holds only its information: the depth becomes three, and the price is the speed
+Rule: the user's order after entry 82 - the laws say the fault is the table, so the table: a shape that holds what Law 6
+says it must hold and no more, which row each cell belongs to and how many times it was seen, with no hash and no bitmap
+over the context space. Then `J` at the four depths, and what the depth becomes when the table comes near its
+information. If the shape loses time or bits a character, both numbers are printed together.
+**The shape.** The rows are written in context order and a row is named by the gap from the one before it; every number
+is written in Elias gamma, so a gap of one costs one bit, a count of one costs one bit, a symbol costs seven; a row
+carries its cell count and its total, and each cell its symbol and its count. The only index is one entry a block of
+eight rows, holding the context before the block's first row and the bit it starts at, which is what a lookup pays: a
+binary search over the blocks and at most eight rows decoded.
+Number, printed by the run: the tables are **9,792 / 115,384 / 701,704 / 2,610,680 bytes** against the array's 41,304 /
+652,492 / 4,613,512 and depth four's 40,947,668 - **6.6 times smaller at depth three** and 15.7 times at depth four. Law
+6's ratio falls from 9.04 to **1.37 times the information** at depth three, and from 17.90 to 1.14 at depth four: **1.63,
+1.53, 1.37 and 1.14 times** at the four depths.
+The bits a character are **the same to the digit**: 4.1711 / 3.3911 / **2.8501** / 2.7173, and 2.3145 / 1.8817 /
+**1.5815** / 1.5078 a byte, top-1 11,558 / 18,934 / **24,665** / 27,038, medians 5 / 3 / **2** / 2 - the shape is a way of
+writing the same table down, so nothing in the model moves.
+The speed moves, and this is the price: **234,065 / 316,742 / 510,397 / 746,071 positions a second** against the array's
+1,334,791 / 1,398,981 / 1,444,629 / 1,299,551 - **2.83 times slower at depth three**, because a lookup now decodes at
+most eight rows of bits instead of reading a slice. The block's size trades the two: thirty two rows give 662,720 bytes
+and 250,015 a second, eight give 701,704 and 491,737, four give 753,688 and 669,974; eight is the run's default.
+**The depth the law gives: 3.** `J` on the corpus's scale is **55,393,171 / 45,895,133 / 43,410,471 / 54,930,875** at
+the four depths with the packed table, so the argmin is **3** - and 3 as well with a table that holds only its
+information. So `d = 3` is now derived and not chosen: it is the argmin of Law 5's inequality, and it only became the
+argmin once the table held its own information, which is exactly what entry 82 predicted - 24.5 million bits of waste
+was what made the depth look like a choice.
+Verdict: **the table was the fault, and fixing it made the depth a law.** The shape carries 1.37 times its information
+where the array carried 9.04, the bits a character do not move at all, the depth three comes out of the inequality
+instead of a constant, and the price is 2.83 times the time. The array stays in the tree behind `TABLE=array` for the
+comparison, and the default is the law's shape.
