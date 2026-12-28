@@ -242,7 +242,10 @@ struct Model {
     alphabet: usize,
     bound: i64,
     emb: Vec<f64>,
-    proj: Vec<f64>,
+    pw1: Vec<f64>,
+    pc1: Vec<f64>,
+    pw2: Vec<f64>,
+    pc2: Vec<f64>,
     source: Source,
     head: Vec<f64>,
     gf: Vec<f64>,
@@ -333,11 +336,22 @@ impl Model {
             } else {
                 (0..alphabet * d).map(|i| spark(seed, 1, i) * 0.1).collect()
             },
-            proj: if source == Source::Table {
+            // **The lift is not linear.** Four numbers projected straight onto the width is a map of rank four however wide
+            // the model is, so the four go through a hidden row of sixteen with a squashing function and only then onto the
+            // width: `4 -> 16 -> d` costs 4*16 + 16 + 16*d + d weights, which is 1,168 at `d = 64` against the learned
+            // table's 7,424 at 116 symbols.
+            pw1: if source == Source::Table {
                 Vec::new()
             } else {
-                (0..d * 4).map(|i| spark(seed, 8, i) * 0.1).collect()
+                (0..16 * 4).map(|i| spark(seed, 8, i) * 0.5).collect()
             },
+            pc1: if source == Source::Table { Vec::new() } else { vec![0.0; 16] },
+            pw2: if source == Source::Table {
+                Vec::new()
+            } else {
+                (0..d * 16).map(|i| spark(seed, 9, i) * 0.5).collect()
+            },
+            pc2: if source == Source::Table { Vec::new() } else { vec![0.0; d] },
             source,
             head: (0..alphabet * d).map(|i| spark(seed, 2, i) * scale).collect(),
             gf: vec![1.0; d],
@@ -349,7 +363,10 @@ impl Model {
 
     fn weights(&self) -> usize {
         self.emb.len()
-            + self.proj.len()
+            + self.pw1.len()
+            + self.pc1.len()
+            + self.pw2.len()
+            + self.pc2.len()
             + self.head.len()
             + self.gf.len()
             + self.bf.len()
@@ -369,7 +386,7 @@ impl Model {
 
     /// Every parameter as one list of slices, so AdamW and the gradient check walk the model once.
     fn fields(&self) -> Vec<&Vec<f64>> {
-        let mut out = vec![&self.emb, &self.proj, &self.head, &self.gf, &self.bf];
+        let mut out = vec![&self.emb, &self.pw1, &self.pc1, &self.pw2, &self.pc2, &self.head, &self.gf, &self.bf];
         for l in &self.block {
             out.extend([
                 &l.wq, &l.wk, &l.wv, &l.wo, &l.g1, &l.b1, &l.w1, &l.c1, &l.w2, &l.c2, &l.g2, &l.b2,
@@ -379,7 +396,16 @@ impl Model {
     }
 
     fn fields_mut(&mut self) -> Vec<&mut Vec<f64>> {
-        let mut out = vec![&mut self.emb, &mut self.proj, &mut self.head, &mut self.gf, &mut self.bf];
+        let mut out = vec![
+            &mut self.emb,
+            &mut self.pw1,
+            &mut self.pc1,
+            &mut self.pw2,
+            &mut self.pc2,
+            &mut self.head,
+            &mut self.gf,
+            &mut self.bf,
+        ];
         for l in &mut self.block {
             out.extend([
                 &mut l.wq, &mut l.wk, &mut l.wv, &mut l.wo, &mut l.g1, &mut l.b1, &mut l.w1, &mut l.c1,
@@ -387,6 +413,36 @@ impl Model {
             ]);
         }
         out
+    }
+
+    /// The hidden row the point is lifted through, kept in one place so the backward pass reads the same numbers.
+    fn lift_hidden(&self, point: &[f64; 4]) -> Vec<f64> {
+        (0..16)
+            .map(|k| {
+                (self.pw1[k * 4..k * 4 + 4]
+                    .iter()
+                    .zip(point.iter())
+                    .map(|(w, v)| w * v)
+                    .sum::<f64>()
+                    + self.pc1[k])
+                    .tanh()
+            })
+            .collect()
+    }
+
+    /// The four numbers of the point lifted onto the model's width through a hidden row and a squashing function.
+    fn lift(&self, point: &[f64; 4]) -> Vec<f64> {
+        let hidden = self.lift_hidden(point);
+        (0..self.pw2.len() / 16)
+            .map(|i| {
+                self.pw2[i * 16..i * 16 + 16]
+                    .iter()
+                    .zip(hidden.iter())
+                    .map(|(w, v)| w * v)
+                    .sum::<f64>()
+                    + self.pc2[i]
+            })
+            .collect()
     }
 
     /// The forward pass over one sequence: every position attends to the positions before it and to itself.
@@ -404,11 +460,7 @@ impl Model {
                     value += self.emb[*code as usize * d + i];
                 }
                 if self.source != Source::Table {
-                    value += self.proj[i * 4..i * 4 + 4]
-                        .iter()
-                        .zip(point.iter())
-                        .map(|(w, v)| w * v)
-                        .sum::<f64>();
+                    value += self.lift(&point)[i];
                 }
                 x.push(value);
             }
@@ -557,7 +609,10 @@ struct LayerGrad {
 
 struct Grads {
     emb: Vec<f64>,
-    proj: Vec<f64>,
+    pw1: Vec<f64>,
+    pc1: Vec<f64>,
+    pw2: Vec<f64>,
+    pc2: Vec<f64>,
     head: Vec<f64>,
     gf: Vec<f64>,
     bf: Vec<f64>,
@@ -568,7 +623,10 @@ impl Grads {
     fn zeros(model: &Model) -> Grads {
         Grads {
             emb: vec![0.0; model.emb.len()],
-            proj: vec![0.0; model.proj.len()],
+            pw1: vec![0.0; model.pw1.len()],
+            pc1: vec![0.0; model.pc1.len()],
+            pw2: vec![0.0; model.pw2.len()],
+            pc2: vec![0.0; model.pc2.len()],
             head: vec![0.0; model.head.len()],
             gf: vec![0.0; model.gf.len()],
             bf: vec![0.0; model.bf.len()],
@@ -594,7 +652,7 @@ impl Grads {
     }
 
     fn fields(&self) -> Vec<&Vec<f64>> {
-        let mut out = vec![&self.emb, &self.proj, &self.head, &self.gf, &self.bf];
+        let mut out = vec![&self.emb, &self.pw1, &self.pc1, &self.pw2, &self.pc2, &self.head, &self.gf, &self.bf];
         for l in &self.block {
             out.extend([
                 &l.wq, &l.wk, &l.wv, &l.wo, &l.g1, &l.b1, &l.w1, &l.c1, &l.w2, &l.c2, &l.g2, &l.b2,
@@ -795,8 +853,18 @@ fn loss_and_grads(model: &Model, codes: &[u32]) -> (f64, usize, Grads) {
                 g.emb[*code as usize * d + i] += dx[p * d + i];
             }
             if model.source != Source::Table {
-                for (k, value) in point.iter().enumerate() {
-                    g.proj[i * 4 + k] += dx[p * d + i] * value;
+                let hidden = model.lift_hidden(&point);
+                let dvalue = dx[p * d + i];
+                for (k, h) in hidden.iter().enumerate() {
+                    g.pw2[i * 16 + k] += dvalue * h;
+                }
+                g.pc2[i] += dvalue;
+                for (k, h) in hidden.iter().enumerate() {
+                    let dh = dvalue * model.pw2[i * 16 + k] * (1.0 - h * h);
+                    g.pc1[k] += dh;
+                    for (m, value) in point.iter().enumerate() {
+                        g.pw1[k * 4 + m] += dh * value;
+                    }
                 }
             }
         }
@@ -946,7 +1014,7 @@ fn per_position(bits: f64, positions: usize) -> String {
 
 /// The name of a field by the index `Grads::fields` gives it: four at the top and twelve a layer.
 fn field_name(index: usize) -> String {
-    const TOP: [&str; 5] = ["emb", "proj", "head", "gf", "bf"];
+    const TOP: [&str; 8] = ["emb", "w1p", "c1p", "w2p", "c2p", "head", "gf", "bf"];
     const LAYER: [&str; 12] = [
         "wq", "wk", "wv", "wo", "g1", "b1", "w1", "c1", "w2", "c2", "g2", "b2",
     ];
@@ -967,7 +1035,10 @@ fn clone_model(model: &Model) -> Model {
         alphabet: model.alphabet,
         bound: model.bound,
         emb: model.emb.clone(),
-        proj: model.proj.clone(),
+        pw1: model.pw1.clone(),
+        pc1: model.pc1.clone(),
+        pw2: model.pw2.clone(),
+        pc2: model.pc2.clone(),
         source: model.source,
         head: model.head.clone(),
         gf: model.gf.clone(),
@@ -996,18 +1067,21 @@ fn clone_model(model: &Model) -> Model {
 
 /// One weight of the model, by the same index `fields` uses.
 fn touch(model: &mut Model, index: usize, at: usize, by: f64) {
-    if index < 5 {
+    if index < 8 {
         match index {
             0 => model.emb[at] += by,
-            1 => model.proj[at] += by,
-            2 => model.head[at] += by,
-            3 => model.gf[at] += by,
+            1 => model.pw1[at] += by,
+            2 => model.pc1[at] += by,
+            3 => model.pw2[at] += by,
+            4 => model.pc2[at] += by,
+            5 => model.head[at] += by,
+            6 => model.gf[at] += by,
             _ => model.bf[at] += by,
         }
         return;
     }
-    let layer = (index - 5) / 12;
-    let which = (index - 5) % 12;
+    let layer = (index - 8) / 12;
+    let which = (index - 8) % 12;
     let l = &mut model.block[layer];
     match which {
         0 => l.wq[at] += by,
@@ -1207,6 +1281,33 @@ pub fn run() {
         eprintln!("{eval_path}: {e}");
         std::process::exit(2);
     });
+    // **A smaller alphabet, on the same text.** `ALPHABET=k` keeps the `k` symbols the training text uses most and drops
+    // every other character from both texts, so the two arms read the same text at each size and the only thing that
+    // changes between sizes is how many symbols there are to tell apart.
+    let (corpus, eval) = match number("ALPHABET", 0) {
+        0 => (corpus, eval),
+        keep => {
+            let train_text: String = String::from_utf8_lossy(&corpus).chars().collect();
+            let eval_text: String = String::from_utf8_lossy(&eval).chars().collect();
+            let mut counts: HashMap<char, usize> = HashMap::new();
+            for character in train_text.chars() {
+                *counts.entry(character).or_insert(0) += 1;
+            }
+            let mut ranked: Vec<(char, usize)> = counts.into_iter().collect();
+            ranked.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+            let kept: Vec<char> = ranked.iter().take(keep).map(|(c, _)| *c).collect();
+            let filtered_train: String = train_text.chars().filter(|c| kept.contains(c)).collect();
+            let filtered_eval: String = eval_text.chars().filter(|c| kept.contains(c)).collect();
+            println!(
+                "ALPHABET|{keep} symbols kept|training text {} chars of {}|eval {} chars of {}|measured",
+                filtered_train.chars().count(),
+                train_text.chars().count(),
+                filtered_eval.chars().count(),
+                eval_text.chars().count()
+            );
+            (filtered_train.into_bytes(), filtered_eval.into_bytes())
+        }
+    };
     let (symbols, train_codes, eval_codes) = encode(&corpus, &eval);
     let alphabet = symbols.len();
     // **The point is the encoding.** The learned table grows with every symbol the alphabet gains and the point does not:
@@ -1267,11 +1368,7 @@ pub fn run() {
                             value += model.emb[index * d + i];
                         }
                         if source != Source::Table {
-                            value += model.proj[i * 4..i * 4 + 4]
-                                .iter()
-                                .zip(point.iter())
-                                .map(|(w, v)| w * v)
-                                .sum::<f64>();
+                            value += model.lift(&point)[i];
                         }
                         value
                     })
