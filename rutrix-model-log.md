@@ -142,7 +142,18 @@ number and the verdict. New experiments are appended here; this file is not repl
   (r2 0.96). The no-evidence positions fall 123, 92, 73, 64, 54, 27 and the words the prefix lacks fall
   114, 85, 61, 50, 32, 0. The eval is a separate file, not a substring of the corpus, sharing 16 of its
   10,089 ten-word windows. Cost per position is exactly the vocabulary: 2,018 to 360,361.
-- **Repo state:** `main` at `aee4b65` when this entry was written; every experiment leaves as a patch
+- **The two regimes (entry 40): the best formulation on the line, and the switch is structural.** A
+  candidate in the context word's row (count above zero) is ranked by its count rank, one that is not by
+  its frequency rank: no minimum, weight or constant. The true word is in the row at **70** positions and
+  out of it at **109**, and there the count is the better rank at 64 of 70 and the worse at 94 of 109.
+  Reading (a), one rank per candidate: top-1 **14**, top-10 **45**, top-100 **69**, top-1000 **104**, mean
+  **16,122.6**, median **333** - better than the count (21/42/60/87, 55,047.2, 1,342), the floor
+  (4/14/50/96, 19,155.6, 848) and the fusion (3/42/68/100, 20,751.6, 416) on every measure but top-1,
+  where it is 7 behind the count. Reading (b), out-of-row words strictly below in-row ones: top-1 **22**,
+  top-10 45, top-100 69, top-1000 **105**, mean **16,055.2**, median **299** - better than everything on
+  every measure, including the count's top-1 by 1. Cost 1,081,083 comparisons and 2,162,166 operations per
+  position (six passes), 0.4 s, no division.
+- **Repo state:** `main` at `2c05967` when this entry was written; every experiment leaves as a patch
   against the main it was measured on, and the tree is returned to it. No branches are kept.
 
 ## Entries
@@ -1015,3 +1026,42 @@ vocabulary grows 65 times over the six sizes, so a flat count at a fixed thresho
 relative to chance and not a plateau; and the cost per position is exactly the vocabulary, one comparison
 per candidate - **2,018 to 360,361 comparisons per position**, 0.00 to 0.03 s per size - so the accuracy
 is bought linearly in time as well as in data.
+
+### 40. The two regimes: the count where the word is in the row, the frequency where it is not
+Rule: stated before measuring. The switch is **structural and not fitted**: a candidate that appears in
+the context word's row at all - **count greater than zero**, a fact about the data - is ranked by its
+**count rank**, the size of the row's tail at or above its count, and a candidate that does not appear in
+the row is ranked by its **frequency rank**, its place in the corpus by frequency. No minimum, no weight,
+no threshold and no constant. Two readings of that one switch are measured and both are printed:
+**(a)** the switch gives every candidate one rank and the order is by that rank; **(b)** the same switch
+with the words outside the row placed strictly below every word inside it, so presence in the row decides
+the block and the block's own rank orders within it. Every score is an integer and two scores are
+compared as they are: no division and no ratio inside the loop. The fusion of entry 38 is recomputed
+beside them for comparison. Same sample as entries 20 to 39: every 50th position from the first, 179
+positions with the true word in the vocabulary.
+Number: the true word appears in the context word's row at **70** positions and does not at **109**;
+**27** of the 179 have an empty row for the context word. In the row the count's rank is better than the
+floor's at **64** positions, worse at **4** and equal at **2**; out of the row it is better at **15**,
+worse at **94** and equal at **0**. **Count reference** top-1 **21 of 179**, top-10 42, top-100 60,
+top-1000 87, mean **55,047.2**, median **1,342**. **Unigram floor** top-1 **4**, top-10 14, top-100 50,
+top-1000 **96**, mean **19,155.6**, median **848**. **Fusion** top-1 **3**, top-10 42, top-100 68,
+top-1000 **100**, mean **20,751.6**, median **416**. **Switch, one rank (a)** top-1 **14**, top-10
+**45**, top-100 **69**, top-1000 **104**, mean **16,122.6**, median **333**. **Switch, out of row below
+(b)** top-1 **22**, top-10 **45**, top-100 **69**, top-1000 **105**, mean **16,055.2**, median **299**.
+Cost: 193,513,857 comparisons over the 179 positions, **1,081,083 comparisons and 2,162,166 operations per
+position** - six passes over the vocabulary - in 0.4 s, with no division and no ratio in the loop.
+Verdict: **the prediction holds, and both readings of the switch are the best formulation on the line.**
+The switch keeps the count's head and takes the floor's tail. Reading (a) beats the fusion on top-1 by
+**11 positions** (14 against 3) and the count on the median by **1,009 ranks** (333 against 1,342), and
+it beats all three references on top-10 (45 against 42, 14 and 42), top-100 (69 against 60, 50 and 68),
+top-1000 (104 against 87, 96 and 100), the mean (16,122.6 against 55,047.2, 19,155.6 and 20,751.6) and
+the median (333 against 1,342, 848 and 416); its one loss is top-1 against the count, **7 positions** (14
+against 21). Reading (b), with the block boundary made explicit, is better on every measure: top-1 **22
+against the count's 21**, top-10 45, top-100 69, top-1000 105, mean **16,055.2** and median **299**, so
+it beats the count at the count's own measure by 1 position, the floor's median by **549 ranks** and the
+fusion's by **117**. The regime split is the whole story and it agrees with the analysis lane's table:
+where the word is in the row the count is the better rank at 64 of 70 positions, and where it is not the
+count is the worse rank at 94 of 109, so a rule that asks only "is the count above zero" predicts the
+winner at **158** of the 179 positions and needs no fitted number to do it. The 27 empty-row positions
+fall entirely in the second regime, where the rule is exactly the unigram floor, which is why they no
+longer cost what they cost the count.

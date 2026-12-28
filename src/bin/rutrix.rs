@@ -1070,11 +1070,13 @@ pub fn run() {
 }
 
 mod model {
-//! Rank fusion: the count's rank and the frequency rank, and the smaller of the two.
+//! The two regimes: the count where the word is in the row, the frequency where it is not.
 //!
-//! The count's rank of a candidate is the size of the row's tail at or above its count, and the
-//! frequency rank is its place in the corpus by frequency. Each is computed from the data alone, so the
-//! fused order - the smaller of the two ranks - has no constant, no weight and nothing chosen in it.
+//! The count rank of a candidate is the size of the row's tail at or above its count, and the frequency
+//! rank is its place in the corpus. The switch between them is structural and not fitted: a candidate
+//! that appears in the context word's row at all is ranked by its count rank, and a candidate that does
+//! not is ranked by its frequency rank. The condition is count greater than zero, which is a fact about
+//! the data; there is no minimum, no weight and no constant.
 //!
 //!     CORPUS=/tmp/corpus/slice24.txt EVAL=/tmp/corpus/w100k24.txt ./target/release/rutrix
 //!     CORPUS=/tmp/corpus/slice24.txt EVAL=/tmp/corpus/w100k24.txt ./target/release/rutrix scaling
@@ -1197,7 +1199,7 @@ pub fn run() {
     }
 
     println!(
-        "SETTINGS|corpus {corpus_path} sha {} {} bytes|eval {eval_path} sha {} {} bytes|seed {seed}|the vocabulary is every distinct word of the corpus|the count rank of a candidate is the size of the row's tail at or above its count, which is the number of candidates with a higher count plus the ones with the same count and a lower place in the vocabulary, so it is one more than that|the frequency rank of a candidate is its place in the corpus by frequency, the same tie-break|the fused order is by the smaller of the two ranks, with no constant, no weight and nothing chosen, since both ranks come from the data|the fused rank of a candidate is one more than the number of candidates whose smaller rank is below it, the vocabulary's index breaking a tie|every score is an integer and the two ranks are compared as they are, with no division and no ratio inside the loop|the cost is printed as passes over the vocabulary per position and as comparisons per position|sampled every {SAMPLE}th position from the first, the first position excluded, and only those whose true word is in the vocabulary|measured",
+        "SETTINGS|corpus {corpus_path} sha {} {} bytes|eval {eval_path} sha {} {} bytes|seed {seed}|the vocabulary is every distinct word of the corpus|the count rank of a candidate is one more than the number of candidates with a higher count, plus the ones with the same count and a lower place in the vocabulary|the frequency rank of a candidate is its place in the corpus by frequency, the same tie-break|the rule is a structural switch and nothing else: a candidate that appears in the context word's row at all is ranked by its count rank, and a candidate that does not appear in the row is ranked by its frequency rank, so the condition is count greater than zero, which is a fact about the data and not a threshold|no minimum, no weight and no fitted constant|two readings of the same switch are measured: the switch gives every candidate one rank and the order is by that rank, and the same switch with the words outside the row placed strictly below every word inside it, the second one printed so the difference is a number|every score is an integer and two scores are compared as they are, with no division and no ratio inside the loop|the fusion of entry 38 is recomputed beside it for comparison|sampled every {SAMPLE}th position from the first, the first position excluded, and only those whose true word is in the vocabulary|measured",
         sha256(&corpus),
         corpus.len(),
         sha256(&eval),
@@ -1242,14 +1244,24 @@ pub fn run() {
     let mut seen: Vec<u32> = Vec::new();
     let mut count_rank: Vec<u32> = vec![0; count_of_words];
     let mut fused: Vec<u32> = vec![0; count_of_words];
-    let mut ranked: [Vec<u32>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+    let mut switched: Vec<u32> = vec![0; count_of_words];
+    let mut switched_below: Vec<u32> = vec![0; count_of_words];
+    let mut ranked: [Vec<u32>; 5] = [
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+    ];
+    let mut in_row = 0usize;
+    let mut out_of_row = 0usize;
     let mut empty_rows = 0usize;
-    let mut true_count_min = 0usize;
-    let mut true_floor_min = 0usize;
-    let mut true_tie = 0usize;
-    let mut pick_count_min = 0usize;
-    let mut pick_floor_min = 0usize;
-    let mut pick_tie = 0usize;
+    let mut in_row_count_better = 0usize;
+    let mut in_row_count_worse = 0usize;
+    let mut in_row_tie = 0usize;
+    let mut out_row_count_better = 0usize;
+    let mut out_row_count_worse = 0usize;
+    let mut out_row_tie = 0usize;
     let mut compared = 0u64;
     for &at in &positions {
         let previous = index_of(&held_words[at - 1]);
@@ -1264,7 +1276,12 @@ pub fn run() {
             }
             total = model.row_total[previous as usize] as usize;
         }
-        if previous == unknown || total == 0 {
+        let support = if previous == unknown {
+            0
+        } else {
+            model.rows[previous as usize].len()
+        };
+        if support == 0 {
             empty_rows += 1;
         }
         histogram.clear();
@@ -1285,12 +1302,17 @@ pub fn run() {
             count_rank[k] = higher[*count as usize] + seen[*count as usize] + 1;
             seen[*count as usize] += 1;
         }
-        for ((out, count), floor) in fused
-            .iter_mut()
-            .zip(count_rank.iter())
-            .zip(frequency_rank.iter())
-        {
-            *out = (*count).min(*floor + 1);
+        for (k, count) in counts.iter().enumerate() {
+            let rank = count_rank[k];
+            let floor = frequency_rank[k] + 1;
+            fused[k] = rank.min(floor);
+            if *count > 0 {
+                switched[k] = rank;
+                switched_below[k] = rank;
+            } else {
+                switched[k] = floor;
+                switched_below[k] = support as u32 + floor;
+            }
         }
         let truth = fused[target];
         let mut better = 0u32;
@@ -1299,35 +1321,41 @@ pub fn run() {
                 better += 1;
             }
         }
-        compared += count_of_words as u64;
+        ranked[2].push(better + 1);
+        for which in [3usize, 4] {
+            let keys = if which == 3 { &switched } else { &switched_below };
+            let truth = keys[target];
+            let mut better = 0u32;
+            for (k, value) in keys.iter().enumerate() {
+                if *value < truth || (*value == truth && k < target) {
+                    better += 1;
+                }
+            }
+            ranked[which].push(better + 1);
+        }
+        compared += 3 * count_of_words as u64;
         ranked[0].push(count_rank[target]);
         ranked[1].push(frequency_rank[target] + 1);
-        ranked[2].push(better + 1);
         let count_side = count_rank[target];
         let floor_side = frequency_rank[target] + 1;
-        if count_side < floor_side {
-            true_count_min += 1;
-        } else if count_side > floor_side {
-            true_floor_min += 1;
-        } else {
-            true_tie += 1;
-        }
-        let mut best = usize::MAX;
-        let mut best_value = u32::MAX;
-        for (k, value) in fused.iter().enumerate() {
-            if *value < best_value {
-                best_value = *value;
-                best = k;
+        if counts[target] > 0 {
+            in_row += 1;
+            if count_side < floor_side {
+                in_row_count_better += 1;
+            } else if count_side > floor_side {
+                in_row_count_worse += 1;
+            } else {
+                in_row_tie += 1;
             }
-        }
-        let pick_count = count_rank[best];
-        let pick_floor = frequency_rank[best] + 1;
-        if pick_count < pick_floor {
-            pick_count_min += 1;
-        } else if pick_count > pick_floor {
-            pick_floor_min += 1;
         } else {
-            pick_tie += 1;
+            out_of_row += 1;
+            if count_side < floor_side {
+                out_row_count_better += 1;
+            } else if count_side > floor_side {
+                out_row_count_worse += 1;
+            } else {
+                out_row_tie += 1;
+            }
         }
     }
     let spent = started.elapsed().as_secs_f64();
@@ -1336,19 +1364,26 @@ pub fn run() {
         "SAMPLE|{} positions|{empty_rows} of them have an empty row for the context word|{count_of_words} words in the vocabulary|measured",
         positions.len()
     );
-    let names = ["count_reference", "unigram_floor", "fusion_smaller_rank"];
+    println!(
+        "REGIME|the true word appears in the context word's row at {in_row} positions and does not at {out_of_row}|in the row the count's rank is better than the floor's at {in_row_count_better}, worse at {in_row_count_worse} and equal at {in_row_tie}|out of the row it is better at {out_row_count_better}, worse at {out_row_count_worse} and equal at {out_row_tie}|measured"
+    );
+    let names = [
+        "count_reference",
+        "unigram_floor",
+        "fusion_smaller_rank",
+        "switch_one_rank",
+        "switch_out_of_row_below",
+    ];
     for (which, name) in names.iter().enumerate() {
         let mut sorted = ranked[which].clone();
         sorted.sort_unstable();
         print_rank(which, name, &sorted, count_of_words);
     }
     println!(
-        "MIN|the true word's count rank is the smaller at {true_count_min} positions, its frequency rank at {true_floor_min}, and the two are equal at {true_tie}|the fused top-1 pick comes from the count at {pick_count_min} positions, from the frequency at {pick_floor_min}, and from a tie at {pick_tie}|measured"
-    );
-    println!(
-        "COST|{compared} comparisons over {} positions|{} operations per position, five passes over the vocabulary of {count_of_words}|{:.1} s|no division and no ratio in the loop|measured",
+        "COST|{compared} comparisons over {} positions|{} comparisons and {} operations per position, six passes over the vocabulary of {count_of_words}|{:.1} s|no division and no ratio in the loop|measured",
         positions.len(),
-        5 * count_of_words,
+        3 * count_of_words,
+        6 * count_of_words,
         spent
     );
 
