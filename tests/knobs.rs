@@ -63,6 +63,14 @@ fn value_of(key: &str) -> Option<&'static str> {
         "GROUPNORM" => "1",
         "SQRTK" => "1",
         "EPS" => "1e-3",
+        // The symbol's own bias, held from running: each of the three holds a path of its own.
+        "BIAS_RATE" => "2",
+        "BIAS_DECAY" => "0.01",
+        "BIAS_CAP" => "1",
+        "BIAS_FADE" => "1",
+        // The two that read the gradient's own distribution instead of a fixed number.
+        "CLIP_AUTO" => "1",
+        "RATE_AUTO" => "1",
         other => panic!("no value for the knob {other}: add one to value_of"),
     })
 }
