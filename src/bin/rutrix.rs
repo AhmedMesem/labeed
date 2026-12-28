@@ -1177,7 +1177,25 @@ pub fn powers() {
 /// `d - 1` symbols, so a row of depth `d` can only be smaller than the row of its suffix, `T_(d) <= T_(d-1)`. Proof:
 /// inject the occurrences of the longer context into those of the shorter one by forgetting the first symbol.
 /// (c) **The price of a row is a probability**, which is Law 3 below.
-/// What the law does not say is which `d` is the model: that is measured (entry 64), and the law holds for every `d`.
+/// What the law does not say is which `d` is the model. That is **Law 5, the depth**, and it is an inequality and not a
+/// choice: a model at depth `d` costs the bits it spends on the data plus the bits it takes to write itself down,
+/// `J(d) = H(d)·N + 8·V(d)` with `H` the bits a byte, `N` the bytes the model is meant to compress and `V` the table's
+/// bytes, and the useful depth is the argmin of `J`. By Law 2 the table can only grow with `d` - the rows refine, so
+/// `rows_(d+1) >= rows_d` and `cells_(d+1) >= cells_d`, and every new row and cell is written down in bits - while the
+/// bits a byte can only fall, so a deeper table pays only while the bits it saves on the data outweigh the bits it costs
+/// in the table. The law gives a depth for every scale of `N`, and the machine prints both: the eval's 100,000 bytes and
+/// the corpus's 23,900,000. What it does not do is make the depth free: whichever `N` is the model's job, the argmin is
+/// a number the measurement has to reach and not one written into the run.
+/// **Law 6, the table.** Whatever the table's shape, it has to hold two things and no more: which row each cell belongs
+/// to, and how many times each cell was seen. A row is a context of `d` symbols of a `symbols`-letter alphabet, so naming
+/// it costs `d·log2(symbols)` bits; a cell of a row of total `T` needs `log2(symbols)` bits for the symbol and
+/// `log2(count)` for the count. So the table's information is at least
+/// `rows·d·log2(symbols) + sum over cells (log2(symbols) + log2(count))` bits, and the bytes the run prints are what the
+/// shape actually spends. The inequality is the whole law: a table can be larger than its information and never smaller.
+/// **Law 7, the bits.** The price is a probability (Law 3), so `-log2 P(x|s)` is a code length, and for any distribution
+/// `P` the expected code length is at least the empirical entropy of the data: `sum c·log2(T/c) <= the bits the model
+/// spends`, with equality exactly when the model's estimate is the empirical one. So the empirical conditional entropy at
+/// the depth is a floor under the bits a character, and the gap between them is what the discount and the escape cost.
 pub fn symbols_depth() {
     let (corpus_path, corpus, eval_path, eval, seed) = texts();
     let depths: usize = std::env::var("DEPTHS")
@@ -1224,6 +1242,9 @@ pub fn symbols_depth() {
     let mut row_counts: Vec<u32> = vec![0; symbols];
     let mut touched: Vec<usize> = Vec::new();
     let mut previous_rows: HashMap<u64, u64> = HashMap::new();
+    let mut j_on_eval: Vec<f64> = Vec::new();
+    let mut j_on_corpus: Vec<f64> = Vec::new();
+    let mut j_on_information: Vec<f64> = Vec::new();
     let mut weights: Vec<i128> = vec![0; symbols];
     let characters = held.len() as f64;
     let bytes = eval.len() as f64;
@@ -1324,10 +1345,15 @@ pub fn symbols_depth() {
         // Law 2 (a) and (b): the rows are a partition of the corpus and the partitions refine with depth.
         let mut rows_broken = 0u64;
         let mut partition_total = 0u64;
+        let mut table_information = 0.0f64;
+        let mut empirical_bits = 0.0f64;
         let mut row_totals: Vec<(u64, u64)> = Vec::new();
         if fits {
             let mut at = 0usize;
+            let name_bits = depth as f64 * (symbols as f64).log2();
+            let symbol_bits = (symbols as f64).log2();
             while at < array_cells.len() {
+                let start = at;
                 let context = array_cells[at].0 >> 7;
                 let mut sum = 0u64;
                 let mut cells = 0u64;
@@ -1335,6 +1361,15 @@ pub fn symbols_depth() {
                     sum += array_cells[at].1.value();
                     cells += 1;
                     at += 1;
+                }
+                table_information += name_bits;
+                if sum > 0 {
+                    let total = sum as f64;
+                    for cell in &array_cells[start..at] {
+                        let count = cell.1.value() as f64;
+                        table_information += symbol_bits + count.log2();
+                        empirical_bits += count * (total / count).log2();
+                    }
                 }
                 let where_at = compact_index(&compact_bits, &compact_blocks, context as usize);
                 if compact_totals[where_at].value() != sum
@@ -1627,9 +1662,50 @@ pub fn symbols_depth() {
             cells_seen / measured.max(1) as u64,
             (measured as f64 / priced.max(1e-9)) as u64
         );
+        let a_byte = bits / measured as f64 * characters / bytes;
+        let table_bits = 8.0 * table_bytes as f64;
+        let data_eval = a_byte * eval.len() as f64;
+        let data_corpus = a_byte * corpus.len() as f64;
+        j_on_eval.push(data_eval + table_bits);
+        j_on_corpus.push(data_corpus + table_bits);
+        j_on_information.push(data_corpus + table_information);
+        println!(
+            "LAW|5|a depth pays only while the data it saves outweighs the table it costs|depth {depth}|the table {table_bits:.0} bits|the data {data_eval:.0} bits on the eval and {data_corpus:.0} on the corpus|J {:.0} and {:.0}|measured",
+            data_eval + table_bits,
+            data_corpus + table_bits
+        );
+        if depth == depths {
+            let least = |values: &[f64]| {
+                let mut at = 0usize;
+                for step in 1..values.len() {
+                    if values[step] < values[at] {
+                        at = step;
+                    }
+                }
+                at + 1
+            };
+            println!(
+                "LAW|5|the depth the law gives|{} on the eval's scale|{} on the corpus's scale|{} with a table that holds only its information|the run's default is {depths}|measured",
+                least(&j_on_eval),
+                least(&j_on_corpus),
+                least(&j_on_information)
+            );
+        }
         println!(
             "LAW|3|the price of a row is a probability|{law_broken} of {measured} positions whose weights do not sum to the row's denominator|measured"
         );
+        println!(
+            "LAW|6|the table can be larger than its information and never smaller|the information {table_information:.0} bits|the table {:.0} bits|{:.2} times|measured",
+            table_bytes as f64 * 8.0,
+            table_bytes as f64 * 8.0 / table_information.max(1.0)
+        );
+        println!(
+            "LAW|7|the bits are never below the empirical conditional entropy|the floor {:.4} bits a character|the model {:.4}|the gap {:.4}|measured",
+            empirical_bits / positions.max(1) as f64,
+            bits / measured as f64,
+            bits / measured as f64 - empirical_bits / positions.max(1) as f64
+        );
+
         println!(
             "MEMORY|depth {depth}|{}|the array is {table_bytes} bytes|the hash for the same rows would be {hash_would_be} bytes|{span} contexts of room|measured",
             if fits {
@@ -1777,6 +1853,52 @@ pub fn symbol_roundtrip() {
 
 /// The count by multiplication by omega, checked against the plain count: five symbols of the corpus, counted both
 /// ways, the two numbers printed side by side.
+pub fn tally_check() {
+    let (corpus_path, corpus, _eval_path, _eval, _seed) = texts();
+    let text: Vec<char> = String::from_utf8_lossy(&corpus).chars().collect();
+    let mut index: HashMap<char, u32> = HashMap::new();
+    let mut codes: Vec<char> = Vec::new();
+    for character in &text {
+        if let std::collections::hash_map::Entry::Vacant(slot) = index.entry(*character) {
+            slot.insert(codes.len() as u32);
+            codes.push(*character);
+        }
+    }
+    let symbols = codes.len();
+    let mut plain: Vec<u64> = vec![0; symbols];
+    for character in &text {
+        plain[index[character] as usize] += 1;
+    }
+    let mut raised: Vec<Tally> = vec![Tally::ZERO; symbols];
+    for character in &text {
+        raised[index[character] as usize].raise();
+    }
+    println!(
+        "TALLY|{corpus_path} sha {}|{symbols} symbols|{} characters|{TALLY_DIGITS} digits of two bits|reach {TALLY_REACH}|4 bytes a count|the digits are turned by multiplying by w, the carry is the zero triple|measured",
+        sha256(&corpus),
+        text.len()
+    );
+    let mut order: Vec<usize> = (0..symbols).collect();
+    order.sort_by(|first, second| plain[*second].cmp(&plain[*first]));
+    let mut matches = 0;
+    for symbol in order.iter().take(5) {
+        let by_omega = raised[*symbol].value();
+        let same = by_omega == plain[*symbol];
+        if same {
+            matches += 1;
+        }
+        println!(
+            "TALLY|symbol {:?}|U+{:04X}|the omega count {by_omega}|the plain count {}|{}",
+            codes[*symbol],
+            codes[*symbol] as u32,
+            plain[*symbol],
+            if same { "match" } else { "does not match" }
+        );
+    }
+    println!(
+        "TALLY|{matches} of 5 match|the omega count is the same number, raised by multiplication by w alone|measured"
+    );
+}
 #[cfg(test)]
 mod law_four {
     use crate::representation::{symbol_of_point, symbol_point};
@@ -1853,53 +1975,6 @@ mod law_one {
         assert_eq!(digits, TALLY_DIGITS, "the digits in the code are not the least the corpus needs");
         assert!(3u64.pow(TALLY_DIGITS) > corpus);
     }
-}
-
-pub fn tally_check() {
-    let (corpus_path, corpus, _eval_path, _eval, _seed) = texts();
-    let text: Vec<char> = String::from_utf8_lossy(&corpus).chars().collect();
-    let mut index: HashMap<char, u32> = HashMap::new();
-    let mut codes: Vec<char> = Vec::new();
-    for character in &text {
-        if let std::collections::hash_map::Entry::Vacant(slot) = index.entry(*character) {
-            slot.insert(codes.len() as u32);
-            codes.push(*character);
-        }
-    }
-    let symbols = codes.len();
-    let mut plain: Vec<u64> = vec![0; symbols];
-    for character in &text {
-        plain[index[character] as usize] += 1;
-    }
-    let mut raised: Vec<Tally> = vec![Tally::ZERO; symbols];
-    for character in &text {
-        raised[index[character] as usize].raise();
-    }
-    println!(
-        "TALLY|{corpus_path} sha {}|{symbols} symbols|{} characters|{TALLY_DIGITS} digits of two bits|reach {TALLY_REACH}|4 bytes a count|the digits are turned by multiplying by w, the carry is the zero triple|measured",
-        sha256(&corpus),
-        text.len()
-    );
-    let mut order: Vec<usize> = (0..symbols).collect();
-    order.sort_by(|first, second| plain[*second].cmp(&plain[*first]));
-    let mut matches = 0;
-    for symbol in order.iter().take(5) {
-        let by_omega = raised[*symbol].value();
-        let same = by_omega == plain[*symbol];
-        if same {
-            matches += 1;
-        }
-        println!(
-            "TALLY|symbol {:?}|U+{:04X}|the omega count {by_omega}|the plain count {}|{}",
-            codes[*symbol],
-            codes[*symbol] as u32,
-            plain[*symbol],
-            if same { "match" } else { "does not match" }
-        );
-    }
-    println!(
-        "TALLY|{matches} of 5 match|the omega count is the same number, raised by multiplication by w alone|measured"
-    );
 }
 }
 
