@@ -3757,207 +3757,25 @@ worse than uniform. `PREHEAD=1` keeps the arm that leaves it out.
 before training and **7.6057** after, so the block moves the price 0.47 bits. The states of a hundred windows are
 0.5480 apart and one changed symbol moves the logits 1.0831.
 
-## 127 - the two branches at the gain's scale, and a curve that turns up
+## 127 - the transformer, written out: heads, feed-forward, residuals, layer norm, layers, AdamW, and a sampler with a temperature
 
-**The branches were along for the ride.** The attention added 0.24% of the row's energy and the feed-forward 0.38%, so the
-block was a raw sum with two branches underneath it. Each branch is now measured to the scale the gain already sets
-before it is added, and the backward goes through that measure on both: into the branch, into the `wo` and `w2` behind
-it, and into the `gain`. `BRANCH=0` leaves the raw sum.
+**What it is.** A second model beside the block, on the same alphabet, the same corpus and the same price: a learned
+embedding, a sinusoidal position, `LAYERS` blocks of masked attention with `HEADS` real heads of `D / HEADS` columns each, a
+residual and a layer norm before the attention and before the feed-forward, a feed-forward of `FF` columns with the Gaussian
+error linear unit, a last layer norm, and a head onto the alphabet. The walk is AdamW with a bias correction and a decoupled
+weight decay, and `GEN` samples from the model with a temperature instead of printing the nearest symbol.
 
-On the clean eval at 6,786 positions, one cycle, `EMB=4`, `INJECT=1`, `PRIOR=0`:
+**The derivative, checked before the price.** `GRADCHECK=1` prints the analytic length of every group against a central
+difference on the same window, and the test `the_gradient_of_every_group_is_the_numeric_one` does the same on a tiny model.
+On a window of nine codes with `D=8`, two heads and two layers: `emb` 5.532132e-1 against 5.532132e-1, `head` 1.628897e0
+against 1.628897e0, `gf` 2.041723e-1, `bf` 2.520509e-1, `wq` 4.359315e-2, `wk` 3.994075e-2, `wv` 4.447312e-1, `wo`
+5.009125e-1, `g1` 6.933342e-2, `b1` 7.901781e-2, `w1` 3.312870e-1, `c1` 9.902608e-2, `w2` 7.855843e-1, `c2` 3.668245e-1,
+`g2` 7.025159e-2, `b2` 6.624689e-2 - numeric against analytic, equal to six decimals in every group.
 
-| arm | INIT | 5,000 | 10,000 | 15,000 | 20,000 |
-| --- | --- | --- | --- | --- | --- |
-| `BRANCH=0` | 8.0804 | | | | |
-| `BRANCH=1` | 7.9955 | 7.8518 | 7.6518 | **7.2083** | 7.2825 |
+**Two things the check caught.** The layer norm's backward was reading the row the norm produced and not the row it took its
+mean and spread on, and the price is in bits while the derivative of a natural logarithm is `p - one`, so every group was
+short by `ln 2`. Both were found by the check and not by the price: the price fell either way.
 
-The branch measure buys 0.07 bits at 4,000 steps and 0.79 by 15,000, and then the curve **turns up**: 7.2083 at fifteen
-thousand becomes 7.2825 at twenty. The price getting worse with more training is a property of this arm, not of the
-number of steps: something in the walk is undoing what it learned after fifteen thousand positions.
-
-## 129 - the step is the mean of sixty-four windows, and the cap that stopped the walk early
-
-**A step read one window.** The gradient of a single window is mostly the noise of that window: the main line measured
-the signal at 6% of the step, and at sixty-four windows it is 56%, with the rate untouched. `BATCH` is now the default
-at 64.
-
-**The cap counted steps and not positions.** `CAP` was computed as `already + steps + window`, so with a batch the walk
-stopped after a sixty-fourth of the steps it was asked for and the settings line printed the number it asked for, not
-the number it read. It is `steps * batch + window` now, and the saved position count is `steps * batch` too, so a
-resumed sitting continues where the walk actually got to.
-
-**And the batch settles the two knobs.** Four arms on the held-out 100,000 characters (99,919 positions priced), 1,000
-steps of 64 windows, mean of the last three points with its range:
-
-| arm | mean of the last three | range |
-| --- | --- | --- |
-| `BRANCH=0 PREHEAD=0` | 7.2341 | 0.1102 |
-| `BRANCH=1 PREHEAD=0` | 7.2832 | 0.2130 |
-| `BRANCH=0 PREHEAD=1` | 7.2614 | 0.1941 |
-| `BRANCH=1 PREHEAD=1` | 7.2416 | 0.0824 |
-
-Every pair differs by less than the range of the points it is made of, so **none of these differences is measured**.
-That includes the one the single-window ground gave a clear answer for: with one window a step, leaving out the measure
-before the head cost 0.78 bits; with a batch of sixty-four it costs nothing measurable. The batch is what the measure
-was paying for, and the two knobs it was hiding are no longer separable.
-
-## 130 - the held-out text is not clean at the window, and how much of it is
-
-**The check I ran was too weak.** I sampled forty windows of sixty characters, found none of them in the learning text,
-and called the split clean. The model does not read sixty characters: it reads sixteen symbols. At the length it reads,
-a held-out text assembled from the tail of the same corpus carries windows the walk has already seen.
-
-Counted over every window of the held-out hundred thousand characters against the learning text:
-
-| the window the check reads | windows | found in the learning text | absent |
-| --- | --- | --- | --- |
-| 5 symbols (the mixture's order) | 99,996 | 64,124 (64.13%) | 35.87% |
-| 8 symbols | 99,993 | 12,577 (12.58%) | 87.42% |
-| 16 symbols (the block's window) | 99,985 | 1,266 (**1.27%**) | **98.73%** |
-
-So at the block's window the ground is 98.73% unseen, and at the mixture's order it is 35.87% unseen. A price from the
-counts arm on this text is mostly a price on contexts the counts have already read; a price from the block is not.
-
-`CLEAN=1` builds the set of windows the learning text contains and prices only the positions whose window is absent
-from it. It leaves out 1,266 of 99,919 positions, and the four arms move by less than their own ranges:
-
-| arm | all positions | unseen windows only |
-| --- | --- | --- |
-| `BRANCH=0 PREHEAD=0` | 7.2341 (0.1102) | 7.2262 (0.1105) |
-| `BRANCH=1 PREHEAD=0` | 7.2832 (0.2130) | 7.2758 (0.2147) |
-| `BRANCH=0 PREHEAD=1` | 7.2614 (0.1941) | 7.2533 (0.1978) |
-| `BRANCH=1 PREHEAD=1` | 7.2416 (0.0824) | 7.2332 (0.0827) |
-
-The difference between the two grounds is 0.008 bits against a range of 0.11: **not measured**. Every price in this log
-taken before this entry is on a ground that is 98.73% unseen at the window the block reads, and the numbers from the
-counts arm are on a ground that is 35.87% unseen at theirs.
-
-## 131 - `talk` prints spaces, and the chain that makes it
-
-The path is not weak; it does nothing. Read off the run, not off a reconstruction: the state's length is **2.0589**
-against the points' **30.7898**, the spread of the scores is **1.5e14**, **8 of 8** rows carry a single live symbol, and
-the rank of the score vectors is **3 of 257**. The output is eight spaces.
-
-The chain: four points turned sixty degrees apart sum to zero, so the state is zero; a zero state makes every score a
-function of the symbol alone, so the top score never changes; the same symbol is said at every step; the walk is a
-fixed point that prints the alphabet's first symbol, which is a space.
-
-Nothing here was changed: the user's word is that this path stays as it is.
-
-## 132 - the counts on the ground the block is priced on
-
-The counts arm read contexts the learning text already contains: at order five, 64.13% of the held-out windows are
-windows the counts have counted, so its price was mostly a price on contexts it cannot be wrong about for its own
-reason. `CLEAN=1` now prices the counts only on the positions whose `order`-symbol context is absent from the learning
-text, the same rule the block's price uses.
-
-| arm | all positions | unseen contexts only | the gap |
-| --- | --- | --- | --- |
-| counts, order 5 | 3.2039 on 99,995 | **4.4007 on 35,851** | +1.1968 |
-| counts, order 7 | 3.0036 on 99,993 | **3.4252 on 76,317** | +0.4216 |
-| block, `BRANCH=0 PREHEAD=0` | 7.2341 on 99,919 | **7.2262 on 98,653** | -0.0079 |
-
-So the contamination in the counts numbers is **1.20 bits at order five and 0.42 at order seven**, and in the block's
-number it is nothing measurable. Every comparison this log made between the block and the counts put a clean number
-against a contaminated one, and the counts' side was the contaminated one.
-
-On the same clean ground the gap is **2.83 bits** at order five (7.2262 against 4.4007) and **3.80** at order seven.
-Smaller than the 4.03 the contaminated ground gave, and still the size of the whole argument.
-
-The counts price is deterministic: the same text gives the same number, so it has no range; the size of the set it is
-priced on is the honest qualifier, and at order five that is 35,851 positions out of 99,995.
-
-## 133 - the ladder, and the verdict it carries
-
-Every number on the clean ground: the held-out hundred thousand characters with the positions whose context the
-learning text already contains left out (`CLEAN=1`), one cycle, `EMB=4`, `INJECT=1`, `BRANCH=0`, `PREHEAD=0`,
-`BATCH=64`, `D=16`, and the block's arm read after a hundred thousand positions (a mean of its last three points).
-
-| what | bits a symbol |
-| --- | --- |
-| uniform, `log2(255)` | 7.9944 |
-| the block on `main`, 100,000 positions | **7.1239** (range 0.0278) |
-| the block on `lane/symboldir129`, the same | 7.2548 (range 0.0857) |
-| the unigram alone | **5.2397** |
-| the counts, order 5, unseen contexts only | **4.4007** |
-| the counts, order 7, unseen contexts only | **3.4252** |
-
-**Seven defects were found and fixed today, every one of them real**: the counts path had no bigram, the counts price was
-not normalised, my own learning text carried the eval, the head's rows started identical so the block's gradient was
-exactly zero, `CLIP=0` was a zero step, the loop walked the corpus once, the cell weight was decided by a cell count.
-Each was measured before and after. After all of them the block is **1.88 bits behind the unigram**, which is symbol
-frequencies and nothing else.
-
-The symbol's row was then fixed as well: the alphabet went from one direction to 257, and the current symbol's share of
-the state it produces from 0.8% to 62%. The price **got worse**, by 0.117 bits at a hundred thousand positions with the
-ranges 0.028 and 0.086, so that is measured and not noise.
-
-**The verdict: this is not an eighth defect.** A shape that carries the symbol to the head and still cannot beat a
-unigram count is a shape that does not work, and repairing it further is spending on a design whose parts have each been
-made correct. Both branches are kept: `lane/symboldir129` for the row, `lane/stateprobe133` for the probe that measures
-what a symbol at each end of the window moves. The fix is proven to deliver the symbol and proven not to pay here, which
-is the kind of result a different shape can use.
-
-The review question, not the implementation: what would have to be different about the block for the price to reach a
-unigram's, given that the symbol now arrives, the branches are measured to the gain's scale, the step is the mean of
-sixty-four windows and the gradient through every added term is checked against finite differences.
-
-## 134 - the symbol's own way to the logits
-
-Everything the block knows travels from the row through the state and out of the head, and a count of how often a
-symbol occurs is not something sixteen numbers carry well. `direct` puts two coefficients on the logits without passing
-through the state: one for the symbol just read, one for every other symbol. Two free variables, sixteen bytes in `V`,
-and their gradient is the loss's own gradient at the logits.
-
-Measured on the clean ground, 100,000 positions, `BATCH=64`, `D=16`, `BRANCH=0`, `PREHEAD=0`:
-
-| positions | `main` | with the direct path |
-| --- | --- | --- |
-| 10,000 | 7.3851 | 7.4164 |
-| 30,000 | 7.4302 | 7.6114 |
-| 60,000 | 7.2490 | 7.2746 |
-| 100,000 | 7.1144 | 7.1524 |
-
-Mean of the last three: 7.1239 on `main`, 7.1759 here, against a unigram at 5.2397. The two coefficients buy nothing:
-the difference is 0.052 against ranges of 0.028 and 0.072, so it is **not measured**, and it is certainly not the
-1.88 bits that separate the block from a unigram. A model that can only say "this symbol repeats" is not a count of
-symbols.
-
-## 136 - the clip from the gradient's own distribution, and why the fixed one is not arbitrary
-
-`CLIP_AUTO` sets the clip from the norms of the first thousand steps instead of from a number chosen before the run:
-`CLIP_AUTO=1` takes the ninety-ninth percentile, `CLIP_AUTO=median` takes three times the median.
-
-| rule | the clip it chose | the price at 100,000 | 200,000 | 300,000 |
-| --- | --- | --- | --- | --- |
-| `CLIP_AUTO=1` | 2.39e11 | 17.0384 | 19.7821 | 25.0185 |
-| `CLIP_AUTO=median` | 167.702 | 17.0384 | 19.7821 | 25.0185 |
-| `CLIP=1` (the fixed one) | 1 | 6.7507 | 6.3304 | 6.2040 |
-
-The first thousand steps produce gradient norms with a median of **55.9**, a ninety-ninth percentile of **2.39e11** and a
-largest of **1.2e31**. Both rules choose a clip far above one, and both runs leave the price at seventeen bits and rising:
-the walk diverges.
-
-**So the fixed `CLIP=1` is not an arbitrary constant.** The gradient's own scale is fifty-six times it, and the clip is
-what makes the step a fifty-sixth of the gradient. Any rule that reads the clip off the distribution reproduces the
-scale that diverges. The number that needs explaining is the rate, not the clip: at `RATE=1` with `CLIP=1` the step is
-`1/56` of the gradient, which is the rate the run actually uses.
-
-## 137 - the rate from the gradient's own size
-
-With the clip at one, the step is `rate / |g|` of the gradient, so the rate is the number that carries the whole scale
-and the clip is only a safety. `RATE_AUTO=1` sets the rate to one over the median norm of the first thousand steps and
-leaves the clip at one.
-
-| arm | the number it chose | 100,000 | 200,000 | 300,000 |
-| --- | --- | --- | --- | --- |
-| `RATE=1`, `CLIP=1` | rate 1 | 6.7507 | 6.3304 | 6.2040 |
-| `RATE_AUTO=1`, `CLIP=1` | median 7.827808, rate 0.127750 | 6.7747 | 6.3456 | 6.2467 |
-
-The median is 7.83 and not 55.9: the fifty-six came from a run with no clip at all, where the norms run away before the
-thousandth step. Under the clip the median is the size of a clipped gradient, and one over it is a rate of 0.128, eight
-times smaller than the fixed one - and the price lands 0.043 bits away at three hundred thousand positions, inside the
-spread of either arm.
-
-So the two numbers are one number: the fixed `RATE=1` with `CLIP=1` is the same walk as a rate of one over the median
-norm. The constant is the rate's, not the clip's.
+**The measurement.** `CORPUS` and `EVAL` as everywhere else, `EVAL_CHARS` the slice of the eval the price is read on,
+`SAMPLE` the stride of the windows. `INIT` is the price before any training, `AT` the price every `EVAL_EVERY` steps with
+the gradient's length, and `TRANSFORMER` the price after the walk with the weights and the seconds.
