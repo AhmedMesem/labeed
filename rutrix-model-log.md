@@ -331,8 +331,8 @@ number and the verdict. New experiments are appended here; this file is not repl
   numbers did not move: **4.1711 / 3.3911 / 2.8501 bits a character**, top-1 11,558 / 18,934 / 24,665, medians 5 / 3 / 2.
   The six numbers are cut out of the code's bits: the point takes the low nine, the dual the twelve above them plus their
   ones, **117 distinct points, 0 collisions**, and the round trip **23,900,000 in, 23,900,000 out, 0 differences**.
-- **Repo state:** `main` at `fd7ed7b` when this entry was written, which carries entries 50 to 109; entry 110's patch is
-  against it. Every experiment leaves as a patch against the main it was
+- **Repo state:** `main` at `fd7ed7b` when this entry was written, which carries entries 50 to 109; entries 110 and
+  111's patch is against it. Every experiment leaves as a patch against the main it was
   measured on, and the tree is returned to it. No branches are kept.
 - **The log domain (entry 75): no table, no division, and the cost is speed.** `ln2` from `2·atanh(1/3)` in 6 terms
   (Q24 11,629,072, relative error 6.85e-7), `ln(1+y)` 160 terms at y=1 and 19 at y=1/2, the exp series 35 terms at -ln2,
@@ -3089,3 +3089,36 @@ body (13); the score's sum over `i` and `j` (6); and the pricing, softmax and pl
 exactly one: the derivative read at `product.part.0 * weight.0 + product.part.1 * weight.1`. None of the other 41 is an update;
 every one of them is how the ring multiplies or how a sum of contributions is read.
 **Checked.** Build, `cargo clippy --all-targets -- -D warnings` 0 errors, the three test lines, and the run above.
+
+### 111. The weight is a counter of Law 1: a turn, a carry, and the number the counter reads
+Rule: the owner - the tuple is there, so the weight is a tuple. Every weight is a counter of Law 1, a tuple of ternary digits;
+the update is a turn of the lowest digit, and the carry goes up when the digit has turned a whole turn; the magnitude the weight
+reads is the counter's number; nothing is added to a weight, only turned and carried.
+**What was built.** `DIGITS` ternary digits a weight, `turn_up` and `turn_down` for the two ways a digit turns, `counter_number`
+for the number the counter reads, and the tensor is `117³` counters of fifteen digits. The learning's derivative picks the way:
+a negative derivative turns the weight up, a positive one turns it down, and the count is never added to. The price reads the
+number once, `product.value.0 · count`, and the ω part of the product is not read because a count sits on the ring's real axis.
+**The digits, and why fifteen.** Law 1's inequality is `3^(k-1) - 1 < N <= 3^k - 1` with `N` the most turns one weight can
+take, and a weight can be turned at most once a position: `N = 13,150,015`. So `3^14 - 1 = 4,782,968 < 13,150,015 <=
+3^15 - 1 = 14,348,906`, and **fifteen digits** are the least that hold it - the same count entry 79 found for the corpus, from
+the same inequality. The tensor is `1,602,213 · 15 = 24,024,195` bytes of digits.
+**The numbers**, `slice24` (sha `e5059a34…`), `w100k24` (sha `ed769325…`), four symbols of context, the first 1,000,000
+characters learned in 24.49 s:
+- **16.2092 bits a character**, 8.9942 a byte, top-1 **92 of 55,483**, 24,024,195 bytes, 2,516 positions a second.
+- the counters: **6,902,972,388 turns**, largest count **148,494**, **1,413,087 weights at zero** of 1,602,213, **0 turns past
+  the top**, and **4,752,914,737 turns refused at zero**.
+**Against the two numbers the owner asked about.** The rotation alone (entry 110) read 6.8704 and the addition (entry 109)
+18.0645, so the counter is **9.3388 worse than the rotation and 1.8553 better than the addition**. But 6.8704 is `log2(117)`,
+the uniform price, so it was never a learned number: **the counter is the first update on this path whose number is not a
+collapse** - it is a bad model, not a broken one.
+**What the run says, and what it costs.** Two thirds of the turns (4,752,914,737 of 6,902,972,388) are refused at zero, and
+88 per cent of the weights never leave zero, because a weight whose derivative points down at zero has nowhere to go. The price
+is carried by the few weights that do count, and top-1 falls to 92, below the uniform row's 1,390: the model is confidently
+wrong, which is what a count with no count below it does.
+**Three choices the owner may overrule.** (a) A turn below zero is refused rather than wrapping to the top, because a count of
+turns has no count below it; a wrapping counter would instead send a fresh weight to 14,348,906. (b) The weight reads on the
+real axis, so the price drops the product's ω part. (c) Fifteen digits is the corpus's bound; at `TRAIN=1000000` the largest
+count was 148,494 and nothing wrapped.
+**Checked.** Build, `cargo clippy --all-targets -- -D warnings` 0 errors, the three test lines, the two counter tests (`3^15 - 1`
+turns read back as `3^15 - 1`, the turn past the top comes back to zero, three turns of a digit carry into the one above), and
+the run above.
