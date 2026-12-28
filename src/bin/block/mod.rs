@@ -41,6 +41,12 @@ const EPS: f64 = 1e-5;
 /// The scale the deterministic starting weights are drawn at: small enough that the first price is
 /// the uniform price, large enough that the feed-forward's second matrix has a gradient.
 const SPARK: f64 = 0.05;
+/// How far apart the head's rows start, each from its own salt. A head whose rows are one vector gives the block below a
+/// gradient of exactly zero - softmax's derivative sums to zero over the alphabet, so `dstate = (sum of dz) v = 0` - and the
+/// price before any training is `log2(alphabet)` exactly. The rows are moved apart by this much instead: `INIT` is
+/// `log2(alphabet)` to a thousandth, and the derivative through the head is not zero on the first step. The old rule is
+/// broken on purpose, and the reason is that it was worth exactly zero gradient.
+const HEAD_SPREAD: f64 = 1e-3;
 /// The number of cell ranges the neighbourhood is cut into.
 const BANDS: usize = 4;
 /// The claims: every named constant here whose value is a choice.
@@ -1615,12 +1621,14 @@ pub fn run() {
         w1: (0..hidden * d).map(|i| spark(seed, 1, i)).collect(),
         w2: (0..d * hidden).map(|i| spark(seed, 2, i)).collect(),
         wo: (0..d * d).map(|i| spark(seed, 3, i)).collect(),
-        // **The head starts uniform on purpose.** Every row is the same vector, drawn from the seed,
-        // so the price before any training is `log2(alphabet)` exactly - the rule the first line has
-        // to keep - while the vector itself, and with it the whole trajectory, depends on the seed.
-        // The rows separate on the first step, because the derivative against a row is not the same
-        // for every row, and from then on the block below the head has a gradient too.
-        head: (0..alphabet * d).map(|i| spark(seed, 4, i % d)).collect(),
+        // **The head's rows start apart.** They were one vector for every row, so the price before any training was
+        // `log2(alphabet)` exactly - and the block below the head had a gradient of exactly zero, because the derivative of
+        // a softmax over the alphabet sums to zero and every row was the same vector. `HEAD_SPREAD` is what the exact rule
+        // costs: each row carries its own offset at that scale, `INIT` is `log2(alphabet)` to a thousandth, and the
+        // derivative through the head is real from the first step.
+        head: (0..alphabet * d)
+            .map(|i| spark(seed, 4, i % d) + HEAD_SPREAD * spark(seed, 7, i))
+            .collect(),
         gain: (0..d).map(|i| 1.0 + spark(seed, 5, i)).collect(),
         t: (0..cells * d * d).map(|i| spark(seed, 6, i)).collect(),
         wq: if ordinary { vec![0.0f64; d * d] } else { Vec::new() },
