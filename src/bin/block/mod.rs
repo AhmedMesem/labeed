@@ -48,9 +48,13 @@ const CLAIMS: [&str; 6] = ["EPS", "SPARK", "BANDS", "ORDER", "SMOOTH", "DEFAULT_
 /// The knobs: every environment key this path reads, the twenty-four reads less the three that are claims with an
 /// override - `RATE`, `ORDER` and `SMOOTH` - which are counted among the claims and not twice. A key read without a line
 /// here, or a line for a key nothing reads, makes the counter's count a false claim.
-const KNOBS: [&str; 21] = [
+/// The knobs: every environment key this path reads, the thirty reads less the three that are claims with an override -
+/// `RATE`, `ORDER` and `SMOOTH` - which are counted among the claims and not twice. A key read without a line here, or a
+/// line for a key nothing reads, makes the counter's count a false claim.
+const KNOBS: [&str; 27] = [
     "CORPUS", "EVAL", "SEED", "D", "HIDDEN", "WINDOW", "CYCLES", "SPLIT", "ORDINARY", "LAMBDA", "STEPS",
-    "SAMPLE", "CAP", "FORWARD", "KEPT", "CLIP", "MODE", "CUT", "EVAL_OUT", "PAIRS", "TRAIN_OUT",
+    "SAMPLE", "CAP", "FORWARD", "KEPT", "CLIP", "MODE", "CUT", "EVAL_OUT", "PAIRS", "TRAIN_OUT", "SQUASH",
+    "SCHEDULE", "NORM", "WARM", "FLOOR", "EVAL_EVERY",
 ];
 /// The ranks of the backoff mixture the teacher is built from.
 const ORDER: usize = 5;
@@ -89,6 +93,10 @@ struct Net {
     /// The ordinary attention's two projections, `d by d` each; empty on the inter-dimensional arm.
     wq: Vec<f64>,
     wk: Vec<f64>,
+    /// Where the nonlinearity stands in the cycle. 0: nowhere, so the cycle is a linear map of the window and n cycles
+    /// are the same function class as one. 1: on the state between two cycles. 2: on each step's output, so the state
+    /// keeps adding but every addition is bounded.
+    squash: usize,
 }
 
 impl Net {
@@ -269,6 +277,11 @@ fn conv_forward(net: &Net, step: &Step) -> Vec<f64> {
             *out += sum * scale;
         }
     }
+    if net.squash == 2 {
+        for value in y.iter_mut() {
+            *value = phi(*value);
+        }
+    }
     y
 }
 
@@ -322,6 +335,9 @@ struct Cache {
     hn: Vec<f64>,
     hn_inv: f64,
     logits: Vec<f64>,
+    /// The distance the state moved across each cycle, so a run says whether the repetition is settling, drifting or
+    /// exploding instead of leaving it to be inferred from the price.
+    drift: Vec<f64>,
 }
 
 /// The nonlinearity: the hyperbolic tangent, whose derivative is one minus its own square.
@@ -473,7 +489,9 @@ fn forward(net: &Net, codes: &[u32]) -> Cache {
     // times the state, then the slice. The return to 3D reads the window again with the cell that is
     // the state itself updated.
     let mut steps: Vec<Step> = Vec::new();
+    let mut drift: Vec<f64> = Vec::new();
     for _ in 0..net.cycles {
+        let before = state.clone();
         let only = net.mode;
         for mode in [1usize, 0, 2, 3, 1] {
             if let Some(one) = only
@@ -572,6 +590,21 @@ fn forward(net: &Net, codes: &[u32]) -> Cache {
                 }
             }
         }
+        drift.push(
+            state
+                .iter()
+                .zip(before.iter())
+                .map(|(now, then)| (now - then) * (now - then))
+                .sum::<f64>()
+                .sqrt(),
+        );
+        // The one nonlinearity inside the cycle, and the only thing that can make two cycles a different function from
+        // one: everything else in the loop is a contraction and an addition.
+        if net.squash == 1 {
+            for value in state.iter_mut() {
+                *value = phi(*value);
+            }
+        }
     }
     let (hn, hn_inv) = norm_forward(&state, &net.gain);
     let mut logits = vec![0.0f64; net.alphabet];
@@ -592,6 +625,7 @@ fn forward(net: &Net, codes: &[u32]) -> Cache {
         hn,
         hn_inv,
         logits,
+        drift,
     }
 }
 
@@ -1112,6 +1146,49 @@ fn price(net: &Net, codes: &[Option<u32>], sample: usize, window: usize) -> (f64
     (bits, measured, picks, skipped, began.elapsed().as_secs_f64())
 }
 
+/// The mixture's own price on the same eval positions, so the block's number stands beside the baseline it is measured
+/// against instead of in another entry. A position is priced only when the window and the target are symbols the learning
+/// text showed, which is the block's own rule, so the two numbers count the same positions.
+fn teacher_price(
+    teacher: &Backoff,
+    codes: &[Option<u32>],
+    sample: usize,
+    window: usize,
+) -> (f64, usize, usize) {
+    let mut plain = vec![0u32; codes.len()];
+    let mut shown = vec![false; codes.len()];
+    for (at, code) in codes.iter().enumerate() {
+        if let Some(code) = code {
+            plain[at] = *code;
+            shown[at] = true;
+        }
+    }
+    let reach = window.max(teacher.order);
+    let mut bits = 0.0f64;
+    let mut measured = 0usize;
+    let mut picks = 0usize;
+    let mut at = window;
+    while at + 1 < codes.len() {
+        let from = (at + 1).saturating_sub(reach);
+        if (from..=at + 1).all(|i| shown[i]) {
+            let mix = teacher.distribution(&plain, at + 1);
+            let target = plain[at + 1] as usize;
+            bits += -mix[target].max(1e-30).log2();
+            measured += 1;
+            let better = mix
+                .iter()
+                .enumerate()
+                .filter(|(symbol, chance)| *symbol != target && **chance > mix[target])
+                .count();
+            if better == 0 {
+                picks += 1;
+            }
+        }
+        at += sample.max(1);
+    }
+    (bits, measured, picks)
+}
+
 /// The corpus: the pairs file cut into the two texts the measurements run on. `CUT` pairs in a
 /// hundred go to the learning and the rest to the price, each pair's two sides on their own line, and
 /// the two files' shas are printed so a number measured on them names the text it was measured on.
@@ -1189,6 +1266,10 @@ pub fn run() {
     let cycles = number("CYCLES", 1);
     let split = std::env::var("SPLIT").is_ok();
     let ordinary = std::env::var("ORDINARY").is_ok();
+    let squash: usize = std::env::var("SQUASH")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(0);
     let forward_only = std::env::var("FORWARD").is_ok();
     let rate: f64 = std::env::var("RATE")
         .ok()
@@ -1211,6 +1292,18 @@ pub fn run() {
     let kept = number("KEPT", 8).max(1);
     // **The clip.** The gradient's norm is cut at this value before the step, so one position cannot
     // move the weights by more than the clip allows.
+    // **The schedule and the norm.** A fixed rate on thirty thousand weights walks the model off the price it started
+    // from: the run reads worse at 20,000 steps than at 10,000. `SCHEDULE=1` warms the rate up over `WARM` steps and
+    // decays it to `FLOOR` of itself by the end; `NORM=1` makes the step `rate * g / |g|` instead of `rate * g` clipped,
+    // so a position with a large gradient cannot move the weights by more than the rate allows.
+    let schedule = std::env::var("SCHEDULE").is_ok();
+    let normed = std::env::var("NORM").is_ok();
+    let warm: usize = number("WARM", 500).max(1);
+    let floor: f64 = std::env::var("FLOOR")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(0.1);
+    let eval_every: usize = number("EVAL_EVERY", 0);
     let clip: f64 = std::env::var("CLIP")
         .ok()
         .and_then(|v| v.parse().ok())
@@ -1247,6 +1340,7 @@ pub fn run() {
         t: vec![0.0f64; cells * d * d],
         wq: if ordinary { vec![0.0f64; d * d] } else { Vec::new() },
         wk: if ordinary { vec![0.0f64; d * d] } else { Vec::new() },
+        squash,
     };
     for (code, symbol) in symbols.iter().enumerate() {
         let (value, coefficient, _, dual, ones, _) = crate::representation::symbol_point(*symbol as u32);
@@ -1271,6 +1365,14 @@ pub fn run() {
         net.cycles,
         if ordinary { "ordinary" } else { "inter-dimensional" }
     );
+    println!(
+        "CYCLE|nonlinearity {}|kept {kept}|clip {clip}|the arm this run is",
+        match squash {
+            1 => "tanh on the state between cycles",
+            2 => "tanh on every step's output",
+            _ => "none, the cycle is linear",
+        }
+    );
     let (init_bits, init_positions, _, _, init_seconds) = price(&net, &eval_codes, sample, window);
     println!(
         "INIT|bits per symbol {:.4}|log2({alphabet}) {:.4}|positions {init_positions}|seconds {init_seconds:.3}|the price before any training|measured",
@@ -1282,6 +1384,9 @@ pub fn run() {
     let teacher = Backoff::new(&train_codes[..limit], alphabet, order, smoothing, 4000);
     let mut done = 0usize;
     let mut last_lambda = 0.0f64;
+    // The positions whose gradient is largest, kept so a spike can be named instead of described: a spike that lands on
+    // the same step under three seeds is a property of the text and not of the weights.
+    let mut worst: Vec<(f64, usize, f64)> = Vec::new();
     for step in 0..steps {
         let at = window - 1 + step;
         if at + 1 >= limit {
@@ -1293,7 +1398,7 @@ pub fn run() {
         // The mixture's distribution for the symbol at `at + 1` is the one with the context ending at `at`, so the index
         // is the target's and not the last symbol read: at `at` it taught the block the symbol it had already seen.
         let mix = teacher.distribution(&train_codes[..=at + 1], at + 1);
-        let (_, g) = loss_and_grads(&net, codes, target, &mix, lambda_t, kept);
+        let (here_loss, g) = loss_and_grads(&net, codes, target, &mix, lambda_t, kept);
         last_lambda = lambda_t;
         // The clip: the norm of the whole gradient, cut at `clip` before anything moves.
         let mut norm = 0.0f64;
@@ -1301,8 +1406,26 @@ pub fn run() {
             norm += field.iter().map(|d| d * d).sum::<f64>();
         }
         let norm = norm.sqrt();
-        let shrink = if norm > clip { clip / norm } else { 1.0 };
-        let step_size = rate * shrink;
+        worst.push((norm, at, here_loss));
+        if worst.len() > 5 {
+            worst.sort_by(|a, b| b.0.total_cmp(&a.0));
+            worst.truncate(5);
+        }
+        let shrink = if normed {
+            if norm > 0.0 { 1.0 / norm } else { 0.0 }
+        } else if norm > clip {
+            clip / norm
+        } else {
+            1.0
+        };
+        let walked = if schedule {
+            let up = ((step + 1) as f64 / warm as f64).min(1.0);
+            let down = 1.0 - (1.0 - floor) * (step as f64 / steps.max(1) as f64);
+            up * down
+        } else {
+            1.0
+        };
+        let step_size = rate * shrink * walked;
         for (w, grad) in [
             (&mut net.e, &g.e),
             (&mut net.w1, &g.w1),
@@ -1319,10 +1442,40 @@ pub fn run() {
             }
         }
         done += 1;
+        // The curve, not a point: the price at this step on a fixed slice of the eval, so a run says where the walk
+        // turned instead of leaving it to be found by re-running with a different `STEPS`.
+        if eval_every > 0 && done.is_multiple_of(eval_every) {
+            let slice = (window + 8 * 512).min(eval_codes.len());
+            let (curve_bits, curve_positions, _, _, _) = price(&net, &eval_codes[..slice], 8, window);
+            println!(
+                "AT|step {done}|bits per symbol {:.4}|positions {curve_positions}|measured",
+                curve_bits / curve_positions.max(1) as f64
+            );
+        }
     }
     let trained = began.elapsed().as_secs_f64();
+    worst.sort_by(|a, b| b.0.total_cmp(&a.0));
+    for (norm, at, loss) in worst.iter() {
+        let from = (at + 1).saturating_sub(8);
+        let text: String = train_codes[from..=at + 1]
+            .iter()
+            .map(|code| {
+                let c = symbols[*code as usize];
+                if c == '\n' { '|' } else { c }
+            })
+            .collect();
+        println!(
+            "SPIKE|gradient {norm:.4}|at {at}|loss {loss:.4}|the text `{text}`|measured"
+        );
+    }
     let (bits, measured, picks, skipped, seconds) = price(&net, &eval_codes, sample, window);
     let per = bits / measured.max(1) as f64;
+    // **The same price on the text it learned.** One number on the eval cannot tell learning from memorising: a block that
+    // reads 4.5 a symbol on a corpus of repeated pairs may be reading 0.4 on its own positions and 4.5 on new ones, and
+    // the two are different objects. The training side is priced over the positions the run actually read, at the same
+    // stride, so the pair is read on the same rule.
+    let learned: Vec<Option<u32>> = train_codes[..limit].iter().map(|code| Some(*code)).collect();
+    let (train_bits, train_measured, _, _, _) = price(&net, &learned, sample, window);
     let uniform = (alphabet as f64).log2();
     let knowledge = (uniform - per) * measured as f64;
     let tensor_mean = if net.t.is_empty() {
@@ -1331,12 +1484,72 @@ pub fn run() {
         net.t.iter().map(|w| w.abs()).sum::<f64>() / net.t.len() as f64
     };
     println!(
-        "BLOCK|bits per symbol {per:.4}|top-1 {picks} of {measured}|positions {measured} skipped {skipped}|seconds {seconds:.3}|weights {weights}|tensor {} cells {cells} mean |w| {tensor_mean:.6}|last lambda {last_lambda:.4}|measured",
-        net.t.len()
+        "BLOCK|bits per symbol {per:.4}|top-1 {picks} of {measured}|positions {measured} skipped {skipped}|seconds {seconds:.3}|weights {weights}|tensor {} cells {cells} mean |w| {tensor_mean:.6}|last lambda {last_lambda:.4}|train bits per symbol {:.4} on {} positions|measured",
+        net.t.len(),
+        train_bits / train_measured.max(1) as f64,
+        train_measured
+    );
+    // The state's move across each cycle, averaged over the first 64 whole eval windows: a repetition that settles, one
+    // that drifts and one that explodes read differently here and the same on the price.
+    let mut moved = vec![0.0f64; net.cycles];
+    let mut windows = 0usize;
+    let mut at = window;
+    while at + 1 < eval_codes.len() && windows < 64 {
+        let mut win: Vec<u32> = Vec::with_capacity(window);
+        let mut whole = true;
+        for code in &eval_codes[at + 1 - window..=at] {
+            match code {
+                Some(code) => win.push(*code),
+                None => {
+                    whole = false;
+                    break;
+                }
+            }
+        }
+        if whole {
+            let cache = forward(&net, &win);
+            for (slot, distance) in moved.iter_mut().zip(cache.drift.iter()) {
+                *slot += distance;
+            }
+            windows += 1;
+        }
+        at += sample.max(1);
+    }
+    let drift: Vec<String> = moved
+        .iter()
+        .map(|total| format!("{:.4}", total / windows.max(1) as f64))
+        .collect();
+    println!(
+        "DRIFT|cycles {}|mean distance a cycle {}|{windows} windows|how far the state moves across each cycle|measured",
+        net.cycles,
+        if drift.is_empty() { "none".to_string() } else { drift.join(",") }
     );
     println!(
         "TRAIN|{done} positions|{trained:.3} s|{} positions a second|rate {rate}|measured",
         (done as f64 / trained.max(1e-9)) as u64
+    );
+    // The baseline in the same line of sight: the teacher mixture's own price on the same positions, and the same mixture
+    // fitted on the whole learning text. A block's number without these says nothing about whether the block was worth
+    // building; the teacher alone is the weaker of the two, because it is fitted on the first `cap` symbols and the block
+    // trains on those same symbols.
+    let (teacher_bits, teacher_positions, teacher_picks) =
+        teacher_price(&teacher, &eval_codes, sample, window);
+    println!(
+        "TEACHER|bits per symbol {:.4}|top-1 {teacher_picks} of {teacher_positions}|positions {teacher_positions}|the mixture the block is trained against, fitted on the {limit} symbols the run reads|measured",
+        teacher_bits / teacher_positions.max(1) as f64
+    );
+    let reference = Backoff::new(
+        &train_codes[..train_codes.len().saturating_sub(1)],
+        alphabet,
+        order,
+        smoothing,
+        4000,
+    );
+    let (reference_bits, reference_positions, reference_picks) =
+        teacher_price(&reference, &eval_codes, sample, window);
+    println!(
+        "REFERENCE|bits per symbol {:.4}|top-1 {reference_picks} of {reference_positions}|positions {reference_positions}|the same mixture fitted on the whole learning text, the number the block has to beat|measured",
+        reference_bits / reference_positions.max(1) as f64
     );
     println!(
         "COUNTER|alphabet {alphabet}|free variables {}|named constants {}|env knobs {}|steps {done}|positions {measured}|bits per symbol {per:.4}|log2({alphabet}) {uniform:.4}|knowledge {knowledge:.0}|knowledge per 1000 variables {:.4}",
@@ -1400,6 +1613,7 @@ mod tests {
             } else {
                 Vec::new()
             },
+            squash: 0,
         }
     }
 
@@ -1531,5 +1745,59 @@ mod tests {
         for chance in p.iter() {
             assert!((chance - 1.0 / 3.0).abs() < 1e-12, "every symbol starts at one third");
         }
+    }
+
+    /// The comparison, and the floor under it: a group whose numeric derivative is zero is not a match, so it fails here
+    /// instead of passing on a difference of `1e-17` against `0`.
+    fn same(field: &str, analytic: &[f64], numeric: &[f64]) {
+        let length = numeric.iter().map(|x| x * x).sum::<f64>().sqrt();
+        let analytic_length = analytic.iter().map(|x| x * x).sum::<f64>().sqrt();
+        let mut worst = 0.0f64;
+        for (a, n) in analytic.iter().zip(numeric.iter()) {
+            let gap = (a - n).abs() / (1.0 + n.abs());
+            if gap > worst {
+                worst = gap;
+            }
+        }
+        println!(
+            "PROBE|{field}|numeric norm {length:.6}|analytic norm {analytic_length:.6}|worst gap {worst:.3e}"
+        );
+        assert!(length > 1e-3, "{field}: the numeric gradient is zero, and zero is not a match");
+        assert!(worst < 1e-5, "{field}: the worst relative gap is {worst:.3e}");
+    }
+
+    /// The ordinary arm's two projections are weights like any other, and no test had ever priced them: `tiny()` carries
+    /// `wq` and `wk` empty, so the arm that was reported as losing by 0.690 bits in entry 120 had a gradient nothing
+    /// compared. This one prices them the same way the other seven groups are priced.
+    #[test]
+    fn the_ordinary_attention_is_differentiated() {
+        let mut net = tiny(false);
+        net.ordinary = true;
+        net.cells = 2;
+        net.t.truncate(net.cells * net.d * net.d);
+        net.wq = (0..net.d * net.d).map(|i| 0.11 * ((i % 4) as f64 - 1.5)).collect();
+        net.wk = (0..net.d * net.d).map(|i| 0.09 * ((i % 3) as f64 - 1.0)).collect();
+        let codes = [0u32, 1, 2, 0];
+        let teacher = [0.5, 0.3, 0.2];
+        let (_, g) = loss_and_grads(&net, &codes, 1, &teacher, 0.3, usize::MAX);
+        let h = 1e-6;
+        let mut numeric = vec![0.0f64; net.wq.len()];
+        for (i, slot) in numeric.iter_mut().enumerate() {
+            let mut up = net.clone();
+            up.wq[i] += h;
+            let mut down = net.clone();
+            down.wq[i] -= h;
+            *slot = (loss_of(&up) - loss_of(&down)) / (2.0 * h);
+        }
+        same("wq", &g.wq, &numeric);
+        let mut numeric = vec![0.0f64; net.wk.len()];
+        for (i, slot) in numeric.iter_mut().enumerate() {
+            let mut up = net.clone();
+            up.wk[i] += h;
+            let mut down = net.clone();
+            down.wk[i] -= h;
+            *slot = (loss_of(&up) - loss_of(&down)) / (2.0 * h);
+        }
+        same("wk", &g.wk, &numeric);
     }
 }
