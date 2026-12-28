@@ -57,6 +57,8 @@ const HEAD_SPREAD: f64 = 1.0;
 const BANDS: usize = 4;
 /// The claims: every named constant here whose value is a choice.
 const CLAIMS: [&str; 6] = ["EPS", "SPARK", "BANDS", "ORDER", "SMOOTH", "DEFAULT_RATE"];
+/// **The floor under the spread.** `EPS` had an environment override until it was measured; the measurement is done, so the
+/// number is the number and there is no key to turn it with.
 /// **The assumed.** Every name here is a value the model depends on that no run has picked: the doc at each one says so
 /// and says what would measure it. Kept apart from `CLAIMS` so the counter can print how much of the model is believed
 /// and how much is known. A name moves out of this list when a run picks its value.
@@ -64,15 +66,15 @@ const ASSUMED: [&str; 17] = [
     "SPARK", "BANDS", "ORDER", "SMOOTH", "DEFAULT_RATE", "LAMBDA", "FLOOR", "WARM", "BIAS_RATE", "CUT", "KEPT",
     "HEAD_SCALE", "HEAD_SPREAD", "D", "HIDDEN", "WINDOW", "CYCLES",
 ];
-/// The knobs: every environment key this path reads, the fifty-six reads less the three that are claims with an
+/// The knobs: every environment key this path reads, the fifty-four reads less the three that are claims with an
 /// override - `RATE`, `ORDER` and `SMOOTH` - which are counted among the claims and not twice. A key read without a line
 /// here, or a line for a key nothing reads, makes the counter's count a false claim.
-const KNOBS: [&str; 56] = [
+const KNOBS: [&str; 54] = [
     "CORPUS", "EVAL", "SEED", "D", "HIDDEN", "WINDOW", "CYCLES", "SPLIT", "ORDINARY", "LAMBDA", "STEPS",
     "SAMPLE", "CAP", "FORWARD", "KEPT", "CLIP", "MODE", "CUT", "EVAL_OUT", "PAIRS", "TRAIN_OUT", "SQUASH",
     "SCHEDULE", "NORM", "WARM", "FLOOR", "EVAL_EVERY", "NORMSTATE", "DECAY", "SAVE", "LOAD", "PRIOR",
-    "TEACHER_IN", "TEACHER_OUT", "EVAL_POSITIONS", "HEAD_SPREAD", "WRAP", "HEAD_SCALE", "STATE_PROBE", "INJECT",
-    "PREHEAD", "EMB", "METRICS", "EVEN", "BRANCH", "BATCH", "CLEAN", "RANK", "GROUPNORM", "SQRTK",
+    "TEACHER_IN", "TEACHER_OUT", "EVAL_POSITIONS", "HEAD_SPREAD", "WRAP", "HEAD_SCALE", "STATE_PROBE",
+    "PREHEAD", "EMB", "METRICS", "EVEN", "BRANCH", "BATCH", "CLEAN", "RANK", "GROUPNORM",
     "BIAS_RATE", "BIAS_DECAY", "BIAS_CAP", "BIAS_FADE", "CLIP_AUTO", "RATE_AUTO",
 ];
 /// The ranks of the backoff mixture the teacher is built from.
@@ -148,11 +150,6 @@ struct Net {
     rank: usize,
     u: Vec<f64>,
     v: Vec<f64>,
-    /// **The step's divisor, two ways.** On the learned arm a cell's weight is `wcell`; `SQRTK=1` puts one over the
-    /// square root of the tap count in its place and `wcell` is not read at all. It is a field of the model and not a
-    /// global read at every step, so a test can build one arm and the other and check that the arm which does not read
-    /// `wcell` does not train it either.
-    sqrtk: bool,
 }
 
 impl Net {
@@ -373,18 +370,6 @@ fn band_of(distance: usize, window: usize) -> usize {
     }
 }
 
-/// **The floor under the spread.** `EPS` in the environment overrides it, so the floor's own effect is a measurement and
-/// not a number to be assumed; unset, it is the constant the run has always used.
-fn eps() -> f64 {
-    static FLOOR: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
-    *FLOOR.get_or_init(|| {
-        std::env::var("EPS")
-            .ok()
-            .and_then(|value| value.parse().ok())
-            .unwrap_or(EPS)
-    })
-}
-
 /// The normalisation: the row's mean and spread taken out and the gain put back. It hands back the row it produced, the
 /// inverse spread it took, and the row the spread was taken on before the gain, which the backward pass needs and cannot
 /// recover by dividing: at a gain of zero the gained row is zero and the division has nothing to give back.
@@ -392,7 +377,7 @@ fn norm_forward(x: &[f64], gain: &[f64]) -> (Vec<f64>, f64, Vec<f64>) {
     let n = x.len() as f64;
     let mean = x.iter().sum::<f64>() / n;
     let var = x.iter().map(|v| (v - mean) * (v - mean)).sum::<f64>() / n;
-    let inv = 1.0 / (var + eps()).sqrt();
+    let inv = 1.0 / (var + EPS).sqrt();
     let row: Vec<f64> = x.iter().map(|v| (v - mean) * inv).collect();
     let z: Vec<f64> = row.iter().zip(gain.iter()).map(|(y, g)| g * y).collect();
     (z, inv, row)
@@ -415,15 +400,6 @@ fn norm_backward(dy: &[f64], row: &[f64], gain: &[f64], inv: f64, dx: &mut [f64]
     }
 }
 
-/// **The step's scale.** A step with `K` taps averages them, so a step that reads sixteen rows adds a sixteenth of what a
-/// step that reads one row adds; `SQRTK=1` divides by the square root instead, which keeps the sum's variance the same
-/// from one step to the next, the way the attention's own `1/sqrt(d)` does. One function for the forward and the backward,
-/// so the derivative cannot be of a different function than the one the pass computes.
-fn step_scale(taps: usize, root: bool) -> f64 {
-    let taps = taps.max(1) as f64;
-    if root { 1.0 / taps.sqrt() } else { 1.0 / taps }
-}
-
 /// The tensor contracted with its taps: `y_i = (1/K) sum_k sum_j T[c_k][i][j] v_k[j]`.
 fn conv_forward(net: &Net, step: &Step) -> Vec<f64> {
     let d = net.d;
@@ -440,11 +416,7 @@ fn conv_forward(net: &Net, step: &Step) -> Vec<f64> {
     for (k, row) in step.rows.iter().enumerate() {
         // **The divisor, two ways.** On this main the weight of a cell is learned (`wcell`); `SQRTK=1` puts the critic's
         // rule in its place, one over the square root of the tap count, so the two can be priced against each other.
-        let scale = if net.sqrtk {
-            step_scale(step.len(), true)
-        } else {
-            net.wcell[step.cells[k]]
-        };
+        let scale = net.wcell[step.cells[k]];
         let base = step.cells[k] * d * d;
         for (i, out) in y.iter_mut().enumerate() {
             let w = &net.t[base + i * d..base + i * d + d];
@@ -489,26 +461,18 @@ fn conv_backward(
     for (k, row) in step.rows.iter().enumerate() {
         // **The divisor, two ways.** On this main the weight of a cell is learned (`wcell`); `SQRTK=1` puts the critic's
         // rule in its place, one over the square root of the tap count, so the two can be priced against each other.
-        let scale = if net.sqrtk {
-            step_scale(step.len(), true)
-        } else {
-            net.wcell[step.cells[k]]
-        };
+        let scale = net.wcell[step.cells[k]];
         let base = step.cells[k] * d * d;
         let tap = &mut dtaps[k];
         let mut dscale = 0.0f64;
         for (i, dyi) in dy.iter().enumerate() {
-            // **The weight's own gradient, only where the forward read it.** `SQRTK=1` divides by the square root of the
-            // tap count instead of by a cell's weight, so a gradient written into `wcell` on that arm is a gradient of a
-            // function the forward pass did not compute: the weight would be walked by noise for the whole run.
-            if !net.sqrtk {
-                let raw: f64 = net.t[base + i * d..base + i * d + d]
-                    .iter()
-                    .zip(row.iter())
-                    .map(|(a, b)| a * b)
-                    .sum();
-                dscale += dyi * raw;
-            }
+            // The weight's own gradient is the contraction before the weight scaled it.
+            let raw: f64 = net.t[base + i * d..base + i * d + d]
+                .iter()
+                .zip(row.iter())
+                .map(|(a, b)| a * b)
+                .sum();
+            dscale += dyi * raw;
             let moved = dyi * scale;
             if moved == 0.0 {
                 continue;
@@ -518,9 +482,7 @@ fn conv_backward(
                 tap[j] += moved * net.t[base + i * d + j];
             }
         }
-        if !net.sqrtk {
-            dwcell[step.cells[k]] += dscale;
-        }
+        dwcell[step.cells[k]] += dscale;
     }
 }
 
@@ -2291,10 +2253,9 @@ pub fn run() {
     // ranking is. `HEAD_SCALE` multiplies the initialisation, and the run prints the logits it produced.
     let prehead: bool = std::env::var("PREHEAD").is_ok_and(|value| value != "0");
     let branch: bool = std::env::var("BRANCH").map_or(true, |value| value != "0");
-    let inject: f64 = std::env::var("INJECT")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(1.0);
+    // **How much of a step's output is added to the state.** `INJECT` was measured and is no longer a key: the number is
+    // the one the runs used.
+    let inject: f64 = 1.0;
     // **Assumed, not measured.** What would measure it: the price at 0.5 and at 2.0, which is the block's own share of the
     // logits against the mixture's, and that share is already known to be about a twentieth.
     let head_scale: f64 = std::env::var("HEAD_SCALE")
@@ -2359,7 +2320,6 @@ pub fn run() {
         rank,
         u: (0..alphabet * rank).map(|i| spark(seed, 8, i)).collect(),
         v: (0..alphabet * rank).map(|i| spark(seed, 9, i)).collect(),
-        sqrtk: std::env::var("SQRTK").is_ok(),
     };
     // **How much of the row the symbol is.** The code's numbers reach a few hundredths and the positional encoding's
     // reach a few units, so at one the symbol was a twentieth of the row and the model read the place and not the
@@ -3008,7 +2968,6 @@ mod tests {
             rank: 0,
             u: Vec::new(),
             v: Vec::new(),
-            sqrtk: false,
         }
     }
 
@@ -3181,9 +3140,7 @@ mod tests {
         worst = worst.max(probe(net, "bias", &g.bias, |n, i, d| n.bias[i] += d));
         worst = worst.max(probe(net, "gain", &g.gain, |n, i, d| n.gain[i] += d));
         worst = worst.max(probe(net, "tensor", &g.t, |n, i, d| n.t[i] += d));
-        if !net.sqrtk {
-            worst = worst.max(probe(net, "cell weight", &g.wcell, |n, i, d| n.wcell[i] += d));
-        }
+        worst = worst.max(probe(net, "cell weight", &g.wcell, |n, i, d| n.wcell[i] += d));
         if net.rank > 0 {
             worst = worst.max(probe(net, "bigram u", &g.u, |n, i, d| n.u[i] += d));
             worst = worst.max(probe(net, "bigram v", &g.v, |n, i, d| n.v[i] += d));
@@ -3217,31 +3174,6 @@ mod tests {
             net.inject = 0.1;
             check_net(&net, false);
         }
-    }
-
-    /// **The arm that does not read a cell's weight does not train it.** `SQRTK=1` divides a step by the square root of
-    /// its tap count and never reads `wcell`; a backward pass that writes into `wcell` anyway walks a weight that the
-    /// forward pass does not use, which is a gradient of another function and, with the group budget on, a step taken on
-    /// noise.
-    #[test]
-    fn the_arm_that_does_not_read_a_cell_weight_does_not_train_it() {
-        let codes = [0u32, 1, 2, 0];
-        let teacher = [0.5, 0.3, 0.2];
-        let mut rooted = tiny(false);
-        rooted.sqrtk = true;
-        let (_, g) = loss_and_grads(&rooted, &codes, 1, &teacher, 0.3, usize::MAX, None);
-        assert!(
-            g.wcell.iter().all(|d| *d == 0.0),
-            "the square-root arm wrote a gradient into a weight it never reads: {:?}",
-            g.wcell
-        );
-        let mut learned = tiny(false);
-        learned.sqrtk = false;
-        let (_, g) = loss_and_grads(&learned, &codes, 1, &teacher, 0.3, usize::MAX, None);
-        assert!(
-            g.wcell.iter().any(|d| *d != 0.0),
-            "the arm that reads the cell's weight wrote no gradient into it"
-        );
     }
 
     /// **A gain of zero is a weight the backward pass must still see.** The row the spread was taken on used to be
