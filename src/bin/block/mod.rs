@@ -1984,7 +1984,7 @@ pub fn run() {
     let emb: f64 = std::env::var("EMB")
         .ok()
         .and_then(|value| value.parse().ok())
-        .unwrap_or(1.0);
+        .unwrap_or(4.0);
     for (code, symbol) in symbols.iter().enumerate() {
         let (value, coefficient, _, dual, ones, _) = crate::representation::symbol_point(*symbol as u32);
         for i in 0..d {
