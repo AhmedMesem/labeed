@@ -331,7 +331,7 @@ number and the verdict. New experiments are appended here; this file is not repl
   numbers did not move: **4.1711 / 3.3911 / 2.8501 bits a character**, top-1 11,558 / 18,934 / 24,665, medians 5 / 3 / 2.
   The six numbers are cut out of the code's bits: the point takes the low nine, the dual the twelve above them plus their
   ones, **117 distinct points, 0 collisions**, and the round trip **23,900,000 in, 23,900,000 out, 0 differences**.
-- **Repo state:** `main` at `c167ffe` when this entry was written, which carries entries 50 to 98; entry 99's
+- **Repo state:** `main` at `21cea76` when this entry was written, which carries entries 50 to 99; entry 100's
   patch is against it. Every experiment leaves as a patch against the main it was
   measured on, and the tree is returned to it. No branches are kept.
 - **The log domain (entry 75): no table, no division, and the cost is speed.** `ln2` from `2·atanh(1/3)` in 6 terms
@@ -2812,3 +2812,31 @@ dropping the routine is a gain: 1,899,360 positions a second with nothing droppe
 `SETTINGS` line prints the rate it was given - `WINDOW / 3` characters a day - rather than assuming one.
 **Checked.** Build, `cargo clippy --all-targets -- -D warnings` 0 errors, three tests, the default run still **4.1711 / 3.3911
 / 2.8501 bits a character**, and `memory` runs at every window above.
+
+### 100. The window in days: the price of a day named once, the clock carried by the symbol, the permanent memory dated
+Rule: two decisions of the owner. The window is days and not characters, and the price of a day is a named number,
+`CHARACTERS_A_DAY` 20,000, so the window is three days, 60,000 characters, and changing the price changes the window with no
+code changing. And the time enters with the symbol: every symbol takes the time it came with, the recent window is the last
+three real days, and the permanent memory keeps its date so an old row that matters is not dropped. The corpus carries no clock,
+so the corpus path stays in characters.
+**What was built.** `CHARACTERS_A_DAY` (20,000) and `SECONDS_A_DAY` (86,400) at the head of the model, `characters_a_day()` and
+`now_seconds()` as the only readers of the clock, a row that carries where it was last seen and when, `tiers_in_place` applied
+twice in the speaker - once to the text and once again after the text from outside is in - and `talk` passing the moment it
+reads while `agent` passes the last time the file it read was written.
+**The numbers.**
+- `memory` at the default price, 60,000 characters: 12,674 permanent and 8,531 recent rows of 51,981, 30,776 routine dropped;
+  241,532 of 332,078 cells; 499,960 bytes of memory against 701,704 for the whole stream; **2.8708 bits a character**, 1.5929 a
+  byte, top-1 24,568 of 55,484, median 2, 1,087 positions fell back.
+- the default run, which carries no time, does not move: **4.1711 / 3.3911 / 2.8501 bits a character**, and the TIER lines over
+  the corpus report 0 permanent rows carrying a time.
+- `talk` on `وقال إن` at SAY=80 says the same eighty characters before and after the tiers, byte for byte:
+  ` المعنى المعنى ...` - the routine it drops is not the routine it was reading.
+- `agent` on `اقرأ /tmp/corpus/w100k24.txt` at SAY=60 says `ما` and fifty eight spaces, before and after.
+- `agent` on `شغّل ls /tmp/corpus` at SAY=40 says forty `و`, before and after.
+- the clock cuts when a text arrives with an older time: the same file written ten days ago drops 113 / 883 / 1,306 rows at
+  levels two to four and answers sixty diacritics instead of `ما`.
+**The honest limit.** Inside one run everything read from stdin arrives at one moment, so the clock only cuts text that comes
+with an older time, which today is a file's own writing time. Across days the memory would have to be kept between runs, and
+this run does not keep it: the date is carried and printed, and nothing yet is older than the moment the run started.
+**Checked.** Build, `cargo clippy --all-targets -- -D warnings` 0 errors, three tests, the default run 4.1711 / 3.3911 / 2.8501,
+`memory` at the default price, and the three requests above.
