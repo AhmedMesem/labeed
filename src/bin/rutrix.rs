@@ -1505,6 +1505,152 @@ pub fn full() {
     );
 }
 
+/// The bit as the symbol: the alphabet is two, the context is the last `order` bits, and the matrix's rows are the
+/// contexts with two columns. The distribution is the one entry 50 measured on the words - the count against what
+/// independence predicts, `(c·N + R·C)/(2·R·N)` with every number taken from the corpus - and a context the corpus
+/// does not hold falls back to the bit's own share. The table grows to the corpus's contexts and is bounded only by
+/// the machine's available memory, so an order whose table would not fit says how many bits it managed to count and
+/// refuses nothing silently.
+pub fn bitmodel() {
+    let (corpus_path, corpus, eval_path, eval, seed) = texts();
+    let available = available_memory();
+    println!(
+        "SETTINGS|corpus {corpus_path} sha {} {} bytes|eval {eval_path} sha {} {} bytes|seed {seed}|the symbol is one bit and the alphabet is two|the context is the last k bits of the text, read from the most significant bit of each byte|the price of a bit is the count of that bit in the context's row plus the count of the bit in the whole corpus, over twice the row's total times the corpus's bits, which is the count against what independence predicts with every number taken from the corpus|a context the corpus does not hold is priced by the bit's own share|the table grows to the corpus's contexts and is bounded only by the machine's available memory, {available} bytes|measured",
+        sha256(&corpus),
+        corpus.len(),
+        sha256(&eval),
+        eval.len()
+    );
+    for order in [32usize, 40, 48, 64] {
+        let began = std::time::Instant::now();
+        let mask = if order >= 64 { u64::MAX } else { (1u64 << order) - 1 };
+        let budget = (available as usize) / 64;
+        let mut rows: std::collections::HashMap<u64, [u32; 2]> = std::collections::HashMap::new();
+        let mut ones = 0u64;
+        let mut total = 0u64;
+        let mut context = 0u64;
+        let mut counted = 0u64;
+        let mut stopped = false;
+        for byte in &corpus {
+            for bit in 0..8 {
+                let b = ((byte >> (7 - bit)) & 1) as usize;
+                if counted >= order as u64 && !stopped {
+                    if rows.len() < budget {
+                        let row = rows.entry(context & mask).or_insert([0, 0]);
+                        row[b] += 1;
+                    } else {
+                        stopped = true;
+                    }
+                }
+                ones += b as u64;
+                total += 1;
+                context = ((context << 1) | b as u64) & mask;
+                counted += 1;
+            }
+            if stopped {
+                break;
+            }
+        }
+        let corpus_bits = total;
+        let corpus_ones = ones;
+        let contexts = rows.len();
+        // The discount, measured on this level's own cells: the cells seen once over the cells seen once plus twice.
+        let mut seen_once = 0u64;
+        let mut seen_twice = 0u64;
+        for row in rows.values() {
+            for count in row.iter() {
+                match count {
+                    1 => seen_once += 1,
+                    2 => seen_twice += 1,
+                    _ => {}
+                }
+            }
+        }
+        let discount = seen_once as f64 / (seen_once + 2 * seen_twice).max(1) as f64;
+        let mut bits = 0.0f64;
+        let mut discounted = 0.0f64;
+        let mut context = 0u64;
+        let mut counted = 0u64;
+        let mut work = 0u64;
+        for byte in &eval {
+            for bit in 0..8 {
+                let b = ((byte >> (7 - bit)) & 1) as usize;
+                let share = if b == 1 {
+                    corpus_ones as f64 / corpus_bits as f64
+                } else {
+                    (corpus_bits - corpus_ones) as f64 / corpus_bits as f64
+                };
+                let price = if counted >= order as u64 {
+                    match rows.get(&(context & mask)) {
+                        Some(row) => {
+                            let r = u64::from(row[0]) + u64::from(row[1]);
+                            let c = u64::from(row[b]);
+                            let same = if b == 1 {
+                                corpus_ones
+                            } else {
+                                corpus_bits - corpus_ones
+                            };
+                            (c * corpus_bits + r * same) as f64 / (2 * r * corpus_bits) as f64
+                        }
+                        None => share,
+                    }
+                } else {
+                    share
+                };
+                work += 6;
+                bits -= price.log2();
+                let discounted_price = if counted >= order as u64 {
+                    match rows.get(&(context & mask)) {
+                        Some(row) => {
+                            let r = u64::from(row[0]) + u64::from(row[1]);
+                            let c = f64::from(row[b]);
+                            let cells = row.iter().filter(|count| **count > 0).count() as f64;
+                            (c - discount).max(0.0) / r as f64
+                                + discount * cells / r as f64 * share
+                        }
+                        None => share,
+                    }
+                } else {
+                    share
+                };
+                discounted -= discounted_price.log2();
+                context = ((context << 1) | b as u64) & mask;
+                counted += 1;
+            }
+        }
+        let spent = began.elapsed().as_secs_f64();
+        println!(
+            "BITS|order {order}|{:.4} bits a byte by the count against independence|{:.4} bits a byte by the discounted count, discount {:.6}|{} contexts|{} bits of the corpus counted{}|{} bytes of table at 64 a row|{} operations a bit and {} a byte|{:.1} s|measured",
+            bits / eval.len().max(1) as f64,
+            discounted / eval.len().max(1) as f64,
+            discount,
+            contexts,
+            corpus_bits,
+            if stopped { ", the table stopped at the machine's memory" } else { ", the whole corpus" },
+            contexts * 64,
+            work / (eval.len().max(1) as u64 * 8),
+            work / eval.len().max(1) as u64,
+            spent
+        );
+    }
+}
+
+/// The bytes the machine has available right now, from `/proc/meminfo`.
+fn available_memory() -> u64 {
+    match std::fs::read_to_string("/proc/meminfo") {
+        Ok(text) => {
+            for line in text.lines() {
+                if let Some(rest) = line.strip_prefix("MemAvailable:") {
+                    let number: u64 = rest.trim().trim_end_matches("kB").trim().parse().unwrap_or(0);
+                    return number * 1024;
+                }
+            }
+            0
+        }
+        Err(_) => 0,
+    }
+}
+
 /// The encoder and the decoder together: every word of the corpus through the points and back, counted.
 pub fn roundtrip() {
     let (corpus_path, corpus, _, _, _) = texts();
@@ -1529,6 +1675,7 @@ fn main() {
         Some("matrix") => model::matrix(),
         Some("kn") => model::kneser_ney(),
         Some("dims") => model::dimensions(),
+        Some("bits") => model::bitmodel(),
         Some("full") => model::full(),
         Some("chain") => model::pair_chain(),
         Some("roundtrip") => model::roundtrip(),
