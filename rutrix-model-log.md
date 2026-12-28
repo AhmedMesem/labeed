@@ -331,7 +331,7 @@ number and the verdict. New experiments are appended here; this file is not repl
   numbers did not move: **4.1711 / 3.3911 / 2.8501 bits a character**, top-1 11,558 / 18,934 / 24,665, medians 5 / 3 / 2.
   The six numbers are cut out of the code's bits: the point takes the low nine, the dual the twelve above them plus their
   ones, **117 distinct points, 0 collisions**, and the round trip **23,900,000 in, 23,900,000 out, 0 differences**.
-- **Repo state:** `main` at `8831d0d` when this entry was written, which carries entries 50 to 70; entries 71 to 75's
+- **Repo state:** `main` at `8831d0d` when this entry was written, which carries entries 50 to 70; entries 71 to 76's
   patch is against it. Every experiment leaves as a patch against the main it was
   measured on, and the tree is returned to it. No branches are kept.
 - **The log domain (entry 75): no table, no division, and the cost is speed.** `ln2` from `2·atanh(1/3)` in 6 terms
@@ -2163,6 +2163,13 @@ the sizes have to live in the ring's coefficients, and the sum of two elements i
 own addition and not a multiplication in disguise. What multiplication can do for the price is the comparison - two
 elements are compared by cross-multiplying their coefficients - and what it cannot do is remove the one addition that a
 mixture of two terms is by definition.
+- **The count by omega (entry 76): the same numbers, a smaller table, the same speed.** The count is a base three
+  number whose digits are the triple `(w^k, w^(k+1), w^(k+2))`, raised by multiplying by `w` - a rotation of three
+  stored values - and carried by `1 + w + w^2 = 0`; 15 digits of two bits hold 14,348,906 in four bytes. Five symbols
+  counted both ways match to the unit: 2,080,938; 1,049,641; 1,040,617; 941,889; 545,541. Depth three reads **2.8503
+  bits a character, 1.5816 a byte, top-1 24,665 of 55,484, median 2**, the table **4,613,512 bytes** against 4,821,436,
+  and **24,512 positions a second** against 24,452. The read-out needs one multiplication by three and one addition a
+  digit; the count itself needs neither.
 
 ### 75. The price in the log domain, with no table: two thousandths of a bit, and thirty three times the cost
 Rule: the user's order after entry 74 - the price leaves the exact rational and lives in the log domain, with no table
@@ -2185,3 +2192,29 @@ top-1 and the median do not move at all; but the positions a second fall from **
 that was a multiplication and a comparison is now six exponentiations and a series of up to 160 terms for every
 candidate of every position. The function is exact enough and far too slow: what costs is that the series is run per
 candidate instead of per row.
+
+### 76. The count by multiplying by omega: the same numbers, a smaller table, the same speed
+Rule: the user's order after entry 75 - the count itself is done by multiplying by `w`, with no addition, no popcount
+and no table. A digit is the triple `(w^k, w^(k+1), w^(k+2))`, whose sum is zero because `1 + w + w^2 = 0`, so raising
+the count by one is turning that triple by one, which is a rotation of three stored values; when a digit turns all the
+way round its triple is the zero triple again and the turn passes to the digit above it. Fifteen digits of two bits
+hold `3^15 - 1 = 14,348,906` in four bytes, and the corpus has 13,150,019 characters, so it fits. Same slice, eval and
+seed as every entry above; main `8831d0d` with entries 71 to 75.
+Number, printed by the run: five symbols of the corpus counted both ways - the omega count and the plain count -
+`' '` **2,080,938 and 2,080,938**, `U+064E` **1,049,641 and 1,049,641**, `'ا'` **1,040,617 and 1,040,617**, `'ل'`
+**941,889 and 941,889**, `'ن'` **545,541 and 545,541**, and **5 of 5 match**. The model: depth one **4.1708 bits a
+character, 2.3143 a byte**, top-1 11,558 of 55,486, median 5, **19,912 positions a second**; depth two **3.3910,
+1.8816**, top-1 18,933, median 3, **24,908 a second**; depth three **2.8503, 1.5816**, top-1 **24,665 of 55,484**,
+median **2**, **24,512 a second**. The discounts are the same three fractions, 265/551, 9283/18513 and 108344/196224.
+The table: **41,304, 652,492 and 4,613,512 bytes** against 41,772, 665,940 and 4,821,436 - the row's total is now a
+four byte count instead of eight, and the cells are the same four.
+What the shape needed that was not in it, named: the digits are states, not values, so **reading a count out is one
+multiplication by three and one addition per digit** - that is the one place the shape needs either, and it is in the
+read-out, not in the count. A digit as a ring element would be `k·w^i`, the coefficient `k` being the state's place in
+the cycle; the counter never needs it as a ring element, only as the number.
+Verdict: **the count by omega costs nothing at all.** The numbers are identical to entry 75's at every depth - 4.1708,
+3.3910, 2.8503 bits a character, top-1 11,558, 18,933, 24,665, medians 5, 3, 2 - because the counts are exact, not
+approximated: the five symbols and the three discount fractions are the plain ones to the unit. What it buys is the
+table: 4,613,512 bytes against 4,821,436 at depth three, **207,924 bytes less, 4.3 per cent**, since a row's total
+fits four bytes. What it costs is nothing measurable: 24,512 positions a second against 24,452. The shape's real
+weight is elsewhere - the price still multiplies and subtracts integers, and the counting is the cheap half.
