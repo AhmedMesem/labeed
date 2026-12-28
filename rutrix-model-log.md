@@ -153,7 +153,16 @@ number and the verdict. New experiments are appended here; this file is not repl
   top-10 45, top-100 69, top-1000 **105**, mean **16,055.2**, median **299** - better than everything on
   every measure, including the count's top-1 by 1. Cost 1,081,083 comparisons and 2,162,166 operations per
   position (six passes), 0.4 s, no division.
-- **Repo state:** `main` at `2c05967` when this entry was written; every experiment leaves as a patch
+- **Three levels (entry 41): the second level decides 0 of the 109, and structurally so.** Level 1 is the
+  previous word's row, level 2 the previous two words' row, level 3 the corpus frequency, each entered by
+  the same question - is the candidate present at all. The split is **70 / 0 / 109**, and the check finds
+  **0** candidates with a two-word count above zero and a one-word count of zero, because a word that
+  follows the pair `(a, b)` also follows `b`. So the three-level rule is the two-level rule number for
+  number: **22/45/69/105, mean 16,055.2, median 299**, against the count's 21/42/60/87, 55,047.2, 1,342
+  and the floor's 4/14/50/96, 19,155.6, 848. The trigram table costs **26,709,232 bytes** (1.8 times the
+  bigram matrix) and 0.3 s to build, for nothing. A longer context can re-order what the shorter row
+  already has; it cannot fill it.
+- **Repo state:** `main` at `4aae979` when this entry was written; every experiment leaves as a patch
   against the main it was measured on, and the tree is returned to it. No branches are kept.
 
 ## Entries
@@ -1065,3 +1074,39 @@ count is the worse rank at 94 of 109, so a rule that asks only "is the count abo
 winner at **158** of the 179 positions and needs no fitted number to do it. The 27 empty-row positions
 fall entirely in the second regime, where the rule is exactly the unigram floor, which is why they no
 longer cost what they cost the count.
+
+### 41. Three levels: the previous word's row, the two previous words' row, then the frequency
+Rule: stated before measuring. **Level 1**: a candidate whose count after the previous word is above zero
+is ranked by that count. **Level 2**: a candidate that level 1 does not have and whose count after the
+previous two words taken together is above zero is ranked by that count. **Level 3**: everything else is
+ranked by its corpus frequency. Each level is decided by the same structural question - is the candidate
+present at this level at all - so there is no threshold, no weight and no smoothing constant. The blocks
+are ordered by level, then by the level's own rank, then by the vocabulary's index, which is the reading
+of the switch that entry 40 measured and the one the line uses. The two-word level costs one more table:
+every three words in a row, the key of the two-word context, the word that follows it and how often, as
+one sorted table of sixteen bytes a row, its row found by binary search. The two-level switch of entry 40
+is recomputed beside it. Same sample as entries 20 to 40: every 50th position from the first, 179
+positions with the true word in the vocabulary.
+Number: the trigram table is **1,669,327 distinct rows, 26,709,232 bytes**, built in 0.3 s; **56** of the
+179 positions have a non-empty row for the two previous words together, and **27** have an empty row for
+the previous word. **Level 1 decides 70 positions, level 2 decides 0 and level 3 decides 109**: of the
+109 positions the bigram leaves empty, the two-word level decides **0** and leaves **109** to the
+frequency. The structural check: **0** candidates over the 179 positions have a count above zero after the
+two previous words and a count of zero after the previous word alone. Ranks: **count** top-1 **21**,
+top-10 42, top-100 60, top-1000 87, mean **55,047.2**, median **1,342**. **Unigram floor** top-1 **4**,
+top-10 14, top-100 50, top-1000 **96**, mean **19,155.6**, median **848**. **Two levels** top-1 **22**,
+top-10 **45**, top-100 **69**, top-1000 **105**, mean **16,055.2**, median **299**. **Three levels** top-1
+**22**, top-10 **45**, top-100 **69**, top-1000 **105**, mean **16,055.2**, median **299**. Cost:
+64,504,619 comparisons over the 179 positions, **360,361 comparisons and 1,441,444 operations per
+position** - four passes over the vocabulary - in 0.4 s, plus the 26,709,232 bytes and 0.3 s of the
+trigram table.
+Verdict: **the second level decides none of the 109, and the reason is structural, not sparse data: a
+longer context cannot contain a word the shorter one does not.** A word that follows the pair `(a, b)`
+also follows `b`, so the row of the two-word context is a subset of the row of the one-word context, and
+the count after the pair is never above zero where the count after the word alone is zero - the check
+finds **0** such candidates across the 179 positions. The three-level rule therefore reduces to the
+two-level rule number for number: **22/45/69/105, mean 16,055.2, median 299** on both rows, and the
+second row adds no decision at all. What the feature costs is real: **26,709,232 bytes**, which is **1.8
+times** the bigram matrix's 14,828,916, and 0.3 s to build, for zero positions. What a longer context can
+do is **re-order** the words that are already in the shorter row, which is a different question from the
+one the switch asks - presence - and the answer to "add a level" on this data is no.
