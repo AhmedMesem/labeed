@@ -51,7 +51,12 @@ number and the verdict. New experiments are appended here; this file is not repl
   temperature 1 the softmax gives **1.0** candidate a non-zero probability out of 360,361, so its
   order is the vocabulary's own index order. Both variants: top-1 0, median 18,313 by the softmax and
   326,248 by the raw score, against the count's 21 and 1,342.
-- **Repo state:** `main` at `f067629` when this entry was written; every experiment leaves as a patch
+- **The triangles (entry 27): the collapse is gone and the accuracy is worse than chance.** The fan
+  triangulation of the word's polygon gives 1,927,884 triangles over the vocabulary and the score is
+  essentially injective: **351,704 distinct scores for 360,361 words**, against the 12,942 classes of
+  the summed vector in entry 26. But the ranking is worse than the index: top-1 **0** against the
+  count's 21, mean rank **250,015.0** and median rank **261,495** against 55,047.2 and 1,342.
+- **Repo state:** `main` at `76e1fe0` when this entry was written; every experiment leaves as a patch
   against the main it was measured on, and the tree is returned to it. No branches are kept.
 
 ## Entries
@@ -418,3 +423,37 @@ each class. The softmax then collapses the other way: the scores are integers of
 temperature 1 every candidate but the largest underflows to exactly zero, and ordering by the softmax
 value is ordering by the vocabulary index. That is why the softmax rank (median 18,313) is better than
 the raw score rank (median 326,248): the tensor's score is worse than the vocabulary's own order.
+
+### 27. The tensor over the triangles of the word's polygon
+Rule: stated before measuring. A word is its points, one per character, each point `(n, 0, -n, W, 0,
+-W)`, in reading order, and those points are the polygon's vertices **in that order**. The polygon is
+triangulated by the **fan from its first point**: the triangles are `(v0, v1, v2)`, `(v0, v2, v3)` and
+so on, which is `n - 2` triangles for a word of `n` characters. Each triangle's vector is the sum of
+its three vertex products: at each vertex the two edges leaving it are multiplied (the second
+conjugated), so the value part of the product carries the angle's dot and the triangle's area and the
+`e` part carries the same on the places. `T = the sum over every triangle of every word read so far of
+t outer t`. A candidate is scored by the sum over its own triangles of `t x T x t` divided by the number
+of its triangles; a word of fewer than three characters has no triangle and scores zero. The scores are
+kept as fractions and compared exactly by cross multiplication. The control is the count alone with the
+vocabulary's index breaking its ties. Same sample as entries 20 to 26: every 50th position from the
+first, 179 positions with the true word in the vocabulary.
+Number: the vocabulary holds **1,927,884 triangles**, and 856 of its 360,361 words are shorter than
+three characters and carry none; the words with a triangle run from 3 to 47 characters, so a word
+carries 2 numbers per character for its points and one 6-coordinate vector per triangle, **11,567,304
+numbers** over the whole vocabulary. The classes: the words take **351,705 distinct (triangles, sum of
+V*V, sum of V*W, sum of W*W) classes**, and at the first sampled position the 360,361 candidates take
+**351,704 distinct scores**, one class per word almost exactly. The identity: a triangle's score is
+exactly `A*(sum of V*V) + 2*B*(sum of V*W) + C*(sum of W*W)`, with **0 mismatches over 360,361
+candidates** and 1,927,884 triangles contracted. `T` is 6 by 6 with all **36 entries non-zero** at the
+last sampled position, 576 bytes. Ranks: **count control** top-1 **21 of 179**, top-10 42, top-100 60,
+top-1000 87, mean rank **55,047.2**, median rank **1,342**. **Triangles** top-1 **0**, top-10 0,
+top-100 0, top-1000 0, mean rank **250,015.0**, median rank **261,495**. Cost: 64,504,619 count
+comparisons over the 179 positions in 1.6 s, the 360,361 candidate shapes built in 0.2 s.
+Verdict: **the collapse is gone and the score is still useless.** 351,704 distinct scores for 360,361
+words is as far from the 12,942 classes of entry 26 as this line has been, so the triangles do buy
+independent numbers, and the exact identity above shows the score is a quadratic form in the triangle's
+two numbers summed over the word's triangles, nothing less. But the ranking is worse than the index
+order: top-1 0 against 21, mean rank 250,015.0 against 55,047.2 and median 261,495 against 1,342, so
+the true word sits in the bottom third of the vocabulary under this score. More independent numbers did
+not become more signal; the triangles make every word's score distinct and the distinct scores point
+the wrong way.
