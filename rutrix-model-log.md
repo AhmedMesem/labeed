@@ -240,9 +240,16 @@ number and the verdict. New experiments are appended here; this file is not repl
   0.1087 better, **721,790**. Level 3: **11.4130**, 23, 234, 0.0081 better, **1,082,151**. The step falls by
   13.4 times per dimension, so everything beyond level 3 together is worth about **0.0088** bits, and each level
   costs one more pass over the vocabulary.
-- **Repo state:** `main` at `32df1835` when this entry was written, which carries entries 50 and 51 (PR #121
-  and #122); entry 52's patch is against it. Every experiment leaves as a patch against the main it was measured
-  on, and the tree is returned to it. No branches are kept.
+- **Clifford on the plane, and the counter at every order (entry 53): the geometry adds nothing, the counter's
+  ceiling is its table cap and not its order.** The plane carries 360,361 words on **12,942** points; the best of
+  eight orderings puts the true word at median **29,424** against the count's **140**, as a tie-breaker it changes
+  nothing, and as a filter every kept set is worse. The counter: **1.5004 bits a byte = 2.7040 a character at
+  order 8**, the best of the ladder; order 10 is worse (1.5602) and order 12 is refused whole because its contexts
+  pass the 4,194,304 cap. The measured floor, the eval counted on one half and read on the other: at order 8 it
+  answers **34,536 of 99,984** positions at **0.6321** bits a byte.
+- **Repo state:** `main` at `229f3b6d` when this entry was written, which carries entries 50, 51 and 52 (PR #121,
+  #122 and #123); entry 53's patch is against it. Every experiment leaves as a patch against the main it was
+  measured on, and the tree is returned to it. No branches are kept.
 
 ### 51. The blend, the discount and the backoff, and two words of context
 Rule: stated before measuring, all three on the same 179 positions, the same slice, eval and seed as entry 50.
@@ -1581,3 +1588,52 @@ the head - top-1 21 against 23 - and it wins the body: the median 234 against 33
 top-1000 107 against 105, while the mean is worse, 18,616.2 against 16,042.7. So on this slice the discounted
 counts are the better distribution and the undiscounted ones are the better picker, and the two are different
 questions.
+
+### 53. Clifford on the plane, and the counter at every order
+Rule: stated before measuring. **The plane.** A word's point is the sum of its characters' numbers and the sum of
+their places, both integers, which is the plane the encoder already puts the words on; two points give the dot and
+the wedge, the geometric product is the two together, and three points give the triangle's doubled area as the
+determinant, unhalved so nothing is rounded. Each is used three ways - as an ordering in both directions, as the
+count's tie-breaker, and as a filter the count's mass is restricted to and renormalised over - against the
+two-word chain of entry 52. **The code for this is not kept**: the idea is closed, and what stays is the number.
+**The counter.** The same corpus and the same eval at every order the counter can take, with what the order
+costs, and beside it the floor: the eval counted on one half and read on the other, which is the price a counting
+model trained on half this text pays on the other half, a context the training half never repeats being counted
+as unanswerable. Same slice, eval and seed; main `229f3b6`.
+Number: **the plane.** 360,361 words take **12,942 distinct points**, 28 words a point; the largest first
+coordinate is 62,490 and the largest second 1,081. Of the 179 positions **118** have all three context words in
+the vocabulary and every geometry number is on those 118, where the count reads **10.8139** bits, top-1 **19**,
+top-100 **57**, median **140**. Alone, largest first: medians **331,423** for the dot, **256,222** for the wedge,
+**331,423** for the geometric product and **268,398** for the area, with **0** of 118 in the top 1,000 for all four.
+Alone, smallest first: the dot's median **29,424** with 3 in the top 1,000, the wedge's **106,855** with 1 in the top
+10 and 2 in the top 100, the area's **91,315** with 1 in the top 10, 2 in the top 100 and 5 in the top 1,000, and the
+geometric product with the wedge ascending **331,423**. As the count's tie-breaker all eight orderings leave it at
+10.8139, 19, 57, 140 exactly. As a filter the descending set keeps the true word at 118 of 118 for the dot with
+**10.8143** bits, 117 for the wedge with 10.8615, 117 for the geometric product with 10.8615 and 115 for the area
+with 10.9081 - all worse than 10.8139 - and the ascending filters keep it at **0**, 1, 0 and 3 of 118. The wedge is
+zero for **1** of the 118 true words, the dot for 0, the area for 3, and for **191.8 of the 360,361** candidates at
+every position. Cost: **6,846,859** operations a position for the three scores and one ordering and **12,609,589**
+for the eight with their tie-breakers and filters, against 5,762,730 for the count. **The counter**, on 100,000
+eval bytes that are **55,488 characters**, 1.8022 bytes a character: order 3 **2.1655** bits a byte and **3.9026**
+a character, 9,188 contexts, 40,928 entries, 407,703 bytes of table, 12.72 operations a byte; order 4 1.8714 and
+3.3726, 40,929, 130,489, 1,363,364, 11.45; order 5 1.7243 and 3.1075, 130,490, 337,465, 3,831,220, 10.85; order 6
+1.5761 and 2.8405, 337,466, 727,509, 9,093,056, 10.42; order 7 1.5283 and 2.7543, 727,510, 1,470,248, 19,047,455,
+10.28; **order 8 1.5004 and 2.7040**, 1,470,249, 2,438,126, 35,770,669, 9.92; order 10 **1.5602** and 2.8118,
+3,708,864, 5,110,197, 84,948,864, 9.64; orders 12 and 16 are **refused whole** - `fill` returns false when the
+runs pass the cap, the table holds 0 contexts and the price is 8.0000 bits a byte, which is no model at all. The
+floor, the eval counted on one half and read on the other: order 3 **1.9949** bits a byte over 95,452 answered and
+4,542 missed; order 4 1.5181 over 86,515 and 13,477; order 5 1.1744 over 72,214 and 27,776; order 6 0.9598 over
+57,946 and 42,042; order 7 0.7130 over 45,367 and 54,619; **order 8 0.6321** over **34,536** and 65,448; order 10
+0.3646 over 19,703 and 80,277; order 12 0.2351 over 11,866 and 88,110; order 16 0.1236 over 5,211 and 94,757.
+Verdict: **the geometry is not a predictor.** 28 words share every point, so the dot and the wedge cannot separate
+them and no ordering built on them ranks a word the count does not already rank: the best of the eight is 210
+times worse on the median, and finds the true word in the top 1,000 three times where the count finds it in the
+top 100 fifty-seven times. As a tie-breaker it is invisible because the count's probabilities have no exact ties
+to break, and as a filter it can only cost, because the kept set is renormalised upward. The one thing that was
+not obvious is the direction: the dot ascending is 11 times better than the dot descending on the median, 29,424
+against 331,423, so the next word sits near the context's line - and near is still 29,424th. **The counter's
+ceiling is its table and not its order**: it improves to order 8, is worse at order 10 with a table 2.4 times the
+size, and is refused whole at order 12 because its runs pass the 4,194,304-context cap - so going deeper needs a
+bigger cap or pruning, not a bigger order. **The floor says how much is left**: at order 8 a model trained on half
+this text answers a third of the positions at 0.63 bits a byte and cannot answer the other two thirds at all, so
+the counter's 1.5004 is mostly the price of the positions no table of this size can answer.
