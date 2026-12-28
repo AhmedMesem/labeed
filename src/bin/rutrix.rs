@@ -544,6 +544,12 @@ const KEPT_CHARACTERS: usize = 2000;
 /// The owner's rule for the memory: the last three days of the stream are read as they stand, and what is older is kept
 /// only if it pays for itself. The model has no clock, so the days are counted in the characters the run is given.
 const RECENT_DAYS: usize = 3;
+/// What a day of the stream costs in characters: the owner's decision, and the number the window is read from when the
+/// stream carries no time. The window is `RECENT_DAYS` times this, so the price changes the window and no code changes.
+const CHARACTERS_A_DAY: usize = 20_000;
+/// The seconds in a day: the clock's own unit, so a row that carries a time is judged by the days it is old and not by a
+/// count of characters.
+const SECONDS_A_DAY: u64 = 86_400;
 const TINY: f64 = 1e-9;
 const BITS_A_BYTE: f64 = 8.0;
 
@@ -669,7 +675,156 @@ fn texts() -> (String, Vec<u8>, String, Vec<u8>, u64) {
 /// next symbol is the one the state prices highest, and the state takes in each symbol it has just said. No new rule: the
 /// price is the stream's own - the deepest row the state holds, its discounted counts, the removed mass given back through
 /// the symbol's own share - and a symbol no row holds is priced by its share alone.
-fn speak(prompt: &str, order: usize, say: usize) -> String {
+/// A row of the state: how many times its context was seen, how many distinct symbols it holds, where it was last seen, and
+/// the moment it was last seen with, when the text came with a clock.
+type Row = (u64, u32, u64, Option<u64>);
+
+/// The rows of one level of the state, keyed by their context.
+type Level = HashMap<u64, Row>;
+
+/// The window and the moment it is measured against, and what the filter says it is doing: the four things the filter needs
+/// that are not the state itself.
+struct At<'a> {
+    symbols: usize,
+    length: usize,
+    window: usize,
+    now: u64,
+    stage: &'a str,
+}
+
+/// The price of a day, read in one place: the named number, or the run's own `CHARACTERS_A_DAY` when it is given one. The
+/// window is `RECENT_DAYS` times it, so changing the price changes the window and nothing else changes with it.
+fn characters_a_day() -> usize {
+    std::env::var("CHARACTERS_A_DAY")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(CHARACTERS_A_DAY)
+}
+
+/// The moment the run is at, in seconds since the epoch.
+fn now_seconds() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|since| since.as_secs())
+        .unwrap_or(0)
+}
+
+/// **The two tiers inside the talk and the agent.** What the speaker reads is the recent window as it stands, plus the rows
+/// older than it that pay for themselves, and nothing else. The inequality is entry 99's: a row costs the name of its
+/// context and, a cell at a time, a symbol and a count; it saves, on its own occurrences, the price the symbol's share alone
+/// gives it less the price the row gives it; and it is kept when the saving is at least the cost. The rest is the routine.
+///
+/// The recent window is measured two ways and a row is judged by the way it can be judged. A row that carries a time - the
+/// text that came from outside, which arrives with the clock - is recent while it is inside `RECENT_DAYS` days of now. A row
+/// that carries none - the corpus, which has no clock in it - is recent while it is inside `RECENT_DAYS` times the price of a
+/// day, in characters. A permanent row keeps whatever time it came with, so an old row that pays is kept with its date.
+fn tiers_in_place(
+    rows: &mut [Level],
+    cells: &mut [HashMap<(u64, u32), u32>],
+    once: &mut [u64],
+    twice: &mut [u64],
+    frequency: &[u64],
+    total: u64,
+    at: &At,
+) {
+    let recent_from = at.length.saturating_sub(at.window) as u64;
+    let days = RECENT_DAYS as u64 * SECONDS_A_DAY;
+    let width = (at.symbols as f64).log2();
+    let characters = total as f64;
+    for level in 1..=rows.len() {
+        let mut repeated: std::collections::HashSet<u64> = std::collections::HashSet::new();
+        for (context, row) in rows[level - 1].iter() {
+            if row.0 >= 2 {
+                repeated.insert(*context);
+            }
+        }
+        let mut gathered: Vec<(u64, u32, u32)> = cells[level - 1]
+            .iter()
+            .filter(|((context, _), _)| repeated.contains(context))
+            .map(|((context, symbol), count)| (*context, *symbol, *count))
+            .collect();
+        gathered.sort_unstable();
+        let mut paying: HashMap<u64, (f64, f64)> = HashMap::new();
+        let mut walk = 0usize;
+        while walk < gathered.len() {
+            let context = gathered[walk].0;
+            let start = walk;
+            while walk < gathered.len() && gathered[walk].0 == context {
+                walk += 1;
+            }
+            let row_cells = (walk - start) as u64;
+            let row_total = rows[level - 1][&context].0;
+            let ones = once[level - 1];
+            let pair = (ones + 2 * twice[level - 1]).max(1);
+            let denominator = pair as f64 * row_total as f64 * characters;
+            let mut stored = level as f64 * width;
+            let mut saved = 0.0f64;
+            for (_, symbol, count) in &gathered[start..walk] {
+                stored += width + (*count as f64).log2();
+                let weight = weight_of(
+                    *count,
+                    ones,
+                    pair,
+                    row_cells,
+                    frequency[*symbol as usize],
+                    total,
+                );
+                if weight > 0 {
+                    let price = denominator.log2() - (weight as f64).log2();
+                    let alone = (characters / frequency[*symbol as usize] as f64).log2();
+                    saved += *count as f64 * (alone - price);
+                }
+            }
+            paying.insert(context, (stored, saved));
+        }
+        let mut kept: std::collections::HashSet<u64> = std::collections::HashSet::new();
+        let mut permanent_with_time = 0u64;
+        let mut oldest_time: Option<u64> = None;
+        for (context, row) in rows[level - 1].iter() {
+            let is_recent = match row.3 {
+                Some(time) => time.saturating_add(days) >= at.now,
+                None => row.2 >= recent_from,
+            };
+            let is_permanent = paying
+                .get(context)
+                .map(|(stored, saved)| saved >= stored)
+                .unwrap_or(false);
+            if is_recent || is_permanent {
+                kept.insert(*context);
+                if let (true, Some(time)) = (is_permanent, row.3) {
+                    permanent_with_time += 1;
+                    oldest_time = Some(oldest_time.map_or(time, |old| old.min(time)));
+                }
+            }
+        }
+        let before_rows = rows[level - 1].len();
+        let before_cells = cells[level - 1].len();
+        rows[level - 1].retain(|context, _| kept.contains(context));
+        cells[level - 1].retain(|(context, _), _| kept.contains(context));
+        let mut singles = 0u64;
+        let mut pairs = 0u64;
+        for count in cells[level - 1].values() {
+            match *count {
+                1 => singles += 1,
+                2 => pairs += 1,
+                _ => {}
+            }
+        }
+        once[level - 1] = singles;
+        twice[level - 1] = pairs;
+        println!(
+            "TIER|{}|{level} symbols of context|{before_rows} rows|{} kept|{} routine dropped|{} cells kept of {before_cells}|{permanent_with_time} permanent rows carry a time and the oldest is {}|the window is the last {} characters or the last {RECENT_DAYS} days, whichever the row carries|measured",
+            at.stage,
+            rows[level - 1].len(),
+            before_rows - rows[level - 1].len(),
+            cells[level - 1].len(),
+            oldest_time.map_or("none".to_string(), |time| time.to_string()),
+            at.window
+        );
+    }
+}
+
+fn speak(prompt: &str, order: usize, say: usize, came_at: u64) -> String {
     let (_, corpus, _, _, _) = texts();
     let text: Vec<char> = String::from_utf8_lossy(&corpus).chars().collect();
     let mut index: HashMap<char, u32> = HashMap::new();
@@ -677,7 +832,7 @@ fn speak(prompt: &str, order: usize, say: usize) -> String {
     let mut frequency: Vec<u64> = Vec::new();
     let mut total: u64 = 0;
     let mut base: u64 = 1;
-    let mut rows: Vec<HashMap<u64, (u64, u32)>> = vec![HashMap::new(); order];
+    let mut rows: Vec<Level> = vec![HashMap::new(); order];
     let mut cells: Vec<HashMap<(u64, u32), u32>> = vec![HashMap::new(); order];
     let mut once: Vec<u64> = vec![0; order];
     let mut twice: Vec<u64> = vec![0; order];
@@ -704,8 +859,9 @@ fn speak(prompt: &str, order: usize, say: usize) -> String {
             for step in 1..=level {
                 context = context * base + u64::from(index[&text[at - step]]);
             }
-            let row = rows[level - 1].entry(context).or_insert((0, 0));
+            let row = rows[level - 1].entry(context).or_insert((0, 0, 0, None));
             row.0 += 1;
+            row.2 = at as u64;
             match cells[level - 1].get_mut(&(context, code)) {
                 Some(count) => {
                     match *count {
@@ -726,6 +882,29 @@ fn speak(prompt: &str, order: usize, say: usize) -> String {
             }
         }
     }
+    let now = now_seconds();
+    let rate = characters_a_day();
+    let window = RECENT_DAYS * rate;
+    println!(
+        "WINDOW|{RECENT_DAYS} days|{window} characters at {rate} characters a day|{now} seconds since the epoch, so the recent window by time begins at {}|a row that carries a time is recent inside those days and a row that carries none is recent inside those characters|measured",
+        now.saturating_sub(RECENT_DAYS as u64 * SECONDS_A_DAY)
+    );
+    let at = At {
+        symbols: symbols.len(),
+        length: text.len(),
+        window,
+        now,
+        stage: "the text",
+    };
+    tiers_in_place(
+        &mut rows,
+        &mut cells,
+        &mut once,
+        &mut twice,
+        &frequency,
+        total,
+        &at,
+    );
     let mut history: Vec<u32> = Vec::new();
     for character in prompt.chars() {
         let code = match index.get(&character).copied() {
@@ -749,8 +928,9 @@ fn speak(prompt: &str, order: usize, say: usize) -> String {
             for step in 1..=level {
                 context = context * base + u64::from(history[history.len() - step]);
             }
-            let row = rows[level - 1].entry(context).or_insert((0, 0));
+            let row = rows[level - 1].entry(context).or_insert((0, 0, 0, Some(came_at)));
             row.0 += 1;
+            row.3 = Some(came_at);
             match cells[level - 1].get_mut(&(context, code)) {
                 Some(count) => {
                     match *count {
@@ -772,6 +952,24 @@ fn speak(prompt: &str, order: usize, say: usize) -> String {
         }
         history.push(code);
     }
+    // The text that came from outside carries the time it came with, so it is judged by the same window as the corpus:
+    // inside the last three days it is read whole, older than that it stays only where it pays for itself.
+    let at = At {
+        symbols: symbols.len(),
+        length: text.len(),
+        window,
+        now,
+        stage: "with what came from outside",
+    };
+    tiers_in_place(
+        &mut rows,
+        &mut cells,
+        &mut once,
+        &mut twice,
+        &frequency,
+        total,
+        &at,
+    );
     let mut said = String::new();
     for _ in 0..say {
         let mut found: Option<(u64, u64, usize, u64)> = None;
@@ -783,7 +981,7 @@ fn speak(prompt: &str, order: usize, say: usize) -> String {
             for step in 1..=level {
                 context = context * base + u64::from(history[history.len() - step]);
             }
-            if let Some((row_total, row_cells)) = rows[level - 1].get(&context) {
+            if let Some((row_total, row_cells, _, _)) = rows[level - 1].get(&context) {
                 found = Some((*row_total, u64::from(*row_cells), level - 1, context));
                 break;
             }
@@ -823,8 +1021,9 @@ fn speak(prompt: &str, order: usize, say: usize) -> String {
             for step in 1..=level {
                 context = context * base + u64::from(history[history.len() - step]);
             }
-            let row = rows[level - 1].entry(context).or_insert((0, 0));
+            let row = rows[level - 1].entry(context).or_insert((0, 0, 0, Some(came_at)));
             row.0 += 1;
+            row.3 = Some(came_at);
             match cells[level - 1].get_mut(&(context, best as u32)) {
                 Some(count) => {
                     match *count {
@@ -868,7 +1067,7 @@ pub fn talk() {
     if std::io::Read::read_to_string(&mut std::io::stdin(), &mut prompt).is_err() {
         return;
     }
-    println!("SAID|{}", speak(&prompt, order, say));
+    println!("SAID|{}", speak(&prompt, order, say, now_seconds()));
 }
 
 /// The agent loop: a request on stdin, an action chosen by rules and not by training, the action's result put back into the
@@ -897,6 +1096,7 @@ pub fn agent() {
     );
     let lower = request.to_lowercase();
     let mut context = request.clone();
+    let mut oldest = now_seconds();
     let mut step = 0usize;
     let mut asked_read: Option<String> = None;
     for needle in ["read ", "اقرأ "] {
@@ -914,10 +1114,19 @@ pub fn agent() {
         match std::fs::read(&path).map(|bytes| String::from_utf8_lossy(&bytes).to_string()) {
             Ok(content) => {
                 let kept: String = content.chars().take(KEPT_CHARACTERS).collect();
+                let stamp = std::fs::metadata(&path)
+                    .and_then(|meta| meta.modified())
+                    .ok()
+                    .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|since| since.as_secs());
+                if let Some(time) = stamp {
+                    oldest = oldest.min(time);
+                }
                 println!(
-                    "STEP|{step}|the rule read the file {path}|{} bytes came back, {} characters kept",
+                    "STEP|{step}|the rule read the file {path}|{} bytes came back, {} characters kept|it was last written {} seconds since the epoch, and the text is read with that time|measured",
                     content.len(),
-                    kept.chars().count()
+                    kept.chars().count(),
+                    stamp.map_or("an unknown moment".to_string(), |time| time.to_string())
                 );
                 context.push_str("\n[read ");
                 context.push_str(&path);
@@ -964,7 +1173,7 @@ pub fn agent() {
         println!("STEP|1|no rule found an action in the request|the model replies on its own");
     }
     context.push_str("\nقال: ");
-    let reply = speak(&context, order, say);
+    let reply = speak(&context, order, say, oldest);
     println!("SAID|{reply}");
 }
 pub fn stream() {
@@ -2824,17 +3033,14 @@ pub fn symbols_depth() {
 pub fn memory_tiers() {
     let (corpus_path, corpus, eval_path, eval, seed) = texts();
     let depth = DEFAULT_DEPTH;
-    let window: usize = std::env::var("WINDOW")
-        .ok()
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(0);
+    let rate = characters_a_day();
+    let window = RECENT_DAYS * rate;
     println!(
-        "SETTINGS|corpus {corpus_path} sha {} {} bytes|eval {eval_path} sha {} {} bytes|seed {seed}|depth {depth}, the run's default|the memory is two tiers: the last {window} characters of the corpus are read as they stand, a row older than that is kept only when the bits it saves on its own occurrences are at least the bits it costs to store, and the rest is the routine and is dropped|the window is the recent tier in characters, and {RECENT_DAYS} days is {window} characters at {} characters a day|measured",
+        "SETTINGS|corpus {corpus_path} sha {} {} bytes|eval {eval_path} sha {} {} bytes|seed {seed}|depth {depth}, the run's default|the memory is two tiers: the last {RECENT_DAYS} days of the corpus, {window} characters, are read as they stand, a row older than that is kept only when the bits it saves on its own occurrences are at least the bits it costs to store, and the rest is the routine and is dropped|the window is {RECENT_DAYS} days at {rate} characters a day, because the corpus carries no clock|measured",
         sha256(&corpus),
         corpus.len(),
         sha256(&eval),
-        eval.len(),
-        window / RECENT_DAYS
+        eval.len()
     );
     let train_text: Vec<char> = String::from_utf8_lossy(&corpus).chars().collect();
     let held_text: Vec<char> = String::from_utf8_lossy(&eval).chars().collect();
