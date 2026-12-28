@@ -2473,7 +2473,7 @@ pub fn run() {
         let step_size = rate * shrink * walked;
         let mut per_group: Vec<f64> = if groupnorm {
             [
-                &g.e, &g.w1, &g.w2, &g.wo, &g.head, &g.gain, &g.t, &g.wq, &g.wk, &g.u, &g.v,
+                &g.e, &g.w1, &g.w2, &g.wo, &g.head, &g.gain, &g.wcell, &g.t, &g.wq, &g.wk, &g.u, &g.v,
             ]
             .iter()
             .map(|field| {
