@@ -381,7 +381,10 @@ pub fn backoff_price(
     let clean_at = |at: usize| -> bool {
         match &clean {
             None => true,
-            Some(seen) => match held[at + 1 - order..=at]
+            // **The context, and not the answer.** The slice ended at `at` and so carried the symbol being priced into
+            // the test of whether its context was seen: a context seen two hundred times in the training text counted as
+            // unseen the moment the symbol after it changed, and `CLEAN=1` priced the very positions it exists to skip.
+            Some(seen) => match held[at - order..at]
                 .iter()
                 .copied()
                 .collect::<Option<Vec<u32>>>()
