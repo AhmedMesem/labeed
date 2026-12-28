@@ -111,6 +111,20 @@ impl Net {
             + self.wq.len()
             + self.wk.len()
     }
+    /// The fingerprint of the weights as they stand, so a run's first line names the point it started
+    /// from and two seeds can be told apart before a single step.
+    fn fingerprint(&self) -> String {
+        let mut bytes = Vec::new();
+        for field in [
+            &self.e, &self.w1, &self.w2, &self.wo, &self.head, &self.gain, &self.t, &self.wq,
+            &self.wk,
+        ] {
+            for w in field {
+                bytes.extend_from_slice(&w.to_le_bytes());
+            }
+        }
+        sha256(&bytes)
+    }
     fn nonzero(&self) -> usize {
         [
             &self.e, &self.w1, &self.w2, &self.wo, &self.head, &self.gain, &self.t, &self.wq,
@@ -902,12 +916,17 @@ fn positional(window: usize, d: usize) -> Vec<f64> {
 
 /// A deterministic small pattern, so the first step of the feed-forward is not dead: at a zero first
 /// layer the nonlinearity is zero, the second layer's gradient is zero, and the block never starts.
-fn spark(seed: u64, at: usize) -> f64 {
-    let mut x = seed ^ (at as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+fn spark(seed: u64, salt: u64, at: usize) -> f64 {
+    let mut x = seed
+        .wrapping_add(salt.wrapping_mul(0x9E37_79B9_7F4A_7C15))
+        ^ (at as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     x ^= x >> 33;
     x = x.wrapping_mul(0xFF51_AFD7_ED55_8CCD);
     x ^= x >> 29;
-    if (x >> 11) & 1 == 0 { -SPARK } else { SPARK }
+    x = x.wrapping_mul(0xC4CE_B9FE_1A85_EC53);
+    x ^= x >> 32;
+    let unit = ((x >> 11) as f64) / ((1u64 << 53) as f64) * 2.0 - 1.0;
+    SPARK * unit
 }
 
 /// The backoff mixture the teacher is: the ranks and the floor the price path uses, as a whole
@@ -1332,12 +1351,17 @@ pub fn run() {
         mode: std::env::var("MODE").ok().and_then(|v| v.parse().ok()),
         e: vec![0.0f64; alphabet * d],
         pe: positional(window, d),
-        w1: (0..hidden * d).map(|i| spark(seed, i)).collect(),
-        w2: vec![0.0f64; d * hidden],
-        wo: vec![0.0f64; d * d],
-        head: vec![0.0f64; alphabet * d],
-        gain: vec![1.0f64; d],
-        t: vec![0.0f64; cells * d * d],
+        w1: (0..hidden * d).map(|i| spark(seed, 1, i)).collect(),
+        w2: (0..d * hidden).map(|i| spark(seed, 2, i)).collect(),
+        wo: (0..d * d).map(|i| spark(seed, 3, i)).collect(),
+        // **The head starts uniform on purpose.** Every row is the same vector, drawn from the seed,
+        // so the price before any training is `log2(alphabet)` exactly - the rule the first line has
+        // to keep - while the vector itself, and with it the whole trajectory, depends on the seed.
+        // The rows separate on the first step, because the derivative against a row is not the same
+        // for every row, and from then on the block below the head has a gradient too.
+        head: (0..alphabet * d).map(|i| spark(seed, 4, i % d)).collect(),
+        gain: (0..d).map(|i| 1.0 + spark(seed, 5, i)).collect(),
+        t: (0..cells * d * d).map(|i| spark(seed, 6, i)).collect(),
         wq: if ordinary { vec![0.0f64; d * d] } else { Vec::new() },
         wk: if ordinary { vec![0.0f64; d * d] } else { Vec::new() },
         squash,
@@ -1375,9 +1399,10 @@ pub fn run() {
     );
     let (init_bits, init_positions, _, _, init_seconds) = price(&net, &eval_codes, sample, window);
     println!(
-        "INIT|bits per symbol {:.4}|log2({alphabet}) {:.4}|positions {init_positions}|seconds {init_seconds:.3}|the price before any training|measured",
+        "INIT|bits per symbol {:.4}|log2({alphabet}) {:.4}|positions {init_positions}|seconds {init_seconds:.3}|weights sha {}|the price before any training|measured",
         init_bits / init_positions.max(1) as f64,
-        (alphabet as f64).log2()
+        (alphabet as f64).log2(),
+        net.fingerprint()
     );
     let began = std::time::Instant::now();
     let limit = cap.min(train_codes.len().saturating_sub(1));
@@ -1400,6 +1425,30 @@ pub fn run() {
         let mix = teacher.distribution(&train_codes[..=at + 1], at + 1);
         let (here_loss, g) = loss_and_grads(&net, codes, target, &mix, lambda_t, kept);
         last_lambda = lambda_t;
+        // **The gradient reaches every weight.** Once, on the first step, each field's gradient is
+        // printed by its length, so a weight that is never moved is a number in the open and not a
+        // thing to be assumed.
+        if done == 1 {
+            let lengths = [
+                ("e", &g.e),
+                ("w1", &g.w1),
+                ("w2", &g.w2),
+                ("wo", &g.wo),
+                ("head", &g.head),
+                ("gain", &g.gain),
+                ("t", &g.t),
+                ("wq", &g.wq),
+                ("wk", &g.wk),
+            ];
+            let named: Vec<String> = lengths
+                .iter()
+                .map(|(name, field)| {
+                    let norm = field.iter().map(|d| d * d).sum::<f64>().sqrt();
+                    format!("{name} {norm:.6}")
+                })
+                .collect();
+            println!("GRAD|step 2|{}|measured", named.join("|"));
+        }
         // The clip: the norm of the whole gradient, cut at `clip` before anything moves.
         let mut norm = 0.0f64;
         for field in [&g.e, &g.w1, &g.w2, &g.wo, &g.head, &g.gain, &g.t, &g.wq, &g.wk] {
