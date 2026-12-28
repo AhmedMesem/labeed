@@ -931,6 +931,59 @@ fn gradient_check(model: &Model, codes: &[u32]) {
     println!("PROBE|loss {base:.9}|measured");
 }
 
+/// The state: the step AdamW has taken, then every weight, then the two moments in the same order. A run that reads it
+/// back carries on where it stopped instead of starting again, which is the only way a walk longer than one sitting can
+/// be measured.
+fn save_state(path: &str, model: &Model, adam: &Adam) -> Result<usize, String> {
+    let mut bytes: Vec<u8> = Vec::new();
+    bytes.extend_from_slice(&(adam.step as u64).to_le_bytes());
+    for field in model.fields() {
+        for value in field {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+    }
+    for field in adam.first.iter().chain(adam.second.iter()) {
+        for value in field {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+    }
+    std::fs::write(path, &bytes).map_err(|e| e.to_string())?;
+    Ok(bytes.len())
+}
+
+fn load_state(path: &str, model: &mut Model, adam: &mut Adam) -> Result<(), String> {
+    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    if bytes.len() < 8 {
+        return Err("the state is shorter than its own header".to_string());
+    }
+    let mut step = [0u8; 8];
+    step.copy_from_slice(&bytes[..8]);
+    adam.step = u64::from_le_bytes(step) as usize;
+    let mut at = 8usize;
+    let mut take = |field: &mut Vec<f64>| -> Result<(), String> {
+        for value in field.iter_mut() {
+            if at + 8 > bytes.len() {
+                return Err("the state ends before the weights do".to_string());
+            }
+            let mut buf = [0u8; 8];
+            buf.copy_from_slice(&bytes[at..at + 8]);
+            *value = f64::from_le_bytes(buf);
+            at += 8;
+        }
+        Ok(())
+    };
+    for field in model.fields_mut() {
+        take(field)?;
+    }
+    for field in adam.first.iter_mut() {
+        take(field)?;
+    }
+    for field in adam.second.iter_mut() {
+        take(field)?;
+    }
+    Ok(())
+}
+
 /// The command: build the model, price it before any training, train it with AdamW, price it after, and sample from it
 /// if a count is asked for.
 pub fn run() {
@@ -988,6 +1041,15 @@ pub fn run() {
     let mut adam = Adam::new(&model, rate, decay);
     adam.warm = number("WARM", 0);
     adam.total = number("SCHEDULE_STEPS", 0);
+    if let Ok(path) = std::env::var("LOAD") {
+        match load_state(&path, &mut model, &mut adam) {
+            Ok(()) => println!("RESUME|the state carried in|step {}|measured", adam.step),
+            Err(reason) => {
+                eprintln!("STATE|the saved state is refused|{reason}");
+                std::process::exit(2);
+            }
+        }
+    }
     let mut step = 0usize;
     let mut start = 0usize;
     while step < steps {
@@ -1022,6 +1084,15 @@ pub fn run() {
         model.weights(),
         steps * seq
     );
+    if let Ok(path) = std::env::var("SAVE") {
+        match save_state(&path, &model, &adam) {
+            Ok(bytes) => println!("SAVE|{bytes} bytes on disk|step {}|measured", adam.step),
+            Err(reason) => {
+                eprintln!("STATE|the state is not written|{reason}");
+                std::process::exit(2);
+            }
+        }
+    }
     let count = number("GEN", 0);
     if count > 0 {
         let temperature = real("TEMP", 0.8);
