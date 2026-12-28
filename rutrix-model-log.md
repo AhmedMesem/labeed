@@ -331,8 +331,8 @@ number and the verdict. New experiments are appended here; this file is not repl
   numbers did not move: **4.1711 / 3.3911 / 2.8501 bits a character**, top-1 11,558 / 18,934 / 24,665, medians 5 / 3 / 2.
   The six numbers are cut out of the code's bits: the point takes the low nine, the dual the twelve above them plus their
   ones, **117 distinct points, 0 collisions**, and the round trip **23,900,000 in, 23,900,000 out, 0 differences**.
-- **Repo state:** `main` at `8552585` when this entry was written, which carries entries 50 to 103; entries 104 to
-  106's patch is against it. Every experiment leaves as a patch against the main it was
+- **Repo state:** `main` at `1bcd063` when this entry was written, which carries entries 50 to 106; entry 107's
+  patch is against it. Every experiment leaves as a patch against the main it was
   measured on, and the tree is returned to it. No branches are kept.
 - **The log domain (entry 75): no table, no division, and the cost is speed.** `ln2` from `2·atanh(1/3)` in 6 terms
   (Q24 11,629,072, relative error 6.85e-7), `ln(1+y)` 160 terms at y=1 and 19 at y=1/2, the exp series 35 terms at -ln2,
@@ -3003,3 +3003,23 @@ price, and that is the default. `COUNT=1` runs the counts' four depths. `talk` a
 second path ranks the eval better than chance - 10,048 top-1 - and its argmax is still the commonest symbol of the alphabet.
 **Checked.** Build, `cargo clippy --all-targets -- -D warnings` 0 errors, three tests, the default run as above, `COUNT=1` with
 the four DEPTH lines, and the three requests in both paths.
+
+### 107. The speaker says something when the last symbol is not in the alphabet, and the counts' keys say they need COUNT=1
+Rule: two fixes the owner named. The speaker stopped and returned nothing when the last symbol of the request was outside the
+alphabet - a Latin word, or the newline an `echo` leaves - and it is to fall back to the symbol's share instead of stopping. And
+the old keys, which the second path does not read, must either keep working or say plainly that they need `COUNT=1`.
+**What was built.** The attention state skips the positions the alphabet does not hold, and when none of them is held it falls
+back to the alphabet's own share, the mean of its points - so the speaker always has a state and always says something. And a run
+that is given a key of the counts path without `COUNT=1` prints one line naming those keys and saying to set `COUNT=1`.
+**The numbers and the words.**
+- the default run still reads **18.3120 bits a character**, 10.1609 a byte, top-1 10,048 of 55,483, 109,512 bytes of weights.
+- `COUNT=1` still reads **4.1711 / 3.3911 / 2.8501 / 2.7173** bits a character at depths one to four.
+- `وقال إن` with no newline at SAY=30: thirty spaces. `وقال إن hello` at SAY=30: thirty spaces. `echo 'وقال إن'` at SAY=30, with
+  the newline in the request: thirty spaces. `اقرأ /tmp/corpus/w100k24.txt` at SAY=30: thirty spaces. Nothing comes back empty.
+- `ORDER=4` without `COUNT`: `WARNING|ORDER is a key of the counts path and this run is the second path|set COUNT=1 to use it`.
+  Two keys: `WARNING|ORDER MEMORY are keys of the counts path and this run is the second path|set COUNT=1 to use them`.
+- with `COUNT=1` no warning is printed, and the counts read what they read.
+**What it still is.** The speaker's highest is the space at every step, so what comes back is spaces and not words: the fix is
+that it answers at all, not that it answers well.
+**Checked.** Build, `cargo clippy --all-targets -- -D warnings` 0 errors, three tests, the default run, `COUNT=1`, the four
+requests above, and the warning with one key and with two.
