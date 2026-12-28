@@ -51,15 +51,15 @@ const HEAD_SPREAD: f64 = 1.0;
 const BANDS: usize = 4;
 /// The claims: every named constant here whose value is a choice.
 const CLAIMS: [&str; 6] = ["EPS", "SPARK", "BANDS", "ORDER", "SMOOTH", "DEFAULT_RATE"];
-/// The knobs: every environment key this path reads, the forty-five reads less the three that are claims with an
+/// The knobs: every environment key this path reads, the forty-six reads less the three that are claims with an
 /// override - `RATE`, `ORDER` and `SMOOTH` - which are counted among the claims and not twice. A key read without a line
 /// here, or a line for a key nothing reads, makes the counter's count a false claim.
-const KNOBS: [&str; 45] = [
+const KNOBS: [&str; 46] = [
     "CORPUS", "EVAL", "SEED", "D", "HIDDEN", "WINDOW", "CYCLES", "SPLIT", "ORDINARY", "LAMBDA", "STEPS",
     "SAMPLE", "CAP", "FORWARD", "KEPT", "CLIP", "MODE", "CUT", "EVAL_OUT", "PAIRS", "TRAIN_OUT", "SQUASH",
     "SCHEDULE", "NORM", "WARM", "FLOOR", "EVAL_EVERY", "NORMSTATE", "DECAY", "SAVE", "LOAD", "PRIOR",
     "TEACHER_IN", "TEACHER_OUT", "EVAL_POSITIONS", "HEAD_SPREAD", "WRAP", "HEAD_SCALE", "STATE_PROBE", "INJECT",
-    "PREHEAD", "EMB", "METRICS", "EVEN", "BRANCH",
+    "PREHEAD", "EMB", "METRICS", "EVEN", "BRANCH", "BATCH",
 ];
 /// The ranks of the backoff mixture the teacher is built from.
 const ORDER: usize = 5;
@@ -211,6 +211,27 @@ struct Grads {
 }
 
 impl Grads {
+    /// **One sample's gradient added at a weight.** A step is the mean of `BATCH` windows, so the loop adds each
+    /// window's gradient here and divides once, instead of stepping on a single window and letting its noise be the step.
+    fn add_scaled(&mut self, other: &Grads, by: f64) {
+        for (mine, theirs) in [
+            (&mut self.e, &other.e),
+            (&mut self.w1, &other.w1),
+            (&mut self.w2, &other.w2),
+            (&mut self.wo, &other.wo),
+            (&mut self.head, &other.head),
+            (&mut self.gain, &other.gain),
+            (&mut self.wcell, &other.wcell),
+            (&mut self.t, &other.t),
+            (&mut self.wq, &other.wq),
+            (&mut self.wk, &other.wk),
+        ] {
+            for (a, b) in mine.iter_mut().zip(theirs.iter()) {
+                *a += b * by;
+            }
+        }
+    }
+
     fn zeros(net: &Net) -> Grads {
         Grads {
             e: vec![0.0; net.e.len()],
@@ -1928,6 +1949,9 @@ pub fn run() {
         .unwrap_or(SMOOTH);
     // The cap is the last position this sitting reads; a resumed run adds the positions already learned,
     // so a corpus larger than one sitting is learned in pieces that join without a seam.
+    // **The step is the mean of a batch.** At one window a step the gradient was 6% signal and 94% the noise of the
+    // single window it read; at sixty-four the signal is 56% of the step, and the rate did not move.
+    let batch: usize = number("BATCH", 64).max(1);
     let cap_setting = number("CAP", 0);
     // **The cut.** How many steps of the cycle the backward pass reads, so a step's memory and work
     // are bounded by this number and not by how many times the cycle is repeated.
@@ -2111,8 +2135,11 @@ pub fn run() {
             if extra.is_empty() { "absent".to_string() } else { format!("{} bytes", extra.len()) }
         );
     }
+    // **The cap counts the positions the run will read.** A step reads `batch` positions now, so the walk's reach is
+    // `steps * batch` and not `steps`: with a batch of sixty-four the old count stopped the walk after a sixty-fourth of
+    // the steps it said it would take, and the line printed the steps it asked for.
     let cap = if cap_setting == 0 {
-        already + steps + window
+        already + steps * batch + window
     } else {
         cap_setting
     };
@@ -2218,24 +2245,62 @@ pub fn run() {
     let mut worst: Vec<(f64, usize, f64)> = Vec::new();
     for step in 0..steps {
         let span = limit.saturating_sub(window).max(1);
+        let first = already + step * batch;
         let at = if wrap {
-            window - 1 + (already + step) % span
+            window - 1 + first % span
         } else {
-            window - 1 + already + step
+            window - 1 + first
         };
         if at + 1 >= limit {
             break;
         }
-        let codes = &train_codes[at + 1 - window..=at];
-        let target = train_codes[at + 1] as usize;
-        // **The teacher's weight falls over the corpus and not over the sitting**, so a corpus learned
-        // in pieces sees the same schedule as one learned in a single pass.
-        let lambda_t = lambda * (1.0 - at as f64 / train_codes.len().max(1) as f64);
-        // The mixture's distribution for the symbol at `at + 1` is the one with the context ending at `at`, so the index
-        // is the target's and not the last symbol read: at `at` it taught the block the symbol it had already seen.
-        let mix = teacher.distribution(&train_codes[..=at + 1], at + 1);
-        let (here_loss, g) = loss_and_grads(&net, codes, target, &mix, lambda_t, kept, Some(&mix));
-        last_lambda = lambda_t;
+        let mut here_loss = 0.0f64;
+        let mut g = Grads::zeros(&net);
+        let mut taken = 0usize;
+        for b in 0..batch {
+            let at_b = if wrap {
+                window - 1 + (first + b) % span
+            } else {
+                window - 1 + first + b
+            };
+            if at_b + 1 >= limit {
+                break;
+            }
+            let codes = &train_codes[at_b + 1 - window..=at_b];
+            let target = train_codes[at_b + 1] as usize;
+            // **The teacher's weight falls over the corpus and not over the sitting**, so a corpus learned
+            // in pieces sees the same schedule as one learned in a single pass.
+            let lambda_t = lambda * (1.0 - at_b as f64 / train_codes.len().max(1) as f64);
+            // The mixture's distribution for the symbol at `at_b + 1` is the one with the context ending at `at_b`, so
+            // the index is the target's and not the last symbol read: at `at_b` it taught the symbol it had seen.
+            let mix = teacher.distribution(&train_codes[..=at_b + 1], at_b + 1);
+            let (one_loss, one) = loss_and_grads(&net, codes, target, &mix, lambda_t, kept, Some(&mix));
+            here_loss += one_loss;
+            g.add_scaled(&one, 1.0);
+            last_lambda = lambda_t;
+            taken += 1;
+        }
+        if taken == 0 {
+            break;
+        }
+        here_loss /= taken as f64;
+        let by = 1.0 / taken as f64;
+        for field in [
+            &mut g.e,
+            &mut g.w1,
+            &mut g.w2,
+            &mut g.wo,
+            &mut g.head,
+            &mut g.gain,
+            &mut g.wcell,
+            &mut g.t,
+            &mut g.wq,
+            &mut g.wk,
+        ] {
+            for value in field.iter_mut() {
+                *value *= by;
+            }
+        }
         // **The gradient reaches every weight.** Once, on the first step, each field's gradient is
         // printed by its length, so a weight that is never moved is a number in the open and not a
         // thing to be assumed.
@@ -2324,10 +2389,10 @@ pub fn run() {
     }
     let trained = began.elapsed().as_secs_f64();
     if let Ok(path) = std::env::var("SAVE") {
-        match crate::model::save_state(&path, &net.flat(), already + done, rate) {
+        match crate::model::save_state(&path, &net.flat(), already + done * batch, rate) {
             Ok(bytes) => println!(
                 "SAVE|{} positions and {weights} weights written|{bytes} bytes on disk|sha256 {}|measured",
-                already + done,
+                already + done * batch,
                 net.fingerprint()
             ),
             Err(reason) => {
