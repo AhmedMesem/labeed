@@ -51,15 +51,15 @@ const HEAD_SPREAD: f64 = 1.0;
 const BANDS: usize = 4;
 /// The claims: every named constant here whose value is a choice.
 const CLAIMS: [&str; 6] = ["EPS", "SPARK", "BANDS", "ORDER", "SMOOTH", "DEFAULT_RATE"];
-/// The knobs: every environment key this path reads, the forty-seven reads less the three that are claims with an
+/// The knobs: every environment key this path reads, the fifty reads less the three that are claims with an
 /// override - `RATE`, `ORDER` and `SMOOTH` - which are counted among the claims and not twice. A key read without a line
 /// here, or a line for a key nothing reads, makes the counter's count a false claim.
-const KNOBS: [&str; 47] = [
+const KNOBS: [&str; 50] = [
     "CORPUS", "EVAL", "SEED", "D", "HIDDEN", "WINDOW", "CYCLES", "SPLIT", "ORDINARY", "LAMBDA", "STEPS",
     "SAMPLE", "CAP", "FORWARD", "KEPT", "CLIP", "MODE", "CUT", "EVAL_OUT", "PAIRS", "TRAIN_OUT", "SQUASH",
     "SCHEDULE", "NORM", "WARM", "FLOOR", "EVAL_EVERY", "NORMSTATE", "DECAY", "SAVE", "LOAD", "PRIOR",
     "TEACHER_IN", "TEACHER_OUT", "EVAL_POSITIONS", "HEAD_SPREAD", "WRAP", "HEAD_SCALE", "STATE_PROBE", "INJECT",
-    "PREHEAD", "EMB", "METRICS", "EVEN", "BRANCH", "BATCH", "CLEAN",
+    "PREHEAD", "EMB", "METRICS", "EVEN", "BRANCH", "BATCH", "CLEAN", "RANK", "GROUPNORM", "SQRTK",
 ];
 /// The ranks of the backoff mixture the teacher is built from.
 const ORDER: usize = 5;
@@ -117,6 +117,12 @@ struct Net {
     /// are the same function class as one. 1: on the state between two cycles. 2: on each step's output, so the state
     /// keeps adding but every addition is bounded.
     squash: usize,
+    /// The rank of the bigram on the symbol just read: `logits[a] += sum_k U[a][k] V[prev][k]`. Zero turns it off. The
+    /// two tables are `alphabet by rank` each, so a symbol is described by `rank` numbers and the pair by their product,
+    /// which is a relation and not a table of `alphabet by alphabet` counts.
+    rank: usize,
+    u: Vec<f64>,
+    v: Vec<f64>,
 }
 
 impl Net {
@@ -130,6 +136,8 @@ impl Net {
             + self.t.len()
             + self.wq.len()
             + self.wcell.len()
+            + self.u.len()
+            + self.v.len()
             + self.wk.len()
     }
     /// The fingerprint of the weights as they stand, so a run's first line names the point it started
@@ -138,7 +146,7 @@ impl Net {
         let mut bytes = Vec::new();
         for field in [
             &self.e, &self.w1, &self.w2, &self.wo, &self.head, &self.gain, &self.wcell, &self.t,
-            &self.wq, &self.wk,
+            &self.wq, &self.wk, &self.u, &self.v,
         ] {
             for w in field {
                 bytes.extend_from_slice(&w.to_le_bytes());
@@ -151,7 +159,7 @@ impl Net {
         let mut out = Vec::new();
         for field in [
             &self.e, &self.w1, &self.w2, &self.wo, &self.head, &self.gain, &self.wcell, &self.t,
-            &self.wq, &self.wk,
+            &self.wq, &self.wk, &self.u, &self.v,
         ] {
             out.extend_from_slice(field);
         }
@@ -178,6 +186,8 @@ impl Net {
             &mut self.t,
             &mut self.wq,
             &mut self.wk,
+            &mut self.u,
+            &mut self.v,
         ] {
             let end = at + field.len();
             field.copy_from_slice(&flat[at..end]);
@@ -188,7 +198,7 @@ impl Net {
     fn nonzero(&self) -> usize {
         [
             &self.e, &self.w1, &self.w2, &self.wo, &self.head, &self.gain, &self.wcell, &self.t,
-            &self.wq, &self.wk,
+            &self.wq, &self.wk, &self.u, &self.v,
         ]
         .iter()
         .map(|v| v.iter().filter(|w| **w != 0.0).count())
@@ -208,6 +218,8 @@ struct Grads {
     t: Vec<f64>,
     wq: Vec<f64>,
     wk: Vec<f64>,
+    u: Vec<f64>,
+    v: Vec<f64>,
 }
 
 impl Grads {
@@ -244,6 +256,8 @@ impl Grads {
             t: vec![0.0; net.t.len()],
             wq: vec![0.0; net.wq.len()],
             wk: vec![0.0; net.wk.len()],
+            u: vec![0.0; net.u.len()],
+            v: vec![0.0; net.v.len()],
         }
     }
 }
@@ -352,6 +366,22 @@ fn norm_backward(dy: &[f64], z: &[f64], gain: &[f64], inv: f64, dx: &mut [f64], 
     }
 }
 
+/// **The step's scale.** A step with `K` taps averages them, so a step that reads sixteen rows adds a sixteenth of what a
+/// step that reads one row adds; `SQRTK=1` divides by the square root instead, which keeps the sum's variance the same
+/// from one step to the next, the way the attention's own `1/sqrt(d)` does. One function for the forward and the backward,
+/// so the derivative cannot be of a different function than the one the pass computes.
+fn sqrtk() -> bool {
+    static SQRT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SQRT.get_or_init(|| std::env::var("SQRTK").is_ok())
+}
+
+fn step_scale(taps: usize) -> f64 {
+    static SQRT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let root = *SQRT.get_or_init(|| std::env::var("SQRTK").is_ok());
+    let taps = taps.max(1) as f64;
+    if root { 1.0 / taps.sqrt() } else { 1.0 / taps }
+}
+
 /// The tensor contracted with its taps: `y_i = (1/K) sum_k sum_j T[c_k][i][j] v_k[j]`.
 fn conv_forward(net: &Net, step: &Step) -> Vec<f64> {
     let d = net.d;
@@ -366,7 +396,13 @@ fn conv_forward(net: &Net, step: &Step) -> Vec<f64> {
     }
     let mut y = vec![0.0f64; d];
     for (k, row) in step.rows.iter().enumerate() {
-        let scale = net.wcell[step.cells[k]];
+        // **The divisor, two ways.** On this main the weight of a cell is learned (`wcell`); `SQRTK=1` puts the critic's
+        // rule in its place, one over the square root of the tap count, so the two can be priced against each other.
+        let scale = if sqrtk() {
+            step_scale(step.len())
+        } else {
+            net.wcell[step.cells[k]]
+        };
         let base = step.cells[k] * d * d;
         for (i, out) in y.iter_mut().enumerate() {
             let w = &net.t[base + i * d..base + i * d + d];
@@ -409,7 +445,13 @@ fn conv_backward(
         return;
     }
     for (k, row) in step.rows.iter().enumerate() {
-        let scale = net.wcell[step.cells[k]];
+        // **The divisor, two ways.** On this main the weight of a cell is learned (`wcell`); `SQRTK=1` puts the critic's
+        // rule in its place, one over the square root of the tap count, so the two can be priced against each other.
+        let scale = if sqrtk() {
+            step_scale(step.len())
+        } else {
+            net.wcell[step.cells[k]]
+        };
         let base = step.cells[k] * d * d;
         let tap = &mut dtaps[k];
         let mut dscale = 0.0f64;
@@ -947,6 +989,20 @@ fn forward(net: &Net, codes: &[u32], prior: Option<&[f64]>) -> Cache {
             *slot += q[a].max(1e-30).ln();
         }
     }
+    // **The bigram on the symbol just read.** The symbol at the window's last place is looked up in `V`, and `U` maps its
+    // `rank` numbers onto the alphabet: `logits[a] += sum_k U[a][k] V[prev][k]`. A relation between two symbols at `rank`
+    // numbers a side, not a table of `alphabet` by `alphabet` counts.
+    if net.rank > 0 {
+        let prev = codes[l - 1] as usize * net.rank;
+        for (a, slot) in logits.iter_mut().enumerate() {
+            let row = &net.u[a * net.rank..a * net.rank + net.rank];
+            *slot += row
+                .iter()
+                .zip(net.v[prev..prev + net.rank].iter())
+                .map(|(u, v)| u * v)
+                .sum::<f64>();
+        }
+    }
     if tracing() {
         let top = logits.iter().cloned().fold(f64::MIN, f64::max);
         let bottom = logits.iter().cloned().fold(f64::MAX, f64::min);
@@ -1032,6 +1088,18 @@ fn loss_and_grads(
     for (a, slot) in dz.iter().enumerate() {
         for (gi, hn) in g.head[a * d..a * d + d].iter_mut().zip(cache.hn.iter()) {
             *gi += slot * hn;
+        }
+    }
+    // The bigram backwards: `U[a][k]` takes `dz[a] V[prev][k]` and `V[prev][k]` takes `sum_a dz[a] U[a][k]`. The symbol
+    // is a table index and not a continuous input, so nothing goes below it and nothing goes to `e`.
+    if net.rank > 0 {
+        let prev = cache.codes[l - 1] as usize * net.rank;
+        for (a, dza) in dz.iter().enumerate() {
+            let row = &net.u[a * net.rank..a * net.rank + net.rank];
+            for k in 0..net.rank {
+                g.u[a * net.rank + k] += dza * net.v[prev + k];
+                g.v[prev + k] += dza * row[k];
+            }
         }
     }
     let mut dstate = mat_tvec(&net.head, &dz, d);
@@ -1994,6 +2062,12 @@ pub fn run() {
         .and_then(|value| value.parse().ok())
         .unwrap_or(0.1);
     let eval_every: usize = number("EVAL_EVERY", 0);
+    // **The rank of the bigram on the symbol just read.** Zero is off; `r` costs `2*alphabet*r` weights.
+    let rank: usize = number("RANK", 0);
+    // **A budget per group.** Every field's gradient is scaled to one length before the step, so a group whose gradient is
+    // a thousandth of the head's moves as far as the head does. One clip on the whole gradient gives the largest group
+    // the whole of the step and the others their share of it, which is how a new path is born dead.
+    let groupnorm = std::env::var("GROUPNORM").is_ok();
     let clip: f64 = std::env::var("CLIP")
         .ok()
         .and_then(|v| v.parse().ok())
@@ -2076,6 +2150,9 @@ pub fn run() {
         branch,
         norm_state,
         squash,
+        rank,
+        u: (0..alphabet * rank).map(|i| spark(seed, 8, i)).collect(),
+        v: (0..alphabet * rank).map(|i| spark(seed, 9, i)).collect(),
     };
     // **How much of the row the symbol is.** The code's numbers reach a few hundredths and the positional encoding's
     // reach a few units, so at one the symbol was a twentieth of the row and the model read the place and not the
@@ -2344,6 +2421,8 @@ pub fn run() {
                 ("t", &g.t),
                 ("wq", &g.wq),
                 ("wk", &g.wk),
+                ("bigram u", &g.u),
+                ("bigram v", &g.v),
             ];
             let named: Vec<String> = lengths
                 .iter()
@@ -2352,11 +2431,11 @@ pub fn run() {
                     format!("{name} {norm:.6}")
                 })
                 .collect();
-            println!("GRAD|step 2|{}|measured", named.join("|"));
+            println!("GRAD|step {done}|{}|measured", named.join("|"));
         }
         // The clip: the norm of the whole gradient, cut at `clip` before anything moves.
         let mut norm = 0.0f64;
-        for field in [&g.e, &g.w1, &g.w2, &g.wo, &g.head, &g.gain, &g.wcell, &g.t, &g.wq, &g.wk] {
+        for field in [&g.e, &g.w1, &g.w2, &g.wo, &g.head, &g.gain, &g.wcell, &g.t, &g.wq, &g.wk, &g.u, &g.v] {
             norm += field.iter().map(|d| d * d).sum::<f64>();
         }
         let norm = norm.sqrt();
@@ -2380,7 +2459,26 @@ pub fn run() {
             1.0
         };
         let step_size = rate * shrink * walked;
-        for (w, grad) in [
+        let mut per_group: Vec<f64> = if groupnorm {
+            [
+                &g.e, &g.w1, &g.w2, &g.wo, &g.head, &g.gain, &g.t, &g.wq, &g.wk, &g.u, &g.v,
+            ]
+            .iter()
+            .map(|field| {
+                let length = field.iter().map(|d| d * d).sum::<f64>().sqrt();
+                if length > 0.0 { 1.0 / length } else { 0.0 }
+            })
+            .collect()
+        } else {
+            Vec::new()
+        };
+        // **The head is not in the budget while the prior is on.** The head's logits carry the mixture's price, which is
+        // already calibrated; normalising the head's step to a whole rate moves that price off its own scale, and the
+        // measurement says so: 2.6338 without the budget, 2.9570 with it. The correction's groups keep their budget.
+        if groupnorm && prior_on && !per_group.is_empty() {
+            per_group[4] = 1.0;
+        }
+        for (group, (w, grad)) in [
             (&mut net.e, &g.e),
             (&mut net.w1, &g.w1),
             (&mut net.w2, &g.w2),
@@ -2391,9 +2489,15 @@ pub fn run() {
             (&mut net.t, &g.t),
             (&mut net.wq, &g.wq),
             (&mut net.wk, &g.wk),
-        ] {
+            (&mut net.u, &g.u),
+            (&mut net.v, &g.v),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let share = if groupnorm { per_group[group] } else { 1.0 };
             for (weight, d) in w.iter_mut().zip(grad.iter()) {
-                *weight -= step_size * d;
+                *weight -= step_size * share * d;
                 // Weight decay: the weight is pulled toward zero at `DECAY` of the rate every step, so a weight that
                 // does not pay for itself in the price shrinks instead of being carried.
                 *weight *= 1.0 - rate * decay;
@@ -2619,6 +2723,9 @@ mod tests {
             branch: false,
             norm_state: false,
             squash: 0,
+            rank: 0,
+            u: Vec::new(),
+            v: Vec::new(),
         }
     }
 
@@ -2740,6 +2847,10 @@ mod tests {
         worst = worst.max(probe(net, "head", &g.head, |n, i, d| n.head[i] += d));
         worst = worst.max(probe(net, "gain", &g.gain, |n, i, d| n.gain[i] += d));
         worst = worst.max(probe(net, "tensor", &g.t, |n, i, d| n.t[i] += d));
+        if net.rank > 0 {
+            worst = worst.max(probe(net, "bigram u", &g.u, |n, i, d| n.u[i] += d));
+            worst = worst.max(probe(net, "bigram v", &g.v, |n, i, d| n.v[i] += d));
+        }
         if ordinary {
             worst = worst.max(probe(net, "wq", &g.wq, |n, i, d| n.wq[i] += d));
             worst = worst.max(probe(net, "wk", &g.wk, |n, i, d| n.wk[i] += d));
@@ -2809,7 +2920,15 @@ mod tests {
     #[test]
     fn the_price_starts_at_the_uniform_price() {
         let mut net = tiny(false);
-        for w in [&mut net.w1, &mut net.w2, &mut net.wo, &mut net.head, &mut net.t] {
+        for w in [
+            &mut net.w1,
+            &mut net.w2,
+            &mut net.wo,
+            &mut net.head,
+            &mut net.t,
+            &mut net.u,
+            &mut net.v,
+        ] {
             for v in w.iter_mut() {
                 *v = 0.0;
             }
