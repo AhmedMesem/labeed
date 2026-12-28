@@ -20,6 +20,18 @@
 mod representation {
 //! The encoder and the decoder: a symbol to its six numbers, and the six numbers back to the symbol.
 
+/// **Law 4, the encoder.** The six numbers are three free and three forced: the point's first two carry the code's low
+/// nine bits - six and three - and its third is minus their sum, while the dual's first two carry the twelve bits above
+/// them and the number of one bits among them, and its third is minus their sum. Both triples sum to zero by
+/// construction, and the six numbers carry exactly the code's twenty one bits. The decoder reads the three free ones
+/// back into their places, so `symbol_of_point(symbol_point(c)) = c` for every scalar value `c`, and the encoder is a
+/// bijection from the scalar values onto the points. The machine checks it by exhaustion over all 1,112,064 scalar
+/// values in `law_four`.
+/// What the law says about size: the alphabet is 117 symbols and `2^6 < 117 <= 2^7`, so seven bits hold it, while the
+/// encoder carries twenty one - it carries the code point itself, not the alphabet's index. That is a property of the
+/// encoder alone: the price reads the symbol's index, not its point (entry 70), so the twenty one bits never enter the
+/// price.
+///
 /// The point of a symbol: six numbers in two triples, each of which sums to zero, and every one of them cut out of the
 /// code's own bits with no arithmetic but the negation that makes a triple sum to zero. The point takes the low nine bits
 /// of the code, six in its value part and three in its coefficient; the dual takes the twelve bits above them in its value
@@ -1078,6 +1090,16 @@ impl From<Tally> for u64 {
     }
 }
 
+/// **Law 3b, the discount is an inequality, not a number.** Of the two numbers `p < q` the price needs, `p/q` is the
+/// mass taken from each count, and it is fixed by requiring the model to predict the corpus's own cells best when each
+/// occurrence is held out: the loss of holding out one occurrence of a symbol in a row is
+/// `-log(((c - 1 - r)·N + r·D'·f)/((T - 1)·N))` for a count `c` above one and `-log(r·(D - 1)·f/((T - 1)·N))` for a
+/// count of one, where `D'` is the row's seen set with the symbol left out when it was seen once. The discount is the
+/// `r` that minimises the sum over the table - an argmin, so the law is `L(r*) <= L(r)` for every `r` on the grid, and
+/// nothing is stored. The classical closed form `n_1/(n_1 + 2·n_2)` is the cheap approximation of that argmin and the
+/// machine prints both: at depth three the argmin is 92/200 = 0.4600 and the closed form is 108344/196224 = 0.5521,
+/// and the two differ by 0.0001 of a bit on the eval.
+///
 /// **Law 3, the price is a probability.** For a row of total `T`, `D` distinct symbols, and an alphabet of `N` symbols
 /// with frequencies `f`, the weights `w(x) = (q·c(x) - p)·N + p·D·f(x)` for the seen `x` and `w(x) = p·D·f(x)` for the
 /// unseen ones sum to exactly `q·T·N`, the row's denominator - for every `p` and `q` with `0 <= p < q`.
@@ -1389,8 +1411,77 @@ pub fn symbols_depth() {
                 }
             }
         }
-        let discount_ones = once;
-        let discount_total = (once + 2 * twice).max(1);
+        // The discount: r = p/q. Two candidates, both computed from this depth's own cells and neither stored:
+        // the count-of-counts one, p = n1, q = n1 + 2·n2, and the one the escape law gives, p = n1, q = the number of
+        // cells, because a row gives back r·D of its mass and the mass of the singletons is n1, so over the table
+        // r·C = n1. DISCOUNT=n1c picks the second.
+        // The discount from a law: the one that minimises the leave-one-out loss on the corpus's own cells. Every
+        // occurrence is held out in turn - the row loses one from its total and the symbol one from its count, leaving
+        // the row's seen set if that count was one - and the loss of the row's estimate on what is left is summed over
+        // the whole table. The value is the argmin on a grid of two hundredths, so it is an inequality: the loss at the
+        // chosen r is at most the loss at every r on the grid, and no number is stored.
+        let by_law = std::env::var("DISCOUNT").map(|v| v == "loo").unwrap_or(false);
+        let mut law_ones = 0u64;
+        let mut law_total = 0u64;
+        if by_law && fits {
+            let mut held: Vec<(u64, u64, u64, u64)> = Vec::with_capacity(array_cells.len());
+            let mut walk = 0usize;
+            while walk < array_cells.len() {
+                let context = array_cells[walk].0 >> 7;
+                let mut above = 0u64;
+                let mut cells = 0u64;
+                let start = walk;
+                while walk < array_cells.len() && array_cells[walk].0 >> 7 == context {
+                    above += array_cells[walk].1.value();
+                    cells += 1;
+                    walk += 1;
+                }
+                for cell in &array_cells[start..walk] {
+                    let symbol = (cell.0 & 127) as usize;
+                    held.push((cell.1.value(), above, cells, frequency[symbol]));
+                }
+            }
+            let mut best = f64::INFINITY;
+            let mut at_most = 0u64;
+            for step in 1..200u64 {
+                let share = step as f64 / 200.0;
+                let mut loss = 0.0f64;
+                for (count, above, cells, frequency) in &held {
+                    if *above <= 1 {
+                        continue;
+                    }
+                    let probability = if *count == 1 {
+                        share * (*cells - 1) as f64 * *frequency as f64
+                            / ((*above - 1) as f64 * symbols_total as f64)
+                    } else {
+                        (((*count - 1) as f64 - share) * symbols_total as f64
+                            + share * *cells as f64 * *frequency as f64)
+                            / ((*above - 1) as f64 * symbols_total as f64)
+                    };
+                    loss -= *count as f64 * probability.ln();
+                }
+                if loss < best {
+                    best = loss;
+                    at_most = step;
+                }
+            }
+            law_ones = at_most;
+            law_total = 200;
+            println!(
+                "LAW|3b|the discount is the minimiser of the leave-one-out loss|{law_ones}/{law_total} = {:.4}|its loss {best:.1} nats|no number is stored|measured",
+                law_ones as f64 / law_total as f64
+            );
+        }
+        let by_cells = std::env::var("DISCOUNT").map(|v| v == "n1c").unwrap_or(false);
+        let by_row = std::env::var("DISCOUNT").map(|v| v == "row").unwrap_or(false);
+        let discount_ones = if by_law { law_ones } else { once };
+        let discount_total = if by_law {
+            law_total
+        } else if by_cells {
+            (cells_held as u64).max(1)
+        } else {
+            (once + 2 * twice).max(1)
+        };
         let began = std::time::Instant::now();
         let mut bits = 0.0f64;
         let mut picks = 0usize;
@@ -1455,11 +1546,23 @@ pub fn symbols_depth() {
                                 .value() as u32;
                         }
                     }
+                    let mut ones_here = discount_ones;
+                    let mut total_here = discount_total;
+                    if by_row {
+                        let mut singletons = 0u64;
+                        for count in &row_counts {
+                            if *count == 1 {
+                                singletons += 1;
+                            }
+                        }
+                        ones_here = singletons;
+                        total_here = row_cells.max(1);
+                    }
                     for (symbol, weight) in weights.iter_mut().enumerate() {
                         *weight = weight_of(
                             row_counts[symbol],
-                            discount_ones,
-                            discount_total,
+                            ones_here,
+                            total_here,
                             row_cells,
                             frequency[symbol],
                             symbols_total,
@@ -1467,7 +1570,7 @@ pub fn symbols_depth() {
                     }
                     (
                         weights[target],
-                        i128::from(discount_total) * i128::from(total) * i128::from(symbols_total),
+                        i128::from(total_here) * i128::from(total) * i128::from(symbols_total),
                     )
                 }
                 None => {
@@ -1674,51 +1777,31 @@ pub fn symbol_roundtrip() {
 
 /// The count by multiplication by omega, checked against the plain count: five symbols of the corpus, counted both
 /// ways, the two numbers printed side by side.
-pub fn tally_check() {
-    let (corpus_path, corpus, _eval_path, _eval, _seed) = texts();
-    let text: Vec<char> = String::from_utf8_lossy(&corpus).chars().collect();
-    let mut index: HashMap<char, u32> = HashMap::new();
-    let mut codes: Vec<char> = Vec::new();
-    for character in &text {
-        if let std::collections::hash_map::Entry::Vacant(slot) = index.entry(*character) {
-            slot.insert(codes.len() as u32);
-            codes.push(*character);
+#[cfg(test)]
+mod law_four {
+    use crate::representation::{symbol_of_point, symbol_point};
+
+    /// Law 4, the encoder, by exhaustion over every scalar value there is: both triples sum to zero, and the six
+    /// numbers come back to the symbol they were made from.
+    #[test]
+    fn the_six_numbers_are_a_bijection_with_the_scalar_values() {
+        let mut checked = 0u64;
+        let mut back = 0u64;
+        for code in 0..=0x10FFFFu32 {
+            let Some(character) = char::from_u32(code) else {
+                continue;
+            };
+            let (a, b, c, dual_a, dual_b, dual_c) = symbol_point(code);
+            assert_eq!(a + b + c, 0, "the point of U+{code:04X} does not sum to zero");
+            assert_eq!(dual_a + dual_b + dual_c, 0, "the dual of U+{code:04X} does not sum to zero");
+            checked += 1;
+            if symbol_of_point(a, b, dual_a, dual_b) == Some(character) {
+                back += 1;
+            }
         }
+        assert_eq!(back, checked, "the six numbers did not come back to their symbol");
+        assert_eq!(checked, 1_112_064, "the scalar values are not the number checked");
     }
-    let symbols = codes.len();
-    let mut plain: Vec<u64> = vec![0; symbols];
-    for character in &text {
-        plain[index[character] as usize] += 1;
-    }
-    let mut raised: Vec<Tally> = vec![Tally::ZERO; symbols];
-    for character in &text {
-        raised[index[character] as usize].raise();
-    }
-    println!(
-        "TALLY|{corpus_path} sha {}|{symbols} symbols|{} characters|{TALLY_DIGITS} digits of two bits|reach {TALLY_REACH}|4 bytes a count|the digits are turned by multiplying by w, the carry is the zero triple|measured",
-        sha256(&corpus),
-        text.len()
-    );
-    let mut order: Vec<usize> = (0..symbols).collect();
-    order.sort_by(|first, second| plain[*second].cmp(&plain[*first]));
-    let mut matches = 0;
-    for symbol in order.iter().take(5) {
-        let by_omega = raised[*symbol].value();
-        let same = by_omega == plain[*symbol];
-        if same {
-            matches += 1;
-        }
-        println!(
-            "TALLY|symbol {:?}|U+{:04X}|the omega count {by_omega}|the plain count {}|{}",
-            codes[*symbol],
-            codes[*symbol] as u32,
-            plain[*symbol],
-            if same { "match" } else { "does not match" }
-        );
-    }
-    println!(
-        "TALLY|{matches} of 5 match|the omega count is the same number, raised by multiplication by w alone|measured"
-    );
 }
 
 #[cfg(test)]
@@ -1772,7 +1855,52 @@ mod law_one {
     }
 }
 
-
+pub fn tally_check() {
+    let (corpus_path, corpus, _eval_path, _eval, _seed) = texts();
+    let text: Vec<char> = String::from_utf8_lossy(&corpus).chars().collect();
+    let mut index: HashMap<char, u32> = HashMap::new();
+    let mut codes: Vec<char> = Vec::new();
+    for character in &text {
+        if let std::collections::hash_map::Entry::Vacant(slot) = index.entry(*character) {
+            slot.insert(codes.len() as u32);
+            codes.push(*character);
+        }
+    }
+    let symbols = codes.len();
+    let mut plain: Vec<u64> = vec![0; symbols];
+    for character in &text {
+        plain[index[character] as usize] += 1;
+    }
+    let mut raised: Vec<Tally> = vec![Tally::ZERO; symbols];
+    for character in &text {
+        raised[index[character] as usize].raise();
+    }
+    println!(
+        "TALLY|{corpus_path} sha {}|{symbols} symbols|{} characters|{TALLY_DIGITS} digits of two bits|reach {TALLY_REACH}|4 bytes a count|the digits are turned by multiplying by w, the carry is the zero triple|measured",
+        sha256(&corpus),
+        text.len()
+    );
+    let mut order: Vec<usize> = (0..symbols).collect();
+    order.sort_by(|first, second| plain[*second].cmp(&plain[*first]));
+    let mut matches = 0;
+    for symbol in order.iter().take(5) {
+        let by_omega = raised[*symbol].value();
+        let same = by_omega == plain[*symbol];
+        if same {
+            matches += 1;
+        }
+        println!(
+            "TALLY|symbol {:?}|U+{:04X}|the omega count {by_omega}|the plain count {}|{}",
+            codes[*symbol],
+            codes[*symbol] as u32,
+            plain[*symbol],
+            if same { "match" } else { "does not match" }
+        );
+    }
+    println!(
+        "TALLY|{matches} of 5 match|the omega count is the same number, raised by multiplication by w alone|measured"
+    );
+}
 }
 
 fn main() {
