@@ -1070,13 +1070,13 @@ pub fn run() {
 }
 
 mod model {
-//! The two-layer form: a hidden layer of k classes between the words, computed and not trained.
+//! The frequency correction before the softmax: the diagonal matrices on both sides of M.
 //!
-//! `G` is word to class: the k classes are the k most frequent words, and every word joins the seed
-//! whose row has the largest cosine with its own row. `H` is class to word: the class row is the sum of
-//! the rows of the words in the class, which is the counts and nothing else. The prediction is
-//! `logits = H x (G x context)`, so the logits are the class row of the context word, and a stable
-//! softmax over them, the largest subtracted, orders the candidates.
+//! The chain is `logits = D_c inverse x M x D_w inverse x context`, then a stable softmax with the
+//! largest logit subtracted. `D_w` is the diagonal of each candidate's own count in the corpus, so a
+//! frequent word does not win for being frequent; `D_c` is the diagonal of the context word's row total,
+//! one number for the whole position. Three variants: the candidate's frequency only, both, and the log
+//! of the second, which is the standard association measure.
 //!
 //!     CORPUS=/tmp/corpus/slice24.txt EVAL=/tmp/corpus/w100k24.txt ./target/release/rutrix
 //!
@@ -1086,11 +1086,39 @@ use std::collections::HashMap;
 /// The sampling: every this many positions is scored against the whole vocabulary.
 const SAMPLE: usize = 50;
 
-/// The numbers of hidden classes the two-layer form is measured at.
-const CLASSES: [usize; 3] = [64, 256, 1_024];
-
 /// The temperature of the softmax over the logits.
 const TEMPERATURE: f64 = 1.0;
+
+/// The logit a candidate with no count gets in the log variant, far below every positive one.
+const NO_COUNT: f64 = -1.0e18;
+
+/// The softmax over the logits, the largest subtracted, and the rank of the target under it. Ties go
+/// to the smaller vocabulary index.
+fn softmax_rank(logits: &[f64], target: usize) -> (u32, usize) {
+    let largest = logits.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+    let mut total = 0f64;
+    let mut non_zero = 0usize;
+    let mut own = 0f64;
+    for (k, logit) in logits.iter().enumerate() {
+        let weight = ((logit - largest) / TEMPERATURE).exp();
+        if weight > 0.0 {
+            non_zero += 1;
+        }
+        total += weight;
+        if k == target {
+            own = weight;
+        }
+    }
+    let own_value = own / total;
+    let mut better = 0u32;
+    for (k, logit) in logits.iter().enumerate() {
+        let value = ((logit - largest) / TEMPERATURE).exp() / total;
+        if value > own_value || (value == own_value && k < target) {
+            better += 1;
+        }
+    }
+    (better + 1, non_zero)
+}
 
 /// The words of a text, in order, split on the spaces: the same words every measurement on this line
 /// has been taken on.
@@ -1203,14 +1231,14 @@ pub fn run() {
     }
 
     println!(
-        "SETTINGS|corpus {corpus_path} sha {} {} bytes|eval {eval_path} sha {} {} bytes|seed {seed}|the vocabulary is every distinct word of the corpus|G is word to class: the {CLASSES:?} classes are the k most frequent words, and every word is assigned to the seed whose row has the largest cosine with its own row, ties to the smaller seed, and a word that shares no column with any seed goes to the first seed's class|H is class to word: the class row is the sum of the rows of the words in the class, which is the counts and nothing else|the prediction is logits = H x (G x context), so the logits are the class row of the context word, and a stable softmax over the logits with the largest subtracted at temperature {TEMPERATURE} orders the candidates|nothing is trained: G and H are computed from the counts and the rows|the control is the count alone with the vocabulary's index breaking its ties|sampled every {SAMPLE}th position from the first, the first position excluded|measured",
+        "SETTINGS|corpus {corpus_path} sha {} {} bytes|eval {eval_path} sha {} {} bytes|seed {seed}|the vocabulary is every distinct word of the corpus|M is the transition matrix, M[i][j] the number of times word j came after word i|the chain is logits = D_c inverse x M x D_w inverse x context, then a stable softmax with the largest logit subtracted at temperature {TEMPERATURE}|D_w is the diagonal of each candidate's own count in the corpus, D_c the diagonal of the context word's row total, which is one number for the whole position|variant 1 divides by the candidate's frequency only, variant 2 by both, variant 3 takes the log of variant 2 with a zero count placed below every positive count and the zeros tied, broken by the vocabulary index|the control is the count alone with the index breaking its ties|sampled every {SAMPLE}th position from the first, the first position excluded|measured",
         sha256(&corpus),
         corpus.len(),
         sha256(&eval),
         eval.len()
     );
 
-    // the vocabulary, and how often each word appears
+    // the vocabulary, how often each word appears, and its half by frequency
     let mut index: HashMap<&str, u32> = HashMap::new();
     let mut vocabulary: Vec<&str> = Vec::new();
     for word in &train_words {
@@ -1229,8 +1257,19 @@ pub fn run() {
             frequency[at as usize] += 1;
         }
     }
+    let mut order: Vec<u32> = (0..count_of_words as u32).collect();
+    order.sort_by(|a, b| {
+        frequency[*b as usize]
+            .cmp(&frequency[*a as usize])
+            .then(a.cmp(b))
+    });
+    let mut frequent_half: Vec<bool> = vec![false; count_of_words];
+    for word in order.iter().take(count_of_words / 2) {
+        frequent_half[*word as usize] = true;
+    }
     println!(
-        "VOCABULARY|{count_of_words} distinct words in the corpus|chance for top-1 is 1 in {count_of_words}|measured"
+        "VOCABULARY|{count_of_words} distinct words in the corpus|chance for top-1 is 1 in {count_of_words}|the frequent half is the {} most frequent words|measured",
+        count_of_words / 2
     );
 
     // M
@@ -1241,209 +1280,150 @@ pub fn run() {
         *pairs.entry(key).or_insert(0) += 1;
     }
     let mut rows: Vec<Vec<(u32, u32)>> = vec![Vec::new(); count_of_words];
+    let mut row_total: Vec<u64> = vec![0; count_of_words];
     for (key, count) in &pairs {
-        rows[(key >> 32) as usize].push((*key as u32, *count));
+        let at = (key >> 32) as usize;
+        rows[at].push((*key as u32, *count));
+        row_total[at] += *count as u64;
     }
     let built = started.elapsed().as_secs_f64();
-    let mut mass_total = 0u64;
-    for row in &rows {
-        for (_, count) in row {
-            mass_total += *count as u64;
-        }
-    }
     println!(
-        "MATRIX|{} non-zero entries in M over {} words|{} bytes|{mass_total} of bigram mass in it|built in {:.1} s|measured",
+        "MATRIX|{} non-zero entries in M over {} words|{} bytes|built in {:.1} s|measured",
         pairs.len(),
         count_of_words,
         pairs.len() * 12,
         built
     );
 
-    let mut order: Vec<u32> = (0..count_of_words as u32).collect();
-    order.sort_by(|a, b| {
-        frequency[*b as usize]
-            .cmp(&frequency[*a as usize])
-            .then(a.cmp(b))
-    });
-
     let mut counts: Vec<u32> = vec![0; count_of_words];
-    let mut logits: Vec<u64> = vec![0; count_of_words];
     let mut values: Vec<f64> = vec![0.0; count_of_words];
-    for k in CLASSES {
-        let classes_started = std::time::Instant::now();
-        let seeds = &order[..k];
-        let mut seed_column: HashMap<u32, Vec<(u32, u64)>> = HashMap::new();
-        let mut seed_norm: Vec<u64> = vec![0; k];
-        for (at, seed) in seeds.iter().enumerate() {
-            for (column, count) in &rows[*seed as usize] {
-                seed_column
-                    .entry(*column)
-                    .or_default()
-                    .push((at as u32, *count as u64));
-                seed_norm[at] += (*count as u64) * (*count as u64);
-            }
-        }
-        let mut class: Vec<u32> = vec![0; count_of_words];
-        let mut score: Vec<u64> = vec![0; k];
-        for word in 0..count_of_words {
-            for value in score.iter_mut() {
-                *value = 0;
-            }
-            let mut norm = 0u64;
-            for (column, count) in &rows[word] {
-                norm += (*count as u64) * (*count as u64);
-                if let Some(list) = seed_column.get(column) {
-                    for (seed, seed_count) in list {
-                        score[*seed as usize] += (*count as u64) * seed_count;
+    let mut ranks: [Vec<u32>; 4] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+    let mut halves: [[Vec<u32>; 2]; 2] = [[Vec::new(), Vec::new()], [Vec::new(), Vec::new()]];
+    let mut scored = 0usize;
+    let mut unranked = 0usize;
+    let mut compared = 0u64;
+    for (at, word) in held_words.iter().enumerate() {
+        if at % SAMPLE == 0 && at > 0 {
+            match index.get(word.as_str()) {
+                Some(target) => {
+                    let target = *target as usize;
+                    let previous_word = index_of(&held_words[at - 1]);
+                    for value in counts.iter_mut() {
+                        *value = 0;
                     }
-                }
-            }
-            if norm > 0 {
-                let mut best = 0usize;
-                let mut best_value = 0f64;
-                for seed in 0..k {
-                    if seed_norm[seed] == 0 || score[seed] == 0 {
-                        continue;
+                    if previous_word != unknown {
+                        for (column, count) in &rows[previous_word as usize] {
+                            counts[*column as usize] = *count;
+                        }
                     }
-                    let cosine = score[seed] as f64
-                        / ((norm as f64) * (seed_norm[seed] as f64)).sqrt();
-                    if cosine > best_value {
-                        best_value = cosine;
-                        best = seed;
+                    let total = if previous_word == unknown {
+                        0u64
+                    } else {
+                        row_total[previous_word as usize]
+                    };
+                    let c_true = counts[target];
+                    let mut better = [0u32; 4];
+                    for (k, count) in counts.iter().enumerate() {
+                        if *count > c_true || (*count == c_true && k < target) {
+                            better[0] += 1;
+                        }
+                        compared += 1;
                     }
-                }
-                class[word] = best as u32;
-            }
-        }
-        // H, the class rows, and how much of a row's own mass survives the class
-        let mut aggregate: Vec<HashMap<u32, u64>> = vec![HashMap::new(); k];
-        for word in 0..count_of_words {
-            let there = class[word] as usize;
-            for (column, count) in &rows[word] {
-                *aggregate[there].entry(*column).or_insert(0) += *count as u64;
-            }
-        }
-        let mut class_mass_of: Vec<u64> = vec![0; k];
-        for (there, row) in aggregate.iter().enumerate() {
-            for count in row.values() {
-                class_mass_of[there] += *count;
-            }
-        }
-        let mut own_mass = 0u64;
-        let mut class_mass = 0u64;
-        for word in 0..count_of_words {
-            let mut own = 0u64;
-            for (_, count) in &rows[word] {
-                own += *count as u64;
-            }
-            own_mass += own;
-            class_mass += class_mass_of[class[word] as usize];
-        }
-        let mut class_entries = 0usize;
-        for row in &aggregate {
-            class_entries += row.len();
-        }
-        println!(
-            "CLASSES|k {k}|{} non-zero entries in H|{} bytes|the class row carries {:.2} times the mass of the word's own row on average, so the word's own row is {:.5} of the class row|no count is lost: the class row holds every count the word's own row holds and more|{:.1} s to build G and H|measured",
-            class_entries,
-            class_entries * 12,
-            class_mass as f64 / own_mass.max(1) as f64,
-            own_mass as f64 / class_mass.max(1) as f64,
-            classes_started.elapsed().as_secs_f64()
-        );
+                    ranks[0].push(better[0] + 1);
+                    halves[0][usize::from(!frequent_half[target])].push(better[0] + 1);
 
-        let mut ranks: [Vec<u32>; 2] = [Vec::new(), Vec::new()];
-        let mut empty = 0usize;
-        let mut scored = 0usize;
-        let mut _unranked = 0usize;
-        for (at, word) in held_words.iter().enumerate() {
-            if at % SAMPLE == 0 && at > 0 {
-                match index.get(word.as_str()) {
-                    Some(target) => {
-                        let target = *target as usize;
-                        let previous_word = index_of(&held_words[at - 1]);
-                        for value in counts.iter_mut() {
-                            *value = 0;
+                    // variant 1: the count over the candidate's frequency, kept as a fraction
+                    let own = (c_true as u64, frequency[target].max(1) as u64);
+                    let mut better_first = 0u32;
+                    for (k, count) in counts.iter().enumerate() {
+                        let left = *count as u64 * own.1;
+                        let right = own.0 * frequency[k].max(1) as u64;
+                        if left > right || (left == right && k < target) {
+                            better_first += 1;
                         }
-                        if previous_word != unknown {
-                            for (column, count) in &rows[previous_word as usize] {
-                                counts[*column as usize] = *count;
-                            }
-                        }
-                        let c_true = counts[target];
-                        let mut better_count = 0u32;
-                        for (column, count) in counts.iter().enumerate() {
-                            if *count > c_true || (*count == c_true && column < target) {
-                                better_count += 1;
-                            }
-                        }
-                        ranks[0].push(better_count + 1);
-
-                        // the logits: the class row of the context word
-                        for value in logits.iter_mut() {
-                            *value = 0;
-                        }
-                        let mut any = false;
-                        if previous_word != unknown {
-                            for (column, count) in &aggregate[class[previous_word as usize] as usize]
-                            {
-                                logits[*column as usize] = *count;
-                                if *count > 0 {
-                                    any = true;
-                                }
-                            }
-                        }
-                        if !any {
-                            empty += 1;
-                        }
-                        let largest = logits.iter().max().copied().unwrap_or(0);
-                        for (column, logit) in logits.iter().enumerate() {
-                            values[column] =
-                                (((*logit as i128 - largest as i128) as f64) / TEMPERATURE).exp();
-                        }
-                        let own = values[target];
-                        let mut better = 0u32;
-                        for (column, value) in values.iter().enumerate() {
-                            if *value > own || (*value == own && column < target) {
-                                better += 1;
-                            }
-                        }
-                        ranks[1].push(better + 1);
-                        scored += 1;
                     }
-                    None => _unranked += 1,
+                    ranks[1].push(better_first + 1);
+                    halves[1][usize::from(!frequent_half[target])].push(better_first + 1);
+
+                    // variant 2: divided by both, the context's diagonal being one number here
+                    for (k, count) in counts.iter().enumerate() {
+                        let first = *count as f64 / frequency[k].max(1) as f64;
+                        values[k] = first / (total.max(1) as f64);
+                    }
+                    let (rank_two, _) = softmax_rank(&values, target);
+                    ranks[2].push(rank_two);
+
+                    // variant 3: the log of variant 2, with the zeros placed below every positive
+                    for (k, count) in counts.iter().enumerate() {
+                        values[k] = if *count == 0 {
+                            NO_COUNT
+                        } else {
+                            (*count as f64).ln()
+                                - (frequency[k].max(1) as f64).ln()
+                                - (total.max(1) as f64).ln()
+                        };
+                    }
+                    let (rank_three, _) = softmax_rank(&values, target);
+                    ranks[3].push(rank_three);
+                    scored += 1;
                 }
+                None => unranked += 1,
             }
         }
-        let mut report = String::new();
-        for (f, rank_list) in ranks.iter().enumerate() {
-            let mut sorted = rank_list.clone();
-            sorted.sort_unstable();
-            let n = sorted.len().max(1);
-            let top = |limit: u32| sorted.iter().filter(|r| **r <= limit).count();
-            let mean = sorted.iter().map(|r| *r as f64).sum::<f64>() / n as f64;
-            let median = sorted[sorted.len() / 2];
-            report.push_str(&format!(
-                "RANK|k {k}|{}|{n} positions|top-1 {} of {}|top-10 {}|top-100 {}|top-1000 {}|mean rank {:.1}|median rank {}|chance 1 in {}|measured\n",
-                if f == 0 { "count_control" } else { "two_layer" },
-                top(1),
-                n,
-                top(10),
-                top(100),
-                top(1000),
-                mean,
-                median,
-                count_of_words
-            ));
-        }
-        report.push_str(&format!(
-            "EVIDENCE|k {k}|{empty} of {scored} positions have no evidence at all at this k|the plain count has 27|measured\n"
-        ));
-        print!("{report}");
     }
     let spent = started.elapsed().as_secs_f64();
+
     println!(
-        "COST|the whole run took {:.1} s including {} s for M|measured",
+        "SAMPLE|every {SAMPLE}th position from the first, the first position excluded because it has no word before it|{} positions scored|{} positions where the true word is not in the vocabulary at all|{} words in the vocabulary|measured",
+        scored,
+        unranked,
+        count_of_words
+    );
+    let names = [
+        "count_control",
+        "divided_by_candidate_frequency",
+        "divided_by_both",
+        "log_of_both",
+    ];
+    for f in 0..4 {
+        let mut sorted = ranks[f].clone();
+        sorted.sort_unstable();
+        let n = sorted.len().max(1);
+        let top = |limit: u32| sorted.iter().filter(|r| **r <= limit).count();
+        let mean = sorted.iter().map(|r| *r as f64).sum::<f64>() / n as f64;
+        let median = sorted[sorted.len() / 2];
+        println!(
+            "RANK|{f}|{}|{n} positions|top-1 {} of {}|top-10 {}|top-100 {}|top-1000 {}|mean rank {:.1}|median rank {}|chance 1 in {}|measured",
+            names[f],
+            top(1),
+            n,
+            top(10),
+            top(100),
+            top(1000),
+            mean,
+            median,
+            count_of_words
+        );
+    }
+    for (f, half_ranks) in halves.iter().enumerate() {
+        for (half, list) in half_ranks.iter().enumerate() {
+            let mut sorted = list.clone();
+            sorted.sort_unstable();
+            let n = sorted.len();
+            let median = if n == 0 { 0 } else { sorted[n / 2] };
+            println!(
+                "HALVES|{}|{}|{n} positions|median rank {median}|measured",
+                names[f],
+                if half == 0 {
+                    "true word in the frequent half"
+                } else {
+                    "true word in the rare half"
+                }
+            );
+        }
+    }
+    println!(
+        "COST|{compared} comparisons over {scored} positions in {:.1} s including {} s for M|measured",
         spent, built
     );
 
