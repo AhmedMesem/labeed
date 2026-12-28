@@ -541,6 +541,9 @@ const DEFAULT_ORDER: usize = 4;
 const DEFAULT_DEPTH: usize = 3;
 const DEFAULT_SAY: usize = 200;
 const KEPT_CHARACTERS: usize = 2000;
+/// The owner's rule for the memory: the last three days of the stream are read as they stand, and what is older is kept
+/// only if it pays for itself. The model has no clock, so the days are counted in the characters the run is given.
+const RECENT_DAYS: usize = 3;
 const TINY: f64 = 1e-9;
 const BITS_A_BYTE: f64 = 8.0;
 
@@ -2803,6 +2806,299 @@ pub fn symbols_depth() {
 /// of its own code's bits, and the decoder rebuilds the character from the point and the text from the characters. The
 /// test is the bytes: what went in, what came out, how many places differ and where the first one is. Anything that
 /// cannot be decoded is named and counted, never skipped.
+/// **The two tiers of the memory, and the inequality that sorts them.** The owner's rule is that the memory is read as it
+/// is for the last three days, that what is worth keeping is kept, and that the routine goes. So a row of the table is in
+/// one of three states and never a fourth: it was seen inside the recent window, and is read as it stands; or it is older
+/// and it pays for itself, and is kept in the permanent memory; or it is older and it does not pay, and it goes with the
+/// routine.
+///
+/// The inequality is the model's own price and not a taste. A row costs what the stored table costs it - the name of its
+/// context and, for each of its cells, a symbol and a count, which is the measure Law 6 already prints:
+/// `d·log2(symbols) + Σ (log2(symbols) + log2(count))` bits. A row saves, on each of its own occurrences, the difference
+/// between the price the symbol's own frequency gives it and the price the row gives it. The row is permanent when the
+/// saving is at least the cost. A row seen once saves nothing and is routine; a row that repeats and predicts well saves
+/// more than it costs and stays. Both numbers are read off the table the run already holds, so nothing here is written in.
+///
+/// The recent window is the last `WINDOW` characters of the corpus, and it is the owner's three days at whatever rate the
+/// stream carries - the model has no clock, so the rate is printed with the number and never assumed.
+pub fn memory_tiers() {
+    let (corpus_path, corpus, eval_path, eval, seed) = texts();
+    let depth = DEFAULT_DEPTH;
+    let window: usize = std::env::var("WINDOW")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(0);
+    println!(
+        "SETTINGS|corpus {corpus_path} sha {} {} bytes|eval {eval_path} sha {} {} bytes|seed {seed}|depth {depth}, the run's default|the memory is two tiers: the last {window} characters of the corpus are read as they stand, a row older than that is kept only when the bits it saves on its own occurrences are at least the bits it costs to store, and the rest is the routine and is dropped|the window is the recent tier in characters, and {RECENT_DAYS} days is {window} characters at {} characters a day|measured",
+        sha256(&corpus),
+        corpus.len(),
+        sha256(&eval),
+        eval.len(),
+        window / RECENT_DAYS
+    );
+    let train_text: Vec<char> = String::from_utf8_lossy(&corpus).chars().collect();
+    let held_text: Vec<char> = String::from_utf8_lossy(&eval).chars().collect();
+    let mut index: HashMap<char, u32> = HashMap::new();
+    let mut codes: Vec<char> = Vec::new();
+    for character in &train_text {
+        let next = codes.len() as u32;
+        if let std::collections::hash_map::Entry::Vacant(slot) = index.entry(*character) {
+            slot.insert(next);
+            codes.push(*character);
+        }
+    }
+    let symbols = codes.len();
+    let base = symbols as u64;
+    let shift = crate::symbol_bits(symbols);
+    let stride = 1u64 << shift;
+    let mask = stride - 1;
+    let train: Vec<u32> = train_text.iter().map(|c| index[c]).collect();
+    let held: Vec<Option<u32>> = held_text.iter().map(|c| index.get(c).copied()).collect();
+    let mut frequency: Vec<u64> = vec![0; symbols];
+    for code in &train {
+        frequency[*code as usize] += 1;
+    }
+    let symbols_total: u64 = frequency.iter().sum();
+    let began = std::time::Instant::now();
+    // The stream at the run's depth: every row of exactly that many symbols before the symbol being priced, the count of
+    // the row and where it was last seen. The last position is what the recent window is measured from.
+    let mut row_total: HashMap<u64, u64> = HashMap::new();
+    let mut row_last: HashMap<u64, u64> = HashMap::new();
+    let mut cell_count: HashMap<(u64, u32), u64> = HashMap::new();
+    for at in depth..train.len() {
+        let mut context = 0u64;
+        for step in (1..=depth).rev() {
+            context = context * base + u64::from(train[at - step]);
+        }
+        *row_total.entry(context).or_insert(0) += 1;
+        row_last.insert(context, at as u64);
+        *cell_count.entry((context, train[at])).or_insert(0) += 1;
+    }
+    let mut once = 0u64;
+    let mut twice = 0u64;
+    for count in cell_count.values() {
+        match *count {
+            1 => once += 1,
+            2 => twice += 1,
+            _ => {}
+        }
+    }
+    let discount_ones = once;
+    let discount_total = (once + 2 * twice).max(1);
+    let mut keys: Vec<(u64, u32, u64)> = cell_count
+        .iter()
+        .map(|((context, symbol), count)| (*context, *symbol, *count))
+        .collect();
+    keys.sort_unstable();
+    let name_bits = depth as f64 * (symbols as f64).log2();
+    let symbol_width = (symbols as f64).log2();
+    let mut rows: Vec<(u64, u64, u64, f64, f64)> = Vec::new();
+    let mut walk = 0usize;
+    while walk < keys.len() {
+        let context = keys[walk].0;
+        let start = walk;
+        while walk < keys.len() && keys[walk].0 == context {
+            walk += 1;
+        }
+        let cells = (walk - start) as u64;
+        let total = row_total[&context];
+        let mut stored = name_bits;
+        let mut saved = 0.0f64;
+        let denominator = discount_total as f64 * total as f64 * symbols_total as f64;
+        for (_, symbol, count) in &keys[start..walk] {
+            stored += symbol_width + (*count as f64).log2();
+            let weight = weight_of(
+                *count as u32,
+                discount_ones,
+                discount_total,
+                cells,
+                frequency[*symbol as usize],
+                symbols_total,
+            );
+            if weight > 0 {
+                let price = denominator.log2() - (weight as f64).log2();
+                let alone = (symbols_total as f64 / frequency[*symbol as usize] as f64).log2();
+                saved += *count as f64 * (alone - price);
+            }
+        }
+        rows.push((context, total, cells, stored, saved));
+    }
+    let built = began.elapsed().as_secs_f64();
+    // The three states, and the inequality that decides between the last two.
+    let length = train.len() as u64;
+    let recent_from = length.saturating_sub(window as u64);
+    let mut permanent = 0u64;
+    let mut recent = 0u64;
+    let mut routine = 0u64;
+    let mut pays = 0u64;
+    let mut state: HashMap<u64, bool> = HashMap::new();
+    for (context, _, _, stored, saved) in &rows {
+        let is_recent = row_last[context] >= recent_from;
+        let is_permanent = *saved >= *stored;
+        if is_permanent {
+            pays += 1;
+        }
+        if is_recent {
+            recent += 1;
+        } else if is_permanent {
+            permanent += 1;
+        } else {
+            routine += 1;
+        }
+        state.insert(*context, is_recent || is_permanent);
+    }
+    let mut kept: Vec<(u64, u64)> = Vec::new();
+    let mut permanent_cells: Vec<(u64, u64)> = Vec::new();
+    let mut recent_cells: Vec<(u64, u64)> = Vec::new();
+    for (context, symbol, count) in &keys {
+        if !state[context] {
+            continue;
+        }
+        let key = *context * stride + u64::from(*symbol);
+        kept.push((key, *count));
+        if row_last[context] >= recent_from {
+            recent_cells.push((key, *count));
+        } else {
+            permanent_cells.push((key, *count));
+        }
+    }
+    let bytes_of = |cells: &[(u64, u64)]| -> u64 {
+        if cells.is_empty() {
+            return 0;
+        }
+        let table = crate::packed::build(cells, shift);
+        table.words.len() as u64 * 8 + table.blocks.len() as u64 * 8
+    };
+    kept.sort_unstable();
+    let kept_bytes = bytes_of(&kept);
+    permanent_cells.sort_unstable();
+    recent_cells.sort_unstable();
+    let permanent_bytes = bytes_of(&permanent_cells);
+    let recent_bytes = bytes_of(&recent_cells);
+    let mut whole: Vec<(u64, u64)> = keys
+        .iter()
+        .map(|(context, symbol, count)| (*context * stride + u64::from(*symbol), *count))
+        .collect();
+    whole.sort_unstable();
+    let whole_bytes = bytes_of(&whole);
+    println!(
+        "TIER|{depth} symbols of context|{} rows in the stream|{permanent} permanent|{recent} recent|{routine} routine dropped|{pays} rows whose saving covers their cost|the window is the last {window} characters|measured",
+        rows.len()
+    );
+    println!(
+        "MEMORY|two tiers|{} cells kept of {}|{kept_bytes} bytes kept|{permanent_bytes} permanent and {recent_bytes} recent|the whole stream would be {whole_bytes} bytes|{} of {} bytes|measured",
+        kept.len(),
+        keys.len(),
+        kept_bytes,
+        whole_bytes
+    );
+    // The eval, priced against the two tiers at the same depth as the default run, so the number sits beside its 2.8501.
+    let mut rows_kept: Vec<(u64, u64, u64)> = rows
+        .iter()
+        .filter(|(context, _, _, _, _)| state[context])
+        .map(|(context, total, cells, _, _)| (*context, *total, *cells))
+        .collect();
+    rows_kept.sort_unstable();
+    let pricing = std::time::Instant::now();
+    let mut row_counts: Vec<u32> = vec![0; symbols];
+    let mut weights: Vec<i128> = vec![0; symbols];
+    let mut bits = 0.0f64;
+    let mut picks = 0usize;
+    let mut ranks: Vec<u32> = Vec::new();
+    let mut measured = 0usize;
+    let mut fell = 0u64;
+    for at in depth..held.len() {
+        let target = match held[at] {
+            Some(code) => code as usize,
+            None => continue,
+        };
+        let mut context = 0u64;
+        let mut complete = true;
+        for step in (1..=depth).rev() {
+            match held[at - step] {
+                Some(code) => context = context * base + u64::from(code),
+                None => {
+                    complete = false;
+                    break;
+                }
+            }
+        }
+        measured += 1;
+        let found = if complete {
+            rows_kept.binary_search_by_key(&context, |row| row.0).ok()
+        } else {
+            None
+        };
+        let (weight, denominator) = match found {
+            Some(where_at) => {
+                let (_, total, cells) = rows_kept[where_at];
+                for count in row_counts.iter_mut() {
+                    *count = 0;
+                }
+                let low = kept.partition_point(|cell| cell.0 < context * stride);
+                let high = kept.partition_point(|cell| cell.0 < (context + 1) * stride);
+                for cell in &kept[low..high] {
+                    row_counts[(cell.0 & mask) as usize] = cell.1 as u32;
+                }
+                for (symbol, weight) in weights.iter_mut().enumerate() {
+                    *weight = weight_of(
+                        row_counts[symbol],
+                        discount_ones,
+                        discount_total,
+                        cells,
+                        frequency[symbol],
+                        symbols_total,
+                    );
+                }
+                (
+                    weights[target],
+                    i128::from(discount_total) * i128::from(total) * i128::from(symbols_total),
+                )
+            }
+            None => {
+                fell += 1;
+                for (symbol, weight) in weights.iter_mut().enumerate() {
+                    *weight = i128::from(frequency[symbol]);
+                }
+                (weights[target], i128::from(symbols_total))
+            }
+        };
+        let cost = if weight > 0 {
+            (denominator as f64).log2() - (weight as f64).log2()
+        } else {
+            (symbols_total as f64).log2()
+        };
+        bits += cost;
+        let mut better = 0u32;
+        for (symbol, other) in weights.iter().enumerate() {
+            if symbol == target {
+                continue;
+            }
+            if *other > weight || (*other == weight && symbol < target) {
+                better += 1;
+            }
+        }
+        if better == 0 {
+            picks += 1;
+        }
+        ranks.push(better + 1);
+    }
+    ranks.sort_unstable();
+    let priced = pricing.elapsed().as_secs_f64();
+    let characters = held.len() as f64;
+    let bytes = eval.len() as f64;
+    println!(
+        "DEPTH|two tiers|{depth} symbols of context|{} rows kept|{} cells kept of {}|discount {discount_ones}/{discount_total}|{:.4} bits a character|{:.4} bits a byte|top-1 {picks} of {measured}|median rank {}|{fell} positions fell back|{kept_bytes} bytes of memory|{built:.2} s to build|{priced:.2} s to price|{} positions a second|measured",
+        rows_kept.len(),
+        kept.len(),
+        keys.len(),
+        bits / measured as f64,
+        bits / measured as f64 * characters / bytes,
+        ranks[ranks.len() / 2],
+        (measured as f64 / priced.max(TINY)) as u64
+    );
+}
+
 pub fn symbol_roundtrip() {
     let (corpus_path, corpus, eval_path, eval, seed) = texts();
     let _ = (eval_path, eval, seed);
@@ -3049,6 +3345,7 @@ fn main() {
         Some("tally") => model::tally_check(),
         Some("symbols") => model::symbol_table(),
         Some("powers") => model::powers(),
+        Some("memory") => model::memory_tiers(),
         Some("symbols_roundtrip") => model::symbol_roundtrip(),
         _ => model::symbols_depth(),
     }
