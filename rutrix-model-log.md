@@ -331,7 +331,7 @@ number and the verdict. New experiments are appended here; this file is not repl
   numbers did not move: **4.1711 / 3.3911 / 2.8501 bits a character**, top-1 11,558 / 18,934 / 24,665, medians 5 / 3 / 2.
   The six numbers are cut out of the code's bits: the point takes the low nine, the dual the twelve above them plus their
   ones, **117 distinct points, 0 collisions**, and the round trip **23,900,000 in, 23,900,000 out, 0 differences**.
-- **Repo state:** `main` at `8831d0d` when this entry was written, which carries entries 50 to 70; entries 71 to 81's
+- **Repo state:** `main` at `8831d0d` when this entry was written, which carries entries 50 to 70; entries 71 to 82's
   patch is against it. Every experiment leaves as a patch against the main it was
   measured on, and the tree is returned to it. No branches are kept.
 - **The log domain (entry 75): no table, no division, and the cost is speed.** `ln2` from `2·atanh(1/3)` in 6 terms
@@ -2403,3 +2403,44 @@ Verdict: the price now has no fitted number. The discount is an argmin with an i
 within a ten-thousandth of a bit of it, and the two other laws the shape suggested were measured and lost at the depth
 that matters. The encoder is a bijection over every scalar value there is, and the tree carries **three tests**, all
 passing: the counter, the encoder, and the symbol's round trip.
+
+- **The depth, the table and the bits (entry 82): three inequalities, and the depth comes out of the table.** Law 5:
+  `J(d) = H·N + 8·V`; the tables cost 330,432 / 5,219,936 / 36,908,096 / 327,581,344 bits and `J` on the corpus's scale
+  reads 55,645,971 / 50,191,997 / 74,704,935 / 363,617,227 - **argmin 2 as the table stands, 3 with a table at its
+  information** (1 on the eval's scale). Depth three spends 36,908,096 bits of table to save 7,175,222 of data and loses
+  24,512,938 against depth two. Law 6: the table's information is 48,167 / 603,472 / 4,084,259 / 18,300,740 bits, so the
+  shape spends **6.86, 8.65, 9.04 and 17.90 times** what it must hold. Law 7: the empirical conditional entropy floors the
+  bits at 3.9878 / 3.1323 / 2.5059 / 2.0314 a character, so the discount and the escape cost 0.1833 / 0.2588 / 0.3442 /
+  0.6859 of a bit. `d = 3` is derivable only once the table holds its own information.
+### 82. The depth, the table and the bits: three inequalities, and the depth comes out of the table
+Rule: the user's order - the depth `d = 3` is a measured choice and must become a law: a derivation from the state law,
+or an inequality that bounds the useful `d`, and if the constant cannot be derived, say why. The table and the bits the
+same way: an inequality guides the size, not a measurement.
+**Law 5, the depth.** A model at depth `d` costs the bits it spends on the data plus the bits it takes to write itself
+down, `J(d) = H(d)·N + 8·V(d)`, and the useful depth is the argmin of `J`. By Law 2 the table can only grow with `d`
+(the rows refine, so `rows_(d+1) >= rows_d` and `cells_(d+1) >= cells_d`) while the bits a byte can only fall, so a
+deeper table pays only while the bits it saves on the data outweigh the bits it costs in the table.
+Number, printed by the run, at the four depths: the table **330,432 / 5,219,936 / 36,908,096 / 327,581,344 bits**, the
+data **55,315,539 / 44,972,061 / 37,796,839 / 36,035,883 bits on the corpus** (and 231,446 / 188,168 / 158,146 / 150,778
+on the eval's 100,000 bytes), so `J` is **55,645,971 / 50,191,997 / 74,704,935 / 363,617,227** on the corpus's scale and
+561,878 / 5,408,104 / 37,066,242 / 327,732,122 on the eval's. **The argmin is 1 on the eval's scale, 2 on the corpus's,
+and 3 with a table that holds only its information.** Depth three costs **36,908,096 bits of table to save 7,175,222
+bits of data**, so against depth two it loses **24,512,938 bits**: `d = 3` is not the argmin of `J` as the table stands.
+**Law 6, the table.** Whatever its shape, the table holds two things and no more: which row each cell belongs to
+(`d·log2(symbols)` bits a row) and how many times each cell was seen (`log2(symbols) + log2(count)` bits a cell). So its
+information is at least `rows·d·log2(symbols) + sum over cells (log2(symbols) + log2(count))` bits, and the bytes the run
+prints are what the shape actually spends - a table can be larger than its information and never smaller.
+Number: the information is **48,167 / 603,472 / 4,084,259 / 18,300,740 bits** against the **330,432 / 5,219,936 /
+36,908,096 / 327,581,344** the shape spends, which is **6.86, 8.65, 9.04 and 17.90 times** - the table at depth three
+carries 4.08 million bits of information in 36.9 million bits of storage.
+**Law 7, the bits.** The price is a probability (Law 3), so `-log2 P(x|s)` is a code length, and the expected code length
+of any distribution is at least the empirical entropy of the data: `sum c·log2(T/c)` is a floor under the bits the model
+spends, with equality exactly when the model's estimate is the empirical one.
+Number: the floor is **3.9878 / 3.1323 / 2.5059 / 2.0314 bits a character** and the model reads **4.1711 / 3.3911 /
+2.8501 / 2.7173**, so the discount and the escape cost **0.1833, 0.2588, 0.3442 and 0.6859 of a bit** at the four depths.
+Verdict: **the depth is not a free constant, it is a consequence of the table's size.** With the table as it is, the law
+gives depth two and says depth three throws away 24.5 million bits; with a table that holds only what Law 6 says it must
+hold, the law gives **depth three** - 4,084,259 bits of table instead of 36,908,096, so `J` at depth three would be
+41,881,098 against depth two's 50,191,997. So `d = 3` is derivable after all, but only as the argmin of an inequality
+whose table term the model has not yet earned: the table is nine times its own information, and that waste is what makes
+the depth look like a choice. The next step the laws point at is the table, not the depth.
