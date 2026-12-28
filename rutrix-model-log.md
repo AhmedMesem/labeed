@@ -247,8 +247,14 @@ number and the verdict. New experiments are appended here; this file is not repl
   order 8**, the best of the ladder; order 10 is worse (1.5602) and order 12 is refused whole because its contexts
   is worse again, and the cap was never the reason: with the table grown to the data's own contexts, order 12 reads
   **1.6873** and order 16 **1.9475** bits a byte.
-- **Repo state:** `main` at `b1e4bbf5` when this entry was written, which carries entries 50 to 53 (PR #121 to
-  #124); entry 53's correction is against it. Every experiment leaves as a patch against the main it was
+- **The whole eval, and the cleanup (entries 54 and 55): the word model reads 1.1464 bits a byte on the 6,743
+  positions it covers, and the tree is 1,377 lines.** 6,743 of 10,098 eval words measured, 11.3525 bits a word,
+  **1.1464** bits a byte at 9.9030 bytes a word, top-1 842, median rank 156 - against the counter's 1.5004, but over
+  67 per cent of the words and not over the bytes. The tree: **6,125 lines before, 1,377 after, 4,748 deleted**;
+  `counter.rs`, `crawl.rs`, `fetch.rs`, `html.rs` and `train.rs` are gone, and the binary keeps the three parts and
+  `matrix`, `kn`, `chain` and `dims`.
+- **Repo state:** `main` at `f1722f68` when this entry was written, which carries entries 50 to 53 (PR #121 to
+  #125); entries 54 and 55's patch is against it. Every experiment leaves as a patch against the main it was
   measured on, and the tree is returned to it. No branches are kept.
 
 ### 51. The blend, the discount and the backoff, and two words of context
@@ -1636,3 +1642,37 @@ as the data demands and no refusal anywhere - the price rises because the rows t
 fixed share of every row, so a row of one cell escapes most of its mass. **The floor that was measured with a
 context the training half never repeats counted as unanswerable falls with the order for the wrong reason - the
 answerable share shrinks - and nothing is built on it.**
+
+### 54. The word model on the whole eval, and what the coverage costs
+Rule: stated before measuring. The two-word chain of entry 52, unchanged, on **every** position of the eval that has
+two words before it and whose own word is in the vocabulary: no sampling, no every-fiftieth. The price is reported
+three ways, because the counter of entry 53 is measured on bytes and this is measured on words: bits a word, bits a
+byte, and the number of positions it is a number about. Same slice, eval and seed; main `f1722f6`.
+Number: **6,743 positions measured** out of 10,098 words in the eval; **2,022** have a word of their context outside
+the vocabulary and **1,331** have their own word outside it. The eval is 100,000 bytes over 10,098 words, **9.9030**
+bytes a word. **11.3525 bits a word**, **1.1464 bits a byte**, top-1 **842 of 6,743**, top-10 1,880, top-100 3,138,
+median rank **156**. Cost: 4,859,935,359 operations over the run, **720,738** a position, 5.5 s.
+Verdict: **the word model is ahead of the counter on the bytes it covers and behind it on the bytes it does not.**
+1.1464 bits a byte against the counter's 1.5004 is 0.3540 better, but it is a number about 67 per cent of the eval's
+words: the third that has no in-vocabulary context or word is not in it at all. Priced at the eight bits a byte of
+no model at all, the same model over the whole eval reads **3.43** bits a byte, which is worse than the counter.
+**The one number that compares the two has to be over the same coverage, and it is not measured yet.**
+
+### 55. The cleanup: the tree keeps the three parts and the four measurements
+Rule: every number that was in the tree is in the log before the code that printed it is deleted. The tree keeps the
+encoder, the heart and the decoder, and the four measurements whose numbers the log's current state quotes: `matrix`,
+`kn`, `chain` and `dims`. Everything else goes: the byte counter, the crawler and its transport, the corpus
+fixtures, and every command that was an experiment rather than a part - `entropy`, `conditions`, `inequalities`,
+`parts`, `blend`, `counted`, and the helpers only they used (`trigram_table`, `trigram_row`, `level_of`,
+`available_memory`, `distinct_windows`). `roundtrip` stays: it is the encoder's own driver, and without it the
+encoder has nothing that calls it.
+Number: **6,125 lines before, 1,377 after: 4,748 lines deleted, 77.5 per cent of the tree.** By file: `counter.rs`
+1,595 lines, `crawl.rs` 778, `html.rs` 678, `fetch.rs` 474, `train.rs` 99, and the binary 2,485 down to 1,375, with
+`lib.rs` from 17 to 2. The 26 tests of the counter went with it; the binary's 3 tests stay and pass. The commands
+that remain print their numbers unchanged: `kn` 11.5297 with top-1 21, `chain` 11.5297 and 11.4211, `dims` 11.5297,
+11.4211 and 11.4130, `matrix`'s cells 1,235,743 with 1,048,621 seen once and 100,594 seen twice, and `run`'s switch
+22/45/69/105 with mean 16,055.2 and median 299. `STREAM_CAP` appears nowhere in the tree.
+Verdict: **the tree is the three parts and the measurements that carry the current numbers, and nothing else.** What
+was deleted is not lost: every number it printed is in this log with the slice, the eval and the seed it was measured
+under, so any of it can be rebuilt from its entry. The one thing the deletion costs is the counter's ladder as a
+command: entry 53 holds its numbers, and printing them again means rebuilding the counter from that entry.
