@@ -539,6 +539,27 @@ fn window_hash(win: &[u32]) -> u64 {
     h
 }
 
+/// **The code each symbol is turned into.** The six numbers of the point go into one sum, `value + coefficient/2 +
+/// dual/8 + ones/16`, and that sum is laid on a pattern that depends only on the column's index. Every symbol's row is
+/// therefore the same direction at a different length, and the row is rank one across the alphabet. Kept in one
+/// function so the test that counts the directions reads the same conversion the run uses.
+fn fill_codes(e: &mut [f64], symbols: &[char], d: usize, emb: f64) {
+    for (code, symbol) in symbols.iter().enumerate() {
+        let (value, coefficient, _, dual, ones, _) = crate::representation::symbol_point(*symbol as u32);
+        for i in 0..d {
+            let scale = match i % 3 {
+                0 => 1.0,
+                1 => 0.5,
+                _ => 0.25,
+            };
+            e[code * d + i] = emb
+                * scale
+                * (value as f64 + coefficient as f64 * 0.5 + dual as f64 * 0.125 + ones as f64 * 0.0625)
+                / 512.0;
+        }
+    }
+}
+
 /// Whether the input row is built from two parts re-measured to one length each. Read once, so the backward reads the
 /// same answer the forward did. Off by default: at one length each the state stops depending on the window at all,
 /// which is the collapse the hundred-window probe reports as a mean distance of zero.
@@ -2086,20 +2107,7 @@ pub fn run() {
         .ok()
         .and_then(|value| value.parse().ok())
         .unwrap_or(4.0);
-    for (code, symbol) in symbols.iter().enumerate() {
-        let (value, coefficient, _, dual, ones, _) = crate::representation::symbol_point(*symbol as u32);
-        for i in 0..d {
-            let scale = match i % 3 {
-                0 => 1.0,
-                1 => 0.5,
-                _ => 0.25,
-            };
-            net.e[code * d + i] = emb
-                * scale
-                * (value as f64 + coefficient as f64 * 0.5 + dual as f64 * 0.125 + ones as f64 * 0.0625)
-                / 512.0;
-        }
-    }
+    fill_codes(&mut net.e, &symbols, d, emb);
     // **A checkpoint, so a corpus larger than one sitting can be learned in pieces.** The state is the
     // weights, the positions already learned and the rate they were learned at; a step reads it back
     // and carries on from the position it names instead of starting again.
@@ -2806,6 +2814,53 @@ mod tests {
 
     /// The price before any learning is the uniform price exactly, which is what the first line of
     /// every run has to print.
+    /// **The alphabet has to land on as many directions as it has symbols.** The block reads a symbol through the row
+    /// its code makes, and the row is normalised on the way in, so two symbols whose codes are proportional are the
+    /// same symbol to everything after that point. This counts the directions, not the vectors: 257 symbols need 257
+    /// directions and no two of them parallel.
+    #[test]
+    fn every_symbol_gets_its_own_direction() {
+        let d = 16;
+        let symbols: Vec<char> = (0u32..257).filter_map(char::from_u32).collect();
+        let mut e = vec![0.0f64; symbols.len() * d];
+        fill_codes(&mut e, &symbols, d, 4.0);
+        let gain = vec![1.0f64; d];
+        let mut directions: Vec<Vec<f64>> = Vec::new();
+        for row in e.chunks(d) {
+            let (z, _) = norm_forward(row, &gain);
+            let length = norm_of(&z);
+            if length < 1e-12 {
+                continue;
+            }
+            let unit: Vec<f64> = z.iter().map(|v| v / length).collect();
+            if !directions.iter().any(|seen| {
+                seen.iter()
+                    .zip(unit.iter())
+                    .all(|(a, b)| (a - b).abs() < 1e-9)
+            }) {
+                directions.push(unit);
+            }
+        }
+        let mut closest = 1.0f64;
+        for (i, a) in directions.iter().enumerate() {
+            for b in directions.iter().skip(i + 1) {
+                let cosine: f64 = a.iter().zip(b.iter()).map(|(x, y)| x * y).sum();
+                closest = closest.min(cosine);
+            }
+        }
+        assert_eq!(
+            directions.len(),
+            symbols.len(),
+            "the alphabet lands on {} directions for {} symbols",
+            directions.len(),
+            symbols.len()
+        );
+        assert!(
+            closest < 1.0 - 1e-9,
+            "two symbols share a direction: the closest cosine is {closest:.6}"
+        );
+    }
+
     #[test]
     fn the_price_starts_at_the_uniform_price() {
         let mut net = tiny(false);
