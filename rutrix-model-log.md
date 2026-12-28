@@ -205,6 +205,12 @@ number and the verdict. New experiments are appended here; this file is not repl
   Direction: the tenth slope moves the true word's rank toward it at **15** positions and away at **8**, the
   class at 12 against 16. The head moves by one position, which is not a verdict on 179; the mean and top-100
   are the solid part.
+- **The character level (entry 48): the letters are free and the argmax makes a cycle, not words.** 117
+  distinct characters over 13,150,019, the space the most frequent at 2,080,938 and the apostrophe the least at
+  1, chance 1 in 117. Count top-1 **240 of 1,109**, top-10 807, mean rank 8.3, median 5; the floor 226/666,
+  12.0, 6; the switch identical to the count because the frequency regime decides **0** of the 1,109. The three
+  200-character generations all collapse into `الَالَالَا` repeated: **4** tokens, **1** of them a corpus word,
+  the single letter `ه`. None of these numbers is comparable with the word numbers.
 - **Repo state:** `main` at `3efc1a7` when this entry was written; every experiment leaves as a patch
   against the main it was measured on, and the tree is returned to it. No branches are kept.
 
@@ -1249,7 +1255,9 @@ nothing. Same sample as entries 20 to 43, on `main` `f75457a`.
 Number: first, how often a tie can speak at all - the true word's count block holds **1** candidate at the
 median of the 70 positions where the count exists, **9,931** at most, and it holds more than one candidate at
 **33** of the 179 positions. The class tie-break changes the winner at **14 of the 179** positions, and of
-those 14 the true word's rank moved **toward it at 12 and away at 2**. Ranks: **count** top-1 **21**,
+those 14 the true word's rank moved **toward it at 12 and away at 16** over the 179 positions, counted with one
+scale against the switch's own rank, which is the pair the run prints in `epsilon`'s tie line; the pair first
+written here, 12 and 2, compared two different scales and is corrected against the run. Ranks: **count** top-1 **21**,
 top-10 42, top-100 60, top-1000 87, mean **55,047.2**, median **1,342**. **Unigram floor** top-1 **4**,
 top-10 14, top-100 50, top-1000 **96**, mean **19,155.6**, median **848**. **Switch, index tie** top-1 **22**,
 top-10 **45**, top-100 **69**, top-1000 **105**, mean **16,055.2**, median **299**. **Switch, class tie**
@@ -1258,14 +1266,15 @@ top-1 **20**, top-10 **44**, top-100 **68**, top-1000 **105**, mean **16,055.9**
 - four passes over the vocabulary - in 0.4 s, with no division and no ratio in the loop.
 Verdict: **the class sequence is not another way of writing the index, and it is a loss at the head for a gain
 in the middle.** It is not a relabelling: it changes the winner at 14 of the 179 positions, and where it
-speaks it mostly helps the true word, 12 toward against 2 away. But the help does not reach the top: top-1
+speaks it moves the true word's rank toward it at 12 positions and away at 16 over the 179 positions, so it
+does not help the true word more often than it hurts it. The help does not reach the top: top-1
 falls by **2** (20 against 22), top-10 by 1 (44 against 45), top-100 by 1 (68 against 69), top-1000 is
 unchanged at 105, and the mean is 0.7 worse (16,055.9 against 16,055.2); the one measure it wins is the
 median, **258 against 299**, 41 ranks better. The block sizes say why. A tie can speak at only **33** of the
 179 positions, and the positions where it speaks are the ones with the large blocks, where the true word is
-deep in the order anyway: moving 12 of those closer does not put any of them on top, while the class order
-moves the rank away at 2 positions and top-1 falls by exactly 2. So the class sequence is a refinement that
-trades the head for the body, and the switch keeps the vocabulary's index as its tie-break.
+deep in the order anyway: moving 12 of those closer does not put any of them on top, and the class order
+moves the rank away at 16 positions against 12 toward, while top-1 falls by 2. So the class sequence is a
+refinement that trades the head for the body, and the switch keeps the vocabulary's index as its tie-break.
 
 ### 45. The factorization signature of the count
 Rule: stated before measuring. Every count is factored by trial division, which is enough because the largest
@@ -1373,3 +1382,47 @@ the class at 12 against 16, the hundredth at 10 against 14. The honest qualifica
 33 of the 179 positions, and the head moves by **one position**, which on this sample is not a verdict; the
 mean and the top-100 moves are the solid part of the result. So of the three orders, the tie block is best
 ordered by the **epsilon part**, and the tenth window is the better of the two slopes.
+
+### 48. The character level: the letters are free
+Rule: stated before measuring. The vocabulary is every distinct character of the corpus, diacritics counted as
+separate characters and the space a character like any other. The count is the count of the character after the
+previous character, kept as a dense matrix. The unigram floor orders the characters by how often they appear in
+the corpus. The rule is the two-regime switch of entries 40 to 42 read below the row: a character that appears
+in the previous character's row at all is ranked by its count rank, and a character that does not appear in the
+row is ranked by its frequency rank, below every character that is in the row. **Every number here is a
+character number**: the ranks are among the characters and chance is one over the character vocabulary, not one
+over the words, and none of these numbers is comparable with the word numbers of entries 20 to 47. Sampled every
+50th character of the eval text from the first, the first character excluded, and only those whose previous
+character and true character are both in the vocabulary. Generation is the hard argmax of the count row, no
+sampling, no smoothing and no cleanup. Built on `main` `3efc1a7` plus entries 46 and 47.
+Number: **117 distinct characters** over **13,150,019** characters of corpus; the most frequent is the space at
+**2,080,938**, the least frequent is the apostrophe at **1**; chance is **1 in 117**. **3,362** non-zero pairs
+over the 117 characters, 54,756 bytes as a dense matrix. The sample is **1,109 positions**, none skipped, and
+the row decides **all 1,109** of them: the frequency regime decides **0**, so at this level the switch is the
+count, number for number. **Count** top-1 **240 of 1,109**, top-10 **807**, top-100 **1,109** - the whole
+vocabulary - mean rank **8.3**, median **5**. **Unigram floor** top-1 **226**, top-10 **666**, top-100 1,109,
+mean **12.0**, median **6**. **Switch** 240/807/1,109, mean 8.3, median 5, identical to the count. Cost:
+389,259 comparisons over the 1,109 positions, **351 comparisons and 351 operations per position**, three passes
+over the 117 characters, 0.0 s.
+Generation, printed verbatim, 200 characters from each of three starting points - the space, the character of
+frequency rank 12 and the character of frequency rank 59:
+```
+from the space:  الَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَا
+from the tenth:  ه الَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَ
+from the middle: آخَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَالَال
+```
+Words: the first start produces **1** token and **0** of them are words of the corpus; the second produces
+**2** tokens and **1** of them, `ه`; the third **1** token and **0**. So **4** tokens in all and **1** of them
+is a word the corpus has, and that one is the single letter `ه`, which the corpus holds as a standalone token.
+Verdict: **at the character level the hard argmax does not build words.** All three starting points fall into
+the same three-character cycle, `ا` then `ل` then the fatha, and stay in it for the whole 200 characters: the
+first two outputs are the same string with a different opening, and the third enters the same cycle after two
+characters. The transitions are learned - top-1 **240 of 1,109** against the floor's 226 and chance 1 in 117,
+and top-10 **807** against 666 - but the pick is a cycle, because the argmax of the count row is a deterministic
+map from a character to a character, and every deterministic map on 117 characters ends in a cycle; the text
+is that cycle repeated, not a sentence. So the generated text contains **no real Arabic word**: the only token
+the corpus knows is the single letter `ه`, and the rest of the output is `الَالَالَا` over and over. The row
+also adds less than it did at the word level: 14 positions at top-1 (240 against 226) and 141 at top-10 (807
+against 666), against a chance of 1 in 117, so most of the character-level accuracy is the frequency alone.
+The second regime never fires here - 0 of 1,109 - because with 3,362 non-zero pairs over 117 characters the
+previous character's row is never empty, so the switch has nothing to add at this level.
