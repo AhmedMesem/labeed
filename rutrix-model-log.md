@@ -331,7 +331,7 @@ number and the verdict. New experiments are appended here; this file is not repl
   numbers did not move: **4.1711 / 3.3911 / 2.8501 bits a character**, top-1 11,558 / 18,934 / 24,665, medians 5 / 3 / 2.
   The six numbers are cut out of the code's bits: the point takes the low nine, the dual the twelve above them plus their
   ones, **117 distinct points, 0 collisions**, and the round trip **23,900,000 in, 23,900,000 out, 0 differences**.
-- **Repo state:** `main` at `4a93349e` when this entry was written, which carries entries 50 to 114; entry 115's patch is
+- **Repo state:** `main` at `334b6838` when this entry was written, which carries entries 50 to 115; entry 116's patch is
   against it. Every experiment leaves as a patch against the main it was
   measured on, and the tree is returned to it. No branches are kept.
 - **The log domain (entry 75): no table, no division, and the cost is speed.** `ln2` from `2·atanh(1/3)` in 6 terms
@@ -3254,3 +3254,43 @@ the same on both sides of any comparison. On this pair: `alphabet 38|free variab
 392614|positions 13585|bits per char 11.5512|log2(38) 5.2479|knowledge -85630|knowledge per 1000 variables -3041`.
 **Checked.** Build, `cargo clippy --all-targets -- -D warnings` 0 errors, the one test, and the probe on both paths, with a
 checkpoint, and with a holdout - one line each, and no line when `PROBE` is unset.
+
+### 116. One exponential: the price is the distribution the weights were trained against
+Rule: the synthetic corpora said the price was not a probability. A row divided by its own total cannot read 5.9872 bits a
+character on ten symbols where `log2(10) = 3.3219`, and it cannot read 1.2145 on two symbols where `log2(2) = 1.0000` while the
+probe says the row sums to one. Both happened, so the price and the learning were not the same distribution.
+**What was wrong.** The price fed its exponent in units of a thirty-second of the score's spread, and the fixed-point exponential
+read that argument in units of `1/1024`. The exponent never left `[-32, 0]`, so the row came out nearly flat whatever the scores
+were. The learning, on the same scores, used a true `f64` softmax. Two temperatures: one for the weights, one for the price.
+**What was built.** The price uses the learning's exponential - `(score - top).exp()`, the same function on the same scores at the
+same temperature - and the row is divided by its own total. The fixed-point exponential and its scale go with it, so the model
+holds one exponential and not two, and the probe reads the same row the price does.
+**Before and after**, the same four files, the same commands, the same probe, on `334b683` and on `334b683` with this change and
+nothing else:
+| corpus | A | log2(A) | before | after |
+| `abab…` | 2 | 1.0000 | 1.0000 | 1.0000 |
+| `abcd…` | 4 | 2.0000 | 2.0000 | 2.0000 |
+| random over ten symbols | 10 | 3.3219 | 5.9872 | **3.3262** |
+| skewed over two symbols | 2 | 1.0000 | 1.2145 | **0.6036** |
+The probe prints `least 1.000000000000|most 1.000000000000` on all four, before and after: the row was always a distribution, and
+what was wrong was that it was the wrong distribution. With the price on the learning's exponential, the random corpus sits at
+3.3262 against `log2(10) = 3.3219` and the skewed one at 0.6036, below its uniform price.
+**What is still wrong, and it is not the price.** `abab…` reads exactly `log2(2)` and `abcd…` exactly `log2(4)` after the
+learning, on corpora whose next symbol is fixed by the one before it. The weights of those two tensors stay at about `1e-5`, so
+the update is not moving them, and the price cannot read a signal that was never written. Finding that is the next entry; this
+one does not touch the update.
+**What this does to every number before it.** Nothing in this log before this entry is comparable with anything after it: the
+row it was measured against was nearly flat, so the prices were the price of a flat row and not of the model's own. On the
+`arabic_clean` pair the same run reads **11.5512** before and **4.5175** after, and the matrix **19.6351** before and **4.2489**
+after - a factor of two and a half and of four and a half on the same weights. The numbers are not wrong; they are numbers about
+a different distribution.
+**The counter line**, on the `arabic_clean` pair (38 symbols, 13,585 eval positions, `RATE=0.001`, `n` the positions the rate was
+measured on):
+`COUNTER|alphabet 38|free variables 28158|named constants 6|env knobs 15|steps 392614|positions 13585|bits per char 4.5175|log2(38)
+5.2479|knowledge 9923|knowledge per 1000 variables 352`
+and the matrix: `COUNTER|alphabet 38|free variables 1444|named constants 6|env knobs 15|steps 392614|positions 13585|bits per char
+4.2489|log2(38) 5.2479|knowledge 13572|knowledge per 1000 variables 9399`. Both are **below** the uniform price for the first time
+on this corpus, which is what the barrier in entry 115 was for.
+**Checked.** Build, `cargo clippy --all-targets -- -D warnings` 0 errors, the one test, the eight runs above, and the four
+synthetic files again with the probe on the built binary: `abab` 1.0000, `abcd` 2.0000, random over ten **3.3262**, skewed
+**0.6036**, every one of them with `least 1.000000000000|most 1.000000000000`.
