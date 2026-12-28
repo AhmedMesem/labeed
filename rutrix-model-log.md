@@ -325,9 +325,21 @@ number and the verdict. New experiments are appended here; this file is not repl
   2.6550 at 1/8, 2.8216 at 1/4, 3.0201 at 3/8, 3.2609 at 1/2, 3.5643 at 5/8, 3.9729 at 3/4, 4.6054 at 7/8, 6.3768 at 1.
   The least is the endpoint, **weight 0**, and the eval then reads the model's own **2.8501 bits a character and 1.5815 a
   byte**. The point stays a tie-breaker and nothing more.
-- **Repo state:** `main` at `dbc915d5` when this entry was written, which carries entries 50 to 60; entries 61 to 70's
+- **No division in the model (entry 73), and the representation split so the dual is not zero.** The price of a row is an
+  integer weight `(count·q - p)·N + p·D·f` over a common denominator, the discount is kept as a fraction (265/551,
+  9283/18513, 108344/196224), and the price is the logarithm of the denominator minus the logarithm of the weight. The
+  numbers did not move: **4.1711 / 3.3911 / 2.8501 bits a character**, top-1 11,558 / 18,934 / 24,665, medians 5 / 3 / 2.
+  The six numbers are cut out of the code's bits: the point takes the low nine, the dual the twelve above them plus their
+  ones, **117 distinct points, 0 collisions**, and the round trip **23,900,000 in, 23,900,000 out, 0 differences**.
+- **Repo state:** `main` at `8831d0d` when this entry was written, which carries entries 50 to 70; entries 71 to 75's
   patch is against it. Every experiment leaves as a patch against the main it was
   measured on, and the tree is returned to it. No branches are kept.
+- **The log domain (entry 75): no table, no division, and the cost is speed.** `ln2` from `2·atanh(1/3)` in 6 terms
+  (Q24 11,629,072, relative error 6.85e-7), `ln(1+y)` 160 terms at y=1 and 19 at y=1/2, the exp series 35 terms at -ln2,
+  the price an exponent in 4,096 fractional bits. Depth three reads **2.8503 bits a character, 1.5816 a byte, top-1
+  24,665 of 55,484, median 2**, against the exact 2.8501 / 1.5815 / 24,665 / 2; the rank moved at **16 of 55,419
+  positions**, the largest distance 0.0246 bits. The speed is the price: **24,452 positions a second against 810,653**,
+  thirty three times slower, because the series runs per candidate and not per row.
 
 ### 51. The blend, the discount and the backoff, and two words of context
 Rule: stated before measuring, all three on the same 179 positions, the same slice, eval and seed as entry 50.
@@ -2069,3 +2081,107 @@ in makes the corpus's own price worse at every step - 2.5181, 2.6550, 2.8216, 3.
 itself: only 76,477 of 13,150,018 steps are at distance zero, so the distance is nearly the same for every candidate and
 carries almost no information about which symbol comes next; what it does carry, the count already has. The point stays
 what entry 59 made it: the tie-breaker for candidates the count cannot separate, and there are none.
+
+### 71. Five symbols printed by the encoder: and the dual is zero on all of them
+Rule: the user asked for five symbols of the corpus printed through the encoder itself - the fatha, the alef, the space,
+the point and the lam - with the code in hex and decimal, its bits and the six numbers. Nothing was worked out by hand;
+the command `symbols` prints what the build computes. Same slice; main `dbc915d5`.
+Number: fatha U+064E 1614 bits `000000000011001001110` point 21, 50, -71 dual 0, 0, 0; alef U+0627 1575 bits
+`000000000011000100111` point 49, 42, -91 dual 0, 0, 0; space U+0020 32 bits `000000000000000100000` point 0, 8, -8
+dual 0, 0, 0; point U+002E 46 bits `000000000000000101110` point 16, 56, -72 dual 0, 0, 0; lam U+0644 1604 bits
+`000000000011001000100` point 21, 2, -23 dual 0, 0, 0. Both triples sum to zero on every one of the five.
+Verdict: **the point carries the symbol and the dual carries nothing, because every code in this corpus is under 4096.**
+The split gives the dual the bits above the twelfth, and the corpus's alphabet stops at U+065F, so the dual is zero on
+every symbol of the corpus, not only on these five. The encoder is still injective and the round trip still returns every
+byte, but the second triple is dead weight: it is a real question for the user whether the dual should take its bits from
+the same twelve (for example the code's bits read the other way, or the symbol's place in the alphabet the text itself
+discovered), because as it stands six numbers carry what four could.
+
+### 72. The dual that carries something: the half split broke the round trip, so the split is the code and its measures
+Rule: stated before measuring, and it is the user's: the dual was zero on every symbol because the twelve bits the
+corpus's codes fill were all going to the point. The order was to split them in half - the low six to the point, the high
+six to the dual, each triple summing to zero, every number from the bits. That was built and measured first, and it
+broke; the split that is in the tree now keeps the order's conditions - all six from the bits, both triples summing to
+zero, no number dead - and is measured after it. Same slice, eval and seed; main `dbc915d5`.
+Number: the half split, on the five symbols - fatha point (2, 3, -5) dual (5, 2, -7); alef (3, 5, -8) and (4, 2, -6);
+space (0, 4, -4) and (0, 0, 0); point (2, 7, -9) and (0, 0, 0); lam (2, 0, -2) and (5, 2, -7). But **117 symbols give
+115 distinct points with 2 collisions**, and the round trip returns **23,852,312 bytes of 23,900,000, 20,215,546
+differences, the first at byte 706,156**. The split in the tree now - the point carries the code, its low six bits in the
+value part and the rest in the coefficient; the dual carries how many bits are one and where the highest one sits - gives
+**117 distinct points and 0 collisions**, a round trip of **23,900,000 in, 23,900,000 out, 0 differences** in 1.2 s, and
+on the five symbols: fatha (14, 25, -39) and (6, 11, -17); alef (39, 24, -63) and (6, 11, -17); space (32, 0, -32) and
+(1, 6, -7); point (46, 0, -46) and (4, 6, -10); lam (4, 25, -29) and (4, 11, -15). Depth three is unchanged at
+**2.8501 bits a character and 1.5815 a byte**, and the point in the price with the new dual - distances up to **215** -
+still fits **weight 0**: 2.5181, 2.6597, 2.8296, 3.0311, 3.2749, 3.5814, 3.9939, 4.6317, 6.4172 over the grid.
+Verdict: **the twelve bits are not the whole code, and the half split cannot be injective on this corpus.** Two of the
+117 characters sit above U+0FFF, so a split that leaves the bits above the twelfth unread loses them: 115 points for 117
+symbols and a round trip that comes back short by 47,688 bytes. The split that works keeps the user's conditions and
+moves the line: the point holds the code, and the dual holds two measures of the same bits - the number of ones and the
+highest one - so it is not zero on any symbol of the corpus, it is not a copy of the point, and the decoder needs only
+the point because the dual never held part of the code. The price does not move, and the dual in the price is still
+weight zero: the distance between two symbols is nearly the same for every candidate, and no split of the bits changes
+that.
+
+### 73. No division in the model, and the six numbers cut so the dual is not zero
+Rule: stated before measuring, and it is the user's two orders together. First, no division in the computing path: a
+row's price is the integer weight `(count·q - p)·N + p·D·f`, where `p/q` is the discount kept as a fraction and `N` the
+symbols counted, so every candidate of a row shares the denominator `q·T·N`, two candidates are compared by their weights
+as they are, and the price is the logarithm of the denominator minus the logarithm of the weight - a logarithm, which is
+the measurement. Second, the six numbers of a symbol are cut out of its code's bits with nothing but a bit mask and the
+negation that makes a triple sum to zero: the point takes the low nine bits, six in its value part and three in its
+coefficient, and the dual takes the twelve bits above them in its value part and their number of one bits as its
+coefficient. Same slice, eval and seed; main `8831d0d`.
+Number: the divisions that were in the model's scoring path were three - the symbol's share `f/N`, the discount
+`once/(once+2·twice)`, and the two in the value `(c-d)/T + d·D/T·(f/N)` - and **none of them is left in the depth path**.
+The discount is printed as the fraction it is: 265/551 at depth one, 9283/18513 at two, 108344/196224 at three. The
+numbers did not move: **4.1711, 3.3911 and 2.8501 bits a character**, 2.3145, 1.8817 and 1.5815 a byte, top-1 11,558,
+18,934 and 24,665, medians 5, 3 and 2. The six numbers: **117 symbols, 117 distinct points, 0 collisions**, both triples
+summing to zero on every one, and the round trip **23,900,000 bytes in, 23,900,000 out, 0 differences, 0 points without a
+character**. The five symbols now read: fatha (14, 1, -15) and (3, 2, -5); alef (39, 0, -39) and (3, 2, -5); space
+(32, 0, -32) and (0, 0, 0); point (46, 0, -46) and (0, 0, 0); lam (4, 1, -5) and (3, 2, -5).
+Verdict: **the model's price is now a ratio of integers and a logarithm, and the dual carries bits instead of zeros.**
+Two things are said plainly rather than papered over. The dual is still zero on the space and on the point, because their
+codes are 32 and 46 and every bit they hold is inside the point's nine - a split of bits cannot make a symbol's high half
+non-empty when the symbol has nothing up there; the Arabic letters, which are all above 512, do have a non-zero dual.
+And divisions remain outside the model: two in the stream, two in the point mixture, two in the benchmark's plain value,
+and the ones that turn bits into the printed number - those last ones are the conversion to bits and nothing else.
+
+### 74. The sum of two units, checked: two cases collapse to one power and the third cannot
+Rule: the user's identity for turning the sum of the price's two terms into a product - `1 + omega = -omega squared`, so
+`omega^i + omega^j` is one signed power whenever the exponents differ - checked by the build rather than on the page, with
+the case where they are equal asked about by name. Same slice; main `8831d0d`.
+Number: the nine cases printed from the build: `omega^0 + omega^0 = (2, 0)`, `omega^1 + omega^1 = (0, 2)` and
+`omega^2 + omega^2 = (-2, -2)` are **not one power, because the coefficient two is not a unit**; `omega^0 + omega^1 =
+(1, 1)` is unit 5, `omega^0 + omega^2 = (0, -1)` is unit 4, `omega^1 + omega^2 = (-1, 0)` is unit 3, `omega^1 + omega^3 =
+(1, 1)` unit 5, `omega^2 + omega^3 = (0, -1)` unit 4, `omega^2 + omega^4 = (-1, 0)` unit 3 - **six of the nine collapse
+to a single signed power and three do not**.
+Verdict: **the identity holds for the two cases the user named and fails on the third, and it cannot be made to hold.**
+When the exponents are equal the sum is `2·omega^i`, and two is not a unit of the ring, so it stays an element with the
+coefficient two; no multiplication turns it into a single power. The deeper reason is that every power of omega has
+modulus one: a power carries a sign and a turn, and the price's terms carry sizes - a count, a share, a removed mass - so
+the sizes have to live in the ring's coefficients, and the sum of two elements is `(a + a', b + b')`, which is the ring's
+own addition and not a multiplication in disguise. What multiplication can do for the price is the comparison - two
+elements are compared by cross-multiplying their coefficients - and what it cannot do is remove the one addition that a
+mixture of two terms is by definition.
+
+### 75. The price in the log domain, with no table: two thousandths of a bit, and thirty three times the cost
+Rule: the user's order after entry 74 - the price leaves the exact rational and lives in the log domain, with no table
+anywhere and no division in the pricing path: `ln2` from its series `2·atanh(1/3)`, `2^-g` from its own series,
+`ln(1+y)` from its series with as many terms as the size of `y` needs, twenty four fractional bits inside and twelve
+outside. Same slice, eval and seed as every entry above; main `8831d0d`.
+Number, printed by the run: the series are `ln2` in **6 terms** and Q24 value **11,629,072**, a relative error of
+**6.85e-7**; `ln(1+y)` takes **160 terms at y=1** and **19 at y=1/2**; the exp series takes **35 terms at -ln2**; the
+price is an exponent in **4,096 fractional bits**. The numbers the model prints: depth one **4.1708 bits a character,
+2.3143 a byte**, top-1 11,558 of 55,486, median 5, **20,178 positions a second**; depth two **3.3910, 1.8816**, top-1
+18,933, median 3, **25,260 a second**; depth three **2.8503, 1.5816**, top-1 **24,665 of 55,484**, median **2**,
+**24,452 a second**. The table does not change: 41,772, 665,940 and 4,821,436 bytes.
+Rounding: against the exact rational price, priced in the same run and compared position by position, the rank of the
+true symbol moved at **73 of 55,486 positions** at depth one, **161 of 55,485** at two and **16 of 55,419** at three; the
+largest distance between a log price and its exact one is **0.0043, 0.0150 and 0.0246 bits**, the mean **0.000278,
+0.000188 and 0.000241**.
+Verdict: **the log domain costs 0.0002 of a bit and thirty three times the speed.** The price moves from 2.8501 to
+2.8503 bits a character - two ten-thousandths, which is the twelve fractional bits of the scale and nothing else - and
+top-1 and the median do not move at all; but the positions a second fall from **810,653 to 24,452**, because a price
+that was a multiplication and a comparison is now six exponentiations and a series of up to 160 terms for every
+candidate of every position. The function is exact enough and far too slow: what costs is that the series is run per
+candidate instead of per row.
