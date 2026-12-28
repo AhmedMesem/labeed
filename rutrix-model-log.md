@@ -3831,3 +3831,17 @@ the map back is checked at 2, 16, 116, 255 and 1024 symbols.
 thousand steps and 8.1871 at twelve; the point reads 8.2674, 7.2469 and 7.6288; the two together read 8.2675, 6.9492 and
 7.4802. At six thousand steps the point beats the table by 0.67 bits and the two together beat it by 0.67, and every arm
 gives back most of what it gained by twelve thousand.
+
+**The rising price is memorising, and the two curves say so.** The same run prices the eval and a fixed slice of the text
+it is reading: `ARM=both`, `D=64`, two layers, `RATE=1e-3`, `WARM=200`, `SCHEDULE_STEPS=12000`, 7,872 positions each,
+`WD=0.01`. At a thousand steps the eval reads 7.3572 and the seen text 3.8576; at two thousand 7.5559 and 3.6705; at three
+7.8423 and 3.5798; at four 8.1563 and 3.4199; at five 8.1822 and 3.2777; at six 8.2785 and 3.2226. The seen text falls by
+0.64 bits while the eval rises by 0.92: the model is learning the text and not the language. Ten times the weight decay
+(`WD=0.1`, the point arm) keeps the shape - 7.4433, 7.1434, 7.5469, 7.6149, 7.8504, 7.9370 against 4.2950, 3.9764, 3.8794,
+3.7861, 3.7531, 3.7163 - and only moves the best point from one thousand steps to two.
+
+**The table is out of the default, by the operator's decision and not by a measurement of this entry.** The learned table
+grows with every symbol the alphabet gains and the point does not: 132,480 weights against 116,160 at 255 symbols, and the
+gap widens as the alphabet grows. `ARM=table` and `ARM=both` stay for the experiment. The measurement that exists is
+consistent with the table memorising - `both` 6.9492 against `point` 7.2469 at six thousand steps - but it is one seed on a
+text that every arm overfits, so it is not the reason the table is out.

@@ -1190,10 +1190,13 @@ pub fn run() {
     });
     let (symbols, train_codes, eval_codes) = encode(&corpus, &eval);
     let alphabet = symbols.len();
+    // **The point is the encoding.** The learned table grows with every symbol the alphabet gains and the point does not:
+    // the table's 132,480 weights against the point's 116,160 at 255 symbols, and the gap widens with the alphabet. The
+    // operator's decision, not a measurement of this run: `ARM=table` and `ARM=both` stay for the experiment.
     let source = match std::env::var("ARM").as_deref() {
-        Ok("point") => Source::Point,
+        Ok("table") => Source::Table,
         Ok("both") => Source::Both,
-        _ => Source::Table,
+        _ => Source::Point,
     };
     let mut model = Model::new(
         Shape {
@@ -1281,6 +1284,10 @@ pub fn run() {
         }
     );
     let slice = eval_codes.len().min(eval_chars);
+    // The same price read on the text the walk is reading: a fixed slice of the training text, so a curve that rises can
+    // be told apart - memorising the text and failing on new text is a different fault from walking off both.
+    let seen_len = train_codes.len().min(eval_chars);
+    let seen: Vec<Option<u32>> = train_codes[..seen_len].iter().map(|code| Some(*code)).collect();
     let (init_bits, init_positions, init_seconds) = price(&model, &eval_codes[..slice], sample);
     println!(
         "INIT|bits per symbol {:.4}|log2({alphabet}) {:.4}|positions {init_positions}|seconds {init_seconds:.3}|weights {}|the price before any training|measured",
@@ -1317,9 +1324,11 @@ pub fn run() {
         start += seq;
         if eval_every > 0 && step.is_multiple_of(eval_every) {
             let (bits, positions, _) = price(&model, &eval_codes[..slice], sample);
+            let (seen_bits, seen_positions, _) = price(&model, &seen, sample);
             println!(
-                "AT|step {step}|bits per symbol {:.4}|positions {positions}|gradient norm {:.6e}|measured",
+                "AT|step {step}|bits per symbol {:.4}|train bits per symbol {:.4}|positions {positions} and {seen_positions}|gradient norm {:.6e}|measured",
                 bits / positions.max(1) as f64,
+                seen_bits / seen_positions.max(1) as f64,
                 g.norm()
             );
         }
