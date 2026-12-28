@@ -224,8 +224,49 @@ number and the verdict. New experiments are appended here; this file is not repl
   once and twice, continuation counts on the columns: **11.5297** bits, top-1 **21**, top-100 76, median **234**.
   Since `(c·N + R·C)/(2·R·N)` is a monotone function of the same cell as PMI, rewriting a count cannot help;
   only changing the counts (KN), cutting a rank, or removing small-count noise can.
-- **Repo state:** `main` at `f2e584b` when this entry was written; every experiment leaves as a patch
-  against the main it was measured on, and the tree is returned to it. No branches are kept.
+- **The blend, the parts and two words of context (entry 51): the blend cannot help, both halves of Kneser-Ney
+  earn their keep, and two words of context beat both numbers at once.** The blend of Kneser-Ney with the
+  count-plus-prediction over a grid of eighths is monotone: the least H is the endpoint, **11.5297** at weight 1,
+  top-1 21, median 234, and the count's top-1 **23** only comes back at weight 0 where H is **11.8741**. Taking
+  Kneser-Ney apart: the same discount with the removed mass given out evenly is **14.0519** bits and median
+  **1,342**, so the appearance weighting earns **2.5222** bits; appearance alone with no count is **13.3271** bits
+  and top-1 **5**, so the count earns **1.7974** bits and the pick. The chain with two words of context:
+  **11.4211** bits, top-1 **23**, median **234** — 0.1086 better than Kneser-Ney and level with the count on the
+  pick — at **721,790** operations per position, 720,722 of them the vocabulary pass.
+- **Repo state:** `main` at `09017ca` when this entry was written, which carries entry 50's matrix and
+  Kneser-Ney (PR #121); entry 51's patch is against it. Every experiment leaves as a patch against the main it
+  was measured on, and the tree is returned to it. No branches are kept.
+
+### 51. The blend, the discount and the backoff, and two words of context
+Rule: stated before measuring, all three on the same 179 positions, the same slice, eval and seed as entry 50.
+The **blend** is `P = w·KN + (1-w)·(c·N + R·C)/(2·R·N)` with `w` on a grid of eighths from 0 to 1, ranked by the
+blended probability with ties by the vocabulary's index, and the weight is fitted where it is measured, which is
+stated rather than hidden. The **parts** are the same discount with the removed mass given out evenly over the
+vocabulary instead of by appearance, and appearance alone with the row's counts ignored. The **chain** is
+Kneser-Ney with two words of context: the row of the pair, discounting by a second `D` measured on the pair's own
+cells, backing off into the one-word row, which itself backs off to the appearance share.
+Number: the grid, as weight, bits, top-1, median - 0: **11.8741**, **23**, 333; 1/8: 11.8006, 22, 322; 1/4:
+11.7373, 22, 302; 3/8: 11.6827, 22, 286; 1/2: 11.6360, 22, **268**; 5/8: 11.5967, 21, 270; 3/4: 11.5651, 21,
+263; 7/8: 11.5420, 21, 244; 1: **11.5297**, 21, **234**. The least H on the grid is the endpoint, 11.5297 at
+weight 1. The parts: Kneser-Ney **11.5297**, 21, 234; discount with an even backoff **14.0519**, 21, **1,342**;
+appearance only **13.3271**, **5**, 684. The chain: 1,235,742 two-word rows, 1,669,327 non-zero cells from
+2,102,360 positions, 1,536,052 cells seen once and 81,856 seen twice, so the two-word discount is 1,536,052 over
+1,699,764 = **0.903685**, and the two-word continuation total is 1,669,327; one word of context gives **11.5297**,
+21, 234 on the same positions and two words give **11.4211**, **23**, **234**. Cost: **721,790** operations per
+position, the pair row's cells plus the one-word row's cells plus two passes over the vocabulary, of which
+720,722 are the vocabulary passes; the rows themselves add about 1,068 cells.
+Verdict: **the blend is dead and the reason is structural.** Kneser-Ney and the count-plus-prediction are two
+functions of the same cell, so every blend of them is a monotone path between the two ends of the grid: the
+least H sits on the boundary at pure Kneser-Ney, and the count's pick of 23 only returns where the count is the
+whole distribution, at 11.8741. The middle of the grid is not a better model, it is a worse one that keeps the
+count's pick down to 22. **Kneser-Ney's gain is not the discount**: with the removed mass spread evenly the
+number falls to 14.0519 and the median to 1,342, so what carries it is giving the mass back by how many rows a
+word appears in - 2.5222 bits - and the count underneath that is worth 1.7974 bits and the pick. **Two words of
+context is the first thing on the line to beat both numbers at once**: 11.4211 against 11.5297 with top-1 23
+against 21 and the median unchanged at 234, so the sharper pair distribution buys the head and the body without
+costing either. Its price is the second level of counting: 1,235,742 rows and 1,669,327 cells on top of the
+1,235,743 cells of the one-word matrix, and the vocabulary pass that dominates the 721,790 operations per
+position.
 
 ## Entries
 
