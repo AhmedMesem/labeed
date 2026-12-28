@@ -23,6 +23,10 @@ number and the verdict. New experiments are appended here; this file is not repl
   360,361 words. The epsilon shape's median rank of the true word is **94,678** with the whole context
   (entry 21) and **97,103** with only the last stored point (entry 20); chance is about 180,180, and the
   baseline's median is **189,938**. The signal is real in the rank and too weak for top-1.
+- **The counts (entry 22), and the best rank so far:** a plain bigram count puts the true word at
+  median rank **1,342** and mean **55,047.2** over the same 179 positions, against the epsilon's
+  94,678 / 144,872.8; top-1 is **21 of 179**. Nothing on the line has come near that, and it needs no
+  lattice at all: two count tables, 46.5 MB, built in 0.8 s.
 - **Repo state:** `main` at `35a549e` when this entry was written; every experiment leaves as a patch
   against the main it was measured on, and the tree is returned to it. No branches are kept.
 
@@ -205,3 +209,40 @@ in the same run, unchanged: median 189,938, mean 184,992.1. Cost 258,018,118 can
 Verdict: the whole context is very slightly better than the single neighbour (median 94,678 against
 97,103, mean 144,872.8 against 148,251.4) and still nowhere near top-1; the gain is 2,425 ranks out of
 a vocabulary of 360,361.
+
+### 22. Plain counts: bigram, trigram, and the mixed one
+Rule: stated before measuring. The vocabulary is every distinct word of the corpus, 360,361 of them,
+indexed. A bigram count is how often word `b` follows word `a` in the corpus; a trigram count is how
+often `c` follows the pair `(a, b)`. A candidate at a position is scored by its bigram count after the
+word before the position, by its trigram count after the two words before it, or, for the mixed
+variant, by the trigram when the two words before the position were seen together in the corpus at
+least once and by the bigram at every position where they were not. So the fallback rule is: the
+trigram is used exactly when its context, the pair `(a, b)`, has a count of one or more, and the
+bigram is used at every position where that pair has no evidence at all. Ties are broken by the
+candidate's index in the vocabulary, so the rank of the true word is counted with ties going against
+it. The same sample as entries 20 and 21: every 50th position from the first, the first position
+excluded because it has no word before it, 179 positions with the true word in the vocabulary, 22 more
+where it is not.
+Number: **bigram** top-1 **21 of 179**, top-10 42, top-100 60, top-1000 87, mean rank **55,047.2**,
+median rank **1,342**, 27 of 179 positions with no evidence at all. **Trigram** top-1 **16**, top-10
+21, top-100 40, top-1000 65, mean rank **62,662.6**, median rank **14,806**, 123 of 179 positions with
+no evidence at all. **Mixed** top-1 **25**, top-10 42, top-100 59, top-1000 83, mean rank **56,312.3**,
+median rank **2,276**, 27 of 179 positions with no evidence; the trigram had evidence and was used at
+56 of the 179 positions, the bigram at the other 123. Chance is 1 in 360,361. Cost: 322,523,095 count
+lookups over the 179 positions in 10.6 s, including 0.8 s to build the counts; the count tables are
+1,235,743 bigram entries and 1,669,327 trigram entries, about 19.8 MB and 26.7 MB at a u64 or
+`(u32, u32, u32)` key with a u32 count, 46.5 MB in all.
+Verdict: the counts beat both epsilon runs by a wide margin and they are the best rank on the line.
+The bigram's median 1,342 is **95,761 ranks better than the single-neighbour epsilon's 97,103** and
+**93,336 better than the whole-context epsilon's 94,678**; its mean 55,047.2 is **89,825.6 below the
+whole-context mean of 144,872.8**. It is also the first shape on the line with a top-1 that is not
+zero: 21 of 179, against 0 for both epsilon runs. The trigram is worse than the bigram on every
+number, and it has no evidence at 123 of the 179 positions, which is why it cannot stand alone. The
+mixed variant is the best of the three on top-1 (25) and worse than the plain bigram on the median
+(2,276 against 1,342), the mean (56,312.3 against 55,047.2), top-100 (59 against 60) and top-1000 (83
+against 87): using the trigram where it has evidence wins four more top-1 hits and costs the tail.
+Note: the first build of the mixed variant compared the total count mass the two tables carry at the
+position, and the trigram can never win that comparison, because the bigram's mass counts every
+occurrence of the previous word and the trigram's only the occurrences with the same word before it;
+that build printed numbers identical to the bigram's to the last digit and was replaced by the rule
+above before anything was recorded.
