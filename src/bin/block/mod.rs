@@ -43,22 +43,22 @@ const EPS: f64 = 1e-5;
 const SPARK: f64 = 0.05;
 /// How far apart the head's rows start, each from its own salt. A head whose rows are one vector gives the block below a
 /// gradient of exactly zero - softmax's derivative sums to zero over the alphabet, so `dstate = (sum of dz) v = 0` - and the
-/// price before any training is `log2(alphabet)` exactly. The rows are moved apart by this much instead: `INIT` is
-/// `log2(alphabet)` to a thousandth, and the derivative through the head is not zero on the first step. The old rule is
-/// broken on purpose, and the reason is that it was worth exactly zero gradient.
-const HEAD_SPREAD: f64 = 1e-3;
+/// price before any training is `log2(alphabet)` exactly. The rows are moved apart by this much instead, and the exact rule
+/// is given up on purpose because it was worth exactly zero gradient: at one, the derivative under the head is 0.127 where it
+/// was 1e-6, and `INIT` reads 8.0283 against `log2(257)` 8.0056 - 0.023 bits for a gradient that exists.
+const HEAD_SPREAD: f64 = 1.0;
 /// The number of cell ranges the neighbourhood is cut into.
 const BANDS: usize = 4;
 /// The claims: every named constant here whose value is a choice.
 const CLAIMS: [&str; 6] = ["EPS", "SPARK", "BANDS", "ORDER", "SMOOTH", "DEFAULT_RATE"];
-/// The knobs: every environment key this path reads, the thirty-eight reads less the three that are claims with an
+/// The knobs: every environment key this path reads, the thirty-nine reads less the three that are claims with an
 /// override - `RATE`, `ORDER` and `SMOOTH` - which are counted among the claims and not twice. A key read without a line
 /// here, or a line for a key nothing reads, makes the counter's count a false claim.
-const KNOBS: [&str; 35] = [
+const KNOBS: [&str; 36] = [
     "CORPUS", "EVAL", "SEED", "D", "HIDDEN", "WINDOW", "CYCLES", "SPLIT", "ORDINARY", "LAMBDA", "STEPS",
     "SAMPLE", "CAP", "FORWARD", "KEPT", "CLIP", "MODE", "CUT", "EVAL_OUT", "PAIRS", "TRAIN_OUT", "SQUASH",
     "SCHEDULE", "NORM", "WARM", "FLOOR", "EVAL_EVERY", "NORMSTATE", "DECAY", "SAVE", "LOAD", "PRIOR",
-    "TEACHER_IN", "TEACHER_OUT", "EVAL_POSITIONS",
+    "TEACHER_IN", "TEACHER_OUT", "EVAL_POSITIONS", "HEAD_SPREAD",
 ];
 /// The ranks of the backoff mixture the teacher is built from.
 const ORDER: usize = 5;
@@ -1594,6 +1594,13 @@ pub fn run() {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(1.0);
+    // **`CLIP=0` is no clip and not a zero step.** The comparison `norm > clip` held for every clip of zero, so
+    // `shrink = 0` and the run moved nothing while printing a normal number: a trap for anyone who reads zero as "off".
+    let clip = if clip <= 0.0 { f64::INFINITY } else { clip };
+    let spread: f64 = std::env::var("HEAD_SPREAD")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(HEAD_SPREAD);
     // The ordinary arm pays for its two projections with two cells of the tensor, so the two arms
     // carry the same number of weights to the last one.
     let cells = if ordinary { window.saturating_sub(2).max(4) } else { window };
@@ -1627,7 +1634,7 @@ pub fn run() {
         // costs: each row carries its own offset at that scale, `INIT` is `log2(alphabet)` to a thousandth, and the
         // derivative through the head is real from the first step.
         head: (0..alphabet * d)
-            .map(|i| spark(seed, 4, i % d) + HEAD_SPREAD * spark(seed, 7, i))
+            .map(|i| spark(seed, 4, i % d) + spread * spark(seed, 7, i))
             .collect(),
         gain: (0..d).map(|i| 1.0 + spark(seed, 5, i)).collect(),
         t: (0..cells * d * d).map(|i| spark(seed, 6, i)).collect(),
