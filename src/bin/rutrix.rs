@@ -732,10 +732,10 @@ fn compact_index(bits: &[u64], blocks: &[u32], context: usize) -> usize {
 }
 
 /// The row of a context, if it appeared: its total and how many distinct symbols it holds.
-fn compact_row(
+fn compact_row<T: Copy + Into<u64>>(
     bits: &[u64],
     blocks: &[u32],
-    totals: &[u64],
+    totals: &[T],
     cells: &[u32],
     context: u64,
 ) -> Option<(u64, u64)> {
@@ -744,7 +744,7 @@ fn compact_row(
         return None;
     }
     let at = compact_index(bits, blocks, context);
-    Some((totals[at], u64::from(cells[at])))
+    Some((totals[at].into(), u64::from(cells[at])))
 }
 
 /// The point in the price, as a measurement beside the model and not as the model: the count's distribution is mixed
@@ -1013,6 +1013,12 @@ pub fn symbol_table() {
 /// count with the removed mass given back through the symbol's own share, multiplied through by `q·T·N`. Every candidate
 /// of a row shares that denominator, so two of them are compared by their weights as they are, and the price is the
 /// logarithm of the denominator minus the logarithm of the weight - a logarithm, which is the measurement, and not a
+impl From<Tally> for u64 {
+    fn from(tally: Tally) -> u64 {
+        tally.value()
+    }
+}
+
 /// The price in the log domain, with no table and no division: every value is an exponent of two in twelve fractional
 /// bits, a product of values is a sum of their exponents, and the sum of two values is the larger exponent plus
 /// `log2(1 + 2^-gap)`, which is computed by its own series. `ln2` comes from its series too, so nothing here is a written
@@ -1026,6 +1032,52 @@ struct Logs {
     reciprocals: Vec<i128>,
     ln2: i128,
     inverse_ln2: i128,
+}
+
+/// The count as a base three number whose digits are the three cyclic states of the powers of omega. A digit is the
+/// triple `(w^k, w^(k+1), w^(k+2))`, whose sum is zero because `1 + w + w^2 = 0`, so the digit's state is that triple
+/// turned by one per event: **the count is raised by multiplying by `w`**, and the triple is a rotation of three stored
+/// values, which is no arithmetic at all. When a digit turns all the way round its triple is the zero triple again and
+/// the turn passes to the digit above it - a carry, and no addition anywhere. Fifteen digits of two bits hold
+/// `3^15 - 1 = 14,348,906`, more than the corpus's 13,150,019 characters, in four bytes.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct Tally(u32);
+
+const TALLY_DIGITS: u32 = 15;
+const TALLY_REACH: u64 = 14_348_906;
+
+impl Tally {
+    const ZERO: Tally = Tally(0);
+
+    /// Multiply by omega: turn the lowest digit one state, and carry by the relation when it comes round.
+    fn raise(&mut self) {
+        let mut at = 0u32;
+        loop {
+            let digit = (self.0 >> (2 * at)) & 3;
+            let next = match digit {
+                0 => 1,
+                1 => 2,
+                _ => 0,
+            };
+            self.0 = (self.0 & !(3u32 << (2 * at))) | (next << (2 * at));
+            if next != 0 || at + 1 >= TALLY_DIGITS {
+                return;
+            }
+            at += 1;
+        }
+    }
+
+    /// The value read out of the digits: one multiplication by three and one addition per digit, and the only place the
+    /// shape needs either. The count itself was raised by multiplication by omega alone.
+    fn value(self) -> u64 {
+        let mut at = TALLY_DIGITS;
+        let mut value = 0u64;
+        while at > 0 {
+            at -= 1;
+            value = value * 3 + u64::from((self.0 >> (2 * at)) & 3);
+        }
+        value
+    }
 }
 
 /// The reciprocals of the small whole numbers, once, at start-up: the series divide by `k` and by `k!` and this is the
@@ -1239,14 +1291,20 @@ pub fn symbols_depth() {
     let base = symbols as u64;
     let train: Vec<u32> = train_text.iter().map(|c| index[c]).collect();
     let held: Vec<Option<u32>> = held_text.iter().map(|c| index.get(c).copied()).collect();
-    let mut frequency: Vec<u64> = vec![0; symbols];
+    let mut tallies: Vec<Tally> = vec![Tally::ZERO; symbols];
     for code in &train {
-        frequency[*code as usize] += 1;
+        tallies[*code as usize].raise();
     }
+    let frequency: Vec<u64> = tallies.iter().map(|tally| tally.value()).collect();
     let symbols_total: u64 = frequency.iter().sum();
     println!(
         "ALPHA|{symbols} symbols|{} characters|{symbols_total} counted|measured",
         train.len()
+    );
+    println!(
+        "TALLY|{TALLY_DIGITS} digits of two bits|each digit the triple (w^k, w^(k+1), w^(k+2)) whose sum is zero|raised by multiplying by w|the carry is the digit coming round to the zero triple|reach {TALLY_REACH}|4 bytes|the corpus {} characters|{}|read out by one multiplication by three and one addition a digit|measured",
+        train.len(),
+        if (train.len() as u64) <= TALLY_REACH { "it fits" } else { "it does not fit" }
     );
     let mut row_counts: Vec<u32> = vec![0; symbols];
     let mut weights: Vec<i64> = vec![0; symbols];
@@ -1262,9 +1320,10 @@ pub fn symbols_depth() {
         let force_hash = std::env::var("TABLE").map(|v| v == "hash").unwrap_or(false);
         let fits = !force_hash;
         let began = std::time::Instant::now();
-        let mut array_cells: Vec<(u64, u32)> = Vec::new();
-        let mut hash_cells: HashMap<(u64, u32), u32> = HashMap::new();
-        let mut hash_totals: HashMap<u64, (u64, u32)> = HashMap::new();
+        let mut array_cells: Vec<(u64, Tally)> = Vec::new();
+        let mut row_tallies: Vec<(u64, Tally)> = Vec::new();
+        let mut hash_cells: HashMap<(u64, u32), Tally> = HashMap::new();
+        let mut hash_totals: HashMap<u64, (Tally, u32)> = HashMap::new();
         if fits {
             let mut keys: Vec<u64> = Vec::with_capacity(train.len().saturating_sub(depth));
             let mut context = 0u64;
@@ -1280,9 +1339,22 @@ pub fn symbols_depth() {
                 }
                 keys.sort_unstable();
                 for key in &keys {
+                    let context = key >> 7;
+                    match row_tallies.last_mut() {
+                        Some(last) if last.0 == context => last.1.raise(),
+                        _ => {
+                            let mut tally = Tally::ZERO;
+                            tally.raise();
+                            row_tallies.push((context, tally));
+                        }
+                    }
                     match array_cells.last_mut() {
-                        Some(last) if last.0 == *key => last.1 += 1,
-                        _ => array_cells.push((*key, 1)),
+                        Some(last) if last.0 == *key => last.1.raise(),
+                        _ => {
+                            let mut tally = Tally::ZERO;
+                            tally.raise();
+                            array_cells.push((*key, tally));
+                        }
                     }
                 }
             }
@@ -1293,18 +1365,20 @@ pub fn symbols_depth() {
                     context = context * base + u64::from(train[at - step]);
                 }
                 match hash_cells.get_mut(&(context, train[at])) {
-                    Some(count) => *count += 1,
+                    Some(count) => count.raise(),
                     None => {
-                        hash_cells.insert((context, train[at]), 1);
-                        hash_totals.entry(context).or_insert((0, 0)).1 += 1;
+                        let mut tally = Tally::ZERO;
+                        tally.raise();
+                        hash_cells.insert((context, train[at]), tally);
+                        hash_totals.entry(context).or_insert((Tally::ZERO, 0)).1 += 1;
                     }
                 }
-                hash_totals.entry(context).or_insert((0, 0)).0 += 1;
+                hash_totals.entry(context).or_insert((Tally::ZERO, 0)).0.raise();
             }
         }
         let mut compact_bits: Vec<u64> = Vec::new();
         let mut compact_blocks: Vec<u32> = Vec::new();
-        let mut compact_totals: Vec<u64> = Vec::new();
+        let mut compact_totals: Vec<Tally> = Vec::new();
         let mut compact_cells: Vec<u32> = Vec::new();
         if fits {
             compact_bits = vec![0u64; (span as usize).div_ceil(64)];
@@ -1320,11 +1394,14 @@ pub fn symbols_depth() {
                 running += bits_of_word.count_ones();
             }
             compact_blocks.push(running);
-            compact_totals = vec![0u64; running as usize];
+            compact_totals = vec![Tally::ZERO; running as usize];
             compact_cells = vec![0u32; running as usize];
-            for (key, count) in &array_cells {
+            for (context, tally) in &row_tallies {
+                let at = compact_index(&compact_bits, &compact_blocks, *context as usize);
+                compact_totals[at] = *tally;
+            }
+            for (key, _) in &array_cells {
                 let at = compact_index(&compact_bits, &compact_blocks, (key >> 7) as usize);
-                compact_totals[at] += u64::from(*count);
                 compact_cells[at] += 1;
             }
         }
@@ -1342,7 +1419,7 @@ pub fn symbols_depth() {
         let table_bytes = if fits {
             compact_bits.len() as u64 * 8
                 + compact_blocks.len() as u64 * 4
-                + compact_totals.len() as u64 * 12
+                + compact_totals.len() as u64 * 8
                 + array_cells.len() as u64 * 12
         } else {
             hash_cells.len() as u64 * 12 + hash_totals.len() as u64 * 20
@@ -1352,7 +1429,7 @@ pub fn symbols_depth() {
         let mut twice = 0u64;
         if fits {
             for cell in &array_cells {
-                match cell.1 {
+                match cell.1.value() {
                     1 => once += 1,
                     2 => twice += 1,
                     _ => {}
@@ -1360,7 +1437,7 @@ pub fn symbols_depth() {
             }
         } else {
             for count in hash_cells.values() {
-                match count {
+                match count.value() {
                     1 => once += 1,
                     2 => twice += 1,
                     _ => {}
@@ -1423,7 +1500,9 @@ pub fn symbols_depth() {
                     context,
                 )
             } else {
-                hash_totals.get(&context).map(|row| (row.0, u64::from(row.1)))
+                hash_totals
+                    .get(&context)
+                    .map(|row| (row.0.value(), u64::from(row.1)))
             };
             let (weight, denominator) = match row {
                 Some((total, row_cells)) => {
@@ -1436,7 +1515,7 @@ pub fn symbols_depth() {
                             *count = match array_cells[low..high]
                                 .binary_search_by_key(&key, |cell| cell.0)
                             {
-                                Ok(found) => array_cells[low + found].1,
+                                Ok(found) => array_cells[low + found].1.value() as u32,
                                 Err(_) => 0,
                             };
                         }
@@ -1445,7 +1524,8 @@ pub fn symbols_depth() {
                             *count = hash_cells
                                 .get(&(context, symbol as u32))
                                 .copied()
-                                .unwrap_or(0);
+                                .unwrap_or(Tally::ZERO)
+                                .value() as u32;
                         }
                     }
                     for (symbol, weight) in weights.iter_mut().enumerate() {
@@ -1712,6 +1792,54 @@ pub fn symbol_roundtrip() {
     );
 }
 
+/// The count by multiplication by omega, checked against the plain count: five symbols of the corpus, counted both
+/// ways, the two numbers printed side by side.
+pub fn tally_check() {
+    let (corpus_path, corpus, _eval_path, _eval, _seed) = texts();
+    let text: Vec<char> = String::from_utf8_lossy(&corpus).chars().collect();
+    let mut index: HashMap<char, u32> = HashMap::new();
+    let mut codes: Vec<char> = Vec::new();
+    for character in &text {
+        if let std::collections::hash_map::Entry::Vacant(slot) = index.entry(*character) {
+            slot.insert(codes.len() as u32);
+            codes.push(*character);
+        }
+    }
+    let symbols = codes.len();
+    let mut plain: Vec<u64> = vec![0; symbols];
+    for character in &text {
+        plain[index[character] as usize] += 1;
+    }
+    let mut raised: Vec<Tally> = vec![Tally::ZERO; symbols];
+    for character in &text {
+        raised[index[character] as usize].raise();
+    }
+    println!(
+        "TALLY|{corpus_path} sha {}|{symbols} symbols|{} characters|{TALLY_DIGITS} digits of two bits|reach {TALLY_REACH}|4 bytes a count|the digits are turned by multiplying by w, the carry is the zero triple|measured",
+        sha256(&corpus),
+        text.len()
+    );
+    let mut order: Vec<usize> = (0..symbols).collect();
+    order.sort_by(|first, second| plain[*second].cmp(&plain[*first]));
+    let mut matches = 0;
+    for symbol in order.iter().take(5) {
+        let by_omega = raised[*symbol].value();
+        let same = by_omega == plain[*symbol];
+        if same {
+            matches += 1;
+        }
+        println!(
+            "TALLY|symbol {:?}|U+{:04X}|the omega count {by_omega}|the plain count {}|{}",
+            codes[*symbol],
+            codes[*symbol] as u32,
+            plain[*symbol],
+            if same { "match" } else { "does not match" }
+        );
+    }
+    println!(
+        "TALLY|{matches} of 5 match|the omega count is the same number, raised by multiplication by w alone|measured"
+    );
+}
 }
 
 fn main() {
@@ -1720,6 +1848,7 @@ fn main() {
         Some("stream") => model::stream(),
         Some("bench") => model::bench(),
         Some("point") => model::point_price(),
+        Some("tally") => model::tally_check(),
         Some("symbols") => model::symbol_table(),
         Some("powers") => model::powers(),
         Some("symbols_roundtrip") => model::symbol_roundtrip(),
