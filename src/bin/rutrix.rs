@@ -385,10 +385,50 @@ pub fn backoff_price(
         initial_bits += -mix.max(1e-12).log2();
         initial_counted += 1;
     }
+    // **The table, as it would be written.** The price alone is not a judgement: `J = H N + 8 V` needs the bytes the
+    // table costs, and the cells and the contexts that appeared once say whether a rank's gain is a generalisation or a
+    // memorised context. The bytes are the serialised size of the `MIX1` section this table would be saved as: four bytes
+    // a unigram, eight a mixture weight, and twelve a cell (an eight-byte key and a four-byte count) behind an eight-byte
+    // length for the rank.
+    let per_rank: Vec<String> = (1..=order)
+        .map(|rank| {
+            let cells = ranks[rank].len();
+            let once = ranks[rank].values().filter(|count| **count == 1).count();
+            let contexts = if rank == 1 {
+                alphabet
+            } else {
+                ranks[rank - 1].len()
+            };
+            let share = if cells == 0 {
+                0.0
+            } else {
+                100.0 * once as f64 / cells as f64
+            };
+            format!(
+                "rank {rank} {cells} cells {contexts} contexts {once} once {share:.1}% of its cells"
+            )
+        })
+        .collect();
+    let cells: usize = (1..=order).map(|rank| ranks[rank].len()).sum();
+    let once: usize = (1..=order)
+        .map(|rank| ranks[rank].values().filter(|count| **count == 1).count())
+        .sum();
+    let table_bytes: usize = 4 * alphabet
+        + 8 * order
+        + (1..=order)
+            .map(|rank| 8 + 12 * ranks[rank].len())
+            .sum::<usize>();
+    let per = eval_bits / eval_counted.max(1) as f64;
+    let positions_of_corpus = train.len();
+    let j = per * positions_of_corpus as f64 + 8.0 * table_bytes as f64;
+    println!(
+        "TABLE|order {order}|cells {cells}|cells seen once {once}|table bytes {table_bytes}|bits a symbol {per:.4}|J {j:.0} on {positions_of_corpus} positions of the corpus|{}|measured",
+        per_rank.join("|")
+    );
     (
         weights,
         train_bits / counted.max(1) as f64,
-        eval_bits / eval_counted.max(1) as f64,
+        per,
         eval_counted,
         steps,
         initial_bits / initial_counted.max(1) as f64,
