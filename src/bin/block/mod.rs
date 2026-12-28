@@ -1976,6 +1976,15 @@ pub fn run() {
         norm_state,
         squash,
     };
+    // **How much of the row the symbol is.** The code's numbers reach a few hundredths and the positional encoding's
+    // reach a few units, so at one the symbol was a twentieth of the row and the model read the place and not the
+    // letter. The factor multiplies the code and leaves the encoding alone, so the direction each part carries is the
+    // direction it carried before: re-measuring the row instead erases the encoding's, and the states of a hundred
+    // windows come out the same.
+    let emb: f64 = std::env::var("EMB")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(1.0);
     for (code, symbol) in symbols.iter().enumerate() {
         let (value, coefficient, _, dual, ones, _) = crate::representation::symbol_point(*symbol as u32);
         for i in 0..d {
@@ -1984,7 +1993,8 @@ pub fn run() {
                 1 => 0.5,
                 _ => 0.25,
             };
-            net.e[code * d + i] = scale
+            net.e[code * d + i] = emb
+                * scale
                 * (value as f64 + coefficient as f64 * 0.5 + dual as f64 * 0.125 + ones as f64 * 0.0625)
                 / 512.0;
         }
