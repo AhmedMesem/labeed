@@ -85,7 +85,12 @@ number and the verdict. New experiments are appended here; this file is not repl
   number per position and the log is monotone. On the halves: the frequent half's median goes from
   **1,163** to **3,368**, and the rare half is **339,635** in both, but it holds only **5** of the 179
   positions, so the split cannot answer the rare-word question.
-- **Repo state:** `main` at `92e361c` when this entry was written; every experiment leaves as a patch
+- **The floor (entry 33): the unigram beats the count everywhere except the head.** Always predicting by
+  frequency gives top-1 **4**, top-10 14, top-100 50, top-1000 **96**, mean rank **19,155.6** and median
+  **848**; the count gives 21, 42, 60, 87, 55,047.2 and 1,342. So the count wins the head by **17, 28 and
+  10 positions** and loses the tail by **9 positions** at top-1000, **3,570 ranks** at the mean and
+  **494 ranks** at the median. It beats the floor at only **79 of 179** positions and loses at **98**.
+- **Repo state:** `main` at `404ce03` when this entry was written; every experiment leaves as a patch
   against the main it was measured on, and the tree is returned to it. No branches are kept.
 
 ## Entries
@@ -638,3 +643,29 @@ ranks at the median** (3,564 against 1,342) while leaving the mean almost where 
 because the sample has only **5** positions where the true word is in the rare half, and their median is
 **339,635** in both the plain and the corrected version; where the correction does act, on the 174
 frequent-half positions, it makes the median **2,205 ranks worse** (1,163 to 3,368).
+
+### 33. The zero-information floor
+Rule: stated before measuring. The **unigram floor** orders the candidates by how often they appear in the
+corpus, so the rank of the true word is its frequency rank and the pick is the most frequent word, which
+appears 28,554 times. The **dictionary floor** orders them by their place in the vocabulary, which is the
+order of first appearance, so the rank of the true word is its own index. The **count reference** is the
+row of the transition matrix for the word before the position, the index breaking its ties. Same sample as
+entries 20 to 32: every 50th position from the first, 179 positions with the true word in the vocabulary.
+Number: **unigram floor** top-1 **4 of 179**, top-10 14, top-100 50, top-1000 **96**, mean rank
+**19,155.6**, median rank **848**. **Dictionary floor** top-1 **0**, top-10 1, top-100 22, top-1000 53,
+mean rank **67,821.3**, median rank **18,312**. **Count reference** top-1 **21**, top-10 42, top-100 60,
+top-1000 87, mean rank **55,047.2**, median rank **1,342**. The gap, position by position: the count
+beats the unigram floor at **79** of the 179 positions, **loses to it at 98** and ties at 2; the mean of
+(floor rank minus count rank) is **-35,891.5** and its median is **-154**; **21** positions are more than
+1,000 ranks better than the floor and **80** are within 1,000 either way. Cost: 64,504,619 comparisons
+over the 179 positions in 0.4 s, M built in 0.4 s.
+Verdict: **the count's advantage over the floor is the head and not the tail, and in positions it is
+small.** In positions: the count is right 21 times against the floor's 4, which is **17 positions**; it is
+in the top-10 at 42 against 14, **28 positions**; in the top-100 at 60 against 50, **10 positions**; and at
+top-1000 it is behind, 87 against 96, **9 positions lost**. So the whole advantage lives in the first
+hundred places and is worth 17 to 28 positions out of 179, and past that the frequency alone is better:
+the floor's median is 848 against the count's 1,342, a gap of **494 ranks the wrong way**, and its mean is
+19,155.6 against 55,047.2. The count beats the floor at 79 positions and loses at 98, so the median gap is
+not the whole story either: 21 positions carry most of the gain, and the other 158 are a wash or a loss.
+The dictionary floor is the weakest of the three and can be dropped as a reference: top-1 0, median
+18,312.
