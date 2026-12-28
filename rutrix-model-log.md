@@ -27,7 +27,12 @@ number and the verdict. New experiments are appended here; this file is not repl
   median rank **1,342** and mean **55,047.2** over the same 179 positions, against the epsilon's
   94,678 / 144,872.8; top-1 is **21 of 179**. Nothing on the line has come near that, and it needs no
   lattice at all: two count tables, 46.5 MB, built in 0.8 s.
-- **Repo state:** `main` at `35a549e` when this entry was written; every experiment leaves as a patch
+- **The epsilon on top of the count (entry 23): nothing added.** All three ways of putting the two
+  together lose to the plain count: 12, 13 and 20 top-1 against 21, and medians 1,452, 1,449 and
+  17,546 against 1,342. The geometry is a worse tie-breaker than the vocabulary's own order of first
+  appearance, even at the 27 positions where no candidate has a count at all (median 76,897 against
+  14,253 there).
+- **Repo state:** `main` at `3f42292` when this entry was written; every experiment leaves as a patch
   against the main it was measured on, and the tree is returned to it. No branches are kept.
 
 ## Entries
@@ -246,3 +251,43 @@ position, and the trigram can never win that comparison, because the bigram's ma
 occurrence of the previous word and the trigram's only the occurrences with the same word before it;
 that build printed numbers identical to the bigram's to the last digit and was replaced by the rule
 above before anything was recorded.
+
+### 23. The epsilon weight on top of the count
+Rule: stated before measuring. The count is the bigram of entry 22: how often a candidate follows the
+word before the position in the corpus. The geometry is the epsilon weight of entries 19 to 21, which
+gives one point, the weighted mean of every stored point divided by the sum of the weights, with the
+weight `SCALE/(1+agreement)` and `SCALE = 1000`; the agreement is either the distance on the e parts
+to the last stored point alone (variant 1) or the mean over every context point counted with how often
+it is stored (variant 2), and a candidate's epsilon distance is the symmetric Chamfer distance on the
+lattice between that one point and the candidate's own point set. Variant 1 scores a candidate by its
+count divided by one plus the single-neighbour distance, variant 2 by its count divided by one plus
+the full-context distance; both are kept as fractions and compared exactly by cross multiplication,
+`c*(1+d_true)` against `c_true*(1+d)`, so no division and no rounding enters the comparison. Variant 3
+orders the candidates by the count first and by the full-context epsilon distance when the counts are
+equal, and where no candidate has a count at all the epsilon decides alone, which is the same rule
+with the count constant. Ties that survive both keys go to the smaller vocabulary index. The control
+is the count alone with the vocabulary's own order breaking its ties, which is entry 22's rule. Same
+sample as entries 20 to 22: every 50th position from the first, the first position excluded, 179
+positions with the true word in the vocabulary, 22 more where it is not.
+Number: **variant 1** top-1 **12 of 179**, top-10 35, top-100 55, top-1000 86, mean rank **55,050.2**,
+median rank **1,452**. **Variant 2** top-1 **13**, top-10 37, top-100 53, top-1000 86, mean rank
+**55,026.4**, median rank **1,449**. **Variant 3** top-1 **20**, top-10 43, top-100 56, top-1000 67,
+mean rank **59,870.3**, median rank **17,546**. **Control, the count alone** top-1 **21**, top-10 42,
+top-100 60, top-1000 87, mean rank **55,047.2**, median rank **1,342**. Chance 1 in 360,361. Where
+variant 3's top-1 comes from: the count alone put the true word first at 19 positions, the count tied
+and the epsilon broke the tie in its favour at 1, and the epsilon picked with no count evidence at all
+at 0. At the 27 positions where no candidate has a count, the full-context epsilon alone gives top-1
+0, top-10 0, top-100 0, top-1000 0, mean rank **113,531.6**, median rank **76,897**, and the
+vocabulary's own order there gives top-1 0, top-10 0, top-100 1, top-1000 7, mean rank **54,258.1**,
+median rank **14,253**. Cost: 129,009,238 candidate scores and 34,577,536 agreements over the 179
+positions in 17.8 s, with the 1,235,743 bigram entries built in 0.3 s.
+Verdict: **the epsilon adds nothing on top of the count, and all three variants lose.** Variant 1 is 9
+top-1 short of 21 and 110 ranks worse at the median; variant 2 is 8 short and 107 worse at the median
+while being 20.8 better in the mean; variant 3 is 1 short of 21, one better at top-10, 4 worse at
+top-100 and **20 worse at top-1000**, with a median **16,204 ranks worse**. The reading of variant 3,
+which is the one that mattered: the count leaves 27 positions empty and many low-count ties, and that
+is exactly where the geometry was supposed to help, and it does not. Where the count ties, ordering by
+the epsilon is worse than ordering by the vocabulary's own index, and at the 27 empty positions the
+epsilon's median 76,897 is 62,644 ranks worse than the index's 14,253. The reason is that the index is
+not arbitrary: it is the order of first appearance in the corpus, so frequent words sit early, which
+is a real signal the geometry does not have.

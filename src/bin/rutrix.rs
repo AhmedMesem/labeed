@@ -85,6 +85,18 @@ pub fn conj_dual(u: DualPoint) -> DualPoint {
     (u.0, u.2, u.1, u.3, u.5, u.4)
 }
 
+/// A point times an integer: every coordinate takes the integer, so the ring's own scaling.
+pub fn scale_dual(p: DualPoint, k: i64) -> DualPoint {
+    (p.0 * k, p.1 * k, p.2 * k, p.3 * k, p.4 * k, p.5 * k)
+}
+
+/// The ring's division by an integer: an integer `k` is the point `(k, 0, 0)`, its conjugate is
+/// itself and its norm is `k*k`, so `p / k` is `p*k/(k*k)`, which is every coordinate divided by
+/// `k`. Nothing but the integers appears, and `k` is the proportion the weight stands for.
+pub fn divide_by(p: DualPoint, k: i64) -> DualPoint {
+    (p.0 / k, p.1 / k, p.2 / k, p.3 / k, p.4 / k, p.5 / k)
+}
+
 /// The norm of a dual element: the norm of the value part plus the norm of the `e` part.
 pub fn norm_dual(u: DualPoint) -> i128 {
     norm3((u.0, u.1, u.2)) + norm3((u.3, u.4, u.5))
@@ -1070,24 +1082,35 @@ pub fn run() {
 }
 
 mod model {
-//! The state is a set of points, and the whole computation is on the lattice: no counts, no weights,
-//! no steps.
+//! Two things decide the next word here: the count of what follows what, and the geometry of the
+//! lattice.
 //!
-//! Nothing is a union and nothing is counted. A word is the ordered list of its characters' points, a
-//! point carrying the character's number and its place; a sentence is the ordered list of its words.
-//! The state at a position is the list of every word read before it, so nothing is lost and nothing
-//! saturates. The layer reads that list and produces the next word's point set; with nothing fitted,
-//! the only next word the list can offer without a count is the word just read, so the layer gives
-//! back the last word's points. A candidate is scored by the symmetric Chamfer distance on the
-//! lattice between the produced set and its own set, and the smallest wins.
+//! The count is a bigram: how often a word follows the word before the position in the corpus. The
+//! geometry is the epsilon weight: one point, the weighted mean of every stored point divided by the
+//! sum of the weights, the weight being `SCALE/(1+agreement)` on the e parts, with the agreement
+//! either the distance to the last stored point alone or the mean over the whole context. A
+//! candidate's distance is the symmetric Chamfer distance on the lattice between that one point and
+//! the candidate's own point set.
+//!
+//! Three ways to put the two together, each measured on its own: the count divided by one plus the
+//! single-neighbour distance, the count divided by one plus the full-context distance, and the count
+//! first with the epsilon breaking its ties. Nothing is fitted.
 //!
 //!     CORPUS=/tmp/corpus/slice24.txt EVAL=/tmp/corpus/w100k24.txt ./target/release/rutrix
 //!
 //! Every number printed here carries the slice it was measured on and the seed on the same line.
+use super::arithmetic::{add_dual, divide_by, scale_dual, DualPoint};
+use super::representation::{chamfer_dual, word_points};
 use std::collections::HashMap;
+
+/// The scale the weights are kept in: every weight is a whole number of `1 / SCALE`.
+const SCALE: i64 = 1_000;
 
 /// The sampling: every this many positions is scored against the whole vocabulary.
 const SAMPLE: usize = 50;
+
+/// The distance a candidate carries when its output is missing, large enough to sort last.
+const NO_OUTPUT: i128 = 1 << 40;
 
 /// The words of a text, in order, split on the spaces: the same words every measurement on this line
 /// has been taken on.
@@ -1175,6 +1198,21 @@ pub fn sha256(bytes: &[u8]) -> String {
     h.iter().map(|x| format!("{x:08x}")).collect()
 }
 
+/// A word as the list of its points, in order: one point per character, each carrying the character's
+/// number and its place, and a character that appears twice gives two points. Nothing is merged and
+/// nothing is dropped.
+fn word_points_in_order(bytes: &[u8]) -> Vec<DualPoint> {
+    String::from_utf8_lossy(bytes)
+        .chars()
+        .enumerate()
+        .map(|(place, c)| {
+            let n = c as i64;
+            let p = place as i64;
+            (n, 0, -n, p, 0, -p)
+        })
+        .collect()
+}
+
 
 pub fn run() {
     let corpus_path =
@@ -1201,7 +1239,7 @@ pub fn run() {
     }
 
     println!(
-        "SETTINGS|corpus {corpus_path} sha {} {} bytes|eval {eval_path} sha {} {} bytes|seed {seed}|the vocabulary is every distinct word of the corpus|the counts are what follows the previous word and what follows the two before it in the corpus|the bigram scores a candidate by its count after the previous word, the trigram by its count after the two before it, and the mixed one uses the trigram at a position when the two words before the position were seen together in the corpus at least once, and the bigram at every position where they were not, so a position the trigram has no evidence for falls back to the shorter one|sampled every {SAMPLE}th position from the first|measured",
+        "SETTINGS|corpus {corpus_path} sha {} {} bytes|eval {eval_path} sha {} {} bytes|seed {seed}|the vocabulary is every distinct word of the corpus|the count of a candidate is how often it follows the word before the position in the corpus|the epsilon weight comes from one point, the weighted mean of every stored point divided by the sum of the weights, with the weight SCALE/(1+agreement), where the agreement is either the distance to the last stored point alone or the mean over every context point counted with how often it is stored, of |e1-c1|+|e2-c2|+|e3-c3| on the e parts, and a candidate's epsilon distance is the symmetric Chamfer distance on the lattice between that one point and the candidate's own point set|variant 1 scores a candidate by its count divided by one plus the single-neighbour distance, variant 2 by its count divided by one plus the full-context distance, each kept as a fraction and compared exactly by cross multiplication so no rounding enters the comparison|variant 3 orders the candidates by the count first and by the full-context epsilon distance when the counts are equal, and where no candidate has a count at all the epsilon decides alone|sampled every {SAMPLE}th position from the first, the first position excluded|measured",
         sha256(&corpus),
         corpus.len(),
         sha256(&eval),
@@ -1219,110 +1257,208 @@ pub fn run() {
     }
     let unknown = u32::MAX;
     let index_of = |w: &str| -> u32 { index.get(w).copied().unwrap_or(unknown) };
+    let count_of_words = vocabulary.len();
     println!(
-        "VOCABULARY|{} distinct words in the corpus|chance for top-1 is 1 in {}|measured",
-        vocabulary.len(),
-        vocabulary.len()
+        "VOCABULARY|{count_of_words} distinct words in the corpus|chance for top-1 is 1 in {count_of_words}|measured"
     );
 
-    // the counts: what follows the previous word, and what follows the two before it
+    // the count: how often a word follows the word before it
     let started = std::time::Instant::now();
     let mut bigram: HashMap<u64, u32> = HashMap::new();
-    let mut trigram: HashMap<(u32, u32, u32), u32> = HashMap::new();
     for pair in train_words.windows(2) {
         let key = ((index_of(&pair[0]) as u64) << 32) | index_of(&pair[1]) as u64;
         *bigram.entry(key).or_insert(0) += 1;
     }
-    for three in train_words.windows(3) {
-        *trigram
-            .entry((index_of(&three[0]), index_of(&three[1]), index_of(&three[2])))
-            .or_insert(0) += 1;
-    }
     let built = started.elapsed().as_secs_f64();
     println!(
-        "COUNTS|{} bigram entries and {} trigram entries|{} bytes for the bigrams and {} bytes for the trigrams, a u64 key with a u32 count and a (u32, u32, u32) key with a u32 count|built in {:.1} s|measured",
+        "COUNTS|{} bigram entries|{} bytes at a u64 key with a u32 count|built in {:.1} s|measured",
         bigram.len(),
-        trigram.len(),
         bigram.len() * 16,
-        trigram.len() * 16,
         built
     );
 
-    let mut ranks: [Vec<u32>; 3] = [Vec::new(), Vec::new(), Vec::new()];
-    let mut empty = [0usize; 3];
-    let mut chosen_trigram = 0usize;
+    // the point set of every candidate, worked out once
+    let candidates: Vec<Vec<DualPoint>> = vocabulary
+        .iter()
+        .map(|w| word_points(w.as_bytes()))
+        .collect();
+    println!(
+        "PREPARED|{} candidate point sets built|measured",
+        candidates.len()
+    );
+
+    // the state: every point of every word read so far, with how often it is stored
+    let mut stored: HashMap<DualPoint, i64> = HashMap::new();
+    let mut last: Vec<DualPoint> = Vec::new();
+    let mut counts: Vec<u32> = vec![0; candidates.len()];
+    let mut d_single: Vec<i128> = vec![0; candidates.len()];
+    let mut d_context: Vec<i128> = vec![0; candidates.len()];
+    let mut ranks: [Vec<u32>; 4] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
     let mut scored = 0usize;
     let mut unranked = 0usize;
+    let mut no_evidence = 0usize;
+    let mut empty_epsilon: Vec<u32> = Vec::new();
+    let mut empty_order: Vec<u32> = Vec::new();
+    let mut hit_by_count = 0usize;
+    let mut hit_by_epsilon = 0usize;
+    let mut hit_without_evidence = 0usize;
     let mut compared = 0u64;
+    let mut agreements = 0u64;
     for (at, word) in held_words.iter().enumerate() {
         if at % SAMPLE == 0 && at > 0 {
             match index.get(word.as_str()) {
                 Some(target) => {
+                    let target = *target as usize;
+                    // the two outputs at this position: the single-neighbour epsilon and the
+                    // full-context epsilon, each one point
+                    let mut outputs: [Option<Vec<DualPoint>>; 2] = [None, None];
+                    if let Some(anchor) = last.last() {
+                        let mut sum: DualPoint = (0, 0, 0, 0, 0, 0);
+                        let mut total = 0i64;
+                        for (point, count) in &stored {
+                            let agreement = (point.3 - anchor.3).abs()
+                                + (point.4 - anchor.4).abs()
+                                + (point.5 - anchor.5).abs();
+                            agreements += 1;
+                            let many = count * (SCALE / (1 + agreement));
+                            if many == 0 {
+                                continue;
+                            }
+                            sum = add_dual(sum, scale_dual(*point, many));
+                            total += many;
+                        }
+                        if total > 0 {
+                            outputs[0] = Some(vec![divide_by(sum, total)]);
+                        }
+                    }
+                    if !stored.is_empty() {
+                        // the agreement of a stored point with the whole context: the mean, over
+                        // every context point counted with how often it is stored, of the epsilon
+                        // distance. The mean and not the sum, because the sum grows with the context
+                        // and the same weight would mean something different at every position
+                        let context_count: i64 = stored.values().sum();
+                        let mut sum: DualPoint = (0, 0, 0, 0, 0, 0);
+                        let mut total = 0i64;
+                        for (point, count) in &stored {
+                            let mut agreed = 0i64;
+                            for (other, other_count) in &stored {
+                                let d = (point.3 - other.3).abs()
+                                    + (point.4 - other.4).abs()
+                                    + (point.5 - other.5).abs();
+                                agreed += other_count * d;
+                            }
+                            agreements += stored.len() as u64;
+                            let agreement = agreed / context_count.max(1);
+                            let many = count * (SCALE / (1 + agreement));
+                            if many == 0 {
+                                continue;
+                            }
+                            sum = add_dual(sum, scale_dual(*point, many));
+                            total += many;
+                        }
+                        if total > 0 {
+                            outputs[1] = Some(vec![divide_by(sum, total)]);
+                        }
+                    }
+                    // the count of every candidate at this position, and its distance to each output
                     let previous = index_of(&held_words[at - 1]);
-                    let before = if at >= 2 { index_of(&held_words[at - 2]) } else { unknown };
-                    // the evidence at this position: the total count the bigram and the trigram carry
-                    let mut evidence = [0u64; 2];
-                    for i in 0..vocabulary.len() as u32 {
-                        let key = ((previous as u64) << 32) | i as u64;
-                        evidence[0] += *bigram.get(&key).unwrap_or(&0) as u64;
-                        evidence[1] += *trigram.get(&(before, previous, i)).unwrap_or(&0) as u64;
+                    let mut any_count = false;
+                    for (k, candidate) in candidates.iter().enumerate() {
+                        let key = ((previous as u64) << 32) | k as u64;
+                        counts[k] = *bigram.get(&key).unwrap_or(&0);
+                        if counts[k] > 0 {
+                            any_count = true;
+                        }
+                        d_single[k] = match &outputs[0] {
+                            Some(output) => chamfer_dual(output, candidate),
+                            None => NO_OUTPUT,
+                        };
+                        d_context[k] = match &outputs[1] {
+                            Some(output) => chamfer_dual(output, candidate),
+                            None => NO_OUTPUT,
+                        };
                         compared += 2;
                     }
-                    let use_trigram = evidence[1] > 0;
-                    if use_trigram {
-                        chosen_trigram += 1;
-                    }
-                    // the three scores of the true word
-                    let key = ((previous as u64) << 32) | *target as u64;
-                    let b_own = *bigram.get(&key).unwrap_or(&0);
-                    let t_own = *trigram.get(&(before, previous, *target)).unwrap_or(&0);
-                    let own = [b_own, t_own, if use_trigram { t_own } else { b_own }];
-                    let mut better = [0u32; 3];
-                    let mut before_me = [0u32; 3];
-                    for i in 0..vocabulary.len() as u32 {
-                        let key = ((previous as u64) << 32) | i as u64;
-                        let b = *bigram.get(&key).unwrap_or(&0);
-                        let t = *trigram.get(&(before, previous, i)).unwrap_or(&0);
-                        let scores = [b, t, if use_trigram { t } else { b }];
-                        for f in 0..3 {
-                            if scores[f] > own[f] {
-                                better[f] += 1;
-                            } else if scores[f] == own[f] && i < *target {
-                                before_me[f] += 1;
-                            }
+                    let c_true = counts[target];
+                    let a_true = d_single[target];
+                    let b_true = d_context[target];
+                    let mut better = [0u32; 4];
+                    let mut max_other = 0u32;
+                    for k in 0..candidates.len() {
+                        let c = counts[k] as i128;
+                        if k != target && counts[k] > max_other {
+                            max_other = counts[k];
                         }
-                        compared += 3;
+                        // the count divided by one plus the distance, compared as a fraction:
+                        // c / (1 + d) against c_true / (1 + d_true) is c*(1+d_true) against
+                        // c_true*(1+d), with no division and no rounding
+                        let left = c * (1 + a_true as i128);
+                        let right = c_true as i128 * (1 + d_single[k] as i128);
+                        if left > right || (left == right && k < target) {
+                            better[0] += 1;
+                        }
+                        let left = c * (1 + b_true as i128);
+                        let right = c_true as i128 * (1 + d_context[k] as i128);
+                        if left > right || (left == right && k < target) {
+                            better[1] += 1;
+                        }
+                        // the count decides; the full-context epsilon breaks the ties; and where
+                        // every count is zero the epsilon decides alone, which is the same rule
+                        let beats = counts[k] > c_true
+                            || (counts[k] == c_true && d_context[k] < b_true)
+                            || (counts[k] == c_true && d_context[k] == b_true && k < target);
+                        if beats {
+                            better[2] += 1;
+                        }
+                        // the control: the count alone, with the vocabulary's own order breaking
+                        // its ties, which is the measurement entry 22 recorded
+                        if counts[k] > c_true || (counts[k] == c_true && k < target) {
+                            better[3] += 1;
+                        }
                     }
-                    for f in 0..3 {
-                        ranks[f].push(better[f] + before_me[f] + 1);
+                    for f in 0..4 {
+                        ranks[f].push(better[f] + 1);
                     }
-                    if evidence[0] == 0 {
-                        empty[0] += 1;
+                    if !any_count {
+                        no_evidence += 1;
+                        empty_epsilon.push(better[2] + 1);
+                        empty_order.push(better[3] + 1);
                     }
-                    if evidence[1] == 0 {
-                        empty[1] += 1;
-                    }
-                    if (if use_trigram { evidence[1] } else { evidence[0] }) == 0 {
-                        empty[2] += 1;
+                    if better[2] == 0 {
+                        if c_true == 0 && max_other == 0 {
+                            hit_without_evidence += 1;
+                        } else if c_true > max_other {
+                            hit_by_count += 1;
+                        } else {
+                            hit_by_epsilon += 1;
+                        }
                     }
                     scored += 1;
                 }
                 None => unranked += 1,
             }
         }
+        last = word_points_in_order(word.as_bytes());
+        for point in &last {
+            *stored.entry(*point).or_insert(0) += 1;
+        }
     }
     let spent = started.elapsed().as_secs_f64();
 
     println!(
-        "SAMPLE|every {SAMPLE}th position from the first, the first position excluded because it has no word before it|{} positions scored|{} positions where the true word is not in the vocabulary at all|{} words in the vocabulary|the trigram had evidence and was used at {} of {} positions, the bigram at the rest|measured",
+        "SAMPLE|every {SAMPLE}th position from the first, the first position excluded because it has no word before it|{} positions scored|{} positions where the true word is not in the vocabulary at all|{} words in the vocabulary|{} positions where no candidate has a count at all|measured",
         scored,
         unranked,
-        vocabulary.len(),
-        chosen_trigram,
-        scored
+        count_of_words,
+        no_evidence
     );
-    let names = ["bigram", "trigram", "mixed"];
-    for f in 0..3 {
+    let names = [
+        "count_x_epsilon_single",
+        "count_x_epsilon_context",
+        "count_then_epsilon",
+        "count_only",
+    ];
+    for f in 0..4 {
         let mut sorted = ranks[f].clone();
         sorted.sort_unstable();
         let n = sorted.len().max(1);
@@ -1330,7 +1466,7 @@ pub fn run() {
         let mean = sorted.iter().map(|r| *r as f64).sum::<f64>() / n as f64;
         let median = sorted[sorted.len() / 2];
         println!(
-            "RANK|{f}|{}|{} positions|top-1 {} of {}|top-10 {}|top-100 {}|top-1000 {}|mean rank {:.1}|median rank {}|{} of {} positions have no evidence at all for this one|chance 1 in {}|measured",
+            "RANK|{f}|{}|{} positions|top-1 {} of {}|top-10 {}|top-100 {}|top-1000 {}|mean rank {:.1}|median rank {}|chance 1 in {}|measured",
             names[f],
             n,
             top(1),
@@ -1340,14 +1476,38 @@ pub fn run() {
             top(1000),
             mean,
             median,
-            empty[f],
-            n,
-            vocabulary.len()
+            count_of_words
+        );
+    }
+    for (name, ranks_of_empty) in [
+        ("the full-context epsilon alone", &empty_epsilon),
+        ("the vocabulary's own order", &empty_order),
+    ] {
+        let mut sorted = ranks_of_empty.clone();
+        sorted.sort_unstable();
+        let n = sorted.len().max(1);
+        let mean = sorted.iter().map(|r| *r as f64).sum::<f64>() / n as f64;
+        let median = sorted[sorted.len() / 2];
+        println!(
+            "EMPTY|{name} at the {n} positions where no candidate has a count|top-1 {}|top-10 {}|top-100 {}|top-1000 {}|mean rank {:.1}|median rank {}|measured",
+            sorted.iter().filter(|r| **r <= 1).count(),
+            sorted.iter().filter(|r| **r <= 10).count(),
+            sorted.iter().filter(|r| **r <= 100).count(),
+            sorted.iter().filter(|r| **r <= 1000).count(),
+            mean,
+            median
         );
     }
     println!(
-        "COST|{} count lookups over {} positions in {:.1} s including {} s to build the counts|measured",
-        compared, scored, spent, built
+        "WHERE|variant 3 put the true word first at {} positions|the count alone did it at {}|the count tied and the epsilon broke the tie at {}|the epsilon picked with no count evidence at all at {}|measured",
+        hit_by_count + hit_by_epsilon + hit_without_evidence,
+        hit_by_count,
+        hit_by_epsilon,
+        hit_without_evidence
+    );
+    println!(
+        "COST|{} candidate scores and {} agreements over {} positions in {:.1} s including {} s to build the count|measured",
+        compared, agreements, scored, spent, built
     );
 
 }
