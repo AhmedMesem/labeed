@@ -90,7 +90,13 @@ number and the verdict. New experiments are appended here; this file is not repl
   **848**; the count gives 21, 42, 60, 87, 55,047.2 and 1,342. So the count wins the head by **17, 28 and
   10 positions** and loses the tail by **9 positions** at top-1000, **3,570 ranks** at the mean and
   **494 ranks** at the median. It beats the floor at only **79 of 179** positions and loses at **98**.
-- **Repo state:** `main` at `404ce03` when this entry was written; every experiment leaves as a patch
+- **The column direction (entry 34): the column loses to the row and to the floor.** The column share with
+  one word of context gives top-1 **4** and median **3,564** - it is entry 32's frequency correction,
+  because a word's column total is its frequency - against the count's 21 and 1,342 and the floor's 4 and
+  848. Two words of context make it worse and cost evidence: **75** positions with none against 27. The
+  row share times the column share gives 14 top-1 and median **2,590**, better than either column variant
+  and still behind the row and the floor. None of the three fills any of the 27.
+- **Repo state:** `main` at `c1fbcdd` when this entry was written; every experiment leaves as a patch
   against the main it was measured on, and the tree is returned to it. No branches are kept.
 
 ## Entries
@@ -669,3 +675,33 @@ the floor's median is 848 against the count's 1,342, a gap of **494 ranks the wr
 not the whole story either: 21 positions carry most of the gain, and the other 158 are a wash or a loss.
 The dictionary floor is the weakest of the three and can be dropped as a reference: top-1 0, median
 18,312.
+
+### 34. The column direction: what comes before a word
+Rule: stated before measuring. The row of the matrix is what follows a word, the column is what precedes
+it, and a cell is both at once: `M[i][j]` is row `i` entry `j` and column `j` entry `i`, so an
+**unnormalised** column score with one word of context is the count itself, number for number. The
+column score measured here is the share of the candidate's own occurrences that the context accounts for,
+`M[context][candidate]` over the column total, which is how often the candidate appears with any
+predecessor at all. With two words of context the score is the **product of the two shares**, so the
+column has to match both. The combination is the **row share times the column share**:
+`M[context][candidate]` over the row total, times `M[context][candidate]` over the column total. Every
+score is kept as a fraction and compared exactly by cross multiplication. References: the count
+21/1,342 and the unigram floor 4/848. Same sample as entries 20 to 33.
+Number: **count reference** top-1 **21 of 179**, top-10 42, top-100 60, top-1000 87, mean rank
+**55,047.2**, median rank **1,342**, 27 positions with no evidence. **Column share, one word** top-1 **4**,
+top-10 10, top-100 32, top-1000 72, mean rank **55,487.6**, median rank **3,564**, 27 with no evidence.
+**Column share, two words** top-1 **6**, top-10 14, top-100 35, top-1000 59, mean rank **67,272.9**,
+median rank **16,107**, **75** with no evidence. **Row share times column share** top-1 **14**, top-10 24,
+top-100 46, top-1000 81, mean rank **55,271.4**, median rank **2,590**, 27 with no evidence. Cost:
+258,018,476 score comparisons over the 179 positions in 0.6 s, M built in 0.4 s.
+Verdict: **the column does not beat the row, and the two-word column confuses more than it narrows.** The
+one-word column is 17 top-1 hits short of the count (4 against 21) and **2,222 ranks worse at the median**
+(3,564 against 1,342), and it is the same measurement as entry 32's frequency correction, because a word's
+column total *is* its frequency: the same 4, 10, 32, 72, 55,487.6 and 3,564 come out of both. Against the
+floor it loses too: the floor's median is 848. The two-word column is worse still - median **16,107**,
+mean 67,272.9 - and it loses the evidence at **48 more positions** (75 against 27), so the second word
+narrows the field by throwing the answer away four times in five: that is a confusion, not a narrowing.
+The combination is the best of the three (14 top-1, median 2,590) and is still behind the row and behind
+the floor. None of the three fills any of the 27 positions with no evidence, and the reason is the same as
+in entry 29: the column share needs the context word inside the candidate's column, and at those 27
+positions the context word is not in the vocabulary at all, so there is no column entry to share.
