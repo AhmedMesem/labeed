@@ -704,8 +704,10 @@ fn weights_sha(tensor: &[f64]) -> String {
 }
 
 /// A number kept in `bits` bits: the sign, the exponent, and the highest bits of the mantissa, the rest rounded away.
-fn round_to(number: f64, bits: u32) -> f64 {
-    if bits >= 64 || number == 0.0 {
+pub fn round_to(number: f64, bits: u32) -> f64 {
+    // **Zero bits is no quantisation, not a shift of sixty-four.** `QUANT=0` reached `1u64 << 64` and stopped the run with
+    // an overflow; the key reads as "keep every bit", which is the number unchanged.
+    if bits == 0 || bits >= 64 || number == 0.0 {
         return number;
     }
     let whole = number.to_bits();
@@ -974,6 +976,15 @@ pub fn learn() {
     // The rank three tensor is the path; MATRIX=1 keeps the matrix it grew from for the comparison.
     let tensor_mode = std::env::var("MATRIX").is_err();
     let train: Vec<u32> = train_text.iter().map(|c| index[c]).collect();
+    // **A text shorter than its own context is refused, not subtracted.** `train.len() - depth` on a text of five symbols
+    // with a context of sixteen stopped the run with a subtraction overflow.
+    if train.len() <= depth {
+        eprintln!(
+            "the text is {} symbols and the context is {depth}: there is no position with a context before it, so there is nothing to learn or to price",
+            train.len()
+        );
+        std::process::exit(2);
+    }
     let held: Vec<Option<u32>> = held_text.iter().map(|c| index.get(c).copied()).collect();
     // **The backoff path.** `BACKOFF=n` prices with the ranks `1..n` and the learned mixture, and leaves the tensor untouched:
     // the counts are the corpus's own, the only variables are the `n` weights, and `BYTES=1` counts the files' bytes instead
@@ -1238,7 +1249,7 @@ pub fn learn() {
     println!(
         "{}|{} positions|{}|{} bytes|{learned:.2} s to learn|measured",
         if tensor_mode { "TENSOR" } else { "MATRIX" },
-        train.len() - depth,
+        train.len().saturating_sub(depth),
         if tensor_mode {
             format!("{alphabet} by {alphabet} by {alphabet} weights")
         } else {
@@ -1459,6 +1470,64 @@ pub fn talk() {
 /// context, and a reply in the model's own words. Three actions and no more - read a file, run a command, reply - and the
 /// rule that picks one is a word in the request: `read` or `اقرأ` takes the word after it as a path, `run` or `شغّل` takes
 /// the rest of the line as a command. Whatever comes back joins the context, and the model speaks from the whole of it.
+/// **What a request asks for, and nothing it only looks like.** The rule was a substring search on a lowercased copy of the
+/// request, and the index it found was used to cut the original: `İ` lowercases to two bytes, so `İ read hello` cut the
+/// wrong place and `İ read سلام` panicked on a byte that is not a character boundary. The search was not anchored either,
+/// so `bread /file` opened a file and `rerun echo hi` ran a command, and what it ran went to `sh -c`, where a semicolon or
+/// a backtick in the request is another command.
+///
+/// The needle has to start a word now, the index is found in the request itself so the cut is always a boundary, and a
+/// command is split into words and run without a shell, so nothing in it is read as syntax.
+pub enum Action {
+    Read(String),
+    Run(Vec<String>),
+}
+
+/// Where `needle` starts a word in `text`, case-insensitively, as a byte index of `text`.
+fn find_word(text: &str, needle: &str) -> Option<usize> {
+    let wanted: Vec<char> = needle.chars().collect();
+    for (at, _) in text.char_indices() {
+        let before_ok = at == 0
+            || !text[..at]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_alphanumeric());
+        if !before_ok {
+            continue;
+        }
+        let mut here = text[at..].chars();
+        let matched = wanted
+            .iter()
+            .all(|w| here.next().is_some_and(|c| c.eq_ignore_ascii_case(w)));
+        if matched {
+            return Some(at);
+        }
+    }
+    None
+}
+
+pub fn action_of(request: &str) -> Option<Action> {
+    for needle in ["read ", "اقرأ "] {
+        if let Some(at) = find_word(request, needle) {
+            let rest = &request[at + needle.len()..];
+            let path = rest.split_whitespace().next().unwrap_or("");
+            if !path.is_empty() {
+                return Some(Action::Read(path.to_string()));
+            }
+        }
+    }
+    for needle in ["run ", "شغّل "] {
+        if let Some(at) = find_word(request, needle) {
+            let rest = request[at + needle.len()..].trim();
+            let words: Vec<String> = rest.split_whitespace().map(|w| w.to_string()).collect();
+            if !words.is_empty() {
+                return Some(Action::Run(words));
+            }
+        }
+    }
+    None
+}
+
 pub fn agent() {
     let (_, corpus, _, _, _) = texts();
     let say: usize = std::env::var("SAY")
@@ -1475,23 +1544,12 @@ pub fn agent() {
         sha256(&corpus),
         corpus.len()
     );
-    let lower = request.to_lowercase();
     let mut context = request.clone();
     let mut step = 0usize;
-    let mut asked_read: Option<String> = None;
-    for needle in ["read ", "اقرأ "] {
-        if let Some(at) = lower.find(needle) {
-            let rest = &request[at + needle.len()..];
-            let path = rest.split_whitespace().next().unwrap_or("").to_string();
-            if !path.is_empty() {
-                asked_read = Some(path);
-            }
-            break;
-        }
-    }
-    if let Some(path) = asked_read {
+    let action = action_of(&request);
+    if let Some(Action::Read(path)) = &action {
         step += 1;
-        match std::fs::read(&path).map(|bytes| String::from_utf8_lossy(&bytes).to_string()) {
+        match std::fs::read(path).map(|bytes| String::from_utf8_lossy(&bytes).to_string()) {
             Ok(content) => {
                 let kept: String = content.chars().take(KEPT_CHARACTERS).collect();
                 println!(
@@ -1500,43 +1558,51 @@ pub fn agent() {
                     kept.chars().count()
                 );
                 context.push_str("\n[read ");
-                context.push_str(&path);
+                context.push_str(path);
                 context.push_str("] ");
                 context.push_str(&kept);
             }
             Err(error) => {
                 println!("STEP|{step}|the rule read the file {path}|it could not be read: {error}");
                 context.push_str("\n[read ");
-                context.push_str(&path);
+                context.push_str(path);
                 context.push_str("] nothing");
             }
         }
     }
-    let mut asked_run: Option<String> = None;
-    for needle in ["run ", "شغّل "] {
-        if let Some(at) = lower.find(needle) {
-            asked_run = Some(request[at + needle.len()..].trim().to_string());
-            break;
-        }
-    }
-    if let Some(command) = asked_run {
+    if let Some(Action::Run(words)) = &action {
         step += 1;
-        match std::process::Command::new("sh").arg("-c").arg(&command).output() {
+        let command = words.join(" ");
+        let mut run = std::process::Command::new(&words[0]);
+        run.args(&words[1..]);
+        match run.output() {
             Ok(output) => {
                 let text = String::from_utf8_lossy(&output.stdout).to_string();
                 let kept: String = text.chars().take(KEPT_CHARACTERS).collect();
+                let errors = String::from_utf8_lossy(&output.stderr).to_string();
+                let kept_errors: String = errors.chars().take(KEPT_CHARACTERS).collect();
                 println!(
-                    "STEP|{step}|the rule ran the command {command}|{} bytes came back, {} of them stdout",
+                    "STEP|{step}|the rule ran the command {command}|{} bytes came back, {} of them stdout, {} of them stderr",
                     output.stdout.len() + output.stderr.len(),
-                    output.stdout.len()
+                    output.stdout.len(),
+                    output.stderr.len()
                 );
                 context.push_str("\n[run ");
                 context.push_str(&command);
                 context.push_str("] ");
                 context.push_str(&kept);
+                // **The error stream is what the command said when it went wrong**, and the length of it was counted in the
+                // line above while the text itself was thrown away: a command that failed said nothing to the model.
+                if !kept_errors.trim().is_empty() {
+                    context.push_str("\n[run stderr] ");
+                    context.push_str(&kept_errors);
+                }
             }
             Err(error) => {
                 println!("STEP|{step}|the rule ran the command {command}|it could not run: {error}");
+                context.push_str("\n[run ");
+                context.push_str(&command);
+                context.push_str("] it could not run");
             }
         }
     }
@@ -1580,7 +1646,49 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::representation::{symbol_of_point, symbol_point};
-    use crate::model::backoff_price;
+
+    /// **The request that opens a file, runs a command, or panics.** Three things went wrong in one rule: the search was a
+    /// substring of a lowercased copy and its index cut the original, so `İ` moved the cut by a byte; the needle was not
+    /// anchored, so `bread` read and `rerun` ran; and what it ran went to `sh -c`, where the rest of the request is syntax.
+    /// The cases here are the ones that were wrong.
+    #[test]
+    fn a_request_is_read_as_a_word_and_never_as_syntax() {
+        // `İ` is two bytes in lowercase and one in the request: the old rule cut one byte past it and panicked on the
+        // Arabic path, and read `ello` on the Latin one.
+        assert!(matches!(action_of("İ read سلام"), Some(Action::Read(p)) if p == "سلام"));
+        assert!(matches!(action_of("İ read hello"), Some(Action::Read(p)) if p == "hello"));
+        // A word that ends in the needle is not the needle.
+        assert!(action_of("bread /no_such_file").is_none());
+        assert!(action_of("rerun echo hi").is_none());
+        assert!(action_of("overrun now").is_none());
+        // The command is words, and a shell is never asked to read them.
+        match action_of("run echo hi; rm -rf /") {
+            Some(Action::Run(words)) => {
+                assert_eq!(words[0], "echo");
+                assert!(words.contains(&"hi;".to_string()), "{words:?}");
+            }
+            other => panic!("a run request became {:?}", other.is_some()),
+        }
+        assert!(matches!(action_of("اقرأ /tmp/x"), Some(Action::Read(p)) if p == "/tmp/x"));
+        assert!(action_of("tell me a story").is_none());
+    }
+    use crate::model::{backoff_price, action_of, round_to, Action};
+
+    /// **Zero bits is every bit kept.** `round_to` took `64 - bits` as a shift, so zero asked for a shift of sixty-four:
+    /// a panic in a debug build, and in a release one the shift is masked to nothing and the number is moved by one unit in
+    /// the last place, which is a weight the run did not ask to change.
+    #[test]
+    fn zero_bits_of_quantisation_keeps_every_bit() {
+        for number in [2.0f64, -0.5, 1.0 / 3.0, 1e-30, 1234.5678] {
+            assert_eq!(
+                round_to(number, 0).to_bits(),
+                number.to_bits(),
+                "rounding {number} to zero bits moved it"
+            );
+        }
+        // And a number that is rounded at all still is: the key is not ignored where it means something.
+        assert_ne!(round_to(1234.5678, 8).to_bits(), 1234.5678f64.to_bits());
+    }
 
     /// The second rank has to read a context count. On a text where `b` always follows `a` the two-symbol rank prices the
     /// next symbol at almost nothing, and a path whose `ranks[1]` is empty prices it as the unigram, which is about one bit.
