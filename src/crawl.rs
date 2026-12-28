@@ -23,8 +23,8 @@ use std::time::{Duration, Instant};
 
 use sigha_net::url::Url;
 
-use crate::fetch::{self, Options as FetchOptions};
 use crate::counter::Counter;
+use crate::fetch::{self, Options as FetchOptions, Reply};
 use crate::html::Reader;
 
 /// What a crawl is told to do.
@@ -246,20 +246,15 @@ pub fn run(plan: &Plan) -> Result<Report, String> {
         max_bytes: plan.max_bytes,
         agent: plan.agent.clone(),
         gzip: true,
-        // The body is read only when it is text this reader can strip. A PDF, an
-        // image or a zip is a page the crawl reports and does not read, and the head
-        // says so before the first byte of the body arrives.
-        want: |reply| {
-            let media = reply.media_type();
-            let text = media == "text/html" || media == "application/xhtml+xml" || media == "text/plain" || media.is_empty();
-            // The charset is in the head too, so a page in an encoding this reader
-            // cannot decode is refused before its bytes are read. Decoding is utf-8
-            // and its ascii subset; anything else is reported as skipped rather than
-            // trained on as mojibake.
-            text && charset_supported(reply.charset().as_deref())
-        },
+        want: page_wanted,
         ..FetchOptions::default()
     };
+    // The rules are text, and they are not always served as text: a host that answers
+    // `application/octet-stream` for its own robots.txt was answering with rules this
+    // reader refused to read, so every rule in the file was ignored and the pages it
+    // refused were read. The robots request wants whatever arrives; the page request
+    // keeps the media type it had.
+    let robots = robots_options(&options);
     let mut report = Report {
         pages: 0,
         held: 0,
@@ -316,7 +311,7 @@ pub fn run(plan: &Plan) -> Result<Report, String> {
             // come out of the same reply. Asking twice would be two requests to a host
             // that has not been asked for anything yet.
             let mut text = Vec::new();
-            match fetch::get(&rules_url, &options, &mut |piece| {
+            match fetch::get(&rules_url, &robots, &mut |piece| {
                 text.extend_from_slice(piece);
                 Ok(())
             }) {
@@ -407,7 +402,7 @@ pub fn run(plan: &Plan) -> Result<Report, String> {
         );
         for link in reader.page().links.clone() {
             let Ok(next) = Url::resolve(&url, &link) else { continue };
-            if !matches!(scheme(&next).as_str(), "http" | "https") {
+            if !matches!(scheme(&next), "http" | "https") {
                 continue;
             }
             if depth + 1 > plan.depth {
@@ -441,6 +436,26 @@ pub fn run(plan: &Plan) -> Result<Report, String> {
     Ok(report)
 }
 
+/// Whether a page's body is worth reading.
+///
+/// The body is read only when it is text this reader can strip. A PDF, an image or a zip
+/// is a page the crawl reports and does not read, and the head says so before the first
+/// byte of the body arrives. The charset is in the head too, so a page in an encoding this
+/// reader cannot decode is refused before its bytes are read: decoding is utf-8 and its
+/// ascii subset, and anything else is reported as skipped rather than trained on as
+/// mojibake.
+fn page_wanted(reply: &Reply) -> bool {
+    let media = reply.media_type();
+    let text = media == "text/html" || media == "application/xhtml+xml" || media == "text/plain" || media.is_empty();
+    text && charset_supported(reply.charset().as_deref())
+}
+
+/// The options a `robots.txt` request is made with: the page's, except that the body is
+/// wanted whatever the head calls it.
+fn robots_options(pages: &FetchOptions) -> FetchOptions {
+    FetchOptions { want: |_| true, ..pages.clone() }
+}
+
 /// Whether this reader decodes a charset. utf-8 and its ascii subset are what the
 /// walk emits; a page in another encoding is reported and not trained on, because
 /// bytes read as the wrong encoding are text nobody wrote.
@@ -451,8 +466,11 @@ fn charset_supported(charset: Option<&str>) -> bool {
     }
 }
 
-fn scheme(url: &Url) -> String {
-    format!("{:?}", url.scheme).to_ascii_lowercase()
+fn scheme(url: &Url) -> &'static str {
+    // The url's own name for its scheme, not a printed form of the enum: `format!("{:?}")`
+    // answered `https` only because the variant is spelled that way, and a variant renamed
+    // or given a field would have silently changed every identity in the visited set.
+    url.scheme.as_str()
 }
 
 /// The identity of a page for the visited set: the address without its fragment and
@@ -466,7 +484,10 @@ fn identify(url: &Url) -> String {
     // other two without a line saying so - a paginated site was one page, and the report said
     // nothing was skipped.
     let mut path = url.path.as_str();
-    while path.len() > 1 && path.ends_with('/') {
+    // The root is `/`, and the loop used to stop at one byte to keep it: `/` and `` are the
+    // same page, so `https://example.org` and `https://example.org/` were two identities and
+    // the crawler read every site's front page twice.
+    while !path.is_empty() && path.ends_with('/') {
         path = &path[..path.len() - 1];
     }
     match &url.query {
@@ -512,14 +533,34 @@ pub fn parse_robots(text: &str, agent: &str) -> Rules {
                 }
             }
             "crawl-delay" if applies => {
-                if let Ok(seconds) = value.parse::<f64>() {
-                    rules.crawl_delay = Some(Duration::from_millis((seconds * 1000.0) as u64));
+                if let Some(delay) = delay_of(value) {
+                    rules.crawl_delay = Some(delay);
                 }
             }
             _ => {}
         }
     }
     rules
+}
+
+/// The longest delay a host can ask for and still be read: a delay is a wait, and a wait
+/// longer than an hour is the crawl stopping without saying so.
+const LONGEST_DELAY: Duration = Duration::from_secs(3600);
+
+/// The delay a `Crawl-delay` line asks for, or `None` when the number is not a length of
+/// time.
+///
+/// `1e400` parses as an infinity and `nan` as a nan, and both were cast to a `u64` and turned
+/// into a `Duration`: an infinity became eighteen quintillion seconds, so one line in one
+/// robots.txt stopped the crawl for longer than the machine will exist. A negative number is
+/// not a delay either, and a number past the cap is cut to the cap rather than obeyed into a
+/// hang.
+fn delay_of(value: &str) -> Option<Duration> {
+    let seconds = value.parse::<f64>().ok()?;
+    if !seconds.is_finite() || seconds < 0.0 {
+        return None;
+    }
+    Some(Duration::from_secs_f64(seconds.min(LONGEST_DELAY.as_secs_f64())))
 }
 
 /// The product token this client answers to: the word before the slash in its
@@ -644,7 +685,9 @@ pub fn peak_kb() -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use crate::crawl::{Rules, parse_robots};
+    use crate::crawl::{Rules, identify, page_wanted, parse_robots, robots_options};
+    use crate::fetch::{Options as FetchOptions, Reply};
+    use sigha_net::url::Url;
 
     /// A path a host refused is refused, and one it did not is read.
     #[test]
@@ -677,6 +720,52 @@ mod tests {
     fn a_crawl_delay_is_read() {
         let rules = parse_robots("User-agent: *\nCrawl-delay: 2.5\n", "sigha-rutrix/0.1");
         assert_eq!(rules.crawl_delay.map(|d| d.as_millis()), Some(2500));
+    }
+
+    /// A delay is a request and it is honoured, but a number that is not a length of
+    /// time is not a delay: `1e400` is an infinity, and a crawl that waits on it never
+    /// reads another page. A negative one is not a delay either.
+    #[test]
+    fn a_crawl_delay_that_is_not_a_time_is_not_waited_on() {
+        let endless = parse_robots("User-agent: *\nCrawl-delay: 1e400\n", "sigha-rutrix/0.1");
+        assert!(
+            endless.crawl_delay.map(|delay| delay.as_secs()) <= Some(3600),
+            "an infinite delay is not a delay: {:?}",
+            endless.crawl_delay
+        );
+        let negative = parse_robots("User-agent: *\nCrawl-delay: -3\n", "sigha-rutrix/0.1");
+        assert!(negative.crawl_delay.is_none(), "a negative delay is not a delay: {:?}", negative.crawl_delay);
+        let nan = parse_robots("User-agent: *\nCrawl-delay: nan\n", "sigha-rutrix/0.1");
+        assert!(nan.crawl_delay.is_none(), "a nan is not a delay: {:?}", nan.crawl_delay);
+    }
+
+    /// A page's identity is its scheme, its host, its path and its query: the scheme is
+    /// the name the url carries and not a printed form of it.
+    #[test]
+    fn a_page_is_identified_by_its_scheme_and_its_query() {
+        let url = Url::parse("https://example.org/x/?q=1#f").expect("a url");
+        assert_eq!(identify(&url), "https://example.org/x?q=1");
+        let plain = Url::parse("http://example.org/").expect("a url");
+        assert_eq!(identify(&plain), "http://example.org");
+    }
+
+    /// A host's rules are read whatever media type the head names: a robots.txt served as
+    /// `application/octet-stream` is still a robots.txt, and refusing it read as a host
+    /// with no rules at all. A page keeps the refusal it had.
+    #[test]
+    fn the_robots_request_wants_whatever_the_host_answers() {
+        let reply = Reply {
+            status: 200,
+            reason: String::new(),
+            url: Url::parse("https://example.org/robots.txt").expect("a url"),
+            redirects: Vec::new(),
+            headers: vec![("content-type".to_string(), "application/octet-stream".to_string())],
+            bytes: 0,
+            delivered: 0,
+            elapsed: std::time::Duration::ZERO,
+        };
+        assert!((robots_options(&FetchOptions::default()).want)(&reply), "the rules are read");
+        assert!(!page_wanted(&reply), "a page is still refused by its media type");
     }
 
     /// Nothing said is nothing refused.
