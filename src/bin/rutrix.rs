@@ -1009,30 +1009,6 @@ pub fn symbol_table() {
     }
 }
 
-/// The weight of a candidate, an integer and nothing else: `(count·q - p)·N + p·D·f`, which is the row's discounted
-/// count with the removed mass given back through the symbol's own share, multiplied through by `q·T·N`. Every candidate
-/// of a row shares that denominator, so two of them are compared by their weights as they are, and the price is the
-/// logarithm of the denominator minus the logarithm of the weight - a logarithm, which is the measurement, and not a
-impl From<Tally> for u64 {
-    fn from(tally: Tally) -> u64 {
-        tally.value()
-    }
-}
-
-/// The price in the log domain, with no table and no division: every value is an exponent of two in twelve fractional
-/// bits, a product of values is a sum of their exponents, and the sum of two values is the larger exponent plus
-/// `log2(1 + 2^-gap)`, which is computed by its own series. `ln2` comes from its series too, so nothing here is a written
-/// constant: `ln2 = 2·atanh(1/3)`, and the reciprocals the series need are made once at start-up.
-const FRACTION: i64 = 4096;
-const FIXED: i128 = 1 << 24;
-
-/// The three numbers the series need, made once at start-up: the reciprocals of the small whole numbers, `ln2` in twenty
-/// four fractional bits, and its reciprocal in the scale that turns a natural logarithm into a base two one.
-struct Logs {
-    reciprocals: Vec<i128>,
-    ln2: i128,
-    inverse_ln2: i128,
-}
 
 /// The count as a base three number whose digits are the three cyclic states of the powers of omega. A digit is the
 /// triple `(w^k, w^(k+1), w^(k+2))`, whose sum is zero because `1 + w + w^2 = 0`, so the digit's state is that triple
@@ -1080,138 +1056,16 @@ impl Tally {
     }
 }
 
-/// The reciprocals of the small whole numbers, once, at start-up: the series divide by `k` and by `k!` and this is the
-/// only place a division by anything but a power of two happens.
-fn reciprocals(count: usize) -> Vec<i128> {
-    (1..=count).map(|k| FIXED / k as i128).collect()
+impl From<Tally> for u64 {
+    fn from(tally: Tally) -> u64 {
+        tally.value()
+    }
 }
 
-/// `ln2` in twenty four fractional bits, from `2·atanh(1/3) = 2·(1/3 + 1/(3^3·3) + 1/(3^5·5) + ...)`, and the number of
-/// terms it took.
-fn ln2_fixed() -> (i128, u32) {
-    let mut sum = 0i128;
-    let mut k = 0u32;
-    let mut terms = 0u32;
-    loop {
-        let power = 3i128.pow(2 * k + 1);
-        let term = FIXED / (power * i128::from(2 * k + 1));
-        if term == 0 || k > 40 {
-            break;
-        }
-        sum += term;
-        k += 1;
-        terms += 1;
-    }
-    (2 * sum, terms)
-}
-
-/// `ln(1 + y)` in twenty four fractional bits for `y` in `[0, 1]`, by its alternating series, with as many terms as the
-/// size of `y` needs, and the number of terms used.
-fn ln_one_plus(y: i128, reciprocals: &[i128]) -> (i128, u32) {
-    if y <= 0 {
-        return (0, 0);
-    }
-    let terms = if y > FIXED / 2 { 160 } else { 40 };
-    let mut sum = 0i128;
-    let mut power = y;
-    let mut k = 1usize;
-    let mut used = 0u32;
-    while k <= terms {
-        let piece = (power * reciprocals[k - 1]) >> 24;
-        if piece == 0 {
-            break;
-        }
-        if k % 2 == 1 {
-            sum += piece;
-        } else {
-            sum -= piece;
-        }
-        power = (power * y) >> 24;
-        k += 1;
-        used += 1;
-    }
-    (sum, used)
-}
-
-/// `log2(1 + y)` in twelve fractional bits, from the same series: the quotient by `ln2` is a multiplication by the
-/// reciprocal made at start-up.
-fn log2_one_plus(y: i128, logs: &Logs) -> i64 {
-    ((ln_one_plus(y, &logs.reciprocals).0 * logs.inverse_ln2) >> 36) as i64
-}
-
-/// The exponent of two of a whole number, in twelve fractional bits: the whole part is the bit length and the fraction is
-/// `log2` of what is left, by the series.
-fn exponent_of(value: i128, logs: &Logs) -> i64 {
-    if value <= 0 {
-        return i64::MIN / 4;
-    }
-    let whole = 127 - (value as u128).leading_zeros() as i64;
-    let scale = 1i128 << whole.min(120);
-    let rest = ((value - scale) << 24) >> whole.min(120);
-    let fraction = log2_one_plus(rest, logs);
-    whole * FRACTION + fraction
-}
-
-/// The exponent of a sum of two values from their exponents: the larger plus `log2(1 + 2^-gap)`, the gap in twelve
-/// fractional bits. When the gap is zero the sum is twice a value, which is one bit. The number of terms the exp series
-/// took comes back with the result so the run can print it.
-fn log_add(first: i64, second: i64, logs: &Logs) -> (i64, u32) {
-    let (larger, smaller) = if first >= second {
-        (first, second)
-    } else {
-        (second, first)
-    };
-    let gap = larger.saturating_sub(smaller);
-    if gap == 0 {
-        return (larger + FRACTION, 0);
-    }
-    let whole = gap >> 12;
-    if whole > 24 {
-        return (larger, 0);
-    }
-    let fraction = gap & 0xFFF;
-    // 2^-gap = 2^-whole · 2^-(fraction/4096), and the second factor is exp(-fraction·ln2/4096) by its series.
-    let t = -((i128::from(fraction) * logs.ln2) >> 12);
-    let mut sum = FIXED;
-    let mut term = FIXED;
-    let mut k = 1usize;
-    while k <= 40 {
-        term = (term * t) >> 24;
-        let piece = (term * logs.reciprocals[k - 1]) >> 24;
-        if piece == 0 {
-            break;
-        }
-        sum += piece;
-        k += 1;
-    }
-    let y = sum >> whole;
-    (larger + log2_one_plus(y, logs), (k - 1) as u32)
-}
-
-/// The exponent of a candidate's price: the count term and the backoff term, each a product and so a sum of exponents,
-/// and their sum one call to the series. No value is added and no value is divided.
-fn price_exponent(
-    count: u32,
-    discount_ones: u64,
-    discount_total: u64,
-    row_cells: u64,
-    frequency: u64,
-    symbols_total: u64,
-    logs: &Logs,
-) -> i64 {
-    let p = i128::from(discount_ones);
-    let q = i128::from(discount_total);
-    let above = i128::from(count) * q - p;
-    let backoff = exponent_of(p, logs)
-        + exponent_of(i128::from(row_cells), logs)
-        + exponent_of(i128::from(frequency), logs);
-    if above <= 0 {
-        return backoff;
-    }
-    let hit = exponent_of(above, logs) + exponent_of(i128::from(symbols_total), logs);
-    log_add(hit, backoff, logs).0
-}
-
+/// The weight of a candidate, an integer and nothing else: `(count·q - p)·N + p·D·f`, which is the row's discounted
+/// count with the removed mass given back through the symbol's own share, multiplied through by `q·T·N`. Every candidate
+/// of a row shares that denominator, so two of them are compared by their weights as they are, and the price is the
+/// logarithm of the denominator minus the logarithm of the weight - a logarithm, which is the measurement, and not a
 /// division.
 fn weight_of(
     count: u32,
@@ -1307,8 +1161,8 @@ pub fn symbols_depth() {
         if (train.len() as u64) <= TALLY_REACH { "it fits" } else { "it does not fit" }
     );
     let mut row_counts: Vec<u32> = vec![0; symbols];
-    let mut weights: Vec<i64> = vec![0; symbols];
-    let mut exact_weights: Vec<i128> = vec![0; symbols];
+    let mut touched: Vec<usize> = Vec::new();
+    let mut weights: Vec<i128> = vec![0; symbols];
     let characters = held.len() as f64;
     let bytes = eval.len() as f64;
     let mut power: Vec<u64> = vec![1];
@@ -1446,24 +1300,6 @@ pub fn symbols_depth() {
         }
         let discount_ones = once;
         let discount_total = (once + 2 * twice).max(1);
-        let (ln2, ln2_terms) = ln2_fixed();
-        let logs = Logs {
-            reciprocals: reciprocals(200),
-            ln2,
-            inverse_ln2: (FIXED * FIXED) / ln2,
-        };
-        let check = std::env::var("CHECK").is_ok();
-        let (_, terms_at_one) = ln_one_plus(FIXED - 1, &logs.reciprocals);
-        let (_, terms_at_half) = ln_one_plus(FIXED / 2, &logs.reciprocals);
-        let (_, exp_terms) = log_add(FRACTION - 1, 0, &logs);
-        let mut moved = 0u64;
-        let mut worst_bits = 0.0f64;
-        let mut sum_bits = 0.0f64;
-        let mut compared = 0u64;
-        println!(
-            "FUNCTIONS|ln2 from 2·atanh(1/3)|{ln2_terms} terms|Q24 value {ln2}|ln(1+y) {terms_at_one} terms at y=1, {terms_at_half} at y=1/2|exp {exp_terms} terms at -ln2|price in {FRACTION} fractional bits|relative error of ln2 {:.2e}",
-            (ln2 as f64 / FIXED as f64 / std::f64::consts::LN_2 - 1.0).abs()
-        );
         let began = std::time::Instant::now();
         let mut bits = 0.0f64;
         let mut picks = 0usize;
@@ -1510,14 +1346,13 @@ pub fn symbols_depth() {
                     if fits {
                         let low = array_cells.partition_point(|cell| cell.0 < context * 128);
                         let high = array_cells.partition_point(|cell| cell.0 < (context + 1) * 128);
-                        for (symbol, count) in row_counts.iter_mut().enumerate() {
-                            let key = context * 128 + symbol as u64;
-                            *count = match array_cells[low..high]
-                                .binary_search_by_key(&key, |cell| cell.0)
-                            {
-                                Ok(found) => array_cells[low + found].1.value() as u32,
-                                Err(_) => 0,
-                            };
+                        for symbol in touched.drain(..) {
+                            row_counts[symbol] = 0;
+                        }
+                        for cell in &array_cells[low..high] {
+                            let symbol = (cell.0 & 127) as usize;
+                            row_counts[symbol] = cell.1.value() as u32;
+                            touched.push(symbol);
                         }
                     } else {
                         for (symbol, count) in row_counts.iter_mut().enumerate() {
@@ -1529,84 +1364,33 @@ pub fn symbols_depth() {
                         }
                     }
                     for (symbol, weight) in weights.iter_mut().enumerate() {
-                        *weight = price_exponent(
+                        *weight = weight_of(
                             row_counts[symbol],
                             discount_ones,
                             discount_total,
                             row_cells,
                             frequency[symbol],
                             symbols_total,
-                            &logs,
                         );
                     }
-                    let denominator_exponent =
-                        exponent_of(i128::from(discount_total), &logs)
-                            + exponent_of(i128::from(total), &logs)
-                            + exponent_of(i128::from(symbols_total), &logs);
-                    if check {
-                        let mut exact_target = 0i128;
-                        for (symbol, cell) in exact_weights.iter_mut().enumerate() {
-                            *cell = weight_of(
-                                row_counts[symbol],
-                                discount_ones,
-                                discount_total,
-                                row_cells,
-                                frequency[symbol],
-                                symbols_total,
-                            );
-                            if symbol == target {
-                                exact_target = *cell;
-                            }
-                        }
-                        let mut exact_better = 0u32;
-                        let mut log_better = 0u32;
-                        for (symbol, cell) in exact_weights.iter().enumerate() {
-                            if symbol == target {
-                                continue;
-                            }
-                            if *cell > exact_target || (*cell == exact_target && symbol < target) {
-                                exact_better += 1;
-                            }
-                            if weights[symbol] > weights[target]
-                                || (weights[symbol] == weights[target] && symbol < target)
-                            {
-                                log_better += 1;
-                            }
-                        }
-                        if exact_better != log_better {
-                            moved += 1;
-                        }
-                        let exact_denominator = i128::from(discount_total)
-                            * i128::from(total)
-                            * i128::from(symbols_total);
-                        let log_cost =
-                            (denominator_exponent - weights[target]) as f64 / FRACTION as f64;
-                        let exact_cost = if exact_target > 0 {
-                            (exact_denominator as f64).log2() - (exact_target as f64).log2()
-                        } else {
-                            (symbols_total as f64).log2()
-                        };
-                        let deviation = (log_cost - exact_cost).abs();
-                        if deviation > worst_bits {
-                            worst_bits = deviation;
-                        }
-                        sum_bits += deviation;
-                        compared += 1;
-                    }
-                    (weights[target], denominator_exponent)
+                    (
+                        weights[target],
+                        i128::from(discount_total) * i128::from(total) * i128::from(symbols_total),
+                    )
                 }
                 None => {
                     fell += 1;
                     for (symbol, weight) in weights.iter_mut().enumerate() {
-                        *weight = exponent_of(i128::from(frequency[symbol]), &logs);
+                        *weight = i128::from(frequency[symbol]);
                     }
-                    (
-                        weights[target],
-                        exponent_of(i128::from(symbols_total), &logs),
-                    )
+                    (weights[target], i128::from(symbols_total))
                 }
             };
-            let cost = (denominator - weight) as f64 / FRACTION as f64;
+            let cost = if weight > 0 {
+                (denominator as f64).log2() - (weight as f64).log2()
+            } else {
+                (symbols_total as f64).log2()
+            };
             bits += cost;
             let mut better = 0u32;
             for (symbol, other) in weights.iter().enumerate() {
@@ -1641,12 +1425,6 @@ pub fn symbols_depth() {
             cells_seen / measured.max(1) as u64,
             (measured as f64 / priced.max(1e-9)) as u64
         );
-        if check {
-            println!(
-                "ROUNDING|{depth}|{moved} of {compared} positions changed rank|worst {worst_bits:.4} bits|mean {:.6} bits",
-                sum_bits / compared.max(1) as f64
-            );
-        }
         println!(
             "MEMORY|depth {depth}|{}|the array is {table_bytes} bytes|the hash for the same rows would be {hash_would_be} bytes|{span} contexts of room|measured",
             if fits {
