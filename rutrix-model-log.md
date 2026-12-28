@@ -3866,3 +3866,38 @@ Smaller than the 4.03 the contaminated ground gave, and still the size of the wh
 
 The counts price is deterministic: the same text gives the same number, so it has no range; the size of the set it is
 priced on is the honest qualifier, and at order five that is 35,851 positions out of 99,995.
+
+## 133 - the ladder, and the verdict it carries
+
+Every number on the clean ground: the held-out hundred thousand characters with the positions whose context the
+learning text already contains left out (`CLEAN=1`), one cycle, `EMB=4`, `INJECT=1`, `BRANCH=0`, `PREHEAD=0`,
+`BATCH=64`, `D=16`, and the block's arm read after a hundred thousand positions (a mean of its last three points).
+
+| what | bits a symbol |
+| --- | --- |
+| uniform, `log2(255)` | 7.9944 |
+| the block on `main`, 100,000 positions | **7.1239** (range 0.0278) |
+| the block on `lane/symboldir129`, the same | 7.2548 (range 0.0857) |
+| the unigram alone | **5.2397** |
+| the counts, order 5, unseen contexts only | **4.4007** |
+| the counts, order 7, unseen contexts only | **3.4252** |
+
+**Seven defects were found and fixed today, every one of them real**: the counts path had no bigram, the counts price was
+not normalised, my own learning text carried the eval, the head's rows started identical so the block's gradient was
+exactly zero, `CLIP=0` was a zero step, the loop walked the corpus once, the cell weight was decided by a cell count.
+Each was measured before and after. After all of them the block is **1.88 bits behind the unigram**, which is symbol
+frequencies and nothing else.
+
+The symbol's row was then fixed as well: the alphabet went from one direction to 257, and the current symbol's share of
+the state it produces from 0.8% to 62%. The price **got worse**, by 0.117 bits at a hundred thousand positions with the
+ranges 0.028 and 0.086, so that is measured and not noise.
+
+**The verdict: this is not an eighth defect.** A shape that carries the symbol to the head and still cannot beat a
+unigram count is a shape that does not work, and repairing it further is spending on a design whose parts have each been
+made correct. Both branches are kept: `lane/symboldir129` for the row, `lane/stateprobe133` for the probe that measures
+what a symbol at each end of the window moves. The fix is proven to deliver the symbol and proven not to pay here, which
+is the kind of result a different shape can use.
+
+The review question, not the implementation: what would have to be different about the block for the price to reach a
+unigram's, given that the symbol now arrives, the branches are measured to the gain's scale, the step is the mean of
+sixty-four windows and the gradient through every added term is checked against finite differences.
