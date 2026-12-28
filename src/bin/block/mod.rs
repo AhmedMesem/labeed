@@ -129,32 +129,51 @@ struct Net {
     rank: usize,
     u: Vec<f64>,
     v: Vec<f64>,
+    /// **The step's divisor, two ways.** On the learned arm a cell's weight is `wcell`; `SQRTK=1` puts one over the
+    /// square root of the tap count in its place and `wcell` is not read at all. It is a field of the model and not a
+    /// global read at every step, so a test can build one arm and the other and check that the arm which does not read
+    /// `wcell` does not train it either.
+    sqrtk: bool,
 }
 
 impl Net {
+    /// **The weights, as one list.** Eleven lists of these fields used to be written out by hand in this file, and a
+    /// field added to the struct and forgotten in one of them was silently outside that path: `wcell` fell out of the
+    /// per-group budget and `GROUPNORM` panicked, and the bigram's `u` and `v` fell out of the batch's accumulation and
+    /// never learned. There is one order now, written here once, and every path that walks the weights walks this.
+    fn fields(&self) -> [&Vec<f64>; 13] {
+        [
+            &self.e, &self.w1, &self.w2, &self.wo, &self.head, &self.bias, &self.gain, &self.wcell,
+            &self.t, &self.wq, &self.wk, &self.u, &self.v,
+        ]
+    }
+    /// The same list, mutable. A field added to the struct stops this compiling until it is named here, and every path
+    /// below reads its list from this one place, so it cannot be named here and forgotten there.
+    fn fields_mut(&mut self) -> [&mut Vec<f64>; 13] {
+        [
+            &mut self.e,
+            &mut self.w1,
+            &mut self.w2,
+            &mut self.wo,
+            &mut self.head,
+            &mut self.bias,
+            &mut self.gain,
+            &mut self.wcell,
+            &mut self.t,
+            &mut self.wq,
+            &mut self.wk,
+            &mut self.u,
+            &mut self.v,
+        ]
+    }
     fn weights(&self) -> usize {
-        self.e.len()
-            + self.w1.len()
-            + self.w2.len()
-            + self.wo.len()
-            + self.head.len()
-            + self.gain.len()
-            + self.t.len()
-            + self.wq.len()
-            + self.bias.len()
-            + self.wcell.len()
-            + self.u.len()
-            + self.v.len()
-            + self.wk.len()
+        self.fields().iter().map(|field| field.len()).sum()
     }
     /// The fingerprint of the weights as they stand, so a run's first line names the point it started
     /// from and two seeds can be told apart before a single step.
     fn fingerprint(&self) -> String {
         let mut bytes = Vec::new();
-        for field in [
-            &self.e, &self.w1, &self.w2, &self.wo, &self.head, &self.bias, &self.gain, &self.wcell,
-            &self.t, &self.wq, &self.wk, &self.u, &self.v,
-        ] {
+        for field in self.fields() {
             for w in field {
                 bytes.extend_from_slice(&w.to_le_bytes());
             }
@@ -164,10 +183,7 @@ impl Net {
     /// The weights as one vector, in a fixed order, so a run can be written down and read back.
     fn flat(&self) -> Vec<f64> {
         let mut out = Vec::new();
-        for field in [
-            &self.e, &self.w1, &self.w2, &self.wo, &self.head, &self.bias, &self.gain, &self.wcell,
-            &self.t, &self.wq, &self.wk, &self.u, &self.v,
-        ] {
+        for field in self.fields() {
             out.extend_from_slice(field);
         }
         out
@@ -182,21 +198,7 @@ impl Net {
             ));
         }
         let mut at = 0usize;
-        for field in [
-            &mut self.e,
-            &mut self.w1,
-            &mut self.w2,
-            &mut self.wo,
-            &mut self.head,
-            &mut self.bias,
-            &mut self.gain,
-            &mut self.wcell,
-            &mut self.t,
-            &mut self.wq,
-            &mut self.wk,
-            &mut self.u,
-            &mut self.v,
-        ] {
+        for field in self.fields_mut() {
             let end = at + field.len();
             field.copy_from_slice(&flat[at..end]);
             at = end;
@@ -204,11 +206,8 @@ impl Net {
         Ok(())
     }
     fn nonzero(&self) -> usize {
-        [
-            &self.e, &self.w1, &self.w2, &self.wo, &self.head, &self.bias, &self.gain, &self.wcell,
-            &self.t, &self.wq, &self.wk, &self.u, &self.v,
-        ]
-        .iter()
+        self.fields()
+            .iter()
         .map(|v| v.iter().filter(|w| **w != 0.0).count())
         .sum()
     }
@@ -235,23 +234,36 @@ impl Grads {
     /// **One sample's gradient added at a weight.** A step is the mean of `BATCH` windows, so the loop adds each
     /// window's gradient here and divides once, instead of stepping on a single window and letting its noise be the step.
     fn add_scaled(&mut self, other: &Grads, by: f64) {
-        for (mine, theirs) in [
-            (&mut self.e, &other.e),
-            (&mut self.w1, &other.w1),
-            (&mut self.w2, &other.w2),
-            (&mut self.wo, &other.wo),
-            (&mut self.head, &other.head),
-            (&mut self.bias, &other.bias),
-            (&mut self.gain, &other.gain),
-            (&mut self.wcell, &other.wcell),
-            (&mut self.t, &other.t),
-            (&mut self.wq, &other.wq),
-            (&mut self.wk, &other.wk),
-        ] {
+        for (mine, theirs) in self.fields_mut().into_iter().zip(other.fields()) {
             for (a, b) in mine.iter_mut().zip(theirs.iter()) {
                 *a += b * by;
             }
         }
+    }
+    /// **The gradient, as one list.** The same rule as the weights: the batch's accumulation, its division, the clip's
+    /// norm, the per-group budget and the step all walk these fields, and they walk them from here.
+    fn fields(&self) -> [&Vec<f64>; 13] {
+        [
+            &self.e, &self.w1, &self.w2, &self.wo, &self.head, &self.bias, &self.gain, &self.wcell,
+            &self.t, &self.wq, &self.wk, &self.u, &self.v,
+        ]
+    }
+    fn fields_mut(&mut self) -> [&mut Vec<f64>; 13] {
+        [
+            &mut self.e,
+            &mut self.w1,
+            &mut self.w2,
+            &mut self.wo,
+            &mut self.head,
+            &mut self.bias,
+            &mut self.gain,
+            &mut self.wcell,
+            &mut self.t,
+            &mut self.wq,
+            &mut self.wk,
+            &mut self.u,
+            &mut self.v,
+        ]
     }
 
     fn zeros(net: &Net) -> Grads {
@@ -354,30 +366,25 @@ fn eps() -> f64 {
     })
 }
 
-/// The normalisation: the row's mean and spread taken out and the gain put back.
-fn norm_forward(x: &[f64], gain: &[f64]) -> (Vec<f64>, f64) {
+/// The normalisation: the row's mean and spread taken out and the gain put back. It hands back the row it produced, the
+/// inverse spread it took, and the row the spread was taken on before the gain, which the backward pass needs and cannot
+/// recover by dividing: at a gain of zero the gained row is zero and the division has nothing to give back.
+fn norm_forward(x: &[f64], gain: &[f64]) -> (Vec<f64>, f64, Vec<f64>) {
     let n = x.len() as f64;
     let mean = x.iter().sum::<f64>() / n;
     let var = x.iter().map(|v| (v - mean) * (v - mean)).sum::<f64>() / n;
     let inv = 1.0 / (var + eps()).sqrt();
-    let z: Vec<f64> = x
-        .iter()
-        .zip(gain.iter())
-        .map(|(v, g)| g * (v - mean) * inv)
-        .collect();
-    (z, inv)
+    let row: Vec<f64> = x.iter().map(|v| (v - mean) * inv).collect();
+    let z: Vec<f64> = row.iter().zip(gain.iter()).map(|(y, g)| g * y).collect();
+    (z, inv, row)
 }
 
-/// The normalisation backwards, into the input's gradient and the gain's. `z` is the row the
-/// forward pass returned, which is the gain already applied, so the row the spread was taken on is
-/// `z / gain` and every term below is written in that row and not in the gained one.
-fn norm_backward(dy: &[f64], z: &[f64], gain: &[f64], inv: f64, dx: &mut [f64], dgain: &mut [f64]) {
+/// The normalisation backwards, into the input's gradient and the gain's. `row` is the row the spread was taken on,
+/// handed in by the forward pass; the gained row is `gain * row`, so recovering the row by dividing gives nothing back at
+/// a gain of zero and the weight's own gradient would stop there for good.
+fn norm_backward(dy: &[f64], row: &[f64], gain: &[f64], inv: f64, dx: &mut [f64], dgain: &mut [f64]) {
     let n = dy.len() as f64;
-    let u: Vec<f64> = z
-        .iter()
-        .zip(gain.iter())
-        .map(|(z, g)| if *g == 0.0 { *z } else { z / g })
-        .collect();
+    let u = row;
     let du: Vec<f64> = dy.iter().zip(gain.iter()).map(|(d, g)| d * g).collect();
     for (dg, (ui, di)) in dgain.iter_mut().zip(u.iter().zip(dy.iter())) {
         *dg += ui * di;
@@ -393,14 +400,7 @@ fn norm_backward(dy: &[f64], z: &[f64], gain: &[f64], inv: f64, dx: &mut [f64], 
 /// step that reads one row adds; `SQRTK=1` divides by the square root instead, which keeps the sum's variance the same
 /// from one step to the next, the way the attention's own `1/sqrt(d)` does. One function for the forward and the backward,
 /// so the derivative cannot be of a different function than the one the pass computes.
-fn sqrtk() -> bool {
-    static SQRT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *SQRT.get_or_init(|| std::env::var("SQRTK").is_ok())
-}
-
-fn step_scale(taps: usize) -> f64 {
-    static SQRT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let root = *SQRT.get_or_init(|| std::env::var("SQRTK").is_ok());
+fn step_scale(taps: usize, root: bool) -> f64 {
     let taps = taps.max(1) as f64;
     if root { 1.0 / taps.sqrt() } else { 1.0 / taps }
 }
@@ -421,8 +421,8 @@ fn conv_forward(net: &Net, step: &Step) -> Vec<f64> {
     for (k, row) in step.rows.iter().enumerate() {
         // **The divisor, two ways.** On this main the weight of a cell is learned (`wcell`); `SQRTK=1` puts the critic's
         // rule in its place, one over the square root of the tap count, so the two can be priced against each other.
-        let scale = if sqrtk() {
-            step_scale(step.len())
+        let scale = if net.sqrtk {
+            step_scale(step.len(), true)
         } else {
             net.wcell[step.cells[k]]
         };
@@ -470,8 +470,8 @@ fn conv_backward(
     for (k, row) in step.rows.iter().enumerate() {
         // **The divisor, two ways.** On this main the weight of a cell is learned (`wcell`); `SQRTK=1` puts the critic's
         // rule in its place, one over the square root of the tap count, so the two can be priced against each other.
-        let scale = if sqrtk() {
-            step_scale(step.len())
+        let scale = if net.sqrtk {
+            step_scale(step.len(), true)
         } else {
             net.wcell[step.cells[k]]
         };
@@ -479,13 +479,17 @@ fn conv_backward(
         let tap = &mut dtaps[k];
         let mut dscale = 0.0f64;
         for (i, dyi) in dy.iter().enumerate() {
-            // The weight's own gradient is the contraction before the weight scaled it.
-            let raw: f64 = net.t[base + i * d..base + i * d + d]
-                .iter()
-                .zip(row.iter())
-                .map(|(a, b)| a * b)
-                .sum();
-            dscale += dyi * raw;
+            // **The weight's own gradient, only where the forward read it.** `SQRTK=1` divides by the square root of the
+            // tap count instead of by a cell's weight, so a gradient written into `wcell` on that arm is a gradient of a
+            // function the forward pass did not compute: the weight would be walked by noise for the whole run.
+            if !net.sqrtk {
+                let raw: f64 = net.t[base + i * d..base + i * d + d]
+                    .iter()
+                    .zip(row.iter())
+                    .map(|(a, b)| a * b)
+                    .sum();
+                dscale += dyi * raw;
+            }
             let moved = dyi * scale;
             if moved == 0.0 {
                 continue;
@@ -495,7 +499,9 @@ fn conv_backward(
                 tap[j] += moved * net.t[base + i * d + j];
             }
         }
-        dwcell[step.cells[k]] += dscale;
+        if !net.sqrtk {
+            dwcell[step.cells[k]] += dscale;
+        }
     }
 }
 
@@ -503,25 +509,34 @@ fn conv_backward(
 struct Cache {
     codes: Vec<u32>,
     z: Vec<f64>,
+    /// The same rows before the gain was put back, which is the row the spread was taken on: the backward pass needs it
+    /// and cannot recover it from the gained row at a gain of zero.
+    rows: Vec<f64>,
     inv: Vec<f64>,
     alpha: Vec<f64>,
     o: Vec<f64>,
     ff: Vec<f64>,
+    ff_row: Vec<f64>,
     ff_inv: f64,
-    /// The attention's contribution per position after it was measured to the gain's scale, and the inverse spread it
-    /// took, so the backward goes through the measure instead of treating it as the identity.
-    branch: Vec<f64>,
+    /// The attention's contribution per position as it was before the measure, and the inverse spread the measure took,
+    /// so the backward goes through it instead of treating it as the identity.
+    branch_row: Vec<f64>,
     branch_inv: Vec<f64>,
-    /// The feed-forward's contribution after the same measure.
-    feed_norm: Vec<f64>,
+    /// The feed-forward's contribution the same way.
+    feed_row: Vec<f64>,
     feed_inv: f64,
     u: Vec<f64>,
     steps: Vec<Step>,
     hn: Vec<f64>,
+    hn_row: Vec<f64>,
     hn_inv: f64,
     /// The state's normalisation between two cycles: how many steps were recorded before it, the row it produced and the
     /// inverse spread it took, so the backward pass goes through it instead of treating it as the identity.
     norms: Vec<(usize, Vec<f64>, f64)>,
+    /// **The squashing, kept.** `SQUASH=1` applies `tanh` to the state at the end of every cycle, and its derivative
+    /// `1 - tanh(x)^2` is not the identity: a backward pass that does not carry it is the derivative of a linear cycle
+    /// the forward pass never ran. Recorded as the state after the squashing and how many steps it followed.
+    squashed: Vec<(usize, Vec<f64>)>,
     logits: Vec<f64>,
     /// The distance the state moved across each cycle, so a run says whether the repetition is settling, drifting or
     /// exploding instead of leaving it to be inferred from the price.
@@ -627,6 +642,7 @@ fn forward(net: &Net, codes: &[u32], prior: Option<&[f64]>) -> Cache {
     let l = codes.len();
     let mut x = vec![0.0f64; l * d];
     let mut z = vec![0.0f64; l * d];
+    let mut rows = vec![0.0f64; l * d];
     let mut inv = vec![0.0f64; l];
     for (q, code) in codes.iter().enumerate() {
         let e = &net.e[*code as usize * d..*code as usize * d + d];
@@ -640,8 +656,9 @@ fn forward(net: &Net, codes: &[u32], prior: Option<&[f64]>) -> Cache {
         for (slot, (a, b)) in row.iter_mut().zip(e.iter().zip(p.iter())) {
             *slot = a / en + b / pn;
         }
-        let (zi, iv) = norm_forward(row, &net.gain);
+        let (zi, iv, yi) = norm_forward(row, &net.gain);
         z[q * d..q * d + d].copy_from_slice(&zi);
+        rows[q * d..q * d + d].copy_from_slice(&yi);
         inv[q] = iv;
     }
     let r = ranges(net.cells);
@@ -655,7 +672,7 @@ fn forward(net: &Net, codes: &[u32], prior: Option<&[f64]>) -> Cache {
     let mut alpha = vec![0.0f64; l * l];
     let mut h = vec![0.0f64; l * d];
     let mut o = vec![0.0f64; l * d];
-    let mut branch_all = vec![0.0f64; l * d];
+    let mut branch_row_all = vec![0.0f64; l * d];
     let mut branch_inv_all = vec![0.0f64; l];
     for q in 0..l {
         let gq = z[q * d..q * d + d].to_vec();
@@ -697,12 +714,12 @@ fn forward(net: &Net, codes: &[u32], prior: Option<&[f64]>) -> Cache {
         // **The branch at the gain's scale before it is added.** The attention's contribution was 0.24% of the row's
         // energy and the feed-forward's 0.38%: the block was a raw sum with two branches along for the ride. Each is
         // measured to the scale the gain already sets, so it stands beside the residual instead of under it.
-        let (branch, branch_inv) = if net.branch {
+        let (branch, branch_inv, branch_row) = if net.branch {
             norm_forward(&projected, &net.gain)
         } else {
-            (projected.clone(), 1.0)
+            (projected.clone(), 1.0, projected.clone())
         };
-        branch_all[q * d..q * d + d].copy_from_slice(&branch);
+        branch_row_all[q * d..q * d + d].copy_from_slice(&branch_row);
         branch_inv_all[q] = branch_inv;
         for (slot, (a, b)) in h[q * d..q * d + d]
             .iter_mut()
@@ -725,7 +742,7 @@ fn forward(net: &Net, codes: &[u32], prior: Option<&[f64]>) -> Cache {
     }
     // The feed-forward at the position being read: two layers with the nonlinearity between them.
     let last_in = h[(l - 1) * d..l * d].to_vec();
-    let (ff, ff_inv) = norm_forward(&last_in, &net.gain);
+    let (ff, ff_inv, ff_row) = norm_forward(&last_in, &net.gain);
     let mut u = vec![0.0f64; net.hidden];
     for (k, slot) in u.iter_mut().enumerate() {
         let row = &net.w1[k * d..k * d + d];
@@ -789,10 +806,10 @@ fn forward(net: &Net, codes: &[u32], prior: Option<&[f64]>) -> Cache {
                 .sum::<f64>()
         })
         .collect();
-    let (feed_norm, feed_inv) = if net.branch {
+    let (feed_norm, feed_inv, feed_row) = if net.branch {
         norm_forward(&feed, &net.gain)
     } else {
-        (feed.clone(), 1.0)
+        (feed.clone(), 1.0, feed.clone())
     };
     for (slot, v) in state.iter_mut().zip(feed_norm.iter()) {
         *slot += v;
@@ -807,6 +824,7 @@ fn forward(net: &Net, codes: &[u32], prior: Option<&[f64]>) -> Cache {
     let mut steps: Vec<Step> = Vec::new();
     let mut drift: Vec<f64> = Vec::new();
     let mut norms: Vec<(usize, Vec<f64>, f64)> = Vec::new();
+    let mut squashed: Vec<(usize, Vec<f64>)> = Vec::new();
     for cycle in 0..net.cycles {
         let before = state.clone();
         let only = net.mode;
@@ -970,8 +988,8 @@ fn forward(net: &Net, codes: &[u32], prior: Option<&[f64]>) -> Cache {
         // The state's own scale put back between two cycles, with the gain the block already holds, so it costs no
         // weight: the squashing function bounded the value and lost; a scale does not bound anything, it re-measures.
         if net.norm_state {
-            let (scaled, inv) = norm_forward(&state, &net.gain);
-            norms.push((steps.len(), scaled.clone(), inv));
+            let (scaled, inv, row) = norm_forward(&state, &net.gain);
+            norms.push((steps.len(), row, inv));
             state.copy_from_slice(&scaled);
         }
         // The one nonlinearity inside the cycle, and the only thing that can make two cycles a different function from
@@ -980,6 +998,7 @@ fn forward(net: &Net, codes: &[u32], prior: Option<&[f64]>) -> Cache {
             for value in state.iter_mut() {
                 *value = phi(*value);
             }
+            squashed.push((steps.len(), state.clone()));
         }
     }
     if tracing() {
@@ -991,8 +1010,8 @@ fn forward(net: &Net, codes: &[u32], prior: Option<&[f64]>) -> Cache {
     // **The state as it stands, or measured once more.** The row is normalised on the way in, and the state before the
     // head is measured again. Skipping the second measure was the candidate: on 2,191 positions it prices 8.3926 after
     // 4,000 steps against 7.8905 with it, so the measure stays and `PREHEAD=1` is the arm that leaves it out.
-    let (hn, hn_inv) = if net.prehead {
-        (state.clone(), 1.0)
+    let (hn, hn_inv, hn_row) = if net.prehead {
+        (state.clone(), 1.0, state.clone())
     } else {
         norm_forward(&state, &net.gain)
     };
@@ -1050,20 +1069,24 @@ fn forward(net: &Net, codes: &[u32], prior: Option<&[f64]>) -> Cache {
     Cache {
         codes: codes.to_vec(),
         z,
+        rows,
         inv,
         alpha,
         o,
         ff,
+        ff_row,
         ff_inv,
-        branch: branch_all,
+        branch_row: branch_row_all,
         branch_inv: branch_inv_all,
-        feed_norm,
+        feed_row,
         feed_inv,
         u,
         steps,
         hn,
+        hn_row,
         hn_inv,
         norms,
+        squashed,
         logits,
         drift,
     }
@@ -1136,7 +1159,7 @@ fn loss_and_grads(
     let mut dstate = mat_tvec(&net.head, &dz, d);
     if !net.prehead {
         let mut dhn = vec![0.0f64; d];
-        norm_backward(&dstate, &cache.hn, &net.gain, cache.hn_inv, &mut dhn, &mut g.gain);
+        norm_backward(&dstate, &cache.hn_row, &net.gain, cache.hn_inv, &mut dhn, &mut g.gain);
         dstate = dhn;
     }
     // The cycle backwards, one step at a time.
@@ -1146,17 +1169,28 @@ fn loss_and_grads(
     // work of a step are bounded by that number and not by how many times the cycle was repeated: a
     // step further back than `kept` is a constant to this prediction and carries no gradient.
     let mut norm_at = cache.norms.len();
+    let mut squash_at = cache.squashed.len();
     for (back, t) in (0..cache.steps.len()).rev().enumerate() {
         if back >= kept {
             break;
+        }
+        // **The squashing backwards.** `tanh` was applied to the whole state after this cycle's last step, so the
+        // gradient that arrives at the state passes through its derivative `1 - tanh(x)^2` first, and only then through
+        // the normalisation the forward pass took before it.
+        while squash_at > 0 && cache.squashed[squash_at - 1].0 == t + 1 {
+            let (_, after) = &cache.squashed[squash_at - 1];
+            for (d, s) in dstate.iter_mut().zip(after.iter()) {
+                *d *= 1.0 - s * s;
+            }
+            squash_at -= 1;
         }
         // The normalisation between two cycles is not the identity, so the gradient that arrives at the row it produced
         // is taken back through it: into the state before it and into the `gain` it used. Leaving it out would make the
         // analytic gradient the derivative of a different function than the one the forward pass computes.
         while norm_at > 0 && cache.norms[norm_at - 1].0 == t + 1 {
-            let (_, z, inv) = &cache.norms[norm_at - 1];
+            let (_, row, inv) = &cache.norms[norm_at - 1];
             let mut through = vec![0.0f64; d];
-            norm_backward(&dstate, z, &net.gain, *inv, &mut through, &mut g.gain);
+            norm_backward(&dstate, row, &net.gain, *inv, &mut through, &mut g.gain);
             dstate = through;
             norm_at -= 1;
         }
@@ -1168,6 +1202,13 @@ fn loss_and_grads(
         };
         for (slot, v) in dy.iter_mut().zip(dstep[t].iter()) {
             *slot += v;
+        }
+        // **The step's own squashing.** `SQUASH=2` puts `tanh` on the step's output inside `conv_forward`, so the
+        // gradient of that output passes through `1 - y^2` before it reaches the tensor and the taps.
+        if net.squash == 2 && !cache.steps[t].product {
+            for (d, y) in dy.iter_mut().zip(cache.steps[t].out.iter()) {
+                *d *= 1.0 - y * y;
+            }
         }
         let mut dtaps = vec![vec![0.0f64; d]; cache.steps[t].len()];
         conv_backward(net, &cache.steps[t], &dy, &mut g.t, &mut dtaps, &mut g.wcell);
@@ -1196,7 +1237,7 @@ fn loss_and_grads(
     let mut dlast = dstate.clone();
     let mut dfeed = vec![0.0f64; d];
     if net.branch {
-        norm_backward(&dstate, &cache.feed_norm, &net.gain, cache.feed_inv, &mut dfeed, &mut g.gain);
+        norm_backward(&dstate, &cache.feed_row, &net.gain, cache.feed_inv, &mut dfeed, &mut g.gain);
     } else {
         dfeed.copy_from_slice(&dstate);
     }
@@ -1220,7 +1261,7 @@ fn loss_and_grads(
             dff[i] += dk * net.w1[k * d + i];
         }
     }
-    norm_backward(&dff, &cache.ff, &net.gain, cache.ff_inv, &mut dlast, &mut g.gain);
+    norm_backward(&dff, &cache.ff_row, &net.gain, cache.ff_inv, &mut dlast, &mut g.gain);
     // **The residual, added and not written over.** The cycle's first step reads the last row of the
     // window at distance zero, so `dh` already holds a contribution there and the head's path adds
     // to it instead of replacing it.
@@ -1244,7 +1285,7 @@ fn loss_and_grads(
         if net.branch {
             norm_backward(
                 &dq,
-                &cache.branch[q * d..q * d + d],
+                &cache.branch_row[q * d..q * d + d],
                 &net.gain,
                 cache.branch_inv[q],
                 &mut dproj,
@@ -1351,7 +1392,7 @@ fn loss_and_grads(
         let mut drow = dh[q * d..q * d + d].to_vec();
         norm_backward(
             &dzq[q * d..q * d + d],
-            &cache.z[q * d..q * d + d],
+            &cache.rows[q * d..q * d + d],
             &net.gain,
             cache.inv[q],
             &mut drow,
@@ -2227,6 +2268,7 @@ pub fn run() {
         rank,
         u: (0..alphabet * rank).map(|i| spark(seed, 8, i)).collect(),
         v: (0..alphabet * rank).map(|i| spark(seed, 9, i)).collect(),
+        sqrtk: std::env::var("SQRTK").is_ok(),
     };
     // **How much of the row the symbol is.** The code's numbers reach a few hundredths and the positional encoding's
     // reach a few units, so at one the symbol was a twentieth of the row and the model read the place and not the
@@ -2464,18 +2506,7 @@ pub fn run() {
         }
         here_loss /= taken as f64;
         let by = 1.0 / taken as f64;
-        for field in [
-            &mut g.e,
-            &mut g.w1,
-            &mut g.w2,
-            &mut g.wo,
-            &mut g.head,
-            &mut g.gain,
-            &mut g.wcell,
-            &mut g.t,
-            &mut g.wq,
-            &mut g.wk,
-        ] {
+        for field in g.fields_mut() {
             for value in field.iter_mut() {
                 *value *= by;
             }
@@ -2510,10 +2541,7 @@ pub fn run() {
         }
         // The clip: the norm of the whole gradient, cut at `clip` before anything moves.
         let mut norm = 0.0f64;
-        for field in [
-            &g.e, &g.w1, &g.w2, &g.wo, &g.head, &g.bias, &g.gain, &g.wcell, &g.t, &g.wq, &g.wk, &g.u,
-            &g.v,
-        ] {
+        for field in g.fields() {
             norm += field.iter().map(|d| d * d).sum::<f64>();
         }
         let norm = norm.sqrt();
@@ -2572,10 +2600,7 @@ pub fn run() {
         };
         let step_size = rate * shrink * walked;
         let mut per_group: Vec<f64> = if groupnorm {
-            [
-                &g.e, &g.w1, &g.w2, &g.wo, &g.head, &g.bias, &g.gain, &g.wcell, &g.t, &g.wq, &g.wk,
-                &g.u, &g.v,
-            ]
+            g.fields()
             .iter()
             .map(|field| {
                 let length = field.iter().map(|d| d * d).sum::<f64>().sqrt();
@@ -2591,23 +2616,11 @@ pub fn run() {
         if groupnorm && prior_on && !per_group.is_empty() {
             per_group[4] = 1.0;
         }
-        for (group, (w, grad)) in [
-            (&mut net.e, &g.e),
-            (&mut net.w1, &g.w1),
-            (&mut net.w2, &g.w2),
-            (&mut net.wo, &g.wo),
-            (&mut net.head, &g.head),
-            (&mut net.bias, &g.bias),
-            (&mut net.gain, &g.gain),
-            (&mut net.wcell, &g.wcell),
-            (&mut net.t, &g.t),
-            (&mut net.wq, &g.wq),
-            (&mut net.wk, &g.wk),
-            (&mut net.u, &g.u),
-            (&mut net.v, &g.v),
-        ]
-        .into_iter()
-        .enumerate()
+        for (group, (w, grad)) in net
+            .fields_mut()
+            .into_iter()
+            .zip(g.fields())
+            .enumerate()
         {
             let share = if groupnorm { per_group[group] } else { 1.0 };
             for (weight, d) in w.iter_mut().zip(grad.iter()) {
@@ -2891,6 +2904,57 @@ mod tests {
             rank: 0,
             u: Vec::new(),
             v: Vec::new(),
+            sqrtk: false,
+        }
+    }
+
+    /// **A field the accumulation forgets.** `add_scaled` sums one window's gradient into the batch's, and the list of
+    /// fields it walks is written by hand: the bigram's `u` and `v` were missing from it, so their gradient was built at
+    /// every window and dropped before the step, and the two tables were a fixed random projection wearing the name of a
+    /// learned relation. This test fills every field with a known number, accumulates it, and asks each field whether it
+    /// arrived. The destructuring names every field without `..`, so a field added to `Grads` stops this compiling until
+    /// it is named here, and a field named here and forgotten in `add_scaled` fails the assert.
+    #[test]
+    fn every_gradient_field_is_accumulated() {
+        let mut net = tiny(true);
+        net.rank = 2;
+        net.u = vec![0.0; net.alphabet * net.rank];
+        net.v = vec![0.0; net.alphabet * net.rank];
+        let mut one = Grads::zeros(&net);
+        {
+            let Grads { e, w1, w2, wo, head, bias, gain, wcell, t, wq, wk, u, v } = &mut one;
+            for field in [e, w1, w2, wo, head, bias, gain, wcell, t, wq, wk, u, v] {
+                for value in field.iter_mut() {
+                    *value = 1.0;
+                }
+            }
+        }
+        let mut sum = Grads::zeros(&net);
+        sum.add_scaled(&one, 2.0);
+        let Grads { e, w1, w2, wo, head, bias, gain, wcell, t, wq, wk, u, v } = &sum;
+        for (name, field) in [
+            ("e", e),
+            ("w1", w1),
+            ("w2", w2),
+            ("wo", wo),
+            ("head", head),
+            ("bias", bias),
+            ("gain", gain),
+            ("wcell", wcell),
+            ("t", t),
+            ("wq", wq),
+            ("wk", wk),
+            ("u", u),
+            ("v", v),
+        ] {
+            assert!(
+                !field.is_empty(),
+                "{name} has no length in this model, so the test proves nothing about it"
+            );
+            assert!(
+                field.iter().all(|value| *value == 2.0),
+                "{name} was not added by add_scaled"
+            );
         }
     }
 
@@ -3013,6 +3077,9 @@ mod tests {
         worst = worst.max(probe(net, "bias", &g.bias, |n, i, d| n.bias[i] += d));
         worst = worst.max(probe(net, "gain", &g.gain, |n, i, d| n.gain[i] += d));
         worst = worst.max(probe(net, "tensor", &g.t, |n, i, d| n.t[i] += d));
+        if !net.sqrtk {
+            worst = worst.max(probe(net, "cell weight", &g.wcell, |n, i, d| n.wcell[i] += d));
+        }
         if net.rank > 0 {
             worst = worst.max(probe(net, "bigram u", &g.u, |n, i, d| n.u[i] += d));
             worst = worst.max(probe(net, "bigram v", &g.v, |n, i, d| n.v[i] += d));
@@ -3030,6 +3097,58 @@ mod tests {
     fn the_gradient_is_the_derivative_of_the_loss() {
         check_arm(false);
         check_arm(true);
+    }
+
+    /// **The squashing is a function, so its derivative is too.** `SQUASH=1` puts `tanh` on the state at the end of a
+    /// cycle and `SQUASH=2` on each step's output; a backward pass that treats either as the identity is the derivative
+    /// of a linear model the forward pass did not run, and the numeric probe says so on every weight below it.
+    #[test]
+    fn the_gradient_holds_through_the_squash() {
+        for squash in [1usize, 2] {
+            let mut net = tiny(false);
+            net.squash = squash;
+            net.cycles = 2;
+            // The state is kept small enough that `tanh` is not on its flat top: at saturation `1 - y^2` is a thousandth
+            // of the gradient and a probe of either derivative would compare two numbers that are both noise.
+            net.inject = 0.1;
+            check_net(&net, false);
+        }
+    }
+
+    /// **The arm that does not read a cell's weight does not train it.** `SQRTK=1` divides a step by the square root of
+    /// its tap count and never reads `wcell`; a backward pass that writes into `wcell` anyway walks a weight that the
+    /// forward pass does not use, which is a gradient of another function and, with the group budget on, a step taken on
+    /// noise.
+    #[test]
+    fn the_arm_that_does_not_read_a_cell_weight_does_not_train_it() {
+        let codes = [0u32, 1, 2, 0];
+        let teacher = [0.5, 0.3, 0.2];
+        let mut rooted = tiny(false);
+        rooted.sqrtk = true;
+        let (_, g) = loss_and_grads(&rooted, &codes, 1, &teacher, 0.3, usize::MAX, None);
+        assert!(
+            g.wcell.iter().all(|d| *d == 0.0),
+            "the square-root arm wrote a gradient into a weight it never reads: {:?}",
+            g.wcell
+        );
+        let mut learned = tiny(false);
+        learned.sqrtk = false;
+        let (_, g) = loss_and_grads(&learned, &codes, 1, &teacher, 0.3, usize::MAX, None);
+        assert!(
+            g.wcell.iter().any(|d| *d != 0.0),
+            "the arm that reads the cell's weight wrote no gradient into it"
+        );
+    }
+
+    /// **A gain of zero is a weight the backward pass must still see.** The row the spread was taken on used to be
+    /// recovered by dividing the gained row by the gain, and at a gain of zero that division has nothing to give back:
+    /// the weight's own gradient is zero at every step after it, so the weight can never leave zero. The forward pass
+    /// hands the row over instead, and the numeric probe asks for it.
+    #[test]
+    fn the_normalisation_keeps_its_gradient_at_a_zero_gain() {
+        let mut net = tiny(false);
+        net.gain[1] = 0.0;
+        check_net(&net, false);
     }
 
     /// The state normalised between two cycles: the backward pass has to go through it. A straight-through identity
