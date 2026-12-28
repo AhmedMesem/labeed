@@ -322,13 +322,14 @@ impl Model {
             seq,
             alphabet,
             bound: lattice_bound(alphabet),
-            // **The lift is not linear.** Four numbers projected straight onto the width is a map of rank four however wide
-            // the model is, so the four go through a hidden row of sixteen with a squashing function and only then onto the
-            // width: `4 -> 16 -> d` costs 4*16 + 16 + 16*d + d weights, which is 1,168 at `d = 64` against the learned
-            // table's 7,424 at 116 symbols.
-            pw1: (0..16 * 4).map(|i| spark(seed, 8, i) * 0.5).collect(),
-            pc1: vec![0.0; 16],
-            pw2: (0..d * 16).map(|i| spark(seed, 9, i) * 0.5).collect(),
+            // **The lift is not linear, and its hidden row is the cap.** Four numbers projected straight onto the width is a
+            // map of rank four however wide the model is, so the four go through a hidden row with a squashing function and
+            // only then onto the width. A lift `4 -> h -> d` cannot be wider than `h`: measured on enpt at 116 symbols and
+            // d 64, the rank of the symbol space is 17 at h 16, 32 at h 32, and 64 at h 64, which is the whole width. The
+            // row is 64, and the lift costs 4*64 + 64 + 64*64 + 64 = 4,480 weights against the table's 7,424.
+            pw1: (0..64 * 4).map(|i| spark(seed, 8, i) * 0.5).collect(),
+            pc1: vec![0.0; 64],
+            pw2: (0..d * 64).map(|i| spark(seed, 9, i) * 0.5).collect(),
             pc2: vec![0.0; d],
             head: (0..alphabet * d).map(|i| spark(seed, 2, i) * scale).collect(),
             gf: vec![1.0; d],
@@ -392,7 +393,7 @@ impl Model {
 
     /// The hidden row the point is lifted through, kept in one place so the backward pass reads the same numbers.
     fn lift_hidden(&self, point: &[f64; 4]) -> Vec<f64> {
-        (0..16)
+        (0..64)
             .map(|k| {
                 (self.pw1[k * 4..k * 4 + 4]
                     .iter()
@@ -408,9 +409,9 @@ impl Model {
     /// The four numbers of the point lifted onto the model's width through a hidden row and a squashing function.
     fn lift(&self, point: &[f64; 4]) -> Vec<f64> {
         let hidden = self.lift_hidden(point);
-        (0..self.pw2.len() / 16)
+        (0..self.pw2.len() / 64)
             .map(|i| {
-                self.pw2[i * 16..i * 16 + 16]
+                self.pw2[i * 64..i * 64 + 64]
                     .iter()
                     .zip(hidden.iter())
                     .map(|(w, v)| w * v)
@@ -818,11 +819,11 @@ fn loss_and_grads(model: &Model, codes: &[u32]) -> (f64, usize, Grads) {
             let hidden = model.lift_hidden(&point);
             let dvalue = dx[p * d + i];
             for (k, h) in hidden.iter().enumerate() {
-                g.pw2[i * 16 + k] += dvalue * h;
+                g.pw2[i * 64 + k] += dvalue * h;
             }
             g.pc2[i] += dvalue;
             for (k, h) in hidden.iter().enumerate() {
-                let dh = dvalue * model.pw2[i * 16 + k] * (1.0 - h * h);
+                let dh = dvalue * model.pw2[i * 64 + k] * (1.0 - h * h);
                 g.pc1[k] += dh;
                 for (m, value) in point.iter().enumerate() {
                     g.pw1[k * 4 + m] += dh * value;
