@@ -1288,6 +1288,223 @@ pub fn dimensions() {
 }
 
 
+/// The whole eval priced under one rule, so the number can stand beside the counter's bits a byte: a position whose
+/// two words before it and whose own word are in the vocabulary is priced by the two-word chain; a position whose
+/// word is in the vocabulary but whose context is not is priced by the word's own frequency over the corpus's words;
+/// a word the vocabulary does not hold is priced character by character out of the corpus's own character counts; and
+/// every space between two words is priced the same way, out of the corpus's count of the space. Nothing here is a
+/// constant: every price is a count over a total, both taken from the corpus.
+pub fn full() {
+    let (corpus_path, corpus, eval_path, eval, seed) = texts();
+    println!(
+        "SETTINGS|corpus {corpus_path} sha {} {} bytes|eval {eval_path} sha {} {} bytes|seed {seed}|the vocabulary is every distinct word of the corpus|a position with two words of context and its own word in the vocabulary is priced by the two-word chain|a word in the vocabulary whose context is not is priced by its frequency over the corpus's words|a word the vocabulary does not hold is priced character by character out of the corpus's character counts, and every space is priced the same way|no constant is used anywhere: every price is a count over a total from the corpus|bits a byte is the whole eval's bits over the eval's bytes|measured",
+        sha256(&corpus),
+        corpus.len(),
+        sha256(&eval),
+        eval.len()
+    );
+    let train_words = words_of(&corpus);
+    let held_words = words_of(&eval);
+    let model = count_model(&train_words);
+    let count_of_words = model.vocabulary.len();
+    let mut index: HashMap<&str, u32> = HashMap::new();
+    for (k, word) in model.vocabulary.iter().enumerate() {
+        index.insert(word.as_str(), k as u32);
+    }
+    let unknown = u32::MAX;
+    let index_of = |w: &str| -> u32 { index.get(w).copied().unwrap_or(unknown) };
+    let total_words = train_words.len() as u64;
+    // The corpus's characters, and the spaces, counted once.
+    let mut characters: HashMap<char, u64> = HashMap::new();
+    let mut characters_total = 0u64;
+    for word in &train_words {
+        for character in word.chars() {
+            *characters.entry(character).or_insert(0) += 1;
+            characters_total += 1;
+        }
+    }
+    let spaces = corpus.iter().filter(|b| **b == b' ').count() as u64;
+    let characters_with_spaces = characters_total + spaces;
+    let started = std::time::Instant::now();
+
+    let mut one_rows: Vec<Vec<(u32, u32)>> = Vec::with_capacity(model.rows.len());
+    let mut continuation: Vec<u64> = vec![0; count_of_words];
+    let mut once = 0u64;
+    let mut twice = 0u64;
+    let mut cells = 0u64;
+    for row in &model.rows {
+        let mut sorted = row.clone();
+        sorted.sort_unstable_by_key(|(column, _)| *column);
+        one_rows.push(sorted);
+        for (column, count) in row {
+            continuation[*column as usize] += 1;
+            cells += 1;
+            match count {
+                1 => once += 1,
+                2 => twice += 1,
+                _ => {}
+            }
+        }
+    }
+    let first_discount = once as f64 / (once + 2 * twice).max(1) as f64;
+    let mut pairs: Vec<(u32, u32, u32)> = Vec::with_capacity(train_words.len());
+    for at in 2..train_words.len() {
+        let u = index_of(&train_words[at - 2]);
+        let v = index_of(&train_words[at - 1]);
+        let w = index_of(&train_words[at]);
+        if u != unknown && v != unknown && w != unknown {
+            pairs.push((u, v, w));
+        }
+    }
+    pairs.sort_unstable();
+    let mut two_keys: Vec<(u32, u32)> = Vec::new();
+    let mut two_start: Vec<u32> = Vec::new();
+    let mut two_cells: Vec<(u32, u32)> = Vec::new();
+    let mut pair_once = 0u64;
+    let mut pair_twice = 0u64;
+    let mut at = 0usize;
+    while at < pairs.len() {
+        let (u, v, _) = pairs[at];
+        two_keys.push((u, v));
+        two_start.push(two_cells.len() as u32);
+        let row_start = two_cells.len();
+        let mut cursor = at;
+        while cursor < pairs.len() && pairs[cursor].0 == u && pairs[cursor].1 == v {
+            let column = pairs[cursor].2;
+            let same = two_cells.len() > row_start
+                && two_cells.last().is_some_and(|(last, _)| *last == column);
+            if same {
+                if let Some((_, count)) = two_cells.last_mut() {
+                    *count += 1;
+                }
+            } else {
+                two_cells.push((column, 1));
+            }
+            cursor += 1;
+        }
+        at = cursor;
+    }
+    two_start.push(two_cells.len() as u32);
+    drop(pairs);
+    for (_, count) in &two_cells {
+        match count {
+            1 => pair_once += 1,
+            2 => pair_twice += 1,
+            _ => {}
+        }
+    }
+    let second_discount = pair_once as f64 / (pair_once + 2 * pair_twice).max(1) as f64;
+
+    let mut values: Vec<f64> = vec![0.0; count_of_words];
+    let mut lower: Vec<f64> = vec![0.0; count_of_words];
+    let mut chain_bits = 0.0f64;
+    let mut chain_positions = 0usize;
+    let mut frequency_bits = 0.0f64;
+    let mut frequency_positions = 0usize;
+    let mut character_bits = 0.0f64;
+    let mut character_positions = 0usize;
+    let mut space_bits = 0.0f64;
+    let space_price = (spaces as f64 / characters_with_spaces as f64).log2();
+    for at in 0..held_words.len() {
+        // The space before every word but the first.
+        if at > 0 {
+            space_bits -= space_price;
+        }
+        let word = &held_words[at];
+        let target = index.get(word.as_str()).map(|k| *k as usize);
+        let b = if at >= 2 { index_of(&held_words[at - 2]) } else { unknown };
+        let c = if at >= 1 { index_of(&held_words[at - 1]) } else { unknown };
+        match target {
+            Some(target) if b != unknown && c != unknown => {
+                let mut first_total = 0u64;
+                for (_, count) in &one_rows[c as usize] {
+                    first_total += u64::from(*count);
+                }
+                let first_cells = one_rows[c as usize].len() as u64;
+                for (column, count) in &one_rows[c as usize] {
+                    lower[*column as usize] = if first_total == 0 {
+                        continuation[*column as usize] as f64 / cells as f64
+                    } else {
+                        (f64::from(*count) - first_discount).max(0.0) / first_total as f64
+                            + first_discount * first_cells as f64 / first_total as f64
+                                * continuation[*column as usize] as f64
+                                / cells as f64
+                    };
+                }
+                for (k, value) in values.iter_mut().enumerate() {
+                    *value = if first_total == 0 {
+                        continuation[k] as f64 / cells as f64
+                    } else {
+                        first_discount * first_cells as f64 / first_total as f64
+                            * continuation[k] as f64
+                            / cells as f64
+                    };
+                }
+                for (column, _) in &one_rows[c as usize] {
+                    values[*column as usize] = lower[*column as usize];
+                }
+                if let Ok(row) = two_keys.binary_search(&(b, c)) {
+                    let cells_of_row = &two_cells[two_start[row] as usize..two_start[row + 1] as usize];
+                    let second_total: u64 =
+                        cells_of_row.iter().map(|(_, count)| u64::from(*count)).sum();
+                    if second_total > 0 {
+                        let share = second_discount * cells_of_row.len() as f64
+                            / second_total as f64;
+                        for value in values.iter_mut() {
+                            *value *= share;
+                        }
+                        for (column, count) in cells_of_row {
+                            values[*column as usize] +=
+                                (f64::from(*count) - second_discount).max(0.0)
+                                    / second_total as f64;
+                        }
+                    }
+                }
+                let probability = values[target];
+                if probability > 0.0 {
+                    chain_bits -= probability.log2();
+                    chain_positions += 1;
+                    continue;
+                }
+                frequency_bits -= (u64::from(model.frequency[target]) as f64
+                    / total_words as f64)
+                    .log2();
+                frequency_positions += 1;
+            }
+            Some(target) => {
+                frequency_bits -=
+                    (u64::from(model.frequency[target]) as f64 / total_words as f64).log2();
+                frequency_positions += 1;
+            }
+            None => {
+                for character in word.chars() {
+                    let count = characters.get(&character).copied().unwrap_or(0);
+                    let price = if count == 0 {
+                        characters_with_spaces as f64
+                    } else {
+                        count as f64
+                    };
+                    character_bits -= (price / characters_with_spaces as f64).log2();
+                }
+                character_positions += 1;
+            }
+        }
+    }
+    let spent = started.elapsed().as_secs_f64();
+    let bits = chain_bits + frequency_bits + character_bits + space_bits;
+    println!(
+        "FULL|{} words|{chain_positions} by the chain at {chain_bits:.1} bits|{frequency_positions} by the frequency at {frequency_bits:.1}|{character_positions} by their characters at {character_bits:.1}|the spaces at {space_bits:.1}|{bits:.1} bits over the eval|measured",
+        held_words.len()
+    );
+    println!(
+        "FULL|{:.4} bits a byte over {} bytes|{:.4} bits a word over {} words|{spent:.1} s|measured",
+        bits / eval.len().max(1) as f64,
+        eval.len(),
+        bits / held_words.len().max(1) as f64,
+        held_words.len()
+    );
+}
+
 /// The encoder and the decoder together: every word of the corpus through the points and back, counted.
 pub fn roundtrip() {
     let (corpus_path, corpus, _, _, _) = texts();
@@ -1312,6 +1529,7 @@ fn main() {
         Some("matrix") => model::matrix(),
         Some("kn") => model::kneser_ney(),
         Some("dims") => model::dimensions(),
+        Some("full") => model::full(),
         Some("chain") => model::pair_chain(),
         Some("roundtrip") => model::roundtrip(),
         _ => model::run(),
