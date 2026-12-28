@@ -3961,3 +3961,92 @@ spread of either arm.
 
 So the two numbers are one number: the fixed `RATE=1` with `CLIP=1` is the same walk as a rate of one over the median
 norm. The constant is the rate's, not the clip's.
+
+## 138 - the transformer, written out: heads, feed-forward, residuals, layer norm, layers, AdamW, and a sampler with a temperature
+
+**What it is.** A second model beside the block, on the same alphabet, the same corpus and the same price: a learned
+embedding, a sinusoidal position, `LAYERS` blocks of masked attention with `HEADS` real heads of `D / HEADS` columns each, a
+residual and a layer norm before the attention and before the feed-forward, a feed-forward of `FF` columns with the Gaussian
+error linear unit, a last layer norm, and a head onto the alphabet. The walk is AdamW with a bias correction and a decoupled
+weight decay, and `GEN` samples from the model with a temperature instead of printing the nearest symbol.
+
+**The derivative, checked before the price.** `GRADCHECK=1` prints the analytic length of every group against a central
+difference on the same window, and the test `the_gradient_of_every_group_is_the_numeric_one` does the same on a tiny model.
+On a window of nine codes with `D=8`, two heads and two layers: `emb` 5.532132e-1 against 5.532132e-1, `head` 1.628897e0
+against 1.628897e0, `gf` 2.041723e-1, `bf` 2.520509e-1, `wq` 4.359315e-2, `wk` 3.994075e-2, `wv` 4.447312e-1, `wo`
+5.009125e-1, `g1` 6.933342e-2, `b1` 7.901781e-2, `w1` 3.312870e-1, `c1` 9.902608e-2, `w2` 7.855843e-1, `c2` 3.668245e-1,
+`g2` 7.025159e-2, `b2` 6.624689e-2 - numeric against analytic, equal to six decimals in every group.
+
+**Two things the check caught.** The layer norm's backward was reading the row the norm produced and not the row it took its
+mean and spread on, and the price is in bits while the derivative of a natural logarithm is `p - one`, so every group was
+short by `ln 2`. Both were found by the check and not by the price: the price fell either way.
+
+**The measurement.** `CORPUS` and `EVAL` as everywhere else, `EVAL_CHARS` the slice of the eval the price is read on,
+`SAMPLE` the stride of the windows. `INIT` is the price before any training, `AT` the price every `EVAL_EVERY` steps with
+the gradient's length, and `TRANSFORMER` the price after the walk with the weights and the seconds.
+
+**The rate's own curve.** A fixed rate walks a transformer off the price it reached: at `RATE=3e-4` the small model reads
+4.0079 at a thousand steps, 4.2690 at two thousand and 3.9012 at seven, and the number is as loud as the walk. `WARM` and
+`SCHEDULE_STEPS` give the rate a straight line up and a straight line down to a tenth of itself, and the same model at
+`RATE=1e-3` with `WARM=200` and `SCHEDULE_STEPS=14000` reads 4.0048, 4.0414, 3.8353, 3.8217, 3.9052, 3.7158, 3.7308 - the
+same seven thousand steps, 0.17 bits lower and quiet.
+
+**A walk longer than one sitting.** `SAVE` writes the step AdamW has taken, every weight and both moments, and `LOAD` reads
+them back, so a walk of twenty-one thousand steps is three pieces of seven and not one sitting that has to fit in a minute.
+The small model, `RATE=1e-3`, `WARM=200`, `SCHEDULE_STEPS=21000`: 7.0837 before any training, 3.7376 at seven thousand,
+3.6461 at fourteen, 3.5301 at twenty-one, with the lowest point read 3.3272 at twenty thousand. The price is still falling
+at twenty-one thousand and the count's rank seven on this text is 2.2447.
+
+**Two faults the audit found, and what they cost.** The salts were `10 + l` with six to a layer, so `layer[l + 1].wq` was
+`layer[l].wk` to the bit: the second layer was the first with the names moved. They are `10 + l * 8` now, and the two
+layers' gradients at the same position differ (layer0 `wq` 5.030049e-2 against layer1 `wq` 2.169886e-2). The gradient check
+compared the length of a group and not its elements, and it named eleven groups by an index that did not match
+`Grads::fields`, so the second layer was never checked: it now walks every field of `Grads::fields()` and every element,
+prints the worst element and its index, and fails a group that is only right on average. On the fixed model every field of
+both layers matches its own numeric derivative to 1e-9.
+
+**The walk again, from zero, on the fixed seeds.** `D=64`, two layers, four heads, `FF=256`, `RATE=1e-3`, `WARM=200`,
+`SCHEDULE_STEPS=21000`, 7,936 positions of the eval: 7.0840 before any training, 3.7626 at seven thousand, 3.5127 at
+fourteen, 3.3932 at twenty-one. The numbers of the broken seeds (3.7376, 3.6461, 3.5301) are void.
+
+**The symbol as a point of the Eisenstein integers.** `ARM=point` replaces the learned table with a map from the index to
+the pair `(a, b)` with `index = a + 64 * b`, and the four numbers the network reads are `a`, `b`, the norm `a*a + a*b + b*b`
+and the angle of `a + b*w` in the plane. `ARM=both` adds the point's projection to the table and `ARM=table` is the table
+alone. The map back is the same arithmetic, and the run prints it: `ENCODING|255 of 255 indices come back from their pair`.
+The gradient of the projection is checked with every other group, element by element: on a window of nine codes `proj` reads
+3.148540e0 numeric against 3.148540e0 analytic in the `both` arm and 3.380823e0 against 3.380823e0 in the `point` arm.
+The price before any training on the clean ground, `D=64`, two layers, four heads: 8.2227 with both and 8.2226 with the
+point alone, against `log2(255)` 7.9944.
+
+**The rank of the symbol space, measured.** The representation of the 255 symbols as the model reads it, before any
+training, has its singular values read off its Gram matrix: the learned table gives 64 above 1e-8 with the largest 1.3838e0
+and the smallest 4.661279e-1 - full rank. The point alone gives four (5.0506e2, 4.0764e1, 2.3191e1, 9.1687e0) and then a
+cliff to 8.5927e-6: the four numbers are the pair, the norm and the angle, and the norm and the angle are functions of the
+pair, so the symbols span four directions and not sixty-four. The two together are full rank again, because the table is.
+
+**The bound comes from the law.** The index is written on the lattice of the Eisenstein integers, and the extent of the
+square it is written in is not typed: the lattice packs the plane at `k = 3` with a cell of area `sqrt(3)/2`, so `n` symbols
+want an area of `n * sqrt(3)/2`, a disc of radius `sqrt(area/pi)` and an extent of twice that. At 255 symbols the area is
+220.8, the radius 8.38 and the extent 16.77, which the code rounds to 16 - the number the operator asked for. The extent
+grows as the square root of the alphabet, so the encoding accepts any symbol count without the model growing with it, and
+the map back is checked at 2, 16, 116, 255 and 1024 symbols.
+
+**The three arms on the clean ground**, `D=64`, two layers, four heads, `SEQ=64`, `RATE=1e-3`, `WARM=200`,
+`SCHEDULE_STEPS=12000`, seed 11, 11,904 positions of the eval: the table reads 7.9877 before training, 7.6190 at six
+thousand steps and 8.1871 at twelve; the point reads 8.2674, 7.2469 and 7.6288; the two together read 8.2675, 6.9492 and
+7.4802. At six thousand steps the point beats the table by 0.67 bits and the two together beat it by 0.67, and every arm
+gives back most of what it gained by twelve thousand.
+
+**The rising price is memorising, and the two curves say so.** The same run prices the eval and a fixed slice of the text
+it is reading: `ARM=both`, `D=64`, two layers, `RATE=1e-3`, `WARM=200`, `SCHEDULE_STEPS=12000`, 7,872 positions each,
+`WD=0.01`. At a thousand steps the eval reads 7.3572 and the seen text 3.8576; at two thousand 7.5559 and 3.6705; at three
+7.8423 and 3.5798; at four 8.1563 and 3.4199; at five 8.1822 and 3.2777; at six 8.2785 and 3.2226. The seen text falls by
+0.64 bits while the eval rises by 0.92: the model is learning the text and not the language. Ten times the weight decay
+(`WD=0.1`, the point arm) keeps the shape - 7.4433, 7.1434, 7.5469, 7.6149, 7.8504, 7.9370 against 4.2950, 3.9764, 3.8794,
+3.7861, 3.7531, 3.7163 - and only moves the best point from one thousand steps to two.
+
+**The table is out of the default, by the operator's decision and not by a measurement of this entry.** The learned table
+grows with every symbol the alphabet gains and the point does not: 132,480 weights against 116,160 at 255 symbols, and the
+gap widens as the alphabet grows. `ARM=table` and `ARM=both` stay for the experiment. The measurement that exists is
+consistent with the table memorising - `both` 6.9492 against `point` 7.2469 at six thousand steps - but it is one seed on a
+text that every arm overfits, so it is not the reason the table is out.
