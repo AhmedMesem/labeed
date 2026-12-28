@@ -915,6 +915,43 @@ pub fn bench() {
 /// on the same eval, and the table is reported in bytes, because the table is part of the price.
 /// The compact index of a context that appeared: the block's cumulative count plus the bits set before it in its own
 /// word.
+/// Law 11: **the table the run multiplies.** The packed table is the form the model is stored in; this is the same
+/// table opened into a matrix in RAM, one row per row of the table, in the compact index's order. A row holds the counts
+/// of its symbols, its own total and its number of cells, so a prediction is the row the context names times the symbol's
+/// one-hot vector, and the normaliser is that row dotted with a vector of ones: `p(x) = row[x] / (row · 1)`.
+///
+/// *Proof that the opening changes no number.* The matrix is filled from the same cells the packed table is built from -
+/// one count per `(context, symbol)` - and its totals are the rows' own sums, so for every context in the table and every
+/// symbol the two forms hold the same count, and the price is the same number. A context with no row has no bit in the
+/// presence map: it is a row of zeros, a row of zeros has no mass, and the price falls back to the alphabet's own counts.
+/// The run checks the identity by summing every row and counting the rows whose sum is not their total.
+struct Matrix {
+    counts: Vec<u32>,
+    totals: Vec<u32>,
+    cells: Vec<u32>,
+    stride: usize,
+}
+
+impl Matrix {
+    /// The row of a context, or nothing when the context has no row: the presence map is the table's own, and a context
+    /// whose bit is clear is a row of zeros.
+    fn find(&self, bits: &[u64], blocks: &[u32], context: u64) -> Option<usize> {
+        let at = context as usize;
+        if (bits[at >> 6] >> (at & 63)) & 1 == 0 {
+            return None;
+        }
+        Some(compact_index(bits, blocks, at))
+    }
+
+    fn row(&self, at: usize) -> &[u32] {
+        &self.counts[at * self.stride..(at + 1) * self.stride]
+    }
+
+    fn bytes(&self) -> u64 {
+        (self.counts.len() + self.totals.len() + self.cells.len()) as u64 * 4
+    }
+}
+
 fn compact_index(bits: &[u64], blocks: &[u32], context: usize) -> usize {
     let word = context >> 6;
     let block = word >> 3;
@@ -1637,6 +1674,40 @@ pub fn symbols_depth() {
             );
             packed_table = Some(table);
         }
+        // Law 11: the stored form stays the packed table, and the run opens the same cells into the matrix it multiplies.
+        let mut matrix: Option<Matrix> = None;
+        if fits {
+            let rows = compact_totals.len();
+            let mut opened = Matrix {
+                counts: vec![0u32; rows * symbols],
+                totals: vec![0u32; rows],
+                cells: vec![0u32; rows],
+                stride: symbols,
+            };
+            for (context, tally) in &row_tallies {
+                let at = compact_index(&compact_bits, &compact_blocks, *context as usize);
+                opened.totals[at] = tally.value() as u32;
+            }
+            for (key, tally) in &array_cells {
+                let at = compact_index(&compact_bits, &compact_blocks, (key >> 7) as usize);
+                let symbol = (key & 127) as usize;
+                opened.counts[at * symbols + symbol] = tally.value() as u32;
+                opened.cells[at] += 1;
+            }
+            let mut differences = 0u64;
+            for at in 0..rows {
+                let sum: u64 = opened.row(at).iter().map(|count| u64::from(*count)).sum();
+                if sum != u64::from(opened.totals[at]) {
+                    differences += 1;
+                }
+            }
+            println!(
+                "LAW|11|the matrix is the table, opened|{rows} rows|{} bytes|a row is {} bytes|{differences} differences|the prediction is a row times a one-hot|measured",
+                opened.bytes(),
+                symbols * 4 + 8
+            );
+            matrix = Some(opened);
+        }
         let built = began.elapsed().as_secs_f64();
         let rows_held = if fits {
             compact_totals.len()
@@ -1775,8 +1846,16 @@ pub fn symbols_depth() {
                 }
             }
             measured += 1;
+            let mut matrix_at: Option<usize> = None;
             let row = if !complete {
                 None
+            } else if let Some(opened) = &matrix {
+                // Law 11: the row the context names, read out of the matrix. No row is a row of zeros, and a row of zeros
+                // has no mass, so the price falls back to the alphabet's own counts.
+                opened.find(&compact_bits, &compact_blocks, context).map(|at| {
+                    matrix_at = Some(at);
+                    (u64::from(opened.totals[at]), u64::from(opened.cells[at]))
+                })
             } else if let Some(table) = &packed_table {
                 table.row(context, &mut decoded)
             } else if fits {
@@ -1795,7 +1874,10 @@ pub fn symbols_depth() {
             let (weight, denominator) = match row {
                 Some((total, row_cells)) => {
                     cells_seen += row_cells;
-                    if let Some(table) = &packed_table {
+                    if let Some(at) = matrix_at {
+                        let opened = matrix.as_ref().expect("the row came out of the matrix");
+                        row_counts.copy_from_slice(opened.row(at));
+                    } else if let Some(table) = &packed_table {
                         let _ = table;
                         for symbol in touched.drain(..) {
                             row_counts[symbol] = 0;
