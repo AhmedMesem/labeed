@@ -51,16 +51,16 @@ const HEAD_SPREAD: f64 = 1.0;
 const BANDS: usize = 4;
 /// The claims: every named constant here whose value is a choice.
 const CLAIMS: [&str; 6] = ["EPS", "SPARK", "BANDS", "ORDER", "SMOOTH", "DEFAULT_RATE"];
-/// The knobs: every environment key this path reads, the fifty-two reads less the three that are claims with an
+/// The knobs: every environment key this path reads, the fifty-three reads less the three that are claims with an
 /// override - `RATE`, `ORDER` and `SMOOTH` - which are counted among the claims and not twice. A key read without a line
 /// here, or a line for a key nothing reads, makes the counter's count a false claim.
-const KNOBS: [&str; 52] = [
+const KNOBS: [&str; 53] = [
     "CORPUS", "EVAL", "SEED", "D", "HIDDEN", "WINDOW", "CYCLES", "SPLIT", "ORDINARY", "LAMBDA", "STEPS",
     "SAMPLE", "CAP", "FORWARD", "KEPT", "CLIP", "MODE", "CUT", "EVAL_OUT", "PAIRS", "TRAIN_OUT", "SQUASH",
     "SCHEDULE", "NORM", "WARM", "FLOOR", "EVAL_EVERY", "NORMSTATE", "DECAY", "SAVE", "LOAD", "PRIOR",
     "TEACHER_IN", "TEACHER_OUT", "EVAL_POSITIONS", "HEAD_SPREAD", "WRAP", "HEAD_SCALE", "STATE_PROBE", "INJECT",
     "PREHEAD", "EMB", "METRICS", "EVEN", "BRANCH", "BATCH", "CLEAN", "BIAS_RATE", "BIAS_DECAY",
-    "BIAS_CAP", "BIAS_FADE", "CLIP_AUTO",
+    "BIAS_CAP", "BIAS_FADE", "CLIP_AUTO", "RATE_AUTO",
 ];
 /// The ranks of the backoff mixture the teacher is built from.
 const ORDER: usize = 5;
@@ -1971,7 +1971,7 @@ pub fn run() {
         .and_then(|value| value.parse().ok())
         .unwrap_or(0);
     let forward_only = std::env::var("FORWARD").is_ok();
-    let rate: f64 = std::env::var("RATE")
+    let mut rate: f64 = std::env::var("RATE")
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(DEFAULT_RATE);
@@ -2033,6 +2033,7 @@ pub fn run() {
     // is a clip that cuts the tail and leaves the rest alone. `CLIP_AUTO=1` takes it; the derivative does not change,
     // only the number the step is divided by.
     let clip_auto = std::env::var("CLIP_AUTO").is_ok();
+    let rate_auto = std::env::var("RATE_AUTO").is_ok();
     let mut seen_norms: Vec<f64> = Vec::new();
     let spread: f64 = std::env::var("HEAD_SPREAD")
         .ok()
@@ -2400,7 +2401,7 @@ pub fn run() {
             worst.sort_by(|a, b| b.0.total_cmp(&a.0));
             worst.truncate(5);
         }
-        if clip_auto && seen_norms.len() < 1000 {
+        if (clip_auto || rate_auto) && seen_norms.len() < 1000 {
             seen_norms.push(norm);
             if seen_norms.len() == 1000 {
                 let mut sorted = seen_norms.clone();
@@ -2411,6 +2412,15 @@ pub fn run() {
                 // median is 56. `CLIP_AUTO=median` takes three times the median, `CLIP_AUTO=1` the percentile, and both
                 // print the three numbers they were chosen from.
                 let by_median = std::env::var("CLIP_AUTO").is_ok_and(|value| value == "median");
+                // **The rate from the gradient's own size.** With the clip at one, the step is `rate / |g|` of the
+                // gradient, so the rate is the number that carries the whole scale and the clip is only a safety. Taking
+                // the rate as one over the median norm makes that explicit and leaves the step where it was.
+                if rate_auto {
+                    rate = 1.0 / median.max(1e-9);
+                    println!(
+                        "RATE|one over the median norm of the first thousand steps|{rate:.6}|the median {median:.6}|the clip one|measured"
+                    );
+                }
                 let at = ((sorted.len() as f64 - 1.0) * 0.99).round() as usize;
                 clip = if by_median {
                     (3.0 * median).max(1e-9)

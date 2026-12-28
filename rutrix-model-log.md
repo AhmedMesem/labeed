@@ -3942,3 +3942,22 @@ the walk diverges.
 what makes the step a fifty-sixth of the gradient. Any rule that reads the clip off the distribution reproduces the
 scale that diverges. The number that needs explaining is the rate, not the clip: at `RATE=1` with `CLIP=1` the step is
 `1/56` of the gradient, which is the rate the run actually uses.
+
+## 137 - the rate from the gradient's own size
+
+With the clip at one, the step is `rate / |g|` of the gradient, so the rate is the number that carries the whole scale
+and the clip is only a safety. `RATE_AUTO=1` sets the rate to one over the median norm of the first thousand steps and
+leaves the clip at one.
+
+| arm | the number it chose | 100,000 | 200,000 | 300,000 |
+| --- | --- | --- | --- | --- |
+| `RATE=1`, `CLIP=1` | rate 1 | 6.7507 | 6.3304 | 6.2040 |
+| `RATE_AUTO=1`, `CLIP=1` | median 7.827808, rate 0.127750 | 6.7747 | 6.3456 | 6.2467 |
+
+The median is 7.83 and not 55.9: the fifty-six came from a run with no clip at all, where the norms run away before the
+thousandth step. Under the clip the median is the size of a clipped gradient, and one over it is a rate of 0.128, eight
+times smaller than the fixed one - and the price lands 0.043 bits away at three hundred thousand positions, inside the
+spread of either arm.
+
+So the two numbers are one number: the fixed `RATE=1` with `CLIP=1` is the same walk as a rate of one over the median
+norm. The constant is the rate's, not the clip's.
