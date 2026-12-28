@@ -331,7 +331,7 @@ number and the verdict. New experiments are appended here; this file is not repl
   numbers did not move: **4.1711 / 3.3911 / 2.8501 bits a character**, top-1 11,558 / 18,934 / 24,665, medians 5 / 3 / 2.
   The six numbers are cut out of the code's bits: the point takes the low nine, the dual the twelve above them plus their
   ones, **117 distinct points, 0 collisions**, and the round trip **23,900,000 in, 23,900,000 out, 0 differences**.
-- **Repo state:** `main` at `8831d0d` when this entry was written, which carries entries 50 to 70; entries 71 to 98's
+- **Repo state:** `main` at `c167ffe` when this entry was written, which carries entries 50 to 98; entry 99's
   patch is against it. Every experiment leaves as a patch against the main it was
   measured on, and the tree is returned to it. No branches are kept.
 - **The log domain (entry 75): no table, no division, and the cost is speed.** `ln2` from `2·atanh(1/3)` in 6 terms
@@ -2781,3 +2781,34 @@ at work, `J` counts the packed table again: the law gives **depth one on the eva
 which is the depth the run already uses, and the matrix stays the working shape whose size `LAW|11` prints.
 **Checked.** Build, `cargo clippy --all-targets -- -D warnings` 0 errors, three tests, and the default run reads **4.1711 /
 3.3911 / 2.8501 bits a character** exactly as before the sweep.
+
+### 99. Two tiers of memory: the recent window read as it stands, the rows that pay for themselves kept, the routine dropped
+Rule: the owner's rule - the memory is read whole for the last three days, what matters is kept in the memory, and the routine
+goes. The filter is a law and not a number: a row of the table older than the window is permanent when the bits it saves on its
+own occurrences are at least the bits it costs to store - the cost is the name of its context and, a cell at a time, a symbol
+and a count, which is the measure Law 6 prints, and the saving is the price the symbol's own frequency gives it less the price
+the row gives it - and it is routine when it does not pay. Both sides are read off the table the run already holds, so nothing
+is written in. The command is `memory`, `WINDOW` is the recent tier in characters, and the run's default does not change.
+**The numbers**, at depth three, on `slice24` (sha `e5059a34...`, 23,900,000 bytes) and `w100k24` (sha `ed769325...`, 55,488
+characters), seed 11:
+- no recent window, the permanent memory alone: **19,780 of 51,981 rows pay for themselves**, 229,202 of 332,078 cells are
+  kept, the memory is **477,592 bytes** against 701,704 for the whole stream, and the price is **2.8825 bits a character**,
+  1.5995 a byte, top-1 24,490 of 55,484, median 2, 1,619 positions fell back, **2,043,708 positions a second**.
+- window 100,000: 11,028 permanent and 10,893 recent rows, 510,264 bytes, **2.8669 bits a character**, top-1 24,595, 912 fell
+  back.
+- window 1,000,000: 4,805 permanent and 24,209 recent rows, 574,784 bytes, **2.8533 bits a character**, top-1 24,655, 247 fell
+  back.
+- window 5,000,000: 1,056 permanent and 43,438 recent rows, 668,608 bytes, **2.8507 bits a character**, top-1 24,662, 86 fell
+  back.
+- the whole corpus, nothing dropped: 51,981 rows, 701,704 bytes, **2.8501 bits a character**, top-1 24,665, 65 fell back -
+  the default run's own number, which is the check that the two tiers cost nothing when they drop nothing.
+**What it says.** The routine is 32,201 of the 51,981 rows and it is nearly free to drop: the memory falls from 701,704 bytes
+to 477,592, a third of it, for **0.0324 bits a character**. The window is the dial between the two, and over the whole range it
+moves the price by at most 0.03 of a bit.
+**The speed, honestly.** The `memory` command prices a position by binary search over the kept cells, where the default run
+prices it out of the matrix it opens at work, so its positions a second are not the default's 2,257,405. Inside the one command,
+dropping the routine is a gain: 1,899,360 positions a second with nothing dropped against 2,043,708 with the routine gone.
+**The clock.** The model has no clock, so three days is the window in characters at whatever rate the stream carries; the
+`SETTINGS` line prints the rate it was given - `WINDOW / 3` characters a day - rather than assuming one.
+**Checked.** Build, `cargo clippy --all-targets -- -D warnings` 0 errors, three tests, the default run still **4.1711 / 3.3911
+/ 2.8501 bits a character**, and `memory` runs at every window above.
