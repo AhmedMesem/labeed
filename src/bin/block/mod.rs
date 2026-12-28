@@ -45,13 +45,13 @@ const SPARK: f64 = 0.05;
 const BANDS: usize = 4;
 /// The claims: every named constant here whose value is a choice.
 const CLAIMS: [&str; 6] = ["EPS", "SPARK", "BANDS", "ORDER", "SMOOTH", "DEFAULT_RATE"];
-/// The knobs: every environment key this path reads, the thirty-two reads less the three that are claims with an
+/// The knobs: every environment key this path reads, the thirty-four reads less the three that are claims with an
 /// override - `RATE`, `ORDER` and `SMOOTH` - which are counted among the claims and not twice. A key read without a line
 /// here, or a line for a key nothing reads, makes the counter's count a false claim.
-const KNOBS: [&str; 29] = [
+const KNOBS: [&str; 31] = [
     "CORPUS", "EVAL", "SEED", "D", "HIDDEN", "WINDOW", "CYCLES", "SPLIT", "ORDINARY", "LAMBDA", "STEPS",
     "SAMPLE", "CAP", "FORWARD", "KEPT", "CLIP", "MODE", "CUT", "EVAL_OUT", "PAIRS", "TRAIN_OUT", "SQUASH",
-    "SCHEDULE", "NORM", "WARM", "FLOOR", "EVAL_EVERY", "NORMSTATE", "DECAY",
+    "SCHEDULE", "NORM", "WARM", "FLOOR", "EVAL_EVERY", "NORMSTATE", "DECAY", "SAVE", "LOAD",
 ];
 /// The ranks of the backoff mixture the teacher is built from.
 const ORDER: usize = 5;
@@ -123,6 +123,44 @@ impl Net {
             }
         }
         sha256(&bytes)
+    }
+    /// The weights as one vector, in a fixed order, so a run can be written down and read back.
+    fn flat(&self) -> Vec<f64> {
+        let mut out = Vec::new();
+        for field in [
+            &self.e, &self.w1, &self.w2, &self.wo, &self.head, &self.gain, &self.t, &self.wq,
+            &self.wk,
+        ] {
+            out.extend_from_slice(field);
+        }
+        out
+    }
+    /// The same order read back into the weights, or the reason the vector is not this model's.
+    fn unflat(&mut self, flat: &[f64]) -> Result<(), String> {
+        if flat.len() != self.weights() {
+            return Err(format!(
+                "{} weights against this model's {}",
+                flat.len(),
+                self.weights()
+            ));
+        }
+        let mut at = 0usize;
+        for field in [
+            &mut self.e,
+            &mut self.w1,
+            &mut self.w2,
+            &mut self.wo,
+            &mut self.head,
+            &mut self.gain,
+            &mut self.t,
+            &mut self.wq,
+            &mut self.wk,
+        ] {
+            let end = at + field.len();
+            field.copy_from_slice(&flat[at..end]);
+            at = end;
+        }
+        Ok(())
     }
     fn nonzero(&self) -> usize {
         [
@@ -989,7 +1027,7 @@ impl Backoff {
         for rank in 2..=order {
             for at in rank - 1..train.len() {
                 *ranks[rank]
-                    .entry(key(&train[at - rank + 1..at + 1]))
+                    .entry(key(&train[at + 1 - rank..at + 1]))
                     .or_insert(0) += 1;
             }
         }
@@ -1327,7 +1365,9 @@ pub fn run() {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(SMOOTH);
-    let cap = number("CAP", steps + window);
+    // The cap is the last position this sitting reads; a resumed run adds the positions already learned,
+    // so a corpus larger than one sitting is learned in pieces that join without a seam.
+    let cap_setting = number("CAP", 0);
     // **The cut.** How many steps of the cycle the backward pass reads, so a step's memory and work
     // are bounded by this number and not by how many times the cycle is repeated.
     let kept = number("KEPT", 8).max(1);
@@ -1407,6 +1447,33 @@ pub fn run() {
                 / 512.0;
         }
     }
+    // **A checkpoint, so a corpus larger than one sitting can be learned in pieces.** The state is the
+    // weights, the positions already learned and the rate they were learned at; a step reads it back
+    // and carries on from the position it names instead of starting again.
+    let mut already = 0usize;
+    if let Ok(path) = std::env::var("LOAD") {
+        let (saved, positions, saved_rate) = match crate::model::load_state(&path) {
+            Ok(state) => state,
+            Err(reason) => {
+                eprintln!("STATE|the saved state is refused|{reason}");
+                std::process::exit(2);
+            }
+        };
+        if let Err(reason) = net.unflat(&saved) {
+            eprintln!("STATE|the saved state is refused|{path}: {reason}");
+            std::process::exit(2);
+        }
+        already = positions;
+        println!(
+            "RESUME|{positions} positions carried in from the saved state|learned at rate {saved_rate}|weights sha {}|measured",
+            net.fingerprint()
+        );
+    }
+    let cap = if cap_setting == 0 {
+        already + steps + window
+    } else {
+        cap_setting
+    };
     let weights = net.weights();
     println!(
         "SETTINGS|corpus {corpus_path} sha {} {} bytes|eval {eval_path} sha {} {} bytes|seed {seed}|width {d}|cells {cells}|hidden {hidden}|window {window}|cycles {}|one tensor|attention {}|backoff order {order} smoothing {smoothing}|rate {rate}|lambda {lambda}|steps {steps}|sample {sample}|cap {cap}|measured",
@@ -1441,13 +1508,15 @@ pub fn run() {
     // the same step under three seeds is a property of the text and not of the weights.
     let mut worst: Vec<(f64, usize, f64)> = Vec::new();
     for step in 0..steps {
-        let at = window - 1 + step;
+        let at = window - 1 + already + step;
         if at + 1 >= limit {
             break;
         }
         let codes = &train_codes[at + 1 - window..=at];
         let target = train_codes[at + 1] as usize;
-        let lambda_t = lambda * (1.0 - step as f64 / steps as f64);
+        // **The teacher's weight falls over the corpus and not over the sitting**, so a corpus learned
+        // in pieces sees the same schedule as one learned in a single pass.
+        let lambda_t = lambda * (1.0 - at as f64 / train_codes.len().max(1) as f64);
         // The mixture's distribution for the symbol at `at + 1` is the one with the context ending at `at`, so the index
         // is the target's and not the last symbol read: at `at` it taught the block the symbol it had already seen.
         let mix = teacher.distribution(&train_codes[..=at + 1], at + 1);
@@ -1534,6 +1603,19 @@ pub fn run() {
         }
     }
     let trained = began.elapsed().as_secs_f64();
+    if let Ok(path) = std::env::var("SAVE") {
+        match crate::model::save_state(&path, &net.flat(), already + done, rate) {
+            Ok(bytes) => println!(
+                "SAVE|{} positions and {weights} weights written|{bytes} bytes on disk|sha256 {}|measured",
+                already + done,
+                net.fingerprint()
+            ),
+            Err(reason) => {
+                eprintln!("STATE|the saved state is refused|{reason}");
+                std::process::exit(2);
+            }
+        }
+    }
     worst.sort_by(|a, b| b.0.total_cmp(&a.0));
     for (norm, at, loss) in worst.iter() {
         let from = (at + 1).saturating_sub(8);
@@ -1696,6 +1778,29 @@ mod tests {
             norm_state: false,
             squash: 0,
         }
+    }
+
+    /// The weights written down and read back: the flat vector is the model's own length, the order is the same one, a
+    /// round trip lands on the same fingerprint, and a vector of the wrong length is refused without touching a weight.
+    #[test]
+    fn the_weights_come_back_from_the_flat_vector() {
+        let net = tiny(false);
+        let mut back = tiny(false);
+        let flat = net.flat();
+        assert_eq!(flat.len(), net.weights());
+        assert!(back.unflat(&flat).is_ok());
+        assert_eq!(back.fingerprint(), net.fingerprint());
+        let before = back.fingerprint();
+        let short = &flat[..flat.len() - 1];
+        assert!(
+            back.unflat(short).is_err(),
+            "a vector of the wrong length has to be refused"
+        );
+        assert_eq!(
+            back.fingerprint(),
+            before,
+            "a refused vector must leave the weights as they were"
+        );
     }
 
     fn loss_of(net: &Net) -> f64 {

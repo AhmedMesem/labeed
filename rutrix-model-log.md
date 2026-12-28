@@ -3627,3 +3627,31 @@ content.
 
 `COUNTER|alphabet 216|free variables 13328|named constants 6|env knobs 29|steps 40000|positions 2715|bits per symbol
 4.5008|log2(216) 7.7549|knowledge 8835|knowledge per 1000 variables 662.8751`
+
+## 122 - a corpus learned in pieces, and the rank loop that wrapped
+
+**The checkpoint.** `SAVE` writes the weights, the positions already learned and the rate; `LOAD` reads them back and the
+step loop starts at the position the file names, not at the window. The teacher's weight falls over the corpus
+(`1 - at / train_codes.len()`) and not over the sitting, so a piece sees the schedule a single pass would see. `CAP` is
+the last position a sitting reads, and a resumed run adds what the state carries.
+
+**Measured on this machine**, `D=16`, one cycle, `CLIP=0.1`, 38 symbols, 30,000 positions against the same text as
+10,000 three times: 4.0470 bits a symbol both ways, and the last teacher weight 0.4618 both ways. The weights are not
+bit-identical with the teacher on (`dce4603e` against `27ccc5cc`), and they are with it off: at `LAMBDA=0` the two
+states are the same file, `7a8c0240`. So the seam is the teacher and not the checkpoint: `Backoff` is rebuilt from each
+sitting's prefix, so the first piece learns against a mixture fitted on 10,000 positions where the single pass learns
+against one fitted on 30,000. The price does not move at four decimals; the weights do. A run that needs the pieces to
+join bit for bit carries the teacher in the state too, and that is not in this change.
+
+**The rank loop wrapped.** `train[at - rank + 1..at + 1]` underflows at the first position of the loop (`at = rank - 1`):
+release wraps it and the `+ 1` lands on the right index, so the line read as working; a debug build panics. Both paths
+now read `at + 1 - rank`. The whole block path was run in a **debug** build afterwards - plain, resumed, and each mode
+alone - and the counts path too, with no overflow panic in any of them.
+
+**The seed reaches the weights it may.** `w1`, `w2`, `wo`, `head`, `gain` and `t`, each from its own salt, and `e`,
+`pe`, `symbol_point` and `talk` are untouched: the representation of a symbol is the rule it was. The head starts with
+every row the same vector, so `INIT` is still `log2(alphabet)` exactly, and the fingerprint line names the point the run
+started from.
+
+**The operator's numbers, not mine**: 4.8020 bits a symbol at 40,000 positions, 4.1726 at 250,000, 3.9444 at a million,
+against a mixture at 2.2084; the gap is 1.74 bits and more data does not close it.
