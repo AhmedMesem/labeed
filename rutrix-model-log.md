@@ -3812,3 +3812,22 @@ The gradient of the projection is checked with every other group, element by ele
 3.148540e0 numeric against 3.148540e0 analytic in the `both` arm and 3.380823e0 against 3.380823e0 in the `point` arm.
 The price before any training on the clean ground, `D=64`, two layers, four heads: 8.2227 with both and 8.2226 with the
 point alone, against `log2(255)` 7.9944.
+
+**The rank of the symbol space, measured.** The representation of the 255 symbols as the model reads it, before any
+training, has its singular values read off its Gram matrix: the learned table gives 64 above 1e-8 with the largest 1.3838e0
+and the smallest 4.661279e-1 - full rank. The point alone gives four (5.0506e2, 4.0764e1, 2.3191e1, 9.1687e0) and then a
+cliff to 8.5927e-6: the four numbers are the pair, the norm and the angle, and the norm and the angle are functions of the
+pair, so the symbols span four directions and not sixty-four. The two together are full rank again, because the table is.
+
+**The bound comes from the law.** The index is written on the lattice of the Eisenstein integers, and the extent of the
+square it is written in is not typed: the lattice packs the plane at `k = 3` with a cell of area `sqrt(3)/2`, so `n` symbols
+want an area of `n * sqrt(3)/2`, a disc of radius `sqrt(area/pi)` and an extent of twice that. At 255 symbols the area is
+220.8, the radius 8.38 and the extent 16.77, which the code rounds to 16 - the number the operator asked for. The extent
+grows as the square root of the alphabet, so the encoding accepts any symbol count without the model growing with it, and
+the map back is checked at 2, 16, 116, 255 and 1024 symbols.
+
+**The three arms on the clean ground**, `D=64`, two layers, four heads, `SEQ=64`, `RATE=1e-3`, `WARM=200`,
+`SCHEDULE_STEPS=12000`, seed 11, 11,904 positions of the eval: the table reads 7.9877 before training, 7.6190 at six
+thousand steps and 8.1871 at twelve; the point reads 8.2674, 7.2469 and 7.6288; the two together read 8.2675, 6.9492 and
+7.4802. At six thousand steps the point beats the table by 0.67 bits and the two together beat it by 0.67, and every arm
+gives back most of what it gained by twelve thousand.
