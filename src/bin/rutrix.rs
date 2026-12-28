@@ -191,7 +191,8 @@ fn backoff_price(
     alphabet: usize,
     order: usize,
     sample: usize,
-) -> (Vec<f64>, f64, f64, usize, usize) {
+    smoothing: f64,
+) -> (Vec<f64>, f64, f64, usize, usize, f64) {
     use std::collections::HashMap;
     let base = (alphabet + 1) as u64;
     let mut unigrams = vec![0u32; alphabet];
@@ -226,12 +227,20 @@ fn backoff_price(
                 .map(|back| buffer[at - back].unwrap_or(u32::MAX))
                 .rev()
                 .collect();
-            if window.contains(&u32::MAX) {
+            if window.contains(&u32::MAX) && rank > 1 {
                 out.push(carried);
                 continue;
             }
             let price = if rank == 1 {
-                (unigrams[window[0] as usize] as f64 + 0.5) / (total + 0.5 * alphabet as f64)
+                // **The floor is regular over the alphabet.** Every symbol, seen or not, keeps `smoothing` of the count before
+                // the division, so no symbol costs infinity and a symbol the corpus never showed costs the floor's own price
+                // instead of the clamp. `additive smoothing` with a small alpha, written once and used by every rank below.
+                let seen = if window[0] == u32::MAX {
+                    0.0
+                } else {
+                    unigrams[window[0] as usize] as f64
+                };
+                (seen + smoothing) / (total + smoothing * alphabet as f64)
             } else {
                 let seen = ranks[rank].get(&key(&window)).copied().unwrap_or(0);
                 let context = ranks[rank - 1].get(&key(&window[..rank - 1])).copied().unwrap_or(0);
@@ -313,12 +322,27 @@ fn backoff_price(
         eval_bits += -price.max(1e-12).log2();
         eval_counted += 1;
     }
+    // **INIT: the price before any learning.** The same positions priced with the weights flat at `1/order`, so a run's
+    // movement can be read against where it started instead of against nothing.
+    let flat = vec![1.0f64 / order as f64; order];
+    let mut initial_bits = 0.0f64;
+    let mut initial_counted = 0usize;
+    for at in order..held.len() {
+        let probs = components(held, at);
+        let mut mix = 0.0f64;
+        for rank in 0..order {
+            mix += flat[rank] * probs[rank];
+        }
+        initial_bits += -mix.max(1e-12).log2();
+        initial_counted += 1;
+    }
     (
         weights,
         train_bits / counted.max(1) as f64,
         eval_bits / eval_counted.max(1) as f64,
         eval_counted,
         steps,
+        initial_bits / initial_counted.max(1) as f64,
     )
 }
 
@@ -422,11 +446,11 @@ const CLAIMS: [&str; 6] = [
 
 /// **The knobs.** The environment keys the binary reads, every one of them but `RATE`, which is a claim with an override and
 /// is counted among the claims: inputs and not claims about the model, so they are reported beside the claims and not inside
-/// them. The count is the seventeen `var` reads less `RATE`, and a key added without a line here makes the count a false
+/// them. The count is the eighteen `var` reads less `RATE`, and a key added without a line here makes the count a false
 /// claim.
-const KNOBS: [&str; 16] = [
+const KNOBS: [&str; 17] = [
     "CORPUS", "EVAL", "SEED", "TRAIN", "MATRIX", "PLAIN", "SAVE", "LOAD", "QUANT", "DEPTH", "HOLD", "SAMPLE",
-    "PROBE", "SAY", "BACKOFF", "BYTES",
+    "PROBE", "SAY", "BACKOFF", "BYTES", "SMOOTH",
 ];
 
 /// **The step.** The weight moves against the derivative of the loss, by subtraction, at this rate. `RATE` in the environment
@@ -722,9 +746,16 @@ pub fn learn() {
         } else {
             (train.clone(), held.clone(), alphabet)
         };
+        let smoothing: f64 = std::env::var("SMOOTH")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(0.5);
         let began = std::time::Instant::now();
-        let (weights, train_bits, eval_bits, positions, steps) =
-            backoff_price(&train_symbols, &held_symbols, alphabet_of, order, 40000);
+        let (weights, train_bits, eval_bits, positions, steps, initial_bits) =
+            backoff_price(&train_symbols, &held_symbols, alphabet_of, order, 40000, smoothing);
+        println!(
+            "INIT|order {order}|smoothing {smoothing}|the price before any learning {initial_bits:.4} bits on {positions} positions"
+        );
         let elapsed = began.elapsed().as_secs_f64();
         let named: Vec<String> = weights.iter().map(|weight| format!("{weight:.4}")).collect();
         println!(
