@@ -67,7 +67,13 @@ number and the verdict. New experiments are appended here; this file is not repl
   (variant A, the ordered one) moves the median the wrong way, **1,902 against 1,342**; the context
   word's group (variant B) moves it to **916**, 426 better, with top-1 22 against 21 and top-1000 92
   against 87. Neither fills any of the **27** positions with no count evidence: **0 of 27** both.
-- **Repo state:** `main` at `f8c19d0` when this entry was written; every experiment leaves as a patch
+- **The matrix as a function (entry 30): it repeats the failure, it does not change it.** With the cell
+  computed from the points alone, `SCALE/(1+chamfer)`, the row of the context word is exactly the direct
+  score of entries 19 to 21: top-1 **0**, mean rank **139,128.8**, median rank **104,040** against the
+  count's 1,342. The two-step composition improves it to mean **122,877.1** and median **81,989** and
+  is still 80 times worse than the count. Cost **0.33 s a position**, and nothing stored beyond the
+  vocabulary.
+- **Repo state:** `main` at `f4a3efb` when this entry was written; every experiment leaves as a patch
   against the main it was measured on, and the tree is returned to it. No branches are kept.
 
 ## Entries
@@ -532,3 +538,31 @@ by 1 and top-1000 by 5 while being level at top-10; it costs 72 MB of Gram matri
 four times the memory of M itself for 426 ranks. Neither variant fills a single one of the 27 positions
 with no count evidence, and the reason is structural: both read the row of the context word, so where
 that row is empty the group has nothing to read either. The 27 positions stay empty.
+
+### 30. The matrix as a function of the points, computed on demand
+Rule: stated before measuring. A cell `(i, j)` is `SCALE / (1 + d)`, where `d` is the symmetric Chamfer
+distance on the lattice between the points of word `i` and the points of word `j`, `SCALE` is 1,000, so
+the cell is computed from the two words' points and nothing else and no count is stored anywhere. This
+relation rather than another because it is the line's own lattice distance on the point sets, the same
+one entries 18 to 21 and 26 measured. The row of a word is computed on demand; the one-step score is the
+row of the word before the position, and the two-step score multiplies the rows of the two words before
+it, so a candidate has to be close to both. Both are kept as fractions and compared exactly by cross
+multiplication. The control is the count of entries 22 and 24 on the identical sample, quoted rather
+than rebuilt, because building it would store the counts and this build stores nothing beyond the
+vocabulary. Same sample as entries 20 to 29: every 50th position from the first, 179 positions with the
+true word in the vocabulary.
+Number: the vocabulary holds **2,648,529 points**, **127,129,392 bytes** for the candidate point sets at
+48 bytes a point, and nothing else is held: no matrix, no counts. **One step, the row computed on
+demand**: top-1 **0 of 179**, top-10 0, top-100 3, top-1000 6, mean rank **139,128.8**, median rank
+**104,040**. **Two steps**: top-1 **0**, top-10 1, top-100 4, top-1000 8, mean rank **122,877.1**,
+median rank **81,989**. The count control on the same 179 positions: top-1 **21**, top-10 42, top-100
+60, top-1000 87, mean rank **55,047.2**, median rank **1,342**. Cost: **129,009,238 chamfer computations
+in 58.5 s, which is 0.33 s a position**.
+Verdict: **it repeats the failure, and the matrix form is not a new model.** Because the cell depends on
+the pair alone, the row of the context word *is* the direct score of entries 19 to 21 with a different
+name: same relation, same point sets, same numbers class. One step gives top-1 0 and a median of
+**104,040**, which is **102,698 ranks worse** than the count's 1,342 and 77 times it, so nothing was
+gained by writing the relation as a matrix and computing it on demand. The second pass does help - mean
+139,128.8 to **122,877.1**, median 104,040 to **81,989**, top-100 3 to 4, top-1000 6 to 8 - so the
+longer context is worth **22,051 ranks at the median**, and it is still **80 times worse** than the
+count. Stopped there rather than tuning it, as ordered.
