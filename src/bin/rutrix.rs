@@ -1070,14 +1070,13 @@ pub fn run() {
 }
 
 mod model {
-//! The column direction: what comes before a word, not after it.
+//! The slope: whether a word is becoming more or less frequent, instead of how often it is.
 //!
-//! The row of the matrix is what follows a word, the column is what precedes it, and a cell is both at
-//! once: `M[i][j]` is row `i` entry `j` and column `j` entry `i`, so an unnormalised column score with
-//! one word of context is the count itself. The column score here is the share of the candidate's own
-//! occurrences that the context accounts for, `M[context][candidate]` over the column total; with two
-//! words of context it is the product of the two shares; the combination is the row share times the
-//! column share.
+//! The slope of a word is its count in the last part of the corpus over its count over the whole corpus,
+//! on two windows, the last 10 per cent of the corpus's words and the last 1 per cent. A word with a zero
+//! count in the window has a slope of zero. Three readings: the slope alone as a ranking with no counts in
+//! it, the count after the context word multiplied by the slope, and both against the count and the
+//! unigram floor.
 //!
 //!     CORPUS=/tmp/corpus/slice24.txt EVAL=/tmp/corpus/w100k24.txt ./target/release/rutrix
 //!
@@ -1198,14 +1197,14 @@ pub fn run() {
     }
 
     println!(
-        "SETTINGS|corpus {corpus_path} sha {} {} bytes|eval {eval_path} sha {} {} bytes|seed {seed}|the vocabulary is every distinct word of the corpus|the row of the matrix is what comes after a word and the column is what comes before it, and a cell is both at once: M[i][j] is the row i entry j and the column j entry i, so an unnormalised column score with one word of context is the count itself|the column score is the share of the candidate's own occurrences that the context accounts for: M[context][candidate] divided by the column total, which is how often the candidate appears with any predecessor at all|with two words of context the score is the product of the two shares, so the column has to match both|the combination is the row share times the column share: M[context][candidate] over the row total, times M[context][candidate] over the column total|every score is kept as a fraction and compared exactly by cross multiplication|references: the count 21/1,342 and the unigram floor 4/848|sampled every {SAMPLE}th position from the first, the first position excluded|measured",
+        "SETTINGS|corpus {corpus_path} sha {} {} bytes|eval {eval_path} sha {} {} bytes|seed {seed}|the vocabulary is every distinct word of the corpus|the slope of a word is its count in the last part of the corpus over its count over the whole corpus, measured on two windows, the last 10 per cent of the corpus's words and the last 1 per cent|a word with a zero count in the window has a slope of zero, and the zero-slope words are ordered by their place in the vocabulary|the combined score is the count after the context word times the slope, kept as a fraction and compared exactly by cross multiplication|the slope alone is a ranking by the slope with no counts in it at all|references: the count 21/1,342 and the unigram floor 4/848|sampled every {SAMPLE}th position from the first, the first position excluded|measured",
         sha256(&corpus),
         corpus.len(),
         sha256(&eval),
         eval.len()
     );
 
-    // the vocabulary, its frequency, and its rank by frequency
+    // the vocabulary, its frequency, and its counts in the two windows
     let mut index: HashMap<&str, u32> = HashMap::new();
     let mut vocabulary: Vec<&str> = Vec::new();
     for word in &train_words {
@@ -1217,6 +1216,7 @@ pub fn run() {
     let unknown = u32::MAX;
     let index_of = |w: &str| -> u32 { index.get(w).copied().unwrap_or(unknown) };
     let count_of_words = vocabulary.len();
+    let corpus_words = train_words.len();
     let mut frequency: Vec<u32> = vec![0; count_of_words];
     for word in &train_words {
         let at = index_of(word);
@@ -1224,11 +1224,31 @@ pub fn run() {
             frequency[at as usize] += 1;
         }
     }
+    let mut last_ten: Vec<u32> = vec![0; count_of_words];
+    let mut last_one: Vec<u32> = vec![0; count_of_words];
+    let ten_start = corpus_words - corpus_words / 10;
+    let one_start = corpus_words - corpus_words / 100;
+    for word in &train_words[ten_start..] {
+        let at = index_of(word);
+        if at != unknown {
+            last_ten[at as usize] += 1;
+        }
+    }
+    for word in &train_words[one_start..] {
+        let at = index_of(word);
+        if at != unknown {
+            last_one[at as usize] += 1;
+        }
+    }
+    let ten_present = last_ten.iter().filter(|c| **c > 0).count();
+    let one_present = last_one.iter().filter(|c| **c > 0).count();
     println!(
-        "VOCABULARY|{count_of_words} distinct words in the corpus|chance for top-1 is 1 in {count_of_words}|the column total of a word is how often it appears with a predecessor, which is its frequency less the times it opens the corpus|measured"
+        "VOCABULARY|{count_of_words} distinct words in the corpus|chance for top-1 is 1 in {count_of_words}|the corpus holds {corpus_words} words|the last 10 per cent window holds {} words and {ten_present} of the vocabulary appears in it|the last 1 per cent window holds {} words and {one_present} of the vocabulary appears in it|measured",
+        corpus_words - ten_start,
+        corpus_words - one_start
     );
 
-    // M, and its two totals
+    // M
     let started = std::time::Instant::now();
     let mut pairs: HashMap<u64, u32> = HashMap::new();
     for pair in train_words.windows(2) {
@@ -1236,15 +1256,20 @@ pub fn run() {
         *pairs.entry(key).or_insert(0) += 1;
     }
     let mut rows: Vec<Vec<(u32, u32)>> = vec![Vec::new(); count_of_words];
-    let mut row_total: Vec<u64> = vec![0; count_of_words];
-    let mut column_total: Vec<u64> = vec![0; count_of_words];
     for (key, count) in &pairs {
-        let at = (key >> 32) as usize;
-        rows[at].push((*key as u32, *count));
-        row_total[at] += *count as u64;
-        column_total[(*key & 0xffff_ffff) as usize] += *count as u64;
+        rows[(key >> 32) as usize].push((*key as u32, *count));
     }
     let built = started.elapsed().as_secs_f64();
+    let mut by_frequency: Vec<u32> = (0..count_of_words as u32).collect();
+    by_frequency.sort_by(|a, b| {
+        frequency[*b as usize]
+            .cmp(&frequency[*a as usize])
+            .then(a.cmp(b))
+    });
+    let mut frequency_rank: Vec<u32> = vec![0; count_of_words];
+    for (rank, word) in by_frequency.iter().enumerate() {
+        frequency_rank[*word as usize] = rank as u32;
+    }
     println!(
         "MATRIX|{} non-zero entries in M over {} words|{} bytes|built in {:.1} s|measured",
         pairs.len(),
@@ -1253,10 +1278,15 @@ pub fn run() {
         built
     );
 
-    let mut first: Vec<u32> = vec![0; count_of_words];
-    let mut second: Vec<u32> = vec![0; count_of_words];
-    let mut ranks: [Vec<u32>; 4] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
-    let mut empty = [0usize; 4];
+    let mut counts: Vec<u32> = vec![0; count_of_words];
+    let mut ranks: [Vec<u32>; 6] = [
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+    ];
     let mut scored = 0usize;
     let mut unranked = 0usize;
     let mut compared = 0u64;
@@ -1265,77 +1295,57 @@ pub fn run() {
             match index.get(word.as_str()) {
                 Some(target) => {
                     let target = *target as usize;
-                    let previous = index_of(&held_words[at - 1]);
-                    let earlier = if at >= 2 {
-                        index_of(&held_words[at - 2])
-                    } else {
-                        unknown
-                    };
-                    for value in first.iter_mut() {
+                    let previous_word = index_of(&held_words[at - 1]);
+                    for value in counts.iter_mut() {
                         *value = 0;
                     }
-                    for value in second.iter_mut() {
-                        *value = 0;
-                    }
-                    if previous != unknown {
-                        for (column, count) in &rows[previous as usize] {
-                            first[*column as usize] = *count;
+                    if previous_word != unknown {
+                        for (column, count) in &rows[previous_word as usize] {
+                            counts[*column as usize] = *count;
                         }
                     }
-                    if earlier != unknown {
-                        for (column, count) in &rows[earlier as usize] {
-                            second[*column as usize] = *count;
-                        }
-                    }
-                    let row = if previous == unknown {
-                        1u64
-                    } else {
-                        row_total[previous as usize].max(1)
-                    };
-                    let c_true = first[target];
-                    let d_true = second[target];
-                    let col_true = column_total[target].max(1);
-                    let mut better = [0u32; 4];
-                    let mut any = [false; 4];
+                    let c_true = counts[target];
+                    let total_true = frequency[target].max(1) as u64;
+                    let ten_true = last_ten[target] as u64;
+                    let one_true = last_one[target] as u64;
+                    let mut better = [0u32; 6];
                     for k in 0..count_of_words {
-                        let col = column_total[k].max(1);
-                        if first[k] > c_true || (first[k] == c_true && k < target) {
+                        let total = frequency[k].max(1) as u64;
+                        let ten = last_ten[k] as u64;
+                        let one = last_one[k] as u64;
+                        if counts[k] > c_true || (counts[k] == c_true && k < target) {
                             better[0] += 1;
                         }
-                        let left = first[k] as u64 * col_true;
-                        let right = c_true as u64 * col;
-                        if left > right || (left == right && k < target) {
+                        let floor_rank = frequency_rank[k];
+                        if floor_rank < frequency_rank[target]
+                            || (floor_rank == frequency_rank[target] && k < target)
+                        {
                             better[1] += 1;
                         }
-                        if left > 0 {
-                            any[1] = true;
-                        }
-                        let left = first[k] as u64 * second[k] as u64 * col_true * col_true;
-                        let right = c_true as u64 * d_true as u64 * col * col;
+                        let left = ten * total_true;
+                        let right = ten_true * total;
                         if left > right || (left == right && k < target) {
                             better[2] += 1;
                         }
-                        if left > 0 {
-                            any[2] = true;
-                        }
-                        let left = first[k] as u64 * first[k] as u64 * col_true * row;
-                        let right = c_true as u64 * c_true as u64 * col * row;
+                        let left = one * total_true;
+                        let right = one_true * total;
                         if left > right || (left == right && k < target) {
                             better[3] += 1;
                         }
-                        if left > 0 {
-                            any[3] = true;
+                        let left = counts[k] as u64 * ten * total_true;
+                        let right = c_true as u64 * ten_true * total;
+                        if left > right || (left == right && k < target) {
+                            better[4] += 1;
                         }
-                        if first[k] > 0 {
-                            any[0] = true;
+                        let left = counts[k] as u64 * one * total_true;
+                        let right = c_true as u64 * one_true * total;
+                        if left > right || (left == right && k < target) {
+                            better[5] += 1;
                         }
-                        compared += 4;
+                        compared += 6;
                     }
-                    for f in 0..4 {
+                    for f in 0..6 {
                         ranks[f].push(better[f] + 1);
-                        if !any[f] {
-                            empty[f] += 1;
-                        }
                     }
                     scored += 1;
                 }
@@ -1353,11 +1363,13 @@ pub fn run() {
     );
     let names = [
         "count_reference",
-        "column_share_one_word",
-        "column_share_two_words",
-        "row_share_times_column_share",
+        "unigram_floor",
+        "slope_alone_last_10",
+        "slope_alone_last_1",
+        "count_times_slope_last_10",
+        "count_times_slope_last_1",
     ];
-    for f in 0..4 {
+    for f in 0..6 {
         let mut sorted = ranks[f].clone();
         sorted.sort_unstable();
         let n = sorted.len().max(1);
@@ -1365,7 +1377,7 @@ pub fn run() {
         let mean = sorted.iter().map(|r| *r as f64).sum::<f64>() / n as f64;
         let median = sorted[sorted.len() / 2];
         println!(
-            "RANK|{f}|{}|{n} positions|top-1 {} of {}|top-10 {}|top-100 {}|top-1000 {}|mean rank {:.1}|median rank {}|{} of {n} positions have no evidence at all|chance 1 in {}|measured",
+            "RANK|{f}|{}|{n} positions|top-1 {} of {}|top-10 {}|top-100 {}|top-1000 {}|mean rank {:.1}|median rank {}|chance 1 in {}|measured",
             names[f],
             top(1),
             n,
@@ -1374,7 +1386,6 @@ pub fn run() {
             top(1000),
             mean,
             median,
-            empty[f],
             count_of_words
         );
     }
