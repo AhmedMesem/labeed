@@ -1491,7 +1491,7 @@ fn state_probe(net: &Net, codes: &[Option<u32>], window: usize) {
     while at + 1 < codes.len() && windows.len() < 100 {
         match codes[at + 1 - window..=at]
             .iter()
-            .map(|code| *code)
+            .copied()
             .collect::<Option<Vec<u32>>>()
         {
             Some(one) => {
