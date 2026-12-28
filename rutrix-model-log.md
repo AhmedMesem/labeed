@@ -331,7 +331,7 @@ number and the verdict. New experiments are appended here; this file is not repl
   numbers did not move: **4.1711 / 3.3911 / 2.8501 bits a character**, top-1 11,558 / 18,934 / 24,665, medians 5 / 3 / 2.
   The six numbers are cut out of the code's bits: the point takes the low nine, the dual the twelve above them plus their
   ones, **117 distinct points, 0 collisions**, and the round trip **23,900,000 in, 23,900,000 out, 0 differences**.
-- **Repo state:** `main` at `8831d0d` when this entry was written, which carries entries 50 to 70; entries 71 to 88's
+- **Repo state:** `main` at `8831d0d` when this entry was written, which carries entries 50 to 70; entries 71 to 93's
   patch is against it. Every experiment leaves as a patch against the main it was
   measured on, and the tree is returned to it. No branches are kept.
 - **The log domain (entry 75): no table, no division, and the cost is speed.** `ln2` from `2·atanh(1/3)` in 6 terms
@@ -2576,6 +2576,13 @@ exponentiates are **scores that are not already normalised**, which is exactly a
 named, and this measurement says the step is not a re-arrangement of the price but a new set of scores.
 Nothing ships: the switch stays out of the tree and the default is the linear price, as ordered.
 
+- **The context's base, and the two readings of the ring's attention (entry 91).** `context_of` built the context on a
+  constant base of 128 while the presence map is the alphabet to the depth, and at 38 symbols it read past the end; the
+  constant is gone and a cell's key takes its stride from the alphabet. The model's own numbers are unmoved: **4.1711 /
+  3.3911 / 2.8501 bits a character**, top-1 11,558 / 18,934 / 24,665, medians 5 / 3 / 2, `LAW|11` 0 differences, 2,506,869 /
+  2,411,780 / 2,207,106 positions a second. The first reading re-measures at **2.9917** (0.1416 worse than depth three) with
+  top-1 23,619 at 847,385 positions a second; the second reading at **6.0110 / 5.4560 / 5.2066 / 5.0817** over windows one
+  to four with top-1 8,254 / 9,420 / 9,693 / 9,693. Both stay behind their switches.
 ### 88. The table opened as a matrix in RAM: the same bits, four times the speed
 Rule: the project owner asked for the matrix and the multiplication - the storage stays packed, the run opens a matrix in
 RAM, and a prediction is a row of that matrix times the symbol's one-hot vector, with a missing row a row of zeros.
@@ -2596,3 +2603,80 @@ ed769325..., 55,488 characters), default depth three, no environment set:
 The price of the RAM is the trade: 24.7 MB at depth three against 701,704 bytes stored, which is what the merge was for.
 The merge's patch is dropped for now - its packed reader crashed after a merge - and the matrix takes that reader off the
 path, so the question can come back on its own terms.
+
+- **The binary talks, and the ring's softmax priced (entry 92).** `talk` reads a prompt from stdin, takes it in and carries
+  on, one character at a time on the stream's own price; asked with `printf 'وقال إن'` it answers `المعنى` and repeats it,
+  because a deterministic argmax over a four-symbol state closes the loop. The owner's softmax - score a multiplication, the
+  exponential by repeated squaring, the row normalised by a multiplication by the sum's conjugate - reads **23.6486 bits a
+  character** against the model's 2.8501, top-1 **1,390 of 55,484**, with **one division per position** (55,484 for 55,484)
+  at 864,046 positions a second. Behind `W=1`; the default run is untouched.
+### 91. The context's base, and the two readings of the ring's attention
+Rule: the owner's second reading of the attention - the aggregate point is the state and the price comes out of it - and the
+gate's crash in the first one, which was not in the attention at all: `context_of` built the context on a constant base of
+128 while the presence map is sized by the alphabet to the depth, so at thirty eight symbols the run asked for word 3604 of
+a map of 858 and fell over. The constant is gone from the tree: a cell's key takes its stride from the alphabet
+(`symbol_bits`), and the packed table writes a symbol in as many bits as the alphabet needs, so one derived number serves
+both.
+**The fix and the base numbers.** With the base taken from the table, every number the model had is unmoved: **4.1711 /
+3.3911 / 2.8501 bits a character**, 2.3145 / 1.8817 / 1.5815 bits a byte, top-1 11,558 / 18,934 / 24,665, medians 5 / 3 / 2,
+`LAW|11` 0 differences at every depth, and 2,506,869 / 2,411,780 / 2,207,106 positions a second. Nothing was reading a wrong
+cell: the wrong base was only in the attention's own path.
+**The first reading, re-measured.** With the context right, the ring-product mixture reads **2.9917 bits a character** and
+1.6600 bits a byte against depth three's 2.8501 and 1.5815 - **0.1416 of a bit worse** - with top-1 **23,619 of 55,484**
+against 24,665 and **847,385 positions a second** against 2,207,106. The 5.1285 this entry would have carried before the fix
+was the wrong context and not the attention.
+**The second reading.** The aggregate point as the state, the price the count over one plus the metric between the aggregate
+and the symbol's point: **6.0110 / 5.4560 / 5.2066 / 5.0817 bits a character** at windows one to four (3.3354 / 3.0274 /
+2.8891 / 2.8197 bits a byte), top-1 8,254 / 9,420 / 9,693 / 9,693 of 55,486 / 55,485 / 55,484 / 55,483, and 1,355,039 /
+1,349,729 / 1,354,979 / 1,356,328 positions a second. At the model's own window of three the loss is 2.3565 bits a character.
+The window is bounded by the model's depth, which Law 5 gives as three; the curve is printed for one to four so the bound is
+visible and not assumed.
+Verdict: the first reading is close and still behind; the second throws the context away and cannot compete. Both stay
+behind their switches (`ATT=1`, `ATT2=1`), the default run is unchanged, and the numbers above are the ones it prints.
+
+- **The agent loop (entry 93).** `agent` reads a request on stdin, picks an action by a rule - `read`/`اقرأ` a file,
+  `run`/`شغّل` a command, otherwise reply - puts the result back into the context and answers in the model's words. Asked
+  `اقرأ /tmp/corpus/w100k24.txt` it read 100,002 bytes, kept 2,000 characters and answered `ما`; asked `شغّل ls /tmp/corpus` it
+  ran the command, took its 40 bytes and answered `ممم...`. No external tools and no libraries: the rule decides, the model
+  speaks.
+### 92. The binary talks, and the ring's softmax priced
+Rule: the owner's form for the attention - the score a multiplication in the ring, the exponential by repeated squaring at a
+fixed scale, the row normalised by a multiplication by the sum's conjugate so that one integer denominator is the only
+division - and then a command line that takes words on stdin and carries on.
+**The command.** `talk`: the prompt is read from stdin, taken into the state as text of the model's own, and the run carries
+on one character at a time, each one the highest-priced symbol, the state taking in what it has just said. No new rule: the
+price is the stream's own - the deepest row the state holds, its discounted counts, the removed mass given back through the
+symbol's own share.
+The command, the prompt and the answer, on the corpus (slice24 sha256 e5059a34..., 23,900,000 bytes):
+`printf 'وقال إن' | CORPUS=... rutrix talk` answers `SAID| المعنى المعنى المعنى ...` and goes on saying the same word. The
+answer repeats because the model is deterministic: the highest-priced symbol after its own text is the same one every time,
+and a four-symbol state closes the loop after one word. That is the model's own answer, not a fault of the command.
+**The ring's softmax, priced.** `W=1`: the score is the row's count times the aggregate's product with the symbol's own
+point, the exponential is repeated squaring at a scale of 2^40 with a shift of 16, the row's sum is a point of the ring, and
+the normalisation is a multiplication by that point's conjugate, whose product with the point is the one integer denominator.
+On the eval at depth three: **23.6486 bits a character** and 13.1221 bits a byte against the model's 2.8501 and 1.5815;
+top-1 **1,390 of 55,484** against 24,665; **55,484 divisions for 55,484 positions**, one per position as asked; 65 positions
+fell back; **864,046 positions a second**. Without the conjugate - the row divided by the plain sum of the exponentials - the
+same shape reads 13.9101 bits a character and 21,875 of 55,484.
+Verdict: it loses by twenty bits a character, and the reason is the score's scale. A count times the real part of a ring
+product runs to hundreds of thousands, so the exponential underflows for every symbol but a handful and the row's
+distribution is one spike; the model's own price is the counts over the row's total, which is already the normalised
+exponential of the log-weight. It stays behind `W=1`; the default run and its numbers are untouched.
+
+### 93. The agent loop: a rule picks the action, the model says the words
+Rule: the binary should work at least like an agent - a request on stdin, an action chosen from a small fixed set by rules
+and not by training, the action's result back in the context, and a reply in the model's own words, with no external tools
+and no libraries.
+**The loop.** `agent` reads the request from stdin. Three actions and no more: `read` or `اقرأ` takes the word after it as a
+path and reads the file; `run` or `شغّل` takes the rest of the line as a command and runs it through `sh -c`; if neither word
+is there, no action is taken and the model replies on its own. Whatever comes back - the file's first 2,000 characters, the
+command's stdout - is appended to the context, and the model speaks from the whole of it: the same state and the same price
+as `talk`, one definition.
+The command, the request and what it did, on the corpus (slice24 sha256 e5059a34..., 23,900,000 bytes):
+`printf 'اقرأ /tmp/corpus/w100k24.txt' | CORPUS=... rutrix agent` prints
+`STEP|1|the rule read the file /tmp/corpus/w100k24.txt|100002 bytes came back, 2000 characters kept` and then `SAID|ما`.
+And `printf 'شغّل ls /tmp/corpus' | CORPUS=... rutrix agent` prints
+`STEP|1|the rule ran the command ls /tmp/corpus|40 bytes came back, 40 of them stdout` and then `SAID|مممم...`.
+The words are the model's and they are poor, because a four-symbol character state cannot answer a question; what the loop
+adds is the action: the rule reads and runs, the result lands in the context, and the reply is the model's continuation of
+it. Nothing external is called and no library is linked.
