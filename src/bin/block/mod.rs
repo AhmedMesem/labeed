@@ -45,16 +45,13 @@ const SPARK: f64 = 0.05;
 const BANDS: usize = 4;
 /// The claims: every named constant here whose value is a choice.
 const CLAIMS: [&str; 6] = ["EPS", "SPARK", "BANDS", "ORDER", "SMOOTH", "DEFAULT_RATE"];
-/// The knobs: every environment key this path reads, the twenty-four reads less the three that are claims with an
+/// The knobs: every environment key this path reads, the thirty-two reads less the three that are claims with an
 /// override - `RATE`, `ORDER` and `SMOOTH` - which are counted among the claims and not twice. A key read without a line
 /// here, or a line for a key nothing reads, makes the counter's count a false claim.
-/// The knobs: every environment key this path reads, the thirty reads less the three that are claims with an override -
-/// `RATE`, `ORDER` and `SMOOTH` - which are counted among the claims and not twice. A key read without a line here, or a
-/// line for a key nothing reads, makes the counter's count a false claim.
-const KNOBS: [&str; 27] = [
+const KNOBS: [&str; 29] = [
     "CORPUS", "EVAL", "SEED", "D", "HIDDEN", "WINDOW", "CYCLES", "SPLIT", "ORDINARY", "LAMBDA", "STEPS",
     "SAMPLE", "CAP", "FORWARD", "KEPT", "CLIP", "MODE", "CUT", "EVAL_OUT", "PAIRS", "TRAIN_OUT", "SQUASH",
-    "SCHEDULE", "NORM", "WARM", "FLOOR", "EVAL_EVERY",
+    "SCHEDULE", "NORM", "WARM", "FLOOR", "EVAL_EVERY", "NORMSTATE", "DECAY",
 ];
 /// The ranks of the backoff mixture the teacher is built from.
 const ORDER: usize = 5;
@@ -93,6 +90,8 @@ struct Net {
     /// The ordinary attention's two projections, `d by d` each; empty on the inter-dimensional arm.
     wq: Vec<f64>,
     wk: Vec<f64>,
+    /// Whether the state is normalised between two cycles, with the gain the block already holds.
+    norm_state: bool,
     /// Where the nonlinearity stands in the cycle. 0: nowhere, so the cycle is a linear map of the window and n cycles
     /// are the same function class as one. 1: on the state between two cycles. 2: on each step's output, so the state
     /// keeps adding but every addition is bounded.
@@ -612,6 +611,12 @@ fn forward(net: &Net, codes: &[u32]) -> Cache {
                 .sum::<f64>()
                 .sqrt(),
         );
+        // The state's own scale put back between two cycles, with the gain the block already holds, so it costs no
+        // weight: the squashing function bounded the value and lost; a scale does not bound anything, it re-measures.
+        if net.norm_state {
+            let (scaled, _) = norm_forward(&state, &net.gain);
+            state.copy_from_slice(&scaled);
+        }
         // The one nonlinearity inside the cycle, and the only thing that can make two cycles a different function from
         // one: everything else in the loop is a contraction and an addition.
         if net.squash == 1 {
@@ -1316,6 +1321,11 @@ pub fn run() {
     // decays it to `FLOOR` of itself by the end; `NORM=1` makes the step `rate * g / |g|` instead of `rate * g` clipped,
     // so a position with a large gradient cannot move the weights by more than the rate allows.
     let schedule = std::env::var("SCHEDULE").is_ok();
+    let norm_state = std::env::var("NORMSTATE").is_ok();
+    let decay: f64 = std::env::var("DECAY")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(0.0);
     let normed = std::env::var("NORM").is_ok();
     let warm: usize = number("WARM", 500).max(1);
     let floor: f64 = std::env::var("FLOOR")
@@ -1364,6 +1374,7 @@ pub fn run() {
         t: (0..cells * d * d).map(|i| spark(seed, 6, i)).collect(),
         wq: if ordinary { vec![0.0f64; d * d] } else { Vec::new() },
         wk: if ordinary { vec![0.0f64; d * d] } else { Vec::new() },
+        norm_state,
         squash,
     };
     for (code, symbol) in symbols.iter().enumerate() {
@@ -1488,6 +1499,9 @@ pub fn run() {
         ] {
             for (weight, d) in w.iter_mut().zip(grad.iter()) {
                 *weight -= step_size * d;
+                // Weight decay: the weight is pulled toward zero at `DECAY` of the rate every step, so a weight that
+                // does not pay for itself in the price shrinks instead of being carried.
+                *weight *= 1.0 - rate * decay;
             }
         }
         done += 1;
@@ -1662,6 +1676,7 @@ mod tests {
             } else {
                 Vec::new()
             },
+            norm_state: false,
             squash: 0,
         }
     }
