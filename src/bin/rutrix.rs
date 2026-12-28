@@ -288,8 +288,13 @@ pub fn backoff_price(
                 } else {
                     0
                 };
-                if seen > 0 && context > 0 {
-                    seen as f64 / context as f64
+                // **The rank below is the smoothing, not a fallback.** Handing the lower rank's probability over whole
+                // for a symbol this context never showed leaves the rank's probabilities summing to more than one, and this
+                // path did not even divide the mixture at the end: the price could come out below the text's own entropy,
+                // which is a number no model can beat. `(count + p_lower) / (context + 1)` is a distribution whenever the
+                // rank below is one, and a context with no count falls back to the lower rank exactly as before.
+                if context > 0 {
+                    (seen as f64 + carried) / (context as f64 + 1.0)
                 } else {
                     carried
                 }
