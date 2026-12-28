@@ -992,6 +992,15 @@ pub fn learn() {
     if let Ok(order_text) = std::env::var("BACKOFF") {
         let order: usize = order_text.parse().unwrap_or(5).max(2);
         let as_bytes = std::env::var("BYTES").is_ok();
+        // **The key has to fit.** Nine ranks over a byte alphabet is `257^9`, past a `u64`: the packing wrapped in release and
+        // two different contexts shared a key. The run refuses the order instead.
+        if !crate::block::packing_fits(if as_bytes { 256 } else { alphabet }, order) {
+            eprintln!(
+                "the order is {order} over an alphabet of {}: a context of that rank does not fit in the sixty-four bits a key is packed into",
+                if as_bytes { 256 } else { alphabet }
+            );
+            std::process::exit(2);
+        }
         let (train_symbols, held_symbols, alphabet_of) = if as_bytes {
             let train_symbols: Vec<u32> = corpus.iter().map(|byte| *byte as u32).collect();
             let held_symbols: Vec<Option<u32>> = eval.iter().map(|byte| Some(*byte as u32)).collect();

@@ -1456,6 +1456,14 @@ struct Backoff {
     base: u64,
 }
 
+/// **The key has to fit.** A context is packed into a `u64` as `sum code * base^i` with `base = alphabet + 1`, so a rank of
+/// nine over a byte alphabet asks for `257^9`, which is larger than a `u64`: the multiplication wrapped in release and two
+/// different contexts landed on one key, which is a count that is wrong and a price that looks fine. The run refuses the
+/// order instead of packing it.
+pub fn packing_fits(alphabet: usize, order: usize) -> bool {
+    (alphabet as u64 + 1).checked_pow(order as u32).is_some()
+}
+
 impl Backoff {
     /// The number of distinct contexts a rank reads, which is the rank below's keys: rank 2 reads one symbol of context, so
     /// its count is `ranks[1]`, and the number of distinct *sequences* of `r` symbols is `ranks[r]`, which is the rank's
@@ -1777,6 +1785,16 @@ impl Backoff {
     }
 }
 
+/// **A price is a division, and nothing under it is not a price.** `.max(1)` turned no positions into one position and
+/// printed `0.0000`, which reads as a model that is never wrong. A number with no positions under it says so instead.
+fn per_position(bits: f64, positions: usize) -> String {
+    if positions == 0 {
+        "not measured".to_string()
+    } else {
+        format!("{:.4}", bits / positions as f64)
+    }
+}
+
 /// The alphabet of the training text and both texts in it: a symbol the training never showed is
 /// `None`, and a window that holds one is skipped rather than priced on a symbol the model cannot see.
 fn encode(train: &[u8], eval: &[u8]) -> (Vec<char>, Vec<u32>, Vec<Option<u32>>) {
@@ -1805,6 +1823,10 @@ fn price(
     teacher: &Backoff,
     sample: usize,
     window: usize,
+    // **Whether the clean rule applies.** The eval side is priced on the positions the model never saw; the training side
+    // exists to price the positions it did, so the same rule there skips every one of them and the line that is meant to
+    // say "it learned this" says nothing.
+    clean: bool,
 ) -> (f64, usize, usize, usize, f64) {
     let began = std::time::Instant::now();
     let mut bits = 0.0f64;
@@ -1827,9 +1849,10 @@ fn price(
         // **The same window the model never saw.** `CLEAN=1` was checked in `price_without_prior` and not here, so a
         // run priced with the prior on counted every position including the ones the model was trained on, and its
         // `skipped` was zero however much of the eval the training text covered.
-        let seen = CLEAN_WINDOWS
-            .get()
-            .is_some_and(|windows| windows.contains(&window_hash(&win)));
+        let seen = clean
+            && CLEAN_WINDOWS
+                .get()
+                .is_some_and(|windows| windows.contains(&window_hash(&win)));
         if !whole || seen {
             skipped += 1;
         } else if let Some(target) = codes[at + 1] {
@@ -2088,6 +2111,10 @@ fn price_without_prior(
     codes: &[Option<u32>],
     sample: usize,
     window: usize,
+    // **Whether the clean rule applies.** The eval side is priced on the positions the model never saw; the training side
+    // exists to price the positions it did, so the same rule there skips every one of them and the line that is meant to
+    // say "it learned this" says nothing.
+    clean: bool,
 ) -> (f64, usize, usize, usize, f64) {
     let began = std::time::Instant::now();
     let mut bits = 0.0f64;
@@ -2107,7 +2134,11 @@ fn price_without_prior(
                 }
             }
         }
-        if !whole || CLEAN_WINDOWS.get().is_some_and(|seen| seen.contains(&window_hash(&win))) {
+        let clean_now = clean
+            && CLEAN_WINDOWS
+                .get()
+                .is_some_and(|seen| seen.contains(&window_hash(&win)));
+        if !whole || clean_now {
             skipped += 1;
         } else if let Some(target) = codes[at + 1] {
             let cache = forward(net, &win, None);
@@ -2444,6 +2475,12 @@ pub fn run() {
     let limit = cap.min(train_codes.len().saturating_sub(1));
     // **The mixture is built from the whole training text**, because it is the ground the block is measured against and
     // not a property of the slice this sitting happens to read.
+    if !packing_fits(alphabet, order) {
+        eprintln!(
+            "the alphabet is {alphabet} and the order is {order}: a context of that rank does not fit in the sixty-four bits a key is packed into"
+        );
+        std::process::exit(2);
+    }
     let teacher = Backoff::new(&train_codes, alphabet, order, smoothing, 40000);
     // **How many contexts each rank actually holds.** A rank whose contexts explode is a table and not a model, and the
     // number is the one that says whether the next rank is memory or information.
@@ -2485,13 +2522,13 @@ pub fn run() {
         std::process::exit(0);
     }
     let (init_bits, init_positions, _, _, init_seconds) = if prior_on {
-        price(&net, &eval_codes, &eval_flat, &teacher, stride, window)
+        price(&net, &eval_codes, &eval_flat, &teacher, stride, window, true)
     } else {
-        price_without_prior(&net, &eval_codes, stride, window)
+        price_without_prior(&net, &eval_codes, stride, window, true)
     };
     println!(
-        "INIT|bits per symbol {:.4}|log2({alphabet}) {:.4}|positions {init_positions}|seconds {init_seconds:.3}|weights sha {}|the price before any training|measured",
-        init_bits / init_positions.max(1) as f64,
+        "INIT|bits per symbol {}|log2({alphabet}) {:.4}|positions {init_positions}|seconds {init_seconds:.3}|weights sha {}|the price before any training|measured",
+        per_position(init_bits, init_positions),
         (alphabet as f64).log2(),
         net.fingerprint()
     );
@@ -2749,13 +2786,13 @@ pub fn run() {
         if eval_every > 0 && done.is_multiple_of(eval_every) {
             // The curve is the same arm as the number it is compared with: `PRIOR=0` reads the head alone here too.
             let (curve_bits, curve_positions, _, _, _) = if prior_on {
-                price(&net, &eval_codes, &eval_flat, &teacher, stride, window)
+                price(&net, &eval_codes, &eval_flat, &teacher, stride, window, true)
             } else {
-                price_without_prior(&net, &eval_codes, stride, window)
+                price_without_prior(&net, &eval_codes, stride, window, true)
             };
             println!(
-                "AT|step {done}|bits per symbol {:.4}|positions {curve_positions}|measured",
-                curve_bits / curve_positions.max(1) as f64
+                "AT|step {done}|bits per symbol {}|positions {curve_positions}|measured",
+                per_position(curve_bits, curve_positions)
             );
         }
     }
@@ -2804,11 +2841,15 @@ pub fn run() {
         }
     }
     let (bits, measured, picks, skipped, seconds) = if prior_on {
-        price(&net, &eval_codes, &eval_flat, &teacher, stride, window)
+        price(&net, &eval_codes, &eval_flat, &teacher, stride, window, true)
     } else {
-        price_without_prior(&net, &eval_codes, stride, window)
+        price_without_prior(&net, &eval_codes, stride, window, true)
     };
-    let per = bits / measured.max(1) as f64;
+    let per = if measured == 0 {
+        0.0
+    } else {
+        bits / measured as f64
+    };
     // **The same price on the text it learned.** One number on the eval cannot tell learning from memorising: a block that
     // reads 4.5 a symbol on a corpus of repeated pairs may be reading 0.4 on its own positions and 4.5 on new ones, and
     // the two are different objects. The training side is priced over the positions the run actually read, at the same
@@ -2816,9 +2857,9 @@ pub fn run() {
     let learned: Vec<Option<u32>> = train_codes[..limit].iter().map(|code| Some(*code)).collect();
     let learned_flat: Vec<u32> = learned.iter().map(|code| code.unwrap_or(0)).collect();
     let (train_bits, train_measured, _, _, _) = if prior_on {
-        price(&net, &learned, &learned_flat, &teacher, sample, window)
+        price(&net, &learned, &learned_flat, &teacher, sample, window, false)
     } else {
-        price_without_prior(&net, &learned, sample, window)
+        price_without_prior(&net, &learned, sample, window, false)
     };
     let uniform = (alphabet as f64).log2();
     let knowledge = (uniform - per) * measured as f64;
@@ -2828,9 +2869,10 @@ pub fn run() {
         net.t.iter().map(|w| w.abs()).sum::<f64>() / net.t.len() as f64
     };
     println!(
-        "BLOCK|bits per symbol {per:.4}|top-1 {picks} of {measured}|positions {measured} skipped {skipped}|seconds {seconds:.3}|weights {weights}|tensor {} cells {cells} mean |w| {tensor_mean:.6}|last lambda {last_lambda:.4}|train bits per symbol {:.4} on {} positions|measured",
+        "BLOCK|bits per symbol {}|top-1 {picks} of {measured}|positions {measured} skipped {skipped}|seconds {seconds:.3}|weights {weights}|tensor {} cells {cells} mean |w| {tensor_mean:.6}|last lambda {last_lambda:.4}|train bits per symbol {} on {} positions|measured",
+        per_position(bits, measured),
         net.t.len(),
-        train_bits / train_measured.max(1) as f64,
+        per_position(train_bits, train_measured),
         train_measured
     );
     // The state's move across each cycle, averaged over the first 64 whole eval windows: a repetition that settles, one
@@ -2879,8 +2921,8 @@ pub fn run() {
     let (teacher_bits, teacher_positions, teacher_picks) =
         teacher_price(&teacher, &eval_codes, stride, window);
     println!(
-        "TEACHER|bits per symbol {:.4}|top-1 {teacher_picks} of {teacher_positions}|positions {teacher_positions}|the mixture the block is trained against, fitted on the whole learning text|measured",
-        teacher_bits / teacher_positions.max(1) as f64
+        "TEACHER|bits per symbol {}|top-1 {teacher_picks} of {teacher_positions}|positions {teacher_positions}|the mixture the block is trained against, fitted on the whole learning text|measured",
+        per_position(teacher_bits, teacher_positions)
     );
     let reference = Backoff::new(
         &train_codes[..train_codes.len().saturating_sub(1)],
@@ -2892,16 +2934,22 @@ pub fn run() {
     let (reference_bits, reference_positions, reference_picks) =
         teacher_price(&reference, &eval_codes, stride, window);
     println!(
-        "REFERENCE|bits per symbol {:.4}|top-1 {reference_picks} of {reference_positions}|positions {reference_positions}|the same mixture fitted on the whole learning text, the number the block has to beat|measured",
-        reference_bits / reference_positions.max(1) as f64
+        "REFERENCE|bits per symbol {}|top-1 {reference_picks} of {reference_positions}|positions {reference_positions}|the same mixture fitted on the whole learning text, the number the block has to beat|measured",
+        per_position(reference_bits, reference_positions)
     );
     println!(
-        "COUNTER|alphabet {alphabet}|free variables {}|named constants {}|assumed {}|env knobs {}|steps {done}|positions {measured}|bits per symbol {per:.4}|log2({alphabet}) {uniform:.4}|knowledge {knowledge:.0}|knowledge per 1000 variables {:.4}",
+        "COUNTER|alphabet {alphabet}|free variables {}|named constants {}|assumed {}|env knobs {}|steps {done}|positions {measured}|bits per symbol {}|log2({alphabet}) {uniform:.4}|knowledge {}|knowledge per 1000 variables {}",
         net.nonzero(),
         CLAIMS.len(),
         ASSUMED.len(),
         KNOBS.len(),
-        knowledge / (net.nonzero().max(1) as f64 / 1000.0)
+        per_position(bits, measured),
+        if measured == 0 { "not measured".to_string() } else { format!("{knowledge:.0}") },
+        if measured == 0 {
+            "not measured".to_string()
+        } else {
+            format!("{:.4}", knowledge / (net.nonzero().max(1) as f64 / 1000.0))
+        }
     );
 }
 
