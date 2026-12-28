@@ -3686,3 +3686,32 @@ mixture at 2.8987. Every one of those carries its `V` in bytes and its `J = H*N 
 
 The rule from here: a number is quoted with the file it was measured on, the `N` it was priced at, the arm and the
 knobs that produced it, and its `COUNTER` line. A number that cannot name those is not evidence.
+
+## 124 - the symbol's share of the row, and the code that cannot carry it
+
+**Re-measuring a row to one length erases the place.** The input row is the code plus the positional encoding. Building
+it as `e/|e| + p/|p|` makes the symbol half of it, and it also destroys the only thing that separates one window from
+another: at a hundred windows and one cycle the states came out **0.0000** apart, and one changed symbol moved the
+state and the logits by nothing at all. The encoding's per-place lengths were carrying the place. The measure is off
+and stays off.
+
+**A fixed factor keeps the direction.** `EMB` multiplies the code and leaves the encoding alone. At a hundred windows,
+one cycle, `UNIT=1`, `INJECT=1`:
+
+| `EMB` | mean state distance | one changed symbol moves the state | moves the logits |
+| --- | --- | --- | --- |
+| 1 | 0.4140 | 0.4195 | 1.2778 |
+| 4 | 1.6557 | 1.5941 | 2.7473 |
+| 12.8 | 2.9258 | 2.2856 | 6.2510 |
+
+The distance and the sensitivity both rise with the factor, and the price does not follow: memorising 2,191 positions
+in 4,000 steps gives **7.6216** bits a symbol at one, **7.4516** at four and **7.6892** at 12.8, against `log2(257)`
+8.0056. Four is the best of the three and 12.8 is worse than the arm it was meant to improve. The distance was a proxy
+for signal, not the thing being bought.
+
+**And the code is one number.** `symbol_point` gives six numbers, and the embedding takes four of them into one sum,
+`value + coefficient/2 + dual/8 + ones/16`, laid on a pattern that depends only on the column's index: `(1, 1/2, 1/4)`
+repeated. So every symbol's row is the **same direction** at a different length, and the row is rank one across the
+alphabet. Of the 257 symbols, **130 distinct embeddings** exist and 253 of them share their embedding with another
+symbol: `low` and `middle` trade off against each other in that sum. Scaling the row cannot fix a code that carries one
+number, and normalising it takes even that number away.
