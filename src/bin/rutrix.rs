@@ -17,6 +17,194 @@
 //! Every number printed here carries the slice it was measured on and the seed on the same line. The log beside
 //! this file holds every experiment that was tried and lost, and the numbers of the word model that came before.
 
+mod packed {
+//! **The table that holds only what Law 6 says it must hold.** Two things and no more: which row each cell belongs to,
+//! and how many times each cell was seen. No hash, no bitmap over the context space, no array of keys. The rows are
+//! written in context order, so a row is named by the gap from the one before it, and every number is written in Elias
+//! gamma - a gap of one costs one bit, a count of one costs one bit, a symbol costs seven. A block of thirty two rows
+//! carries its first context and its bit position, which is the only index, and it is what a lookup pays.
+
+/// The bits, written low bit first.
+pub struct Bits {
+    words: Vec<u64>,
+    len: usize,
+}
+
+impl Bits {
+    pub fn new() -> Bits {
+        Bits {
+            words: Vec::new(),
+            len: 0,
+        }
+    }
+
+    pub fn push(&mut self, value: u64, width: u32) {
+        for step in 0..width {
+            let bit = (value >> step) & 1;
+            if self.len % 64 == 0 {
+                self.words.push(0);
+            }
+            if bit == 1 {
+                let word = self.words.len() - 1;
+                self.words[word] |= 1u64 << (self.len % 64);
+            }
+            self.len += 1;
+        }
+    }
+
+    /// Elias gamma of `value + 1`: as many zeros as the length of the number less one, then the number itself.
+    pub fn gamma(&mut self, value: u64) {
+        let number = value + 1;
+        let width = 64 - number.leading_zeros();
+        for _ in 1..width {
+            self.push(0, 1);
+        }
+        for step in (0..width).rev() {
+            self.push((number >> step) & 1, 1);
+        }
+    }
+
+    pub fn bits(&self) -> usize {
+        self.len
+    }
+
+    pub fn words(&self) -> &[u64] {
+        &self.words
+    }
+}
+
+/// The reader of the same stream.
+pub struct Read<'a> {
+    words: &'a [u64],
+    pub at: usize,
+}
+
+impl<'a> Read<'a> {
+    pub fn new(words: &'a [u64], at: usize) -> Read<'a> {
+        Read { words, at }
+    }
+
+    pub fn take(&mut self, width: u32) -> u64 {
+        let mut value = 0u64;
+        for step in 0..width {
+            let word = self.at / 64;
+            let bit = (self.words[word] >> (self.at % 64)) & 1;
+            value |= bit << step;
+            self.at += 1;
+        }
+        value
+    }
+
+    pub fn gamma(&mut self) -> u64 {
+        let mut zeros = 0u32;
+        while self.take(1) == 0 {
+            zeros += 1;
+        }
+        let mut value = 1u64;
+        for _ in 0..zeros {
+            value = (value << 1) | self.take(1);
+        }
+        value - 1
+    }
+}
+
+/// Where a block of rows starts: its first context and the bit it starts at.
+pub struct Block {
+    pub context: u64,
+    pub at: usize,
+}
+
+/// The table: the bits, the blocks, and the count of rows and cells so the run can print what it holds.
+pub struct Table {
+    pub words: Vec<u64>,
+    pub blocks: Vec<Block>,
+    pub rows: u64,
+    pub cells: u64,
+}
+
+/// Build the table from the sorted cells: `(context << 7) | symbol` and its count, in that order.
+pub fn build(cells: &[(u64, u64)]) -> Table {
+    let mut bits = Bits::new();
+    let mut blocks: Vec<Block> = Vec::new();
+    let mut rows = 0u64;
+    let mut held = 0u64;
+    let mut at = 0usize;
+    let mut previous: u64 = 0;
+    while at < cells.len() {
+        let context = cells[at].0 >> 7;
+        if rows % 8 == 0 {
+            // the context before this block's first row, so the reader can start from it and apply the first gap
+            blocks.push(Block {
+                context: previous,
+                at: bits.bits(),
+            });
+        }
+        let start = at;
+        let mut total = 0u64;
+        while at < cells.len() && cells[at].0 >> 7 == context {
+            total += cells[at].1;
+            at += 1;
+        }
+        bits.gamma(context - previous);
+        bits.gamma((at - start) as u64);
+        bits.gamma(total);
+        for cell in &cells[start..at] {
+            bits.push(cell.0 & 127, 7);
+            bits.gamma(cell.1);
+        }
+        previous = context;
+        rows += 1;
+        held += (at - start) as u64;
+    }
+    Table {
+        words: bits.words().to_vec(),
+        blocks,
+        rows,
+        cells: held,
+    }
+}
+
+impl Table {
+    /// The row of a context: its total, the number of its cells, and the cells themselves into `out`.
+    pub fn row(&self, context: u64, out: &mut Vec<(usize, u32)>) -> Option<(u64, u64)> {
+        out.clear();
+        let mut low = 0usize;
+        let mut high = self.blocks.len();
+        while high - low > 1 {
+            let middle = (low + high) / 2;
+            if self.blocks[middle].context < context {
+                low = middle;
+            } else {
+                high = middle;
+            }
+        }
+        let block = &self.blocks[low];
+        let mut read = Read::new(&self.words, block.at);
+        let mut at = block.context;
+        loop {
+            at += read.gamma();
+            let cells = read.gamma();
+            let total = read.gamma();
+            if at == context {
+                for _ in 0..cells {
+                    let symbol = read.take(7) as usize;
+                    let count = read.gamma();
+                    out.push((symbol, count as u32));
+                }
+                return Some((total, cells));
+            }
+            if at > context {
+                return None;
+            }
+            for _ in 0..cells {
+                read.take(7);
+                read.gamma();
+            }
+        }
+    }
+}
+}
+
 mod representation {
 //! The encoder and the decoder: a symbol to its six numbers, and the six numbers back to the symbol.
 
@@ -1255,6 +1443,9 @@ pub fn symbols_depth() {
     for depth in 1..=depths {
         let span = power[depth];
         let force_hash = std::env::var("TABLE").map(|v| v == "hash").unwrap_or(false);
+        // The table is the packed one by default, because Law 6 and Law 5 say so: it holds what the law says it must
+        // hold and no more. TABLE=array brings the old shape back for a comparison.
+        let use_packed = std::env::var("TABLE").map(|v| v != "array").unwrap_or(true);
         let fits = !force_hash;
         let began = std::time::Instant::now();
         let mut array_cells: Vec<(u64, Tally)> = Vec::new();
@@ -1407,6 +1598,24 @@ pub fn symbols_depth() {
         for (context, sum) in &row_totals {
             previous_rows.insert(*context, *sum);
         }
+        let mut packed_table: Option<crate::packed::Table> = None;
+        let mut decoded: Vec<(usize, u32)> = Vec::new();
+        if use_packed && fits {
+            let mut cells: Vec<(u64, u64)> = Vec::with_capacity(array_cells.len());
+            for (key, tally) in &array_cells {
+                cells.push((*key, tally.value()));
+            }
+            let table = crate::packed::build(&cells);
+            println!(
+                "PACKED|{} rows|{} cells|{} words|{} blocks|{} bytes|the information the law asks for|measured",
+                table.rows,
+                table.cells,
+                table.words.len(),
+                table.blocks.len(),
+                table.words.len() as u64 * 8 + table.blocks.len() as u64 * 8
+            );
+            packed_table = Some(table);
+        }
         let built = began.elapsed().as_secs_f64();
         let rows_held = if fits {
             compact_totals.len()
@@ -1418,7 +1627,9 @@ pub fn symbols_depth() {
         } else {
             hash_cells.len()
         };
-        let table_bytes = if fits {
+        let table_bytes = if let Some(table) = &packed_table {
+            table.words.len() as u64 * 8 + table.blocks.len() as u64 * 8
+        } else if fits {
             compact_bits.len() as u64 * 8
                 + compact_blocks.len() as u64 * 4
                 + compact_totals.len() as u64 * 8
@@ -1545,6 +1756,8 @@ pub fn symbols_depth() {
             measured += 1;
             let row = if !complete {
                 None
+            } else if let Some(table) = &packed_table {
+                table.row(context, &mut decoded)
             } else if fits {
                 compact_row(
                     &compact_bits,
@@ -1561,7 +1774,16 @@ pub fn symbols_depth() {
             let (weight, denominator) = match row {
                 Some((total, row_cells)) => {
                     cells_seen += row_cells;
-                    if fits {
+                    if let Some(table) = &packed_table {
+                        let _ = table;
+                        for symbol in touched.drain(..) {
+                            row_counts[symbol] = 0;
+                        }
+                        for (symbol, count) in &decoded {
+                            row_counts[*symbol] = *count;
+                            touched.push(*symbol);
+                        }
+                    } else if fits {
                         let low = array_cells.partition_point(|cell| cell.0 < context * 128);
                         let high = array_cells.partition_point(|cell| cell.0 < (context + 1) * 128);
                         for symbol in touched.drain(..) {
