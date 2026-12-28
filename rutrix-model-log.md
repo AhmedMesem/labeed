@@ -61,7 +61,13 @@ number and the verdict. New experiments are appended here; this file is not repl
   61 against 60 and top-1000 88 against 87, but top-1 **9** against 21 and top-10 27 against 42. The
   filters are losses: `min then sum` and `product then sum` leave **13.4** survivors of 360,361 and the
   true word survives at only **21 of 179** positions.
-- **Repo state:** `main` at `6f89c3f` when this entry was written; every experiment leaves as a patch
+- **The row groups (entry 29): the state is fixed size and the groups fill nothing.** M alone is the
+  state, 14,828,916 bytes, and it does not grow as the text is read. Cosine between rows over the 3,000
+  most frequent words gives 2,992 words with neighbours, 10.0 of them on average. The candidate's group
+  (variant A, the ordered one) moves the median the wrong way, **1,902 against 1,342**; the context
+  word's group (variant B) moves it to **916**, 426 better, with top-1 22 against 21 and top-1000 92
+  against 87. Neither fills any of the **27** positions with no count evidence: **0 of 27** both.
+- **Repo state:** `main` at `f8c19d0` when this entry was written; every experiment leaves as a patch
   against the main it was measured on, and the tree is returned to it. No branches are kept.
 
 ## Entries
@@ -495,3 +501,34 @@ stack has the best mean of all (46,707.7) and the most survivors (3,985.8) but i
 42 of 179 with 876.3 survivors, so it was a better filter than either. `max` is not a filter at all: it
 keeps 2,890.5 candidates and the true word at 89 of 179, which is more than the count's own 70, and
 that is where its gain comes from.
+
+### 29. The state is the matrix, and the words are grouped by their rows
+Rule: stated before measuring. The state is M alone, the count of word j after word i, and the list of
+words read is dropped as the state. The similarity of two rows is the **cosine** between them, the dot
+product of the two rows over the square root of the product of their own dot products, so a frequent
+word's length does not dominate. It is computed over the **3,000 most frequent words**, and a word's
+group is the **10** rows with the largest cosine above zero. Variant A, the ordered one, scores a
+candidate by its own count after the context word plus **the mean of its group's counts after the
+context word**, weight 1; variant B scores a candidate by its own count plus the mean of **the context
+word's group's** counts of it, which is the only one of the two that can fill a row that is empty. Both
+are kept as fractions and compared exactly by cross multiplication. The control is the count alone with
+the vocabulary's index breaking its ties. Same sample as entries 20 to 28: every 50th position from the
+first, 179 positions with the true word in the vocabulary.
+Number: M is **1,235,743 non-zero entries, 14,828,916 bytes**, and it is fixed: the vocabulary and its
+counts are built before the first position and the state does not grow as the text is read. **2,992 of
+the 3,000 words have at least one neighbour**; the neighbour sets hold **10.0** words on average and at
+most **10**, over 23,451,330 shared-row pairs, in 0.6 s. The evidence: **27 of 179** positions have no
+evidence from the count at all, and the group fills **0 of them** under variant A and **0 of them** under
+variant B. Ranks: **count control** top-1 **21 of 179**, top-10 42, top-100 60, top-1000 87, mean rank
+**55,047.2**, median rank **1,342**. **Variant A, the candidate's group** top-1 **21**, top-10 44,
+top-100 58, top-1000 86, mean rank **62,803.5**, median rank **1,902**. **Variant B, the context word's
+group** top-1 **22**, top-10 42, top-100 61, top-1000 92, mean rank **51,505.8**, median rank **916**.
+Cost: 64,504,619 comparisons over the 179 positions in 0.7 s, the groups in 0.6 s, M in 0.3 s; the Gram
+matrix over the 3,000 words is 72,000,000 bytes.
+Verdict: **the ordered variant loses and the groups fill nothing.** Variant A, the one ordered, moves the
+median the wrong way by **560 ranks** (1,902 against 1,342) and its mean by 7,756.3, gaining only top-10
+(44 against 42). Variant B does move the median, by **426 ranks** to 916, and gains top-1 by 1, top-100
+by 1 and top-1000 by 5 while being level at top-10; it costs 72 MB of Gram matrix and 0.6 s, which is
+four times the memory of M itself for 426 ranks. Neither variant fills a single one of the 27 positions
+with no count evidence, and the reason is structural: both read the row of the context word, so where
+that row is empty the group has nothing to read either. The 27 positions stay empty.
