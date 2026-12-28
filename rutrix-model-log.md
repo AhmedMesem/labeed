@@ -3901,3 +3901,24 @@ is the kind of result a different shape can use.
 The review question, not the implementation: what would have to be different about the block for the price to reach a
 unigram's, given that the symbol now arrives, the branches are measured to the gain's scale, the step is the mean of
 sixty-four windows and the gradient through every added term is checked against finite differences.
+
+## 134 - the symbol's own way to the logits
+
+Everything the block knows travels from the row through the state and out of the head, and a count of how often a
+symbol occurs is not something sixteen numbers carry well. `direct` puts two coefficients on the logits without passing
+through the state: one for the symbol just read, one for every other symbol. Two free variables, sixteen bytes in `V`,
+and their gradient is the loss's own gradient at the logits.
+
+Measured on the clean ground, 100,000 positions, `BATCH=64`, `D=16`, `BRANCH=0`, `PREHEAD=0`:
+
+| positions | `main` | with the direct path |
+| --- | --- | --- |
+| 10,000 | 7.3851 | 7.4164 |
+| 30,000 | 7.4302 | 7.6114 |
+| 60,000 | 7.2490 | 7.2746 |
+| 100,000 | 7.1144 | 7.1524 |
+
+Mean of the last three: 7.1239 on `main`, 7.1759 here, against a unigram at 5.2397. The two coefficients buy nothing:
+the difference is 0.052 against ranges of 0.028 and 0.072, so it is **not measured**, and it is certainly not the
+1.88 bits that separate the block from a unigram. A model that can only say "this symbol repeats" is not a count of
+symbols.
