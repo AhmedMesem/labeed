@@ -3655,3 +3655,9 @@ started from.
 
 **The operator's numbers, not mine**: 4.8020 bits a symbol at 40,000 positions, 4.1726 at 250,000, 3.9444 at a million,
 against a mixture at 2.2084; the gap is 1.74 bits and more data does not close it.
+
+**The mixture in the state.** A checkpoint that carries the weights and leaves the teacher out resumes against a different mixture: `Backoff` is fitted from a prefix of the learning text, and the prefix a resumed sitting sees is not the prefix the first sitting saw. The state now carries the mixture too - the counts of every rank, the unigrams and the fitted weights - in a section after the weights in the same file, sorted by key so the same counts write the same bytes and the file has a fingerprint.
+
+Measured on this machine, `D=16`, one cycle, `CLIP=0.1`, 38 symbols, the teacher on: 30,000 positions in one sitting and 10,000 three times now write the **same file**, `679ffbbb`, with the same weights `dce4603e`, the same 4.0470 bits a symbol and the same last teacher weight 0.4618. Every piece named `CAP=30016`; without it the first piece fits the teacher on its own 10,016 positions and the pieces are a different experiment, which is a property of the design and not of the checkpoint.
+
+The file grows with the mixture and not with the weights: 61,080 bytes of weights alone, 394,105 with a mixture fitted on 30,000 positions (333,018 of it mixture), 1,366,368 with one fitted on 300,000 (1,305,283). At this alphabet that is about four bytes a position, so a ten-million-position text carries a state of roughly forty megabytes. The mixture stays inside the file.
