@@ -3546,3 +3546,28 @@ dimension is the hop times the state read through a slice, and not one weight th
 `MODE=n` runs one mode alone, which is how each dimension's own contribution is read.
 
 **No default path.** The binary carries no corpus path of its own: `CORPUS`, `EVAL`, `PAIRS`, `TRAIN_OUT` and `EVAL_OUT` are read and a run that names none leaves with exit code two and a line saying which one is missing, because a default under `/tmp` is a file that is gone the next day and a number measured on it cannot be reproduced from the tree.
+
+**The seed was not a seed.** The block's initialisation put the seed into `w1` alone, and every other weight started at
+zero or at one, so three seeds were three copies of one run: 4.7134 on all three. The seed now reaches `w1`, `w2`,
+`wo`, `head`, `gain` and `t`, each from its own salt, and it does not touch `e` or `symbol_point`: the representation of
+a symbol is the rule it was, and the seed is not in it. The head starts with every row equal to one vector drawn from the
+seed, so the price before any training is still `log2(alphabet)` exactly while the trajectory is not: the rows separate
+on the first step, where the derivative against a row differs by row, and from the second step the block below the head
+carries a gradient too. The first line prints the fingerprint of the weights it started from, and the run prints the
+length of every field's gradient at the second step: `e 0.000032|w1 0.000043|w2 0.000045|wo 0.000011|head 5.865820|gain
+0.000273|t 0.000108` on this corpus. Three seeds on one arm now read `2bbbdfa9`, `37d91a82` and `9f182218` at the start
+and 4.5063, 4.6706 and 4.4116 bits a symbol at the end.
+
+**The ground the block is measured against.** The mixture on the same two files, `BACKOFF=5`, reads `INIT 2.5790` and
+then **2.2084 bits a symbol** over the whole 2,192,927 positions of the price text in 2.579 s; at the byte level
+`BYTES=1` reads `INIT 2.5644` and **2.1865 bits a byte** over 2,224,425 positions in 2.613 s, with weights
+`0.0767,0.0767,0.2125,0.2774,0.3567`.
+
+**The cycle, on the corrected gradient and three real seeds**: 40,000 positions, `SAMPLE=100`, 21,929 positions priced,
+28,960 weights in every arm. Zero cycles 4.5045, 4.7057, 4.3999, mean **4.5367**; one cycle 4.5063, 4.6706, 4.4116, mean
+**4.5295**; two cycles 4.6383, 4.6289, 4.4680, mean **4.5784**; three cycles 4.8295 on the first seed. The cycle does not
+pay at this length: one cycle is 0.007 bits better than none, a tenth of the spread of the seeds, and two and three are
+worse.
+
+**Still to measure**, on this same gradient: each mode alone (`MODE=0` to `3`), the split tensor against the shared one,
+the ordinary attention against the tensor's, and the divergence against none, three seeds each.
