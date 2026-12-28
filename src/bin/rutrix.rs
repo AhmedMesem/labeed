@@ -1093,25 +1093,18 @@ const RANK_SIZES: [usize; 3] = [500, 1_000, 2_000];
 /// The rank of a matrix over GF(2), one row a bitset, by elimination: for each column a row with a
 /// one in it is brought up and added to every other row that has one there.
 fn rank_binary(mut rows: Vec<Vec<u64>>, size: usize) -> usize {
-    let words = size.div_ceil(64);
     let mut rank = 0;
     for column in 0..size {
         let mask = 1u64 << (column % 64);
         let word = column / 64;
-        let mut pivot = None;
-        for row in rank..size {
-            if rows[row][word] & mask != 0 {
-                pivot = Some(row);
-                break;
-            }
-        }
+        let pivot = (rank..size).find(|row| rows[*row][word] & mask != 0);
         let Some(found) = pivot else { continue };
         rows.swap(rank, found);
-        for row in 0..size {
-            if row != rank && rows[row][word] & mask != 0 {
-                for w in 0..words {
-                    let taken = rows[rank][w];
-                    rows[row][w] ^= taken;
+        let pivot_row = rows[rank].clone();
+        for (row, line) in rows.iter_mut().enumerate() {
+            if row != rank && line[word] & mask != 0 {
+                for (w, cell) in line.iter_mut().enumerate() {
+                    *cell ^= pivot_row[w];
                 }
             }
         }
@@ -1129,28 +1122,22 @@ fn rank_binary(mut rows: Vec<Vec<u64>>, size: usize) -> usize {
 fn rank_prime(mut rows: Vec<Vec<u8>>, size: usize, prime: u8) -> usize {
     let p = prime as usize;
     let mut times = vec![vec![0u8; p]; p];
-    for a in 0..p {
-        for b in 0..p {
-            times[a][b] = ((a * b) % p) as u8;
+    for (a, row) in times.iter_mut().enumerate() {
+        for (b, cell) in row.iter_mut().enumerate() {
+            *cell = ((a * b) % p) as u8;
         }
     }
     let mut inverse = vec![0u8; p];
-    for a in 1..p {
+    for (a, slot) in inverse.iter_mut().enumerate().skip(1) {
         for b in 1..p {
             if (a * b) % p == 1 {
-                inverse[a] = b as u8;
+                *slot = b as u8;
             }
         }
     }
     let mut rank = 0;
     for column in 0..size {
-        let mut pivot = None;
-        for row in rank..size {
-            if rows[row][column] != 0 {
-                pivot = Some(row);
-                break;
-            }
-        }
+        let pivot = (rank..size).find(|row| rows[*row][column] != 0);
         let Some(found) = pivot else { continue };
         rows.swap(rank, found);
         let scale = inverse[rows[rank][column] as usize];
@@ -1159,18 +1146,19 @@ fn rank_prime(mut rows: Vec<Vec<u8>>, size: usize, prime: u8) -> usize {
                 rows[rank][c] = times[rows[rank][c] as usize][scale as usize];
             }
         }
-        for row in 0..size {
+        let pivot_row = rows[rank].clone();
+        for (row, line) in rows.iter_mut().enumerate() {
             if row == rank {
                 continue;
             }
-            let factor = rows[row][column];
+            let factor = line[column];
             if factor == 0 {
                 continue;
             }
-            for c in column..size {
-                let taken = times[factor as usize][rows[rank][c] as usize];
-                let value = rows[row][c] + prime - taken;
-                rows[row][c] = if value >= prime { value - prime } else { value };
+            for (c, cell) in line.iter_mut().enumerate().skip(column) {
+                let taken = times[factor as usize][pivot_row[c] as usize];
+                let value = *cell + prime - taken;
+                *cell = if value >= prime { value - prime } else { value };
             }
         }
         rank += 1;
@@ -1422,8 +1410,7 @@ pub fn run() {
                     let mut better = [0u32; 3];
                     let mut odd = 0u32;
                     let mut any_residue = false;
-                    for k in 0..count_of_words {
-                        let c = counts[k];
+                    for (k, &c) in counts.iter().enumerate().take(count_of_words) {
                         let r = c % 7;
                         if r != 0 {
                             any_residue = true;
