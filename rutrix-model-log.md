@@ -3901,3 +3901,63 @@ is the kind of result a different shape can use.
 The review question, not the implementation: what would have to be different about the block for the price to reach a
 unigram's, given that the symbol now arrives, the branches are measured to the gain's scale, the step is the mean of
 sixty-four windows and the gradient through every added term is checked against finite differences.
+
+## 134 - the symbol's own way to the logits
+
+Everything the block knows travels from the row through the state and out of the head, and a count of how often a
+symbol occurs is not something sixteen numbers carry well. `direct` puts two coefficients on the logits without passing
+through the state: one for the symbol just read, one for every other symbol. Two free variables, sixteen bytes in `V`,
+and their gradient is the loss's own gradient at the logits.
+
+Measured on the clean ground, 100,000 positions, `BATCH=64`, `D=16`, `BRANCH=0`, `PREHEAD=0`:
+
+| positions | `main` | with the direct path |
+| --- | --- | --- |
+| 10,000 | 7.3851 | 7.4164 |
+| 30,000 | 7.4302 | 7.6114 |
+| 60,000 | 7.2490 | 7.2746 |
+| 100,000 | 7.1144 | 7.1524 |
+
+Mean of the last three: 7.1239 on `main`, 7.1759 here, against a unigram at 5.2397. The two coefficients buy nothing:
+the difference is 0.052 against ranges of 0.028 and 0.072, so it is **not measured**, and it is certainly not the
+1.88 bits that separate the block from a unigram. A model that can only say "this symbol repeats" is not a count of
+symbols.
+
+## 136 - the clip from the gradient's own distribution, and why the fixed one is not arbitrary
+
+`CLIP_AUTO` sets the clip from the norms of the first thousand steps instead of from a number chosen before the run:
+`CLIP_AUTO=1` takes the ninety-ninth percentile, `CLIP_AUTO=median` takes three times the median.
+
+| rule | the clip it chose | the price at 100,000 | 200,000 | 300,000 |
+| --- | --- | --- | --- | --- |
+| `CLIP_AUTO=1` | 2.39e11 | 17.0384 | 19.7821 | 25.0185 |
+| `CLIP_AUTO=median` | 167.702 | 17.0384 | 19.7821 | 25.0185 |
+| `CLIP=1` (the fixed one) | 1 | 6.7507 | 6.3304 | 6.2040 |
+
+The first thousand steps produce gradient norms with a median of **55.9**, a ninety-ninth percentile of **2.39e11** and a
+largest of **1.2e31**. Both rules choose a clip far above one, and both runs leave the price at seventeen bits and rising:
+the walk diverges.
+
+**So the fixed `CLIP=1` is not an arbitrary constant.** The gradient's own scale is fifty-six times it, and the clip is
+what makes the step a fifty-sixth of the gradient. Any rule that reads the clip off the distribution reproduces the
+scale that diverges. The number that needs explaining is the rate, not the clip: at `RATE=1` with `CLIP=1` the step is
+`1/56` of the gradient, which is the rate the run actually uses.
+
+## 137 - the rate from the gradient's own size
+
+With the clip at one, the step is `rate / |g|` of the gradient, so the rate is the number that carries the whole scale
+and the clip is only a safety. `RATE_AUTO=1` sets the rate to one over the median norm of the first thousand steps and
+leaves the clip at one.
+
+| arm | the number it chose | 100,000 | 200,000 | 300,000 |
+| --- | --- | --- | --- | --- |
+| `RATE=1`, `CLIP=1` | rate 1 | 6.7507 | 6.3304 | 6.2040 |
+| `RATE_AUTO=1`, `CLIP=1` | median 7.827808, rate 0.127750 | 6.7747 | 6.3456 | 6.2467 |
+
+The median is 7.83 and not 55.9: the fifty-six came from a run with no clip at all, where the norms run away before the
+thousandth step. Under the clip the median is the size of a clipped gradient, and one over it is a rate of 0.128, eight
+times smaller than the fixed one - and the price lands 0.043 bits away at three hundred thousand positions, inside the
+spread of either arm.
+
+So the two numbers are one number: the fixed `RATE=1` with `CLIP=1` is the same walk as a rate of one over the median
+norm. The constant is the rate's, not the clip's.
