@@ -733,6 +733,8 @@ struct Adam {
     eps: f64,
     rate: f64,
     decay: f64,
+    warm: usize,
+    total: usize,
 }
 
 impl Adam {
@@ -746,7 +748,24 @@ impl Adam {
             eps: 1e-8,
             rate,
             decay,
+            warm: 0,
+            total: 0,
         }
+    }
+
+    /// The rate of this step: a straight line up over `warm` steps and a straight line down to a tenth of itself by the
+    /// last one. A fixed rate walks a transformer off the price it reached, which is what the curve shows without this.
+    fn rate_at(&self) -> f64 {
+        if self.total == 0 {
+            return self.rate;
+        }
+        let up = if self.warm == 0 {
+            1.0
+        } else {
+            (self.step as f64 / self.warm as f64).min(1.0)
+        };
+        let down = 1.0 - 0.9 * (self.step as f64 / self.total as f64).min(1.0);
+        self.rate * up * down
     }
 
     fn walk(&mut self, model: &mut Model, grads: &Grads, clip: f64) {
@@ -760,6 +779,7 @@ impl Adam {
         } else {
             1.0
         };
+        let rate = self.rate_at();
         for (index, field) in model.fields_mut().into_iter().enumerate() {
             let grad = grads.fields()[index];
             let m = &mut self.first[index];
@@ -770,7 +790,7 @@ impl Adam {
                 v[i] = self.beta2 * v[i] + (1.0 - self.beta2) * g * g;
                 let mh = m[i] / correction1;
                 let vh = v[i] / correction2;
-                *weight -= self.rate * (mh / (vh.sqrt() + self.eps) + self.decay * *weight);
+                *weight -= rate * (mh / (vh.sqrt() + self.eps) + self.decay * *weight);
             }
         }
     }
@@ -966,6 +986,8 @@ pub fn run() {
     }
     let began = std::time::Instant::now();
     let mut adam = Adam::new(&model, rate, decay);
+    adam.warm = number("WARM", 0);
+    adam.total = number("SCHEDULE_STEPS", 0);
     let mut step = 0usize;
     let mut start = 0usize;
     while step < steps {
