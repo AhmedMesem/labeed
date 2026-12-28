@@ -170,7 +170,21 @@ number and the verdict. New experiments are appended here; this file is not repl
   mean **16,017.6**, median **333** against the switch's 22/45/69/105, 16,055.2, 299 - better at top-10,
   top-100, top-1000 and the mean, worse at top-1 by 2 and the median by 34 ranks. The switch stays the
   rule; the product is a measured refinement.
-- **Repo state:** `main` at `4aae979` when this entry was written; every experiment leaves as a patch
+- **The loop of base three (entry 43): not another way of writing the count, and a much worse order.**
+  The winner changes against the plain count at **147** of the 179 positions for K 1, 152 for K 3, 162 for
+  the mirrored order and 179 for the loop without the frequency, and the final `acc` takes at most **336**
+  distinct values at a position against **15.7** distinct counts. Ranks: **9/23/43/72**, mean 63,146.7,
+  median 6,674 for K 1; 9/17/23/58, 65,686.4, 14,810 for K 3; 4/18/36/66, 63,453.6, 14,806 mirrored;
+  0/1/22/53, 67,821.3, 18,312 without the frequency, which is the dictionary floor exactly. Against the
+  switch's 22/45/69/105, 16,055.2, 299 and the product's 20/46/70/106, 16,017.6, 333.
+- **The class sequence as a tie-break (entry 44): a loss at the head, a gain in the middle.** Inside a
+  count block the tie order is the base-three digits of the candidate's frequency, least significant first,
+  compared digit by digit. A tie can speak at only **33** of the 179 positions, the true word's count block
+  holding one candidate at the median and 9,931 at most; where it speaks it changes the winner at **14**
+  positions, moving the true word **12** toward and **2** away. Ranks: switch with the index tie
+  **22/45/69/105**, mean 16,055.2, median **299**; switch with the class tie **20/44/68/105**, mean 16,055.9,
+  median **258**. The index tie stays.
+- **Repo state:** `main` at `f75457a` when this entry was written; every experiment leaves as a patch
   against the main it was measured on, and the tree is returned to it. No branches are kept.
 
 ## Entries
@@ -1151,3 +1165,83 @@ is doing the work the user pointed at, but at the head the trade is a wash - the
 winner at 4 positions and stopped being it at 6, which is exactly 22 - 6 + 4 = 20. So the switch stays
 the rule and the product is recorded as a measured refinement: four of the six measures improve and the
 two headline measures, top-1 and the median, do not.
+
+### 43. The loop of base three: acc = ((acc mod 3) times the frequency) divided by 3, K times
+Rule: stated before measuring. For every candidate the loop starts from its **count in the row**,
+`acc = count`, and runs **K iterations** of `acc = ((acc mod 3) * f) / 3`, with `f` the candidate's corpus
+frequency and the division the **integer quotient** - a division by three is not a bit shift, and the
+quotient is what the shift stands for. The candidates are ordered by the final `acc`, the vocabulary's
+index breaking a tie. Two more forms are measured with it: the same three operations **mirrored**,
+`acc = ((acc / 3) * f) mod 3`, and the **frequency left out**, `acc = (acc mod 3) / 3`, which is the
+count's base-three digits alone. The collapse check comes first, because it decides everything. K is
+stated: **1 and 3** are both run, so the effect of the number of iterations is a number and not an
+assumption. The loop runs in the one measurement function of entries 40 to 42, rebuilt on `main` `f75457a`
+after entries 41 and 42 merged, so the reference rows here are that tree's own rows: the three-level switch,
+which is the two-level switch number for number because level 2 decides nothing (entry 41), and the product
+inside the count regime (entry 42). Same sample as entries 20 to 42.
+Number: the collapse check - the final `acc` takes at most **336 distinct values** at any position,
+against **15.7 distinct counts** at a position on average, and 27 positions have an empty row; the winner
+changes against the plain count at **147** positions for K 1, **152** for K 3, **162** for the mirrored
+order and **179** for the loop without the frequency. Ranks: **count** top-1 **21**, top-10 42, top-100
+60, top-1000 87, mean **55,047.2**, median **1,342**. **Unigram floor** top-1 **4**, top-10 14, top-100
+50, top-1000 **96**, mean **19,155.6**, median **848**. **Switch** top-1 **22**, top-10 **45**, top-100
+**69**, top-1000 **105**, mean **16,055.2**, median **299**. **K 1** top-1 **9**, top-10 **23**, top-100
+**43**, top-1000 **72**, mean **63,146.7**, median **6,674**. **K 3** top-1 **9**, top-10 **17**, top-100
+**23**, top-1000 **58**, mean **65,686.4**, median **14,810**. **Mirrored order** top-1 **4**, top-10 18,
+top-100 36, top-1000 66, mean 63,453.6, median 14,806. **Without the frequency** top-1 **0**, top-10 **1**,
+top-100 **22**, top-1000 **53**, mean **67,821.3**, median **18,312** - which is the dictionary floor of
+entry 33, number for number, because with the frequency gone the loop is a constant and the order is the
+vocabulary's index. Cost: 645,046,190 comparisons over the 179 positions, **3,603,610 comparisons and
+5,045,054 operations per position** - fourteen passes over the vocabulary, ten of them the four forms of
+the loop - in 1.6 s, with no division by anything but three and no ratio anywhere in the loop.
+Verdict: **the loop is not another way of writing the count, and it is a much worse order.** The collapse
+does not happen in the direction that would have made it harmless: it is not that the order comes out the
+same, it is that **147 of the 179 winners change** and the new order is unrelated to the magnitude - a
+count of a thousand with a rare frequency can land below a count of two with a common one, which is what
+`mod 3` does to a number before multiplying it back. The ranks follow: **9 top-1 hits against the count's
+21 and the switch's 22**, a median of **6,674 against 1,342 and 299**, and a mean of 63,146.7 against
+55,047.2 and 16,055.2. **The number of iterations does something and it does the wrong thing**: K 3 keeps
+top-1 at 9 and loses top-10 (17 against 23), top-100 (23 against 43), top-1000 (58 against 72) and the
+median (14,810 against 6,674), so more passes mix the frequency in more times and move further from the
+count. The two variants that take the multiply out of the state - the mirrored order and the loop without
+the frequency - are worse still, and the last one is a constant: 0 top-1, 1 top-10, median 18,312, the
+dictionary floor exactly. So the residue of the count, multiplied by the frequency, carries less than the
+count did; the loop is a loss, and no K rescues it. It is a loss against the product of entry 42 as well,
+which keeps the count's magnitude and lands at 20/46/70/106, mean 16,017.6, median 333: the loop gives up
+the magnitude to gain a residue, and the residue is worth less than what it replaced.
+
+### 44. The class sequence as the tie-break inside a count block
+Rule: stated before measuring. The class sequence of a number is its digits in base three, the least
+significant first: residue 0 ramified, 1 split, 2 inert. Two sequences are compared digit by digit from the
+least significant, the first digit that differs deciding, and a sequence that ends is read as continuing with
+zeros. The rule is the structural switch of entries 40 to 42 with one change and only one: **inside a count
+block** the tie order is the class sequence of the candidate's **corpus frequency**, because inside the block
+the count is the same for every candidate by definition and the frequency is the number that still differs
+there; a class sequence that ties too leaves the vocabulary's index. The **frequency block keeps the index**,
+because there the count is zero for every candidate and the class sequence of the count cannot discriminate.
+The key is ten base-three digits packed least significant first into one integer, so one integer comparison
+does the digit-by-digit order with the missing digits read as zeros; it is built once per word, outside the
+loop, 1,441,444 bytes for the vocabulary. No threshold, no weight, no fitted constant. The switch with the
+index tie and the count with its own index tie are recomputed beside it, in a function of their own, and the
+two-level switch they print is the three-level switch of entry 41 number for number, because level 2 decides
+nothing. Same sample as entries 20 to 43, on `main` `f75457a`.
+Number: first, how often a tie can speak at all - the true word's count block holds **1** candidate at the
+median of the 70 positions where the count exists, **9,931** at most, and it holds more than one candidate at
+**33** of the 179 positions. The class tie-break changes the winner at **14 of the 179** positions, and of
+those 14 the true word's rank moved **toward it at 12 and away at 2**. Ranks: **count** top-1 **21**,
+top-10 42, top-100 60, top-1000 87, mean **55,047.2**, median **1,342**. **Unigram floor** top-1 **4**,
+top-10 14, top-100 50, top-1000 **96**, mean **19,155.6**, median **848**. **Switch, index tie** top-1 **22**,
+top-10 **45**, top-100 **69**, top-1000 **105**, mean **16,055.2**, median **299**. **Switch, class tie**
+top-1 **20**, top-10 **44**, top-100 **68**, top-1000 **105**, mean **16,055.9**, median **258**. Cost:
+129,009,238 comparisons over the 179 positions, **720,722 comparisons and 1,441,444 operations per position**
+- four passes over the vocabulary - in 0.4 s, with no division and no ratio in the loop.
+Verdict: **the class sequence is not another way of writing the index, and it is a loss at the head for a gain
+in the middle.** It is not a relabelling: it changes the winner at 14 of the 179 positions, and where it
+speaks it mostly helps the true word, 12 toward against 2 away. But the help does not reach the top: top-1
+falls by **2** (20 against 22), top-10 by 1 (44 against 45), top-100 by 1 (68 against 69), top-1000 is
+unchanged at 105, and the mean is 0.7 worse (16,055.9 against 16,055.2); the one measure it wins is the
+median, **258 against 299**, 41 ranks better. The block sizes say why. A tie can speak at only **33** of the
+179 positions, and the positions where it speaks are the ones with the large blocks, where the true word is
+deep in the order anyway: moving 12 of those closer does not put any of them on top, while the class order
+moves the rank away at 2 positions and top-1 falls by exactly 2. So the class sequence is a refinement that
+trades the head for the body, and the switch keeps the vocabulary's index as its tie-break.
