@@ -3294,3 +3294,64 @@ on this corpus, which is what the barrier in entry 115 was for.
 **Checked.** Build, `cargo clippy --all-targets -- -D warnings` 0 errors, the one test, the eight runs above, and the four
 synthetic files again with the probe on the built binary: `abab` 1.0000, `abcd` 2.0000, random over ten **3.3262**, skewed
 **0.6036**, every one of them with `least 1.000000000000|most 1.000000000000`.
+
+### 117. The turn that was never in the path, and the shape that carries the order
+
+The four shapes below were built and measured, one at a time, and only the last one is in the tree.
+**The bug first.** A turn by a power of `ω` on the position of the context existed in `attention_state`, and the path the
+measurements run through - `learn`'s own `attend` closure - never called it: it summed the raw points. So every price in
+entries 112 to 116 was a price on a context whose order had been thrown away before the score. The two contexts `abab` and
+`baba` gave the same number, and that is why `abab…` sat exactly at `log2(2)` and `abcd…` exactly at `log2(4)`.
+**The turn, moved into the path.** The position `k` before the one being read is turned by `(-ω)^k`. `-ω` is a unit of `ℤ[ω]`,
+so the turn is a rotation and never a change of size, and its order is six, so the first six positions of a context are told
+apart. A turn by `ω` alone has order three and gives the first and the fourth position the same unit, which is exactly the pair
+a context of four cannot tell apart; with `ω` the four-symbol corpus read **5.1918**, worse than its own uniform price.
+**The score reads the ring the learning wrote.** The learning's product used both parts of the ring product and the score used
+only the real part, so the price was taken on a number the weights were never moved by. Both now call `ring_product` and both
+read `.0 + .1`.
+**The four shapes that were measured and removed**, at the law's depth on the four synthetic files:
+| shape | `abab` | `abcd` | random over ten | skewed over two |
+| pairs of symbols, no turn (main) | 1.0000 | 2.0000 | 3.3262 | 0.6036 |
+| pairs, turn by `ω^k` | 0.4225 | 5.1918 | 3.3498 | 0.5935 |
+| position × symbol rows | 0.1831 | 2.4489 | 3.8946 | 0.8521 |
+| position × symbol, row normalised to its own spread | 0.1831 | 2.7573 | 3.9884 | 0.8521 |
+| `ℤ[i]`, turn by `i^k` | 1.0000 | 2.8780 | 3.3397 | 0.5804 |
+| symbols spread on the lattice by rings | 0.1831 | 2.7573 | 3.9884 | 0.8521 |
+| **pairs, turn by `(-ω)^k` (kept)** | **0.8383** | **1.9248** | 3.3487 | 0.5595 |
+Only the last one puts `abab` under 1 and `abcd` under 2 at the same time, which is the condition the shapes were judged by.
+**The numbers, whole corpus, default depth four, `RATE=0.001`:**
+`COUNTER|alphabet 2|free variables 6|named constants 6|env knobs 14|steps 19996|positions 4996|bits per char 0.8383|log2(2) 1.0000|knowledge 808|knowledge per 1000 variables 134611.7948`
+`COUNTER|alphabet 4|free variables 40|named constants 6|env knobs 14|steps 19996|positions 4996|bits per char 1.9248|log2(4) 2.0000|knowledge 376|knowledge per 1000 variables 9391.6609`
+`COUNTER|alphabet 10|free variables 550|named constants 6|env knobs 14|steps 19996|positions 9996|bits per char 3.3487|log2(10) 3.3219|knowledge -267|knowledge per 1000 variables -485.8689`
+`COUNTER|alphabet 2|free variables 6|named constants 6|env knobs 14|steps 19996|positions 9996|bits per char 0.5595|log2(2) 1.0000|knowledge 4404|knowledge per 1000 variables 733927.3259`
+**The four-symbol corpus moves the right way with more training**, which the flat shapes did not: 1.9856 at 1,000 positions,
+1.9598 at 5,000, 1.9248 at 20,000.
+**The Arabic slice**, `slice24` sha `e5059a34…b694`, eval `w100k24` sha `ed769325…0bee`, `TRAIN=5000`, `SAMPLE=200`:
+`COUNTER|alphabet 117|free variables 807651|named constants 6|env knobs 9|steps 1|bits per char 5.6151|knowledge per 1000 variables 86.2357`,
+top-1 9,867 of 55,483. The 20,000 and 200,000 position runs do not fit in one run at this size - 807,651 weights at about a
+thousand positions a second, the lane's `SPEED` line reads 1,082 on one thread - and are the next entry's job, in chunks
+through `SAVE` and `LOAD`.
+**The counter line, put back to its ten fields.** The line the lane's build printed had lost `positions`, `log2(A)` and
+`knowledge`, reported `steps` as the constant `1`, and counted nine knobs where the binary reads fifteen environment keys.
+The four lines above are what the binary prints now: `steps` is the positions the learning moved weights at, `env knobs` is
+the fifteen `var` reads less `RATE`, which is counted with the claims, and `knowledge` is `(log2(A) - bits) * positions`.
+The prices did not move with the line: `abab` 0.8383, `abcd` 1.9248, `r10` 3.3487, `skew` 0.5595, and `abcd` 1.9856 at
+1,000 positions and 1.9598 at 5,000.
+**What the turn costs on text whose next symbol is not fixed.** The same command as entry 116 on the `arabic_clean` pair
+(38 symbols, 13,585 eval positions, whole corpus, `RATE=0.001`) reads **4.8119** against **4.5175** on `9f04409`, and
+`MATRIX=1` reads **4.2489**, unchanged because that path never calls the attention. A random 117-symbol corpus of 20,000
+characters reads 5.6921 on `9f04409` and **5.9916** with the turn. So the turn buys `abab` 0.1617 bits and `abcd` 0.0752,
+and costs 0.2944 on the Arabic pair and 0.2995 on the random 117-symbol one.
+`COUNTER|alphabet 38|free variables 28158|named constants 6|env knobs 14|steps 392614|positions 13585|bits per char 4.8119|log2(38) 5.2479|knowledge 5924|knowledge per 1000 variables 210.3835`
+**The speed, by the weight and on one thread.** The same shape - 117 symbols, depth four, 807,651 weights, every one of
+them off zero - learns 19,996 positions in 17.24 s on `9f04409` and 18.10 s with the turn: 1,160 and 1,105 positions a
+second. A position walks the whole tensor twice, once for the scores and once for the step, so those are 1.87 and 1.78
+thousand million weight visits a second, one thread and no vector instructions. The lane's `SPEED` line on its Arabic slice
+reads 1,082 positions a second and 3,286,296 operations a position on the same 807,651 weights, which is this shape's speed
+and not a slower machine. The matrix's step touches one row of 117 weights a position where the tensor's touches 1,615,302,
+so the matrix is faster a position by the work it does not do, and a ratio between the two is a ratio of two shapes.
+**Still open, and not fixed here.** `r10` reads 3.3487 against `log2(10) = 3.3219` at every shape measured, including the flat
+one it started from (3.3262): a row that is very slightly worse than the uniform row on a corpus with no order to learn.
+**Checked.** Build, `cargo clippy --all-targets -- -D warnings` 0 errors, one test, the eight runs above, the four-symbol
+corpus at 1,000, 5,000 and 20,000 positions, the Arabic pair on both paths, and the 117-symbol corpus before and after the
+turn.
