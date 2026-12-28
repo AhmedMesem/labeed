@@ -3661,3 +3661,98 @@ against a mixture at 2.2084; the gap is 1.74 bits and more data does not close i
 Measured on this machine, `D=16`, one cycle, `CLIP=0.1`, 38 symbols, the teacher on: 30,000 positions in one sitting and 10,000 three times now write the **same file**, `679ffbbb`, with the same weights `dce4603e`, the same 4.0470 bits a symbol and the same last teacher weight 0.4618. Every piece named `CAP=30016`; without it the first piece fits the teacher on its own 10,016 positions and the pieces are a different experiment, which is a property of the design and not of the checkpoint.
 
 The file grows with the mixture and not with the weights: 61,080 bytes of weights alone, 394,105 with a mixture fitted on 30,000 positions (333,018 of it mixture), 1,366,368 with one fitted on 300,000 (1,305,283). At this alphabet that is about four bytes a position, so a ten-million-position text carries a state of roughly forty megabytes. The mixture stays inside the file.
+
+## 123 - every number before #192 is void, and why
+
+The prices this log recorded before PR #192 are not comparable with the ones after it, and they must not be quoted
+beside them. Two defects ran through them at once.
+
+**The counts path had no bigram.** The counts arm priced a window with `ranks[1]` never filled, so the highest rank
+the counts saw was a trigram where the model it was compared against read one longer, and the mixture's own price was
+the trigram's while it was described as the full backoff. A counts number from that arm is a different model's number.
+
+**The counts price was not normalised.** The mixture's mass summed to 1.299, not 1, so every price on that arm was
+optimistic by 0.38 bits a symbol. The defect made the counts look better than the model they were compared with by
+more than a third of a bit, which is the size of the effect being argued about.
+
+**And my own learning text carried the eval.** `/tmp/big.txt` was 2.0 MB assembled with the test file inside it, so a
+block trained on it had already read the positions it was priced on. The numbers from that file are memorisation, not
+generalisation, and they are void with the rest.
+
+What is safe to quote is what was measured after #192, on `/tmp/train.txt` (1,944,002 bytes, five files, the eval
+excluded) against `/downloads/arabic_test_clean-1e7336f0.txt`: counts order 5 at 3.1058 bits a symbol normalised
+(2.7282 raw), order 7 at 2.9228 (2.3217 raw), the block alone at 7.3689 after 30,000 steps, and the block with the
+mixture at 2.8987. Every one of those carries its `V` in bytes and its `J = H*N + 8*V` at a named `N`.
+
+The rule from here: a number is quoted with the file it was measured on, the `N` it was priced at, the arm and the
+knobs that produced it, and its `COUNTER` line. A number that cannot name those is not evidence.
+
+## 124 - the symbol's share of the row, and the code that cannot carry it
+
+**Re-measuring a row to one length erases the place.** The input row is the code plus the positional encoding. Building
+it as `e/|e| + p/|p|` makes the symbol half of it, and it also destroys the only thing that separates one window from
+another: at a hundred windows and one cycle the states came out **0.0000** apart, and one changed symbol moved the
+state and the logits by nothing at all. The encoding's per-place lengths were carrying the place. The measure is off
+and stays off.
+
+**A fixed factor keeps the direction.** `EMB` multiplies the code and leaves the encoding alone. At a hundred windows,
+one cycle, `UNIT=1`, `INJECT=1`:
+
+| `EMB` | mean state distance | one changed symbol moves the state | moves the logits |
+| --- | --- | --- | --- |
+| 1 | 0.4140 | 0.4195 | 1.2778 |
+| 4 | 1.6557 | 1.5941 | 2.7473 |
+| 12.8 | 2.9258 | 2.2856 | 6.2510 |
+
+The distance and the sensitivity both rise with the factor, and the price does not follow: memorising 2,191 positions
+in 4,000 steps gives **7.6216** bits a symbol at one, **7.4516** at four and **7.6892** at 12.8, against `log2(257)`
+8.0056. Four is the best of the three and 12.8 is worse than the arm it was meant to improve. The distance was a proxy
+for signal, not the thing being bought.
+
+**And the code is one number.** `symbol_point` gives six numbers, and the embedding takes four of them into one sum,
+`value + coefficient/2 + dual/8 + ones/16`, laid on a pattern that depends only on the column's index: `(1, 1/2, 1/4)`
+repeated. So every symbol's row is the **same direction** at a different length, and the row is rank one across the
+alphabet. Of the 257 symbols, **130 distinct embeddings** exist and 253 of them share their embedding with another
+symbol: `low` and `middle` trade off against each other in that sum. Scaling the row cannot fix a code that carries one
+number, and normalising it takes even that number away.
+
+## 125 - the ceiling in the code, not in the block
+
+The alphabet is 257 symbols and the block can tell **130** of them apart. Not 130 by accident of a measurement or of an
+order: the embedding takes `symbol_point`'s four numbers into one sum, `value + coefficient/2 + dual/8 + ones/16`, and
+lays that sum on a pattern that depends only on the column's index, `(1, 1/2, 1/4)` repeated across the width. So the
+row of a symbol is a single number on a single direction, and every symbol with the same number has the same row.
+
+Counted three ways, all 130: by the sum, by the sixteen numbers rounded to twelve places, and by the same sixteen after
+shuffling the alphabet. The cosine between every one of the 32,640 pairs of rows is 1.000000, the angle zero degrees in
+all of them. One symbol, code 0, has a row of length zero.
+
+**What that means for every number this log records.** `EMB`, `INJECT`, `HEAD_SCALE`, the number of cycles, the order
+of the mixture: none of them moves that ceiling. A block reading a row that carries one number per symbol can order
+symbols by that number and cannot separate two that share it, so 127 of the 257 symbols are indistinguishable from at
+least one other at the same place in the window. The ceiling is in the conversion from symbol to row, not in the
+tensor, not in the attention, not in the head. Raising the factor raises the number; it does not give the symbol a
+direction.
+
+Nothing here was changed: the representation of a symbol is the user's decision.
+
+## 126 - the cell's own weight, the cut that covered half the cycle, and the second measure before the head
+
+**The cell's weight is learned.** `conv_forward` divided by the number of cells the step read, so a cell was worth
+`1/K` because of how wide its band is and not because of the text: the four- and five-dimensional steps read more
+cells and added 0.2% and 0.05% of the state. Each cell now carries its own weight, started at one over its band's
+width so the first step is the one the division gave, with its gradient the contraction before the weight scaled it.
+`UNIT`, which re-measured every step to one length, is gone: it made the five steps equal by hiding the count instead
+of pricing it.
+
+**The cut covered half the cycle.** A cycle is five steps and `KEPT` defaulted to 8, so a two-cycle run cut the
+backward inside the second cycle and trained half a block while pricing all of it. The cut now covers every cycle.
+
+**The measure before the head stays.** Reading the state as it stands was the candidate. On 2,191 positions in 4,000
+steps: 8.0131 before training and 8.3926 after with the measure left out, against 8.0805 and 7.8905 with it. Leaving
+it out does not free the state's magnitude, it lets the head read a vector that grows with `INJECT` and the price ends
+worse than uniform. `PREHEAD=1` keeps the arm that leaves it out.
+
+**What the block buys, on the clean eval.** 6,786 positions, 4,000 steps, `EMB=4`, `INJECT=1`, one cycle: 8.0804
+before training and **7.6057** after, so the block moves the price 0.47 bits. The states of a hundred windows are
+0.5480 apart and one changed symbol moves the logits 1.0831.
