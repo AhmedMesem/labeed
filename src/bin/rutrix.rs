@@ -1582,6 +1582,10 @@ pub fn run() {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(20_000);
+    let step_units: i64 = std::env::var("STEP_UNITS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1);
     let bound: i64 = std::env::var("BOUND")
         .ok()
         .and_then(|v| v.parse().ok())
@@ -1698,7 +1702,7 @@ pub fn run() {
     let parameters =
         (layers * width * 6 + width * window + layers.saturating_sub(1) * width * width) * 8;
     println!(
-        "SETTINGS|corpus {corpus_path} sha {} {} bytes|eval {eval_path} sha {} {} bytes|vocab {vocab} words {unknown} unknown index|window {window}|N {width}|L {layers}|steps {steps}|bound {bound}|seed {seed}|step d {STEP:?}|shape set|measured",
+        "SETTINGS|corpus {corpus_path} sha {} {} bytes|eval {eval_path} sha {} {} bytes|vocab {vocab} words {unknown} unknown index|window {window}|N {width}|L {layers}|steps {steps}|bound {bound}|step units {step_units}|seed {seed}|step d {STEP:?}|shape set|measured",
         sha256(&corpus),
         corpus.len(),
         sha256(&eval),
@@ -1887,7 +1891,10 @@ pub fn run() {
                 let inner = dual_mul(grad[i], conj_dual(here));
                 let uv = unit_of(value_of(gw));
                 let ud = unit_of(dir_of(gw));
-                weights[l][i] = dual_of((w.0 + uv.0, w.1 + uv.1), (w.3 + ud.0, w.4 + ud.1));
+                weights[l][i] = dual_of(
+                    (w.0 + uv.0 * step_units, w.1 + uv.1 * step_units),
+                    (w.3 + ud.0 * step_units, w.4 + ud.1 * step_units),
+                );
                 for j in 0..columns {
                     let g = dot_dual(inner, x[j]);
                     let step = if g > 0 {
