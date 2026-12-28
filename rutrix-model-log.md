@@ -3779,3 +3779,9 @@ short by `ln 2`. Both were found by the check and not by the price: the price fe
 **The measurement.** `CORPUS` and `EVAL` as everywhere else, `EVAL_CHARS` the slice of the eval the price is read on,
 `SAMPLE` the stride of the windows. `INIT` is the price before any training, `AT` the price every `EVAL_EVERY` steps with
 the gradient's length, and `TRANSFORMER` the price after the walk with the weights and the seconds.
+
+**The rate's own curve.** A fixed rate walks a transformer off the price it reached: at `RATE=3e-4` the small model reads
+4.0079 at a thousand steps, 4.2690 at two thousand and 3.9012 at seven, and the number is as loud as the walk. `WARM` and
+`SCHEDULE_STEPS` give the rate a straight line up and a straight line down to a tenth of itself, and the same model at
+`RATE=1e-3` with `WARM=200` and `SCHEDULE_STEPS=14000` reads 4.0048, 4.0414, 3.8353, 3.8217, 3.9052, 3.7158, 3.7308 - the
+same seven thousand steps, 0.17 bits lower and quiet.
