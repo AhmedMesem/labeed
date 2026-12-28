@@ -56,7 +56,12 @@ number and the verdict. New experiments are appended here; this file is not repl
   essentially injective: **351,704 distinct scores for 360,361 words**, against the 12,942 classes of
   the summed vector in entry 26. But the ranking is worse than the index: top-1 **0** against the
   count's 21, mean rank **250,015.0** and median rank **261,495** against 55,047.2 and 1,342.
-- **Repo state:** `main` at `76e1fe0` when this entry was written; every experiment leaves as a patch
+- **The layer stacks (entry 28): one stack beats the median and none beats top-1.** `sum then max then
+  sum` gives median **1,154** against 1,342 (188 better), mean **48,425.8** against 55,047.2, top-100
+  61 against 60 and top-1000 88 against 87, but top-1 **9** against 21 and top-10 27 against 42. The
+  filters are losses: `min then sum` and `product then sum` leave **13.4** survivors of 360,361 and the
+  true word survives at only **21 of 179** positions.
+- **Repo state:** `main` at `6f89c3f` when this entry was written; every experiment leaves as a patch
   against the main it was measured on, and the tree is returned to it. No branches are kept.
 
 ## Entries
@@ -457,3 +462,36 @@ order: top-1 0 against 21, mean rank 250,015.0 against 55,047.2 and median 261,4
 the true word sits in the bottom third of the vocabulary under this score. More independent numbers did
 not become more signal; the triangles make every word's score distinct and the distinct scores point
 the wrong way.
+
+### 28. Custom layers over the tensor: stacks of sum, min, max and product
+Rule: stated before measuring. M is the transition matrix of entry 24. The tensor at a position is the
+**four** rows of M for the four words just read, most recent first. A layer is one fold over those
+rows, element by element, using only sum, min, max or product; a stack is a sequence of such folds,
+the first taking the two most recent rows and each later one taking the result and the next row. The
+closing `sum` of every stack is the plain contraction with the one-hot context, which leaves the row as
+it is, so the plain sum stack is the count itself and is the build check. A candidate **survives** a
+stack when its score is above zero. Same sample as entries 20 to 27: every 50th position from the
+first, 179 positions with the true word in the vocabulary.
+Number: **plain sum** (the build check) top-1 **21 of 179**, top-10 42, top-100 60, top-1000 87, mean
+rank **55,047.2**, median rank **1,342**, **1,062.4** survivors, the true word survives at **70 of 179**
+- the count control exactly. **sum then min then sum** top-1 **3**, top-10 17, top-100 38, top-1000 61,
+mean **66,678.6**, median **14,807**, 82.4 survivors, the true word survives at 28. **sum then product
+then sum** top-1 **6**, top-10 16, top-100 38, top-1000 61, mean **66,679.0**, median **14,807**, 82.4
+survivors, 28. **sum then max then sum** top-1 **9**, top-10 27, top-100 61, top-1000 88, mean
+**48,425.8**, median **1,154**, 2,890.5 survivors, 89. **min then sum** top-1 **8**, top-10 20, top-100
+36, top-1000 59, mean **67,269.6**, median **16,107**, **13.4** survivors, **21**. **product then sum**
+top-1 **9**, top-10 20, top-100 36, top-1000 59, mean **67,269.2**, median **16,107**, **13.4**
+survivors, **21**. **The deeper stack**, `max(sum of the first two rows, sum of the last two)` (the
+winning stack run twice over four rows and folded with max): top-1 **11**, top-10 26, top-100 56,
+top-1000 86, mean **46,707.7**, median **1,586**, 3,985.8 survivors, **97**. Cost: 451,532,333 scores
+over the 179 positions in 1.3 s, M built in 0.4 s.
+Verdict: **one stack beats the median and none beats top-1.** `sum then max then sum` is the only one
+that improves the median, by **188 ranks** (1,154 against 1,342), and it also improves the mean by
+**6,621.4**, top-100 by 1 and top-1000 by 1, while losing top-1 by 12 and top-10 by 15. The deeper
+stack has the best mean of all (46,707.7) and the most survivors (3,985.8) but its median 1,586 is
+**244 worse** than the count's and its top-1 is 11. The filters are losses by the rule that matters:
+`min` and `product` cut 360,361 candidates to **13.4**, but they keep the correct word at only **21 of
+179** positions, so they drop the answer four times out of five; the GF(2) filter of entry 25 kept it at
+42 of 179 with 876.3 survivors, so it was a better filter than either. `max` is not a filter at all: it
+keeps 2,890.5 candidates and the true word at 89 of 179, which is more than the count's own 70, and
+that is where its gain comes from.
