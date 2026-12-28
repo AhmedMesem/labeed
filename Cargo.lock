@@ -6,18 +6,8 @@ version = 4
 name = "rutrix"
 version = "0.1.0"
 dependencies = [
- "sigha-base 0.1.0 (git+https://github.com/sigha-app/Sigha?rev=40bd27fe776e872c16cd6e22eeffa26548a265d0)",
  "sigha-compress",
- "sigha-hash 0.1.0 (git+https://github.com/sigha-app/Sigha?rev=40bd27fe776e872c16cd6e22eeffa26548a265d0)",
  "sigha-net",
-]
-
-[[package]]
-name = "sigha-base"
-version = "0.1.0"
-source = "git+https://github.com/sigha-app/Sigha?rev=40bd27fe776e872c16cd6e22eeffa26548a265d0#40bd27fe776e872c16cd6e22eeffa26548a265d0"
-dependencies = [
- "sigha-guardmax 0.1.0 (git+https://github.com/sigha-app/Sigha?rev=40bd27fe776e872c16cd6e22eeffa26548a265d0)",
 ]
 
 [[package]]
@@ -25,7 +15,7 @@ name = "sigha-base"
 version = "0.1.0"
 source = "git+https://github.com/sigha-app/Sigha?rev=ea4140d9123b55fe68d3b8b56f3c8dc95565ebe9#ea4140d9123b55fe68d3b8b56f3c8dc95565ebe9"
 dependencies = [
- "sigha-guardmax 0.1.0 (git+https://github.com/sigha-app/Sigha?rev=ea4140d9123b55fe68d3b8b56f3c8dc95565ebe9)",
+ "sigha-guardmax",
 ]
 
 [[package]]
@@ -36,17 +26,7 @@ source = "git+https://github.com/sigha-app/Sigha?rev=ea4140d9123b55fe68d3b8b56f3
 [[package]]
 name = "sigha-guardmax"
 version = "0.1.0"
-source = "git+https://github.com/sigha-app/Sigha?rev=40bd27fe776e872c16cd6e22eeffa26548a265d0#40bd27fe776e872c16cd6e22eeffa26548a265d0"
-
-[[package]]
-name = "sigha-guardmax"
-version = "0.1.0"
 source = "git+https://github.com/sigha-app/Sigha?rev=ea4140d9123b55fe68d3b8b56f3c8dc95565ebe9#ea4140d9123b55fe68d3b8b56f3c8dc95565ebe9"
-
-[[package]]
-name = "sigha-hash"
-version = "0.1.0"
-source = "git+https://github.com/sigha-app/Sigha?rev=40bd27fe776e872c16cd6e22eeffa26548a265d0#40bd27fe776e872c16cd6e22eeffa26548a265d0"
 
 [[package]]
 name = "sigha-hash"
@@ -58,6 +38,6 @@ name = "sigha-net"
 version = "0.1.0"
 source = "git+https://github.com/sigha-app/Sigha?rev=ea4140d9123b55fe68d3b8b56f3c8dc95565ebe9#ea4140d9123b55fe68d3b8b56f3c8dc95565ebe9"
 dependencies = [
- "sigha-base 0.1.0 (git+https://github.com/sigha-app/Sigha?rev=ea4140d9123b55fe68d3b8b56f3c8dc95565ebe9)",
- "sigha-hash 0.1.0 (git+https://github.com/sigha-app/Sigha?rev=ea4140d9123b55fe68d3b8b56f3c8dc95565ebe9)",
+ "sigha-base",
+ "sigha-hash",
 ]
