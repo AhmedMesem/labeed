@@ -1091,8 +1091,13 @@ mod model {
 //! vocabulary's index deciding a tie that survives that too. The frequency block keeps the index, because
 //! there the count is zero for every candidate.
 //!
+//! The factorization signature of a count is its prime factors classified by residue modulo three, with
+//! their exponents, and it is measured on its own in `signature`: how many distinct signatures the counts
+//! take, and whether the signature is the count again in another dress.
+//!
 //!     CORPUS=/tmp/corpus/slice24.txt EVAL=/tmp/corpus/w100k24.txt ./target/release/rutrix
 //!     CORPUS=/tmp/corpus/slice24.txt EVAL=/tmp/corpus/w100k24.txt ./target/release/rutrix class
+//!     CORPUS=/tmp/corpus/slice24.txt EVAL=/tmp/corpus/w100k24.txt ./target/release/rutrix signature
 //!     CORPUS=/tmp/corpus/slice24.txt EVAL=/tmp/corpus/w100k24.txt ./target/release/rutrix scaling
 //!     CORPUS=/tmp/corpus/slice24.txt Z=196 ./target/release/rutrix generate
 //!
@@ -2043,6 +2048,200 @@ fn class_key(mut value: u32) -> u32 {
     key
 }
 
+/// The factorization signature of a count: every prime factor classified by its residue modulo three, one
+/// split, two inert, three ramified, with its exponent, sorted and packed into one key, so two counts share a
+/// signature exactly when they share their factorization. Trial division is enough, because the counts here
+/// are small.
+fn signature_of(value: u32) -> u64 {
+    let mut rest = value;
+    let mut slots: Vec<u8> = Vec::new();
+    let mut divisor = 2u32;
+    while divisor * divisor <= rest {
+        if rest.is_multiple_of(divisor) {
+            let mut exponent = 0u8;
+            while rest.is_multiple_of(divisor) {
+                rest /= divisor;
+                exponent += 1;
+            }
+            slots.push((divisor % 3) as u8 * 16 + exponent);
+        }
+        divisor += 1;
+    }
+    if rest > 1 {
+        slots.push((rest % 3) as u8 * 16 + 1);
+    }
+    slots.sort_unstable();
+    let mut key = 0u64;
+    for slot in slots {
+        key = (key << 8) | u64::from(slot);
+    }
+    key
+}
+
+/// The factorization of a count, as a signature: how many distinct signatures the vocabulary's counts take,
+/// whether the signature is the count again or merges counts the count separates, and what the true word's
+/// rank does inside a group that shares a signature. Measurement only: nothing is ranked by the signature
+/// here.
+pub fn signature() {
+    let (corpus_path, corpus, eval_path, eval, seed) = texts();
+    let train_words = words_of(&corpus);
+    let held_words = words_of(&eval);
+    println!(
+        "SETTINGS|corpus {corpus_path} sha {} {} bytes|eval {eval_path} sha {} {} bytes|seed {seed}|the vocabulary is every distinct word of the corpus|the count factored is the count of the candidate after the context word, and beside it every word's corpus frequency|every prime factor is classified by its residue modulo three: one is split, two is inert, and three is the only prime that is ramified|the signature of a count is the multiset of its factors' classes with their exponents, sorted and packed into one integer, so two counts share a signature exactly when they share their factorization|trial division factors every count, which is enough because the largest count in the rows is printed|the positions are grouped by the true word's count signature, and the rank of the true word inside each group is the count's own rank, one more than the number of candidates with a higher count plus the candidates with the same count that come before it in the vocabulary's index|no ranking is built on the signature in this entry|sampled every {SAMPLE}th position from the first, the first position excluded, and only those whose true word is in the vocabulary|measured",
+        sha256(&corpus),
+        corpus.len(),
+        sha256(&eval),
+        eval.len()
+    );
+
+    let model = count_model(&train_words);
+    let count_of_words = model.vocabulary.len();
+    let mut largest = 0u32;
+    for row in &model.rows {
+        for (_, count) in row {
+            largest = largest.max(*count);
+        }
+    }
+    let mut distinct_frequencies: Vec<u32> = model.frequency.clone();
+    distinct_frequencies.sort_unstable();
+    distinct_frequencies.dedup();
+    let mut by_signature: HashMap<u64, Vec<u32>> = HashMap::new();
+    for frequency in &distinct_frequencies {
+        by_signature
+            .entry(signature_of(*frequency))
+            .or_default()
+            .push(*frequency);
+    }
+    let mut merged_most = 0usize;
+    let mut merged_groups = 0usize;
+    for frequencies in by_signature.values() {
+        merged_most = merged_most.max(frequencies.len());
+        if frequencies.len() > 1 {
+            merged_groups += 1;
+        }
+    }
+    println!(
+        "SIGNATURE|{} distinct frequencies over {count_of_words} words|{} distinct signatures|the largest group of distinct frequencies that share one signature holds {merged_most}|{merged_groups} signatures cover more than one distinct frequency|the largest count in the rows is {largest}|measured",
+        distinct_frequencies.len(),
+        by_signature.len()
+    );
+    let mut merged: Vec<(u64, Vec<u32>)> = by_signature
+        .iter()
+        .filter(|(_, frequencies)| frequencies.len() > 1)
+        .map(|(key, frequencies)| (*key, frequencies.clone()))
+        .collect();
+    merged.sort_by_key(|(_, frequencies)| std::cmp::Reverse(frequencies.len()));
+    for (key, frequencies) in merged.iter().take(5) {
+        println!(
+            "MERGE|signature {key}|{} distinct counts|{}|measured",
+            frequencies.len(),
+            frequencies
+                .iter()
+                .map(|f| f.to_string())
+                .collect::<Vec<String>>()
+                .join(",")
+        );
+    }
+    if merged.is_empty() {
+        println!(
+            "MERGE|no two distinct counts share a signature, so the signature and the count are one to one on the counts the corpus has|measured"
+        );
+    }
+
+    let mut index: HashMap<&str, u32> = HashMap::new();
+    for (k, word) in model.vocabulary.iter().enumerate() {
+        index.insert(word.as_str(), k as u32);
+    }
+    let unknown = u32::MAX;
+    let mut positions: Vec<usize> = Vec::new();
+    for (at, word) in held_words.iter().enumerate() {
+        if at % SAMPLE == 0 && at > 0 && index.contains_key(word.as_str()) {
+            positions.push(at);
+        }
+    }
+    let mut counts: Vec<u32> = vec![0; count_of_words];
+    let mut groups: HashMap<u64, (u32, Vec<u32>)> = HashMap::new();
+    let mut tied = 0usize;
+    let mut tied_with_two_signatures = 0usize;
+    let mut ranked: Vec<u32> = Vec::new();
+    for &at in &positions {
+        let previous = index.get(held_words[at - 1].as_str()).copied().unwrap_or(unknown);
+        let target = index[held_words[at].as_str()] as usize;
+        for value in counts.iter_mut() {
+            *value = 0;
+        }
+        if previous != unknown {
+            for (column, count) in &model.rows[previous as usize] {
+                counts[*column as usize] = *count;
+            }
+        }
+        let count = counts[target];
+        let mut better = 0u32;
+        for (k, value) in counts.iter().enumerate() {
+            if *value > count || (*value == count && k < target) {
+                better += 1;
+            }
+        }
+        let rank = better + 1;
+        ranked.push(rank);
+        if count > 0 {
+            let group = groups.entry(signature_of(count)).or_insert((count, Vec::new()));
+            group.1.push(rank);
+            let mut block = 0usize;
+            for value in counts.iter() {
+                if *value == count {
+                    block += 1;
+                }
+            }
+            if block > 1 {
+                tied += 1;
+                let mut signatures: Vec<u64> = Vec::new();
+                for value in counts.iter() {
+                    if *value == count {
+                        signatures.push(signature_of(*value));
+                    }
+                }
+                signatures.sort_unstable();
+                signatures.dedup();
+                if signatures.len() > 1 {
+                    tied_with_two_signatures += 1;
+                }
+            }
+        }
+    }
+    ranked.sort_unstable();
+    let overall = ranked[ranked.len() / 2];
+    let mut sizes: Vec<(u32, u64, Vec<u32>)> = groups
+        .iter()
+        .map(|(key, (count, ranks))| (*count, *key, ranks.clone()))
+        .collect();
+    sizes.sort_by_key(|(_, _, ranks)| std::cmp::Reverse(ranks.len()));
+    let mut singletons = 0usize;
+    for (_, _, ranks) in &sizes {
+        if ranks.len() == 1 {
+            singletons += 1;
+        }
+    }
+    println!(
+        "GROUPS|{} positions with a count above zero|{} distinct count signatures among them|{singletons} of the signatures hold one position each|the median rank of the count over all {} positions is {overall}|the count signature holds more than one candidate at {tied} positions, and at {tied_with_two_signatures} of those do two candidates in the block have different signatures, because the signature is a function of the count|measured",
+        groups.values().map(|(_, ranks)| ranks.len()).sum::<usize>(),
+        sizes.len(),
+        ranked.len()
+    );
+    for (count, key, ranks) in sizes.iter().take(12) {
+        if ranks.len() < 2 {
+            continue;
+        }
+        let mut ranks = ranks.clone();
+        ranks.sort_unstable();
+        println!(
+            "GROUP|count {count} signature {key}|{} positions|median rank {}|every position in the group has the same count, so the median is of the count's own rank over those positions|measured",
+            ranks.len(),
+            ranks[ranks.len() / 2]
+        );
+    }
+}
+
 /// The count model of a text: the vocabulary in the order of first appearance, the frequency of every
 /// word, the row of every word, and the row's total, which is how many followers that word was seen
 /// with. One definition, used by the measurement and by the generation alike.
@@ -2463,6 +2662,7 @@ fn main() {
         Some("counts") => counts::run(),
         Some("collatz") => collatz::run(),
         Some("class") => model::class(),
+        Some("signature") => model::signature(),
         Some("scaling") => model::scaling(),
         Some("generate") => model::generate(),
         _ => model::run(),
