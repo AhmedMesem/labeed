@@ -237,6 +237,23 @@ fn ring_product(one: (f64, f64), other: (f64, f64)) -> (f64, f64) {
     )
 }
 
+/// **The turn a position carries.** The position `k` before the one being read is turned by `(-ω)^k`, so the order of the
+/// context is in the number and not only in the set: `-ω` is a unit of ℤ[ω] - its magnitude is one, so the turn is a rotation
+/// and never a change of size - and its order is six, which tells the first six positions apart. A turn by `ω` alone has order
+/// three and gives the first and the fourth position the same unit, which is exactly the pair a context of four cannot tell
+/// apart.
+fn turned(point: (f64, f64), position: usize) -> (f64, f64) {
+    let unit = match position % 6 {
+        0 => (1.0, 0.0),
+        1 => (0.0, -1.0),
+        2 => (-1.0, -1.0),
+        3 => (-1.0, 0.0),
+        4 => (0.0, 1.0),
+        _ => (1.0, 1.0),
+    };
+    ring_product(point, unit)
+}
+
 impl Dual {
     /// The product of two dual numbers: the values multiply, and the parts add through the rule `ε² = 0`.
     fn times(self, other: Dual) -> Dual {
@@ -249,6 +266,25 @@ impl Dual {
         }
     }
 }
+
+/// **The claims.** Every named constant in this file is a claim that its value is the right one, and the counter reports how
+/// many there are. This list is the count, and it names itself, because a counter that forgets a claim is a claim too.
+const CLAIMS: [&str; 6] = [
+    "DEFAULT_DEPTH",
+    "DEFAULT_SAY",
+    "KEPT_CHARACTERS",
+    "TINY",
+    "RATE",
+    "CLAIMS",
+];
+
+/// **The knobs.** The environment keys the binary reads, every one of them but `RATE`, which is a claim with an override and
+/// is counted among the claims: inputs and not claims about the model, so they are reported beside the claims and not inside
+/// them. The count is the fifteen `var` reads less `RATE`, and a key added without a line here makes the count a false claim.
+const KNOBS: [&str; 14] = [
+    "CORPUS", "EVAL", "SEED", "TRAIN", "MATRIX", "PLAIN", "SAVE", "LOAD", "QUANT", "DEPTH", "HOLD", "SAMPLE",
+    "PROBE", "SAY",
+];
 
 /// **The step.** The weight moves against the derivative of the loss, by subtraction, at this rate. `RATE` in the environment
 /// overrides it for a sweep, and the rate the run used is printed with the numbers. The rate is entry 112's own: the numbers the
@@ -365,7 +401,7 @@ fn attention_state(points: &[(f64, f64)], held: &[Option<u32>], end: usize, dept
             continue;
         }
         if let Some(code) = held[end - back] {
-            let point = points[code as usize];
+            let point = turned(points[code as usize], back - 1);
             centre = (centre.0 + point.0, centre.1 + point.1);
             known += 1;
         }
@@ -387,7 +423,7 @@ fn attention_state(points: &[(f64, f64)], held: &[Option<u32>], end: usize, dept
             continue;
         }
         if let Some(code) = held[end - back] {
-            let span = -closeness_of(points[code as usize], centre);
+            let span = -closeness_of(turned(points[code as usize], back - 1), centre);
             weights[back - 1] = span;
             low = low.min(span);
         }
@@ -408,7 +444,7 @@ fn attention_state(points: &[(f64, f64)], held: &[Option<u32>], end: usize, dept
             continue;
         }
         if let Some(code) = held[end - back] {
-            let point = points[code as usize];
+            let point = turned(points[code as usize], back - 1);
             let weight = weights[back - 1] / total;
             state = (state.0 + weight * point.0, state.1 + weight * point.1);
         }
@@ -546,14 +582,14 @@ pub fn learn() {
         let mut centre = (0.0f64, 0.0f64);
         for back in 1..=depth {
             let code = codes[end - back]?;
-            let point = points[code as usize];
+            let point = turned(points[code as usize], back - 1);
             centre = (centre.0 + point.0, centre.1 + point.1);
         }
         let mut weights = vec![0.0f64; depth];
         let mut low = f64::INFINITY;
         for back in 1..=depth {
             let code = codes[end - back]?;
-            let span = distance(points[code as usize], centre);
+            let span = distance(turned(points[code as usize], back - 1), centre);
             weights[back - 1] = span;
             low = low.min(span);
         }
@@ -565,7 +601,7 @@ pub fn learn() {
         let mut state = (0.0f64, 0.0f64);
         for back in 1..=depth {
             let code = codes[end - back]?;
-            let point = points[code as usize];
+            let point = turned(points[code as usize], back - 1);
             let weight = weights[back - 1] / total;
             state = (state.0 + weight * point.0, state.1 + weight * point.1);
         }
@@ -636,7 +672,8 @@ pub fn learn() {
     let cap: usize = std::env::var("TRAIN")
         .ok()
         .and_then(|value| value.parse().ok())
-        .unwrap_or(train.len());
+        .unwrap_or(train.len())
+        .min(train.len());
     let already = trained;
     // The learning covers the slice less its held out tail, and the price on the tail is the price on what it never saw.
     let held_out = hold.min(cap.saturating_sub(depth + 1));
@@ -667,7 +704,8 @@ pub fn learn() {
                     part: (0.0, 0.0),
                 };
                 let twice = if first == second { 1.0 } else { 2.0 };
-                products[k] = twice * one.times(other).value.0 * scale;
+                let held = one.times(other).value;
+                products[k] = twice * (held.0 + held.1) * scale;
             }
             // The scores: the weights of the context's pairs, each pair's row read over the alphabet.
             for score in scores.iter_mut() {
@@ -798,11 +836,13 @@ pub fn learn() {
                 for (k, (first, second)) in pair_list.iter().enumerate() {
                     let one = held_points[*first];
                     let other = held_points[*second];
-                    let product = one.0 * other.0 - one.1 * other.1;
+                    // **The score reads the ring the learning wrote**, both parts of it, so the price of a weight is the
+                    // product the weight was moved by.
+                    let held = ring_product(one, other);
                     let twice = if first == second { 1.0 } else { 2.0 };
                     let base = k * alphabet;
                     for (symbol, score) in scores.iter_mut().enumerate() {
-                        *score += twice * product * tensor[base + symbol];
+                        *score += twice * (held.0 + held.1) * tensor[base + symbol];
                     }
                 }
                 for score in scores.iter_mut() {
@@ -895,6 +935,23 @@ pub fn learn() {
             off_bits / off_seen.max(1) as f64
         );
     }
+    // **The counter line.** One line per run, the same fields in the same order, so two numbers can be compared without reading
+    // two entries: the alphabet, the variables that moved off zero, the claims and the knobs the file carries, and the price
+    // beside the uniform price of the same alphabet in `knowledge per 1000 variables`.
+    let free = if tensor_mode {
+        tensor.iter().filter(|weight| **weight != 0.0).count()
+    } else {
+        matrix.iter().filter(|weight| **weight != 0.0).count()
+    };
+    let per_character = bits / measured.max(1) as f64;
+    let uniform = (alphabet as f64).log2();
+    let knowledge_bits = (uniform - per_character) * measured as f64;
+    let knowledge = knowledge_bits / (free.max(1) as f64 / 1000.0);
+    println!(
+        "COUNTER|alphabet {alphabet}|free variables {free}|named constants {}|env knobs {}|steps {trained}|positions {measured}|bits per char {per_character:.4}|log2({alphabet}) {uniform:.4}|knowledge {knowledge_bits:.0}|knowledge per 1000 variables {knowledge:.4}",
+        CLAIMS.len(),
+        KNOBS.len()
+    );
     let characters = held.len() as f64;
     let bytes = eval.len() as f64;
     println!(
