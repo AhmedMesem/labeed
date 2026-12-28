@@ -1582,8 +1582,14 @@ impl Backoff {
                     .get(&(packed * self.base + target as u64))
                     .copied()
                     .unwrap_or(0);
-                if context > 0 && cell > 0 {
-                    cell as f64 / context as f64
+                // **The rank below is the smoothing, not a fallback.** Handing the lower rank's probability over whole for
+                // a symbol this context never showed leaves the rank's own probabilities summing to one over the symbols it
+                // did show *and* the lower rank's mass for the rest: `p_2` summed to 1.53 over the alphabet on the audit's
+                // own text, and `lambda` was then fitted on components that were not distributions. `(count + p_lower) /
+                // (context + 1)` is a distribution whenever the rank below is one, and a context with no count falls back
+                // to the lower rank exactly as before.
+                if context > 0 {
+                    (cell as f64 + carried) / (context as f64 + 1.0)
                 } else {
                     carried
                 }
@@ -1742,11 +1748,9 @@ impl Backoff {
                             .get(&(packed * self.base + s as u64))
                             .copied()
                             .unwrap_or(0);
-                        *slot = if seen > 0 {
-                            seen as f64 / denom
-                        } else {
-                            carried[s]
-                        };
+                        // The same rule as `components`, so the mixture the weights are fitted on and the mixture a
+                        // price is read from are one function and not two.
+                        *slot = (seen as f64 + carried[s]) / (denom + 1.0);
                     }
                 } else {
                     here.copy_from_slice(&carried);
@@ -3255,6 +3259,42 @@ mod tests {
         assert!(!beaten(3, 0.5, 1, 0.5), "a tie at the larger index does not");
         assert!(beaten(2, 0.51, 1, 0.5), "a strictly more likely symbol beats the target");
         assert!(!beaten(1, 0.9, 1, 0.5), "the target is not its own rival");
+    }
+
+    /// **The mixture of ranks is a distribution.** A rank handed the lower rank's probability over whole for a symbol it
+    /// never showed, so its own probabilities summed to one over the symbols it did show and kept the lower rank's mass for
+    /// the rest: on the audit's text the second rank summed to 1.53 over the alphabet, and `lambda` was fitted on
+    /// components that were not distributions. Every symbol is asked for its price at every rank here, and the mixture has
+    /// to come to one.
+    #[test]
+    fn the_mixture_of_ranks_is_a_distribution() {
+        // `a` is followed by `b` and by nothing else; `c` and `d` stand alone, so the second rank has a context with one
+        // continuation and three symbols it never showed.
+        let mut text: Vec<u32> = Vec::new();
+        for _ in 0..50 {
+            text.extend([0u32, 1]);
+        }
+        text.extend([2u32, 3]);
+        let backoff = Backoff::new(&text, 4, 3, 0.5, 64);
+        let weight: f64 = backoff.weights.iter().sum();
+        assert!((weight - 1.0).abs() < 1e-9, "the weights sum to {weight}");
+        let context = [0u32];
+        let mut total = 0.0f64;
+        for symbol in 0..4u32 {
+            let mut buffer = context.to_vec();
+            buffer.push(symbol);
+            let at = buffer.len() - 1;
+            let parts = backoff.components(&buffer, at);
+            total += parts
+                .iter()
+                .zip(backoff.weights.iter())
+                .map(|(p, w)| p * w)
+                .sum::<f64>();
+        }
+        assert!(
+            (total - 1.0).abs() < 1e-9,
+            "the mixture over the alphabet sums to {total}, not one"
+        );
     }
 
     /// The price before any learning is the uniform price exactly, which is what the first line of
