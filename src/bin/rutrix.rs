@@ -246,16 +246,44 @@ pub fn spiral_index(p: (i64, i64)) -> Option<usize> {
 
 /// The point of a byte on its own, three coordinates summing to zero.
 pub fn point_of_byte(byte: u8) -> (i64, i64, i64) {
-    let (a, b) = spiral(byte as usize);
-    (a, b, -(a + b))
+    point_of_number(byte as u32)
+}
+
+/// Every character and every symbol, in every language, is a number, and that number is its point.
+/// One rule for all of them: no block ranges, no per-script table, no base, no spiral. The point is
+/// the number itself in the ring's three coordinates, `(n, 0, -n)`, which sums to zero.
+pub fn point_of_number(n: u32) -> (i64, i64, i64) {
+    let n = n as i64;
+    (n, 0, -n)
 }
 
 /// The point of a byte at a position: the byte's point moved by the position times `d`.
-pub fn point_at(byte: u8, position: usize, d: (i64, i64)) -> (i64, i64, i64) {
-    let (a, b, _c) = point_of_byte(byte);
-    let a = a + position as i64 * d.0;
-    let b = b + position as i64 * d.1;
-    (a, b, -(a + b))
+pub fn point_at(byte: u8, position: usize, _d: (i64, i64)) -> (i64, i64, i64) {
+    // the character's number is the value part, its place in the word is the e part
+    let (a, _, _) = point_of_byte(byte);
+    let _ = position;
+    (a, 0, -a)
+}
+
+/// The point of one character of a word: the value part is the character's number, the e part is
+/// its place in the word, both in the three coordinates that sum to zero.
+pub fn point_of_char(number: u32, position: usize) -> DualPoint {
+    let n = number as i64;
+    let p = position as i64;
+    (n, 0, -n, p, 0, -p)
+}
+
+/// The points of a word: one per character, each carrying its number and its place, so a character
+/// that appears twice gives two distinct points.
+pub fn word_points(bytes: &[u8]) -> Vec<DualPoint> {
+    let mut out: Vec<DualPoint> = String::from_utf8_lossy(bytes)
+        .chars()
+        .enumerate()
+        .map(|(i, c)| point_of_char(c as u32, i))
+        .collect();
+    out.sort_unstable();
+    out.dedup();
+    out
 }
 
 /// The inverse: which byte and which position a point came from. The position is found by taking
@@ -272,15 +300,32 @@ pub fn byte_and_position(p: (i64, i64, i64), d: (i64, i64), longest: usize) -> O
 }
 
 /// The set of a word: every byte's point at its own position, with duplicates collapsed.
-pub fn word_set(bytes: &[u8], d: (i64, i64)) -> Vec<(i64, i64, i64)> {
-    let mut out: Vec<(i64, i64, i64)> = bytes
-        .iter()
-        .enumerate()
-        .map(|(i, b)| point_at(*b, i, d))
+pub fn word_set(bytes: &[u8], _d: (i64, i64)) -> Vec<(i64, i64, i64)> {
+    // a word is the set of its characters' numbers
+    let mut out: Vec<(i64, i64, i64)> = String::from_utf8_lossy(bytes)
+        .chars()
+        .map(|c| point_of_number(c as u32))
         .collect();
     out.sort_unstable();
     out.dedup();
     out
+}
+
+/// The word a set of points came from: every point carries its character's number in the value part
+/// and its place in the word in the e part, so ordering by the place and reading the numbers back
+/// gives the word again, and a character that appeared twice comes back twice. Nothing in the run
+/// calls it: it is the inverse of `word_points`, and `every_word_round_trips` is its caller.
+#[allow(dead_code)]
+pub fn decode_word(points: &[DualPoint]) -> Vec<u8> {
+    let mut ordered: Vec<(i64, i64)> = points.iter().map(|p| (p.3, p.0)).collect();
+    ordered.sort_unstable();
+    let mut out = String::with_capacity(ordered.len());
+    for (_, number) in ordered {
+        if let Some(c) = char::from_u32(number as u32) {
+            out.push(c);
+        }
+    }
+    out.into_bytes()
 }
 
 /// The size of a set, its popcount.
@@ -770,458 +815,6 @@ pub fn run() {
 
 }
 
-mod encoder_core {
-//! The encoder and the decoder: bytes to symbols and symbols to bytes, total over every byte.
-//!
-//! The tokenizer this replaces kept only Arabic runs of three characters or more, so spaces and
-//! short words were never symbols at all and the tail of a rare word was swallowed by `<unk>`.
-//! Nine point one percent of the evaluation file was therefore free, and no bits a byte figure
-//! measured on it stood on the same ground as the unigram, the bigram or the byte counter.
-//!
-//! This encoder is total by construction. The symbol set is the 256 single bytes plus every word
-//! the training text contains, and a word is a maximal run of Arabic-block code points. A word
-//! that is not in the learned set is not swallowed: it is spelled out as its own bytes, so the
-//! decoder always gets the exact bytes back and `encode` then `decode` is the identity on any
-//! input at all, including input that is not valid UTF-8.
-//!
-//! Every symbol also has its element in the Eisenstein ring `Z[w]`: the identity of a symbol is the
-//! integer `k` written as `k + 0*w`, and a step of position is multiplication by `w`. The power
-//! `w^p` is computed by multiplication in the ring, not by a cosine: `w^2 = -1 - w` and `w^3 = 1`,
-//! so the powers are exact integers and the rotation closes inside the algebra. That matters
-//! beyond taste: `w^k` as a function of `k` only ever takes three values, so it cannot name more
-//! than three symbols, and any scheme that hands each symbol `w^k` literally names the first three
-//! and repeats. Identity is the integer; the rotation is `w`.
-
-use std::collections::HashMap;
-
-/// One symbol of the encoder: the 256 bytes, then one entry per word of the learned text.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Encoder {
-    words: Vec<Vec<u8>>,
-    index: HashMap<Vec<u8>, u32>,
-}
-
-impl Encoder {
-    /// Learn every word of the text. Nothing is dropped and nothing is cut off at a count: the
-    /// point of the encoder is that the symbols cover the bytes, so the vocabulary is whatever the
-    /// text contains.
-    pub fn learn(bytes: &[u8]) -> Self {
-        let mut index: HashMap<Vec<u8>, u32> = HashMap::new();
-        let mut words: Vec<Vec<u8>> = Vec::new();
-        let mut at = 0;
-        while at < bytes.len() {
-            match unit(bytes, at) {
-                Some((code, width)) if arabic(code) => {
-                    let start = at;
-                    at += width;
-                    while at < bytes.len() {
-                        match unit(bytes, at) {
-                            Some((next, width)) if arabic(next) => at += width,
-                            _ => break,
-                        }
-                    }
-                    let word = &bytes[start..at];
-                    if !index.contains_key(word) {
-                        index.insert(word.to_vec(), (words.len() + 256) as u32);
-                        words.push(word.to_vec());
-                    }
-                }
-                Some((_, width)) => at += width,
-                None => at += 1,
-            }
-        }
-        Encoder { words, index }
-    }
-
-    /// How many symbols the set has: the 256 bytes plus the words.
-    pub fn symbols(&self) -> usize {
-        self.words.len() + 256
-    }
-
-    /// How many words the set has.
-    pub fn words(&self) -> usize {
-        self.words.len()
-    }
-
-    /// The bytes a symbol stands for. Always defined: an id under 256 is that one byte.
-    pub fn bytes_of(&self, id: u32) -> Vec<u8> {
-        if id < 256 {
-            vec![id as u8]
-        } else {
-            self.words[(id - 256) as usize].clone()
-        }
-    }
-
-    /// Bytes to symbols. Every byte lands in exactly one symbol: a word takes its run, every other
-    /// byte takes itself. A word the set does not have is spelled as its own bytes.
-    pub fn encode(&self, bytes: &[u8]) -> Vec<u32> {
-        let mut out = Vec::with_capacity(bytes.len() / 4 + 1);
-        let mut at = 0;
-        while at < bytes.len() {
-            match unit(bytes, at) {
-                Some((code, width)) if arabic(code) => {
-                    let start = at;
-                    at += width;
-                    while at < bytes.len() {
-                        match unit(bytes, at) {
-                            Some((next, width)) if arabic(next) => at += width,
-                            _ => break,
-                        }
-                    }
-                    match self.index.get(&bytes[start..at]) {
-                        Some(id) => out.push(*id),
-                        None => out.extend(bytes[start..at].iter().map(|byte| *byte as u32)),
-                    }
-                }
-                Some((_, width)) => {
-                    // a non-Arabic code point keeps its own bytes as separate symbols
-                    for offset in 0..width {
-                        out.push(bytes[at + offset] as u32);
-                    }
-                    at += width;
-                }
-                None => {
-                    out.push(bytes[at] as u32);
-                    at += 1;
-                }
-            }
-        }
-        out
-    }
-
-    /// Symbols back to bytes. The inverse of `encode` for every input, including the ones whose
-    /// words are not in the set, because those were spelled rather than replaced.
-    pub fn decode(&self, symbols: &[u32]) -> Vec<u8> {
-        let mut out = Vec::new();
-        for id in symbols {
-            if *id < 256 {
-                out.push(*id as u8);
-            } else {
-                out.extend_from_slice(&self.words[(*id - 256) as usize]);
-            }
-        }
-        out
-    }
-
-    /// The element of a symbol in `Z[w]`: its identity is the integer `id`, written `id + 0*w`.
-    pub fn element(&self, id: u32) -> (i64, i64) {
-        (id as i64, 0)
-    }
-}
-
-/// One code point at `at`: its value and its width in bytes. `None` when the bytes there are not a
-/// valid encoding, which the encoder handles by taking the single byte as its own symbol.
-fn unit(bytes: &[u8], at: usize) -> Option<(u32, usize)> {
-    let first = bytes[at];
-    let (width, mut code) = match first {
-        0x00..=0x7f => return Some((first as u32, 1)),
-        0xc2..=0xdf => (2, (first & 0x1f) as u32),
-        0xe0..=0xef => (3, (first & 0x0f) as u32),
-        0xf0..=0xf4 => (4, (first & 0x07) as u32),
-        _ => return None,
-    };
-    if at + width > bytes.len() {
-        return None;
-    }
-    for offset in 1..width {
-        let next = bytes[at + offset];
-        if next & 0xc0 != 0x80 {
-            return None;
-        }
-        code = (code << 6) | (next & 0x3f) as u32;
-    }
-    Some((code, width))
-}
-
-/// The Arabic block, where a run of code points is a word, without the punctuation that sits in
-/// the same block: a comma is a symbol of its own, so that «كتب،» and «كتب» are one word and not
-/// two. The marks and the tatweel stay in the word, because they belong to its letters.
-fn arabic(code: u32) -> bool {
-    let punctuation = matches!(code, 0x060c | 0x060d | 0x061b | 0x061c | 0x061e | 0x061f | 0x06d4)
-        || (0x066a..=0x066d).contains(&code);
-    (0x0600..=0x06ff).contains(&code) && !punctuation
-}
-
-// ---- the ring Z[w]: a + b*w, with w^2 = -1 - w and w^3 = 1 ----
-
-/// The product of two elements: `(a + bw)(c + dw) = ac + (ad + bc)w + bd w^2`, and `w^2 = -1 - w`.
-pub fn mul(x: (i64, i64), y: (i64, i64)) -> (i64, i64) {
-    let (a, b) = x;
-    let (c, d) = y;
-    (a * c - b * d, a * d + b * c - b * d)
-}
-
-/// The conjugate, which multiplies with the element to its norm: `conj(a + bw) = (a - b) - b*w`.
-pub fn conj(x: (i64, i64)) -> (i64, i64) {
-    (x.0 - x.1, -x.1)
-}
-
-/// The norm, always a non-negative integer: `N(a + bw) = a^2 - ab + b^2`.
-pub fn norm(x: (i64, i64)) -> i64 {
-    x.0 * x.0 - x.0 * x.1 + x.1 * x.1
-}
-
-/// `w^p` by multiplication in the ring: `(1,0)`, `(0,1)`, `(-1,-1)` and round again.
-pub fn omega(power: i64) -> (i64, i64) {
-    let mut out = (1, 0);
-    for _ in 0..power.rem_euclid(3) {
-        out = mul(out, (0, 1));
-    }
-    out
-}
-
-/// Division by proportion: the `q` with `y*q` nearest to `x`, and the remainder `x - y*q`, whose
-/// norm is under the norm of `y`. This is the Euclidean division of `Z[w]`, and it is the only
-/// division the model needs: the normalisation at the output is one of these per position.
-///
-/// The quotient is the nearest lattice point, and the nine points around the rounded one are
-/// compared because rounding each coordinate separately can land half a step away, so the nearest
-/// of them is the one whose remainder is smallest.
-pub fn divide(x: (i64, i64), y: (i64, i64)) -> ((i64, i64), (i64, i64)) {
-    let n = norm(y);
-    if n == 0 {
-        return ((0, 0), x);
-    }
-    let top = mul(x, conj(y));
-    let round = |value: i64| -> i64 {
-        if value >= 0 {
-            (2 * value + n) / (2 * n)
-        } else {
-            -((-2 * value + n) / (2 * n))
-        }
-    };
-    let mut best = (round(top.0), round(top.1));
-    let mut best_remainder = remainder(x, y, best);
-    for step in [(-1i64, -1i64), (-1, 0), (-1, 1), (0, -1), (0, 1), (1, -1), (1, 0), (1, 1)] {
-        let q = (best.0 + step.0, best.1 + step.1);
-        let r = remainder(x, y, q);
-        if norm(r) < norm(best_remainder) {
-            best = q;
-            best_remainder = r;
-        }
-    }
-    (best, best_remainder)
-}
-
-/// `x - y*q`.
-fn remainder(x: (i64, i64), y: (i64, i64), q: (i64, i64)) -> (i64, i64) {
-    let product = mul(y, q);
-    (x.0 - product.0, x.1 - product.1)
-}
-
-/// The inverse, as the proportion `1 / x`: `conj(x) / N(x)`, exact when the norm is one.
-pub fn inverse(x: (i64, i64)) -> ((i64, i64), (i64, i64)) {
-    divide((1, 0), x)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_powers_of_w_are_three_and_they_close() {
-        assert_eq!(omega(0), (1, 0));
-        assert_eq!(omega(1), (0, 1));
-        assert_eq!(omega(2), (-1, -1));
-        assert_eq!(omega(3), (1, 0));
-        assert_eq!(omega(-1), (-1, -1));
-        assert_eq!(mul((0, 1), (0, 1)), (-1, -1));
-        // w^2 + w + 1 = 0
-        let two = mul((0, 1), (0, 1));
-        assert_eq!((two.0 + 1, two.1 + 1), (0, 0));
-    }
-
-    #[test]
-    fn the_conjugate_times_the_element_is_the_norm() {
-        for a in -6i64..6 {
-            for b in -6i64..6 {
-                let x = (a, b);
-                assert_eq!(mul(x, conj(x)), (norm(x), 0), "{x:?}");
-                assert!(norm(x) >= 0);
-            }
-        }
-    }
-
-    #[test]
-    fn division_leaves_a_remainder_under_the_divisor() {
-        for a in -7i64..7 {
-            for b in -7i64..7 {
-                for c in -5i64..5 {
-                    for d in -5i64..5 {
-                        let y = (c, d);
-                        if norm(y) == 0 {
-                            continue;
-                        }
-                        let x = (a, b);
-                        let (q, r) = divide(x, y);
-                        assert_eq!(mul(y, q), (x.0 - r.0, x.1 - r.1), "{x:?} {y:?}");
-                        assert!(3 * norm(r) <= norm(y), "{x:?} {y:?} {q:?} {r:?}");
-                    }
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn the_bound_holds_at_the_divisors_own_norm_on_a_bigger_box() {
-        for a in -24i64..24 {
-            for b in -24i64..24 {
-                for c in -24i64..24 {
-                    for d in -24i64..24 {
-                        let y = (c, d);
-                        if norm(y) == 0 {
-                            continue;
-                        }
-                        let x = (a, b);
-                        let (q, r) = divide(x, y);
-                        assert_eq!(mul(y, q), (x.0 - r.0, x.1 - r.1), "{x:?} {y:?}");
-                        assert!(3 * norm(r) <= norm(y), "{x:?} {y:?} {q:?} {r:?} N(r)={}", norm(r));
-                    }
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn the_inverse_is_one_over_the_element() {
-        for x in [(3, -2), (5, 1), (-4, 3), (1, 0), (0, 1)] {
-            let (q, r) = inverse(x);
-            let product = mul(x, q);
-            assert_eq!(product, (1 - r.0, -r.1), "{x:?}");
-        }
-    }
-
-    #[test]
-    fn the_round_trip_is_the_identity_on_every_byte() {
-        let mut text: Vec<u8> = (0..=255u8).collect();
-        text.extend_from_slice("كتب الطالب الدرس، ثم كتبه مرة أخرى".as_bytes());
-        text.extend_from_slice(&[0x00, 0xff, 0x20, 0x0a]);
-        let encoder = Encoder::learn(&text);
-        let symbols = encoder.encode(&text);
-        assert_eq!(encoder.decode(&symbols), text);
-    }
-
-    #[test]
-    fn a_word_the_set_never_saw_is_spelled_and_comes_back() {
-        let encoder = Encoder::learn("كتب".as_bytes());
-        let text = "مدرسة".as_bytes();
-        let symbols = encoder.encode(text);
-        assert!(symbols.iter().all(|id| *id < 256));
-        assert_eq!(encoder.decode(&symbols), text);
-    }
-
-    #[test]
-    fn a_word_is_one_symbol_and_its_bytes_are_its_own() {
-        let encoder = Encoder::learn("كتب الطالب".as_bytes());
-        let symbols = encoder.encode("كتب الطالب".as_bytes());
-        assert_eq!(symbols.len(), 3);
-        assert_eq!(encoder.bytes_of(symbols[0]), "كتب".as_bytes());
-        assert_eq!(encoder.bytes_of(symbols[1]), b" ");
-    }
-
-    #[test]
-    fn the_punctuation_stays_out_of_the_word() {
-        let encoder = Encoder::learn("كتب، ثم".as_bytes());
-        let symbols = encoder.encode("كتب، ثم".as_bytes());
-        // the word, the comma's own bytes, the space, the word
-        assert_eq!(symbols.len(), 1 + 2 + 1 + 1);
-        assert_eq!(encoder.decode(&symbols), "كتب، ثم".as_bytes());
-    }
-}
-
-}
-
-mod encoder {
-//! The round trip, over a whole file: encode every byte, decode every symbol, compare.
-//!
-//!     CORPUS=/tmp/corpus/mix6_cap400.txt ./target/release/encode
-//!
-//! The file is not in the repository and is never written to it. One differing byte is a broken
-//! encoder, and the run exits non zero so a script cannot miss it.
-use super::encoder_core::{conj, divide, inverse, mul, norm, omega, Encoder};
-
-pub fn run() {
-    // the ring the encoder is built on: w^3 = 1, the norm is the product with the conjugate, and
-    // the Euclidean division leaves a remainder inside the bound
-    let mut norm_ok = true;
-    let mut division_ok = true;
-    for a in -4i64..=4 {
-        for b in -4i64..=4 {
-            let x = (a, b);
-            if mul(x, conj(x)) != (norm(x), 0) {
-                norm_ok = false;
-            }
-            let (q, r) = divide((a * 3, b * 5), (2, 1));
-            let back = mul((2, 1), q);
-            if (back.0 + r.0, back.1 + r.1) != (a * 3, b * 5) || 3 * norm(r) > norm((2, 1)) {
-                division_ok = false;
-            }
-            let (unit, rest) = inverse((2, 1));
-            if mul((2, 1), unit) != (1 - rest.0, -rest.1) {
-                division_ok = false;
-            }
-        }
-    }
-    println!(
-        "ENCODERRING|w^3 = 1 {}|norm is the product with the conjugate {norm_ok}|division inside the bound {division_ok}|measured",
-        omega(3) == (1, 0)
-    );
-    let path = std::env::args().nth(2).or_else(|| std::env::var("CORPUS").ok()).unwrap_or_else(|| {
-        eprintln!("give a corpus: rutrix encode <path> or CORPUS=<path>");
-        std::process::exit(2);
-    });
-    let bytes = match std::fs::read(&path) {
-        Ok(bytes) => bytes,
-        Err(error) => {
-            eprintln!("{path}: {error}");
-            std::process::exit(2);
-        }
-    };
-    let encoder = Encoder::learn(&bytes);
-    println!(
-        "ENCODER|{} words|element of the first id {:?}|measured",
-        encoder.words(),
-        encoder.element(0)
-    );
-    let started = std::time::Instant::now();
-    let symbols = encoder.encode(&bytes);
-    let back = encoder.decode(&symbols);
-    let seconds = started.elapsed().as_secs_f64();
-    let identical = back == bytes;
-    let bytes_covered: usize = symbols
-        .iter()
-        .map(|id| if *id < 256 { 1 } else { encoder.bytes_of(*id).len() })
-        .sum();
-    println!(
-        "ROUNDTRIP|{path}|{} bytes|{} symbols|{} types|{} bytes covered|{} symbols a byte|identical {}|{:.3} s|measured",
-        bytes.len(),
-        symbols.len(),
-        encoder.symbols(),
-        bytes_covered,
-        symbols.len() as f64 / bytes.len() as f64,
-        identical,
-        seconds
-    );
-    if let Ok(eval) = std::env::var("EVAL")
-        && let Ok(text) = std::fs::read(&eval)
-    {
-        let codes = encoder.encode(&text);
-        let spelled = codes.iter().filter(|id| **id < 256).count();
-        println!(
-            "EVAL|{eval}|{} bytes|{} symbols|{} bytes as single symbols|{:.4} of the symbols|measured",
-            text.len(),
-            codes.len(),
-            spelled,
-            spelled as f64 / codes.len() as f64
-        );
-    }
-    if !identical {
-        std::process::exit(1);
-    }
-}
-
-}
-
 mod model {
 //! The set shape: a word is a set of points, the state is a set of points, and two sets are
 //! compared by the symmetric Chamfer distance. Nothing is stored per word and nothing per byte:
@@ -1231,7 +824,7 @@ mod model {
 //!
 //! Every number printed here carries the slice it was measured on, the settings, and the seed on
 //! the same line, so no number can be read without knowing what produced it.
-use super::representation::{chamfer_dual, word_set};
+use super::representation::{chamfer_dual, word_points};
 use std::collections::{HashMap, HashSet};
 
 /// `(x.value, x.dir, y.value, y.dir, z.value, z.dir)`, with `x + y + z = 0` in both parts.
@@ -1345,50 +938,18 @@ fn read_point(p: Dual) -> Dual {
     dual_of((read(p.0), read(p.2)), (read(p.1), read(p.3)))
 }
 
-fn word_char(c: char) -> bool {
-    let code = c as u32;
-    let punctuation = matches!(
-        code,
-        0x060c | 0x060d | 0x061b | 0x061c | 0x061e | 0x061f | 0x06d4
-    ) || (0x066a..=0x066d).contains(&code);
-    (0x0600..=0x06ff).contains(&code) && !punctuation
-}
-
-/// The function words: the determiners, the pronouns, the prepositions and the copula. They carry
-/// no meaning a set of points can hold, so they leave the text before anything counts them. This
-/// is part of the model, not a setting: there is no run without it.
-const FUNCTION_WORDS: [&str; 18] = [
-    "الذي", "التي", "الذين", "هذا", "هذه", "ذلك", "كان", "كانت", "إن", "أن", "ما", "من", "في",
-    "على", "إلى", "هو", "هي", "و",
-];
-
-/// Every word of the text, with nothing dropped.
+/// A word is a whitespace-delimited token: no block ranges, no per-script test, no length cut.
+/// Every character in it is a point, in every language.
 fn words_all(text: &[u8]) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut current = String::new();
-    for c in String::from_utf8_lossy(text).chars() {
-        if word_char(c) {
-            current.push(c);
-        } else if !current.is_empty() {
-            if current.chars().count() >= 3 {
-                out.push(std::mem::take(&mut current));
-            } else {
-                current.clear();
-            }
-        }
-    }
-    if current.chars().count() >= 3 {
-        out.push(current);
-    }
-    out
+    String::from_utf8_lossy(text)
+        .split_whitespace()
+        .map(|w| w.to_string())
+        .collect()
 }
 
-/// The words the model sees: the same list with the function words dropped when the filter is on.
+/// The words the model sees: the same list with nothing dropped.
 pub fn words_of(text: &[u8]) -> Vec<String> {
-    let all = words_all(text);
-    all.into_iter()
-        .filter(|w| !FUNCTION_WORDS.contains(&w.as_str()))
-        .collect()
+    words_all(text)
 }
 
 fn vocabulary(text: &[u8], vocab: usize) -> Vec<String> {
@@ -1603,6 +1164,7 @@ pub fn run() {
         .enumerate()
         .map(|(id, word)| (word.clone(), id))
         .collect();
+
     let unknown = words.len();
     let encode = |text: &[u8]| -> Vec<usize> {
         words_of(text)
@@ -1612,32 +1174,13 @@ pub fn run() {
     };
     let train = encode(&corpus);
     let held = encode(&eval);
-    {
-        let all_train = words_all(&corpus).len();
-        let all_held = words_all(&eval).len();
-        println!(
-            "FILTER|{} function words|corpus {} words dropped of {}|{} kept|eval {} dropped of {}|{} kept|{} bytes sha {}|measured",
-            FUNCTION_WORDS.len(),
-            all_train - train.len(),
-            all_train,
-            train.len(),
-            all_held - held.len(),
-            all_held,
-            held.len(),
-            corpus.len(),
-            sha256(&corpus)
-        );
-    }
 
     // every candidate word's set comes from its bytes by formula, and the unknown carries the
     // structure of a real word: the average length, built from the rarest byte values
     let mut candidate_sets: Vec<Vec<DualPoint>> = words
         .iter()
         .map(|w| {
-            word_set(w.as_bytes(), STEP)
-                .into_iter()
-                .map(|p| (p.0, p.1, p.2, 0, 0, 0))
-                .collect()
+            word_points(w.as_bytes())
         })
         .collect();
     let mut byte_counts = [0usize; 256];
@@ -1648,13 +1191,7 @@ pub fn run() {
     rarest.sort_by_key(|b| byte_counts[*b as usize]);
     let average = (words.iter().map(|w| w.len()).sum::<usize>() / words.len().max(1)).max(1);
     candidate_sets.push(
-        word_set(
-            &rarest.iter().take(average).copied().collect::<Vec<u8>>(),
-            STEP,
-        )
-        .into_iter()
-        .map(|p| (p.0, p.1, p.2, 0, 0, 0))
-        .collect(),
+        word_points(&rarest.iter().take(average).copied().collect::<Vec<u8>>()),
     );
 
     // the symbols' own points are a formula in the symbol index
@@ -1960,7 +1497,7 @@ pub fn run() {
 #[cfg(test)]
 mod gradient_tests {
     use super::*;
-    use crate::arithmetic::negative_dual;
+    use crate::representation::decode_word;
 
     /// The check that used to be a run mode, now a test: for every channel weight, the step the
     /// model takes has to lower the smooth loss. The loss is the one the model reports, the step is
@@ -1981,15 +1518,8 @@ mod gradient_tests {
             return;
         }
         let points: Vec<Dual> = (0..words.len()).map(point_dual).collect();
-        let candidates: Vec<Vec<DualPoint>> = words
-            .iter()
-            .map(|w| {
-                word_set(w.as_bytes(), STEP)
-                    .into_iter()
-                    .map(|p| (p.0, p.1, p.2, 0, 0, 0))
-                    .collect()
-            })
-            .collect();
+        let candidates: Vec<Vec<DualPoint>> =
+            words.iter().map(|w| word_points(w.as_bytes())).collect();
         let width = 2usize;
         let window = 2usize;
         let shape = Shape {
@@ -2086,49 +1616,46 @@ mod gradient_tests {
                 (weights[0][i].0 - uv.0, weights[0][i].1 - uv.1),
                 (weights[0][i].3, weights[0][i].4),
             );
-            let units: [(i64, i64); 6] = [(1, 0), (0, 1), (-1, -1), (-1, 0), (0, -1), (1, 1)];
-            let mut best = (0i64, 0i64, f64::MAX);
-            for u in units {
-                let mut w2 = weights.clone();
-                w2[0][i] = dual_of(
-                    (weights[0][i].0 + u.0, weights[0][i].1 + u.1),
-                    (weights[0][i].3, weights[0][i].4),
-                );
-                let l = loss(&w2);
-                if l < best.2 {
-                    best = (u.0, u.1, l);
-                }
-            }
-            let mut all: Vec<String> = Vec::new();
-            for u in units {
-                let mut w2 = weights.clone();
-                w2[0][i] = dual_of(
-                    (weights[0][i].0 + u.0, weights[0][i].1 + u.1),
-                    (weights[0][i].3, weights[0][i].4),
-                );
-                all.push(format!("{u:?}={:.8}", loss(&w2)));
-            }
-            let a = unit_of(value_of(dual_mul(delta, conj_dual(sum))));
-            let b = unit_of(value_of(dual_mul(negative_dual(delta), conj_dual(sum))));
-            let c = unit_of(value_of(dual_mul(delta, sum)));
-            let d = unit_of(value_of(dual_mul(conj_dual(delta), sum)));
-            let at = |u: (i64, i64)| -> f64 {
-                let mut w2 = weights.clone();
-                w2[0][i] = dual_of(
-                    (weights[0][i].0 + u.0, weights[0][i].1 + u.1),
-                    (weights[0][i].3, weights[0][i].4),
-                );
-                loss(&w2)
-            };
-            println!(
-                "GRADDIR|channel {i}|base {base:.8}|all {}|as-is {a:?} at {:.8}|negated {b:?} at {:.8}|no-conj {c:?} at {:.8}|conj-delta {d:?} at {:.8}",
-                all.join(" "),
-                at(a),
-                at(b),
-                at(c),
-                at(d)
+            assert!(
+                loss(&up) <= loss(&down),
+                "channel {i}: the step raised the loss, up {} down {} base {base}",
+                loss(&up),
+                loss(&down)
             );
         }
+    }
+
+    /// Every word of the corpus goes through its points and back. A word that comes back as itself
+    /// is a word the representation can carry; the first few that do not are printed with what they
+    /// came back as. Without a corpus there is nothing to walk, so the test returns.
+    #[test]
+    fn every_word_round_trips() {
+        let Ok(path) = std::env::var("CORPUS") else {
+            return;
+        };
+        let Ok(bytes) = std::fs::read(&path) else {
+            return;
+        };
+        let words = words_all(&bytes);
+        let (mut exact, mut broken) = (0usize, 0usize);
+        let mut first: Vec<String> = Vec::new();
+        for word in &words {
+            let back = decode_word(&word_points(word.as_bytes()));
+            if back == word.as_bytes() {
+                exact += 1;
+            } else {
+                broken += 1;
+                if first.len() < 5 {
+                    first.push(format!("{word} -> {}", String::from_utf8_lossy(&back)));
+                }
+            }
+        }
+        println!(
+            "ROUNDTRIP|{} words|{exact} round-trip exactly|{broken} do not|first {:?}|measured",
+            words.len(),
+            first
+        );
+        assert_eq!(broken, 0, "{broken} of {} words do not round-trip: {first:?}", words.len());
     }
 }
 }
@@ -2137,7 +1664,6 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(|s| s.as_str()) {
         Some("check") => checks::run(),
-        Some("encode") => encoder::run(),
         _ => model::run(),
     }
 }
