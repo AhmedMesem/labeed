@@ -331,7 +331,7 @@ number and the verdict. New experiments are appended here; this file is not repl
   numbers did not move: **4.1711 / 3.3911 / 2.8501 bits a character**, top-1 11,558 / 18,934 / 24,665, medians 5 / 3 / 2.
   The six numbers are cut out of the code's bits: the point takes the low nine, the dual the twelve above them plus their
   ones, **117 distinct points, 0 collisions**, and the round trip **23,900,000 in, 23,900,000 out, 0 differences**.
-- **Repo state:** `main` at `8831d0d` when this entry was written, which carries entries 50 to 70; entries 71 to 86's
+- **Repo state:** `main` at `8831d0d` when this entry was written, which carries entries 50 to 70; entries 71 to 88's
   patch is against it. Every experiment leaves as a patch against the main it was
   measured on, and the tree is returned to it. No branches are kept.
 - **The log domain (entry 75): no table, no division, and the cost is speed.** `ln2` from `2·atanh(1/3)` in 6 terms
@@ -2549,6 +2549,12 @@ re-arrangement of the same rows can pay.
   10,000** against the linear price's 2.8501; top-1 and the median do not move. The linear price is already the normalised
   exponential of the log-weight, so a softmax over probabilities either flattens to uniform or collapses to one candidate.
   A softmax needs scores that are not already normalised: a learned matrix, not a re-arrangement. Nothing ships.
+- **The table opened as a matrix in RAM (entry 88): the same bits, four times the speed.** The stored form stays the
+  packed table (9,792 / 115,384 / 701,704 bytes) and the run opens the same cells into a matrix of 55,692 / 1,600,312 /
+  **24,742,956 bytes**, a row 476 bytes, so a prediction is one row times the symbol's one-hot and a missing row is a row
+  of zeros. The eval does not move: **4.1711 / 3.3911 / 2.8501 bits a character**, `LAW|11` **0 differences**. The speed
+  goes from 213,784 / 303,713 / 512,378 positions a second to **2,436,816 / 2,340,322 / 2,164,595**, 4.2 times at depth
+  three, and a little ahead of the dense array's 2,364,314 / 2,270,329 / 2,103,051.
 ### 86. Softmax on the same weights: measured, and it cannot win
 Rule: the project owner asked for a matrix and a softmax, and the cheap experiment first - the same table and the same
 counts, with the price a softmax over the same weights instead of the weight itself, `exp` by its own series and no
@@ -2569,3 +2575,24 @@ candidate and prices everything else at tens of bits (beta = 100 and up). A soft
 exponentiates are **scores that are not already normalised**, which is exactly a learned matrix - the next step the owner
 named, and this measurement says the step is not a re-arrangement of the price but a new set of scores.
 Nothing ships: the switch stays out of the tree and the default is the linear price, as ordered.
+
+### 88. The table opened as a matrix in RAM: the same bits, four times the speed
+Rule: the project owner asked for the matrix and the multiplication - the storage stays packed, the run opens a matrix in
+RAM, and a prediction is a row of that matrix times the symbol's one-hot vector, with a missing row a row of zeros.
+Measured: the eval's bits must not move, the speed must come back to the dense array's or better, and the RAM is reported.
+**The shape.** `Matrix`: `counts` of rows by 117, `totals`, `cells`, in the compact index's order; a row is 476 bytes. The
+presence map is the table's own compact bits, so a context with no row is a row of zeros, a row of zeros has no mass, and
+the price falls back to the alphabet's own counts exactly as the packed lookup did.
+Numbers, printed by the run on the same corpus and eval (slice24 sha256 e5059a34..., 23,900,000 bytes; w100k24 sha256
+ed769325..., 55,488 characters), default depth three, no environment set:
+- bits a character **4.1711 / 3.3911 / 2.8501**, top-1 11,558 / 18,934 / 24,665, medians 5 / 3 / 2 - the same numbers to
+  the digit, and `LAW|11` prints **0 differences** at every depth.
+- the matrix in RAM: **55,692 / 1,600,312 / 24,742,956 bytes** at depths one, two and three.
+- the stored form stays the packed table: **9,792 / 115,384 / 701,704 bytes**.
+- speed: **2,436,816 / 2,340,322 / 2,164,595 positions a second**, against the packed reader's 213,784 / 303,713 / 512,378,
+  so **4.2 times at depth three** and 11.4 times at depth one; the dense array is 2,364,314 / 2,270,329 / 2,103,051, so the
+  matrix is a little ahead of it as well.
+- build 0.23 / 0.26 / 0.33 s, price 0.02 / 0.02 / 0.03 s.
+The price of the RAM is the trade: 24.7 MB at depth three against 701,704 bytes stored, which is what the merge was for.
+The merge's patch is dropped for now - its packed reader crashed after a merge - and the matrix takes that reader off the
+path, so the question can come back on its own terms.
