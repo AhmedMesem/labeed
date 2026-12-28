@@ -3775,6 +3775,21 @@ The branch measure buys 0.07 bits at 4,000 steps and 0.79 by 15,000, and then th
 thousand becomes 7.2825 at twenty. The price getting worse with more training is a property of this arm, not of the
 number of steps: something in the walk is undoing what it learned after fifteen thousand positions.
 
+## 128 - the row that carried the symbol as one number, and the directions the alphabet lands on
+
+The block reads a symbol through the row its code makes, and the row is normalised on the way in: the mean is taken
+out and the spread is divided. The code put `value + coefficient/2 + dual/8 + ones/16` on a pattern that depends only
+on the column's index, so every symbol's row was the same direction at a different length, and the normalisation took
+even that length away.
+
+The test `every_symbol_gets_its_own_direction` counts the directions after the same normalisation the run applies, and
+on that conversion it reported **one direction for 257 symbols**: after the mean is out, every row is the same vector.
+Not two, not a hundred and thirty - one.
+
+The fix keeps the ring's three numbers in the first three dimensions, so a point read back from the row is the point
+that was written, and gives the nine bits of the code one dimension each at a fixed sign. Counted the same way: **257
+directions for 257 symbols**, and no two of them parallel.
+
 ## 129 - the step is the mean of sixty-four windows, and the cap that stopped the walk early
 
 **A step read one window.** The gradient of a single window is mostly the noise of that window: the main line measured

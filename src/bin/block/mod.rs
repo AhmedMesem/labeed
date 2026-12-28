@@ -545,17 +545,22 @@ fn window_hash(win: &[u32]) -> u64 {
 /// function so the test that counts the directions reads the same conversion the run uses.
 fn fill_codes(e: &mut [f64], symbols: &[char], d: usize, emb: f64) {
     for (code, symbol) in symbols.iter().enumerate() {
-        let (value, coefficient, _, dual, ones, _) = crate::representation::symbol_point(*symbol as u32);
+        let (value, coefficient, _, _, _, _) = crate::representation::symbol_point(*symbol as u32);
+        // The ring's three numbers keep the first three dimensions, so a point read back from them is the point that
+        // was written. The nine bits of the code take the dimensions after them, one bit each, at a fixed sign: the
+        // bits are what the code is, and a sign that changes from column to column is what makes two symbols differ in
+        // direction and not only in length. The old sum put all four numbers on one pattern and left the row rank one,
+        // which the test counted as one direction for 257 symbols.
+        let ring = [value as f64, coefficient as f64, -(value + coefficient) as f64];
         for i in 0..d {
-            let scale = match i % 3 {
-                0 => 1.0,
-                1 => 0.5,
-                _ => 0.25,
+            e[code * d + i] = if i < 3 {
+                emb * ring[i] / 64.0
+            } else if i < 12 {
+                let bit = (code >> (i - 3)) & 1;
+                emb * if bit == 1 { 1.0 } else { -1.0 }
+            } else {
+                0.0
             };
-            e[code * d + i] = emb
-                * scale
-                * (value as f64 + coefficient as f64 * 0.5 + dual as f64 * 0.125 + ones as f64 * 0.0625)
-                / 512.0;
         }
     }
 }
