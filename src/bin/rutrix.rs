@@ -538,7 +538,7 @@ use crate::representation::{symbol_of_point, symbol_point};
 const SCALE_BITS: u32 = 40;
 const SQUARING_ROUNDS: u32 = 16;
 const DEFAULT_ORDER: usize = 4;
-const DEFAULT_DEPTH: usize = 3;
+const DEFAULT_DEPTH: usize = 4;
 const DEFAULT_SAY: usize = 200;
 const KEPT_CHARACTERS: usize = 2000;
 /// The owner's rule for the memory: the last three days of the stream are read as they stand, and what is older is kept
