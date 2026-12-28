@@ -1865,8 +1865,12 @@ pub fn run() {
         // The curve, not a point: the price at this step on a fixed slice of the eval, so a run says where the walk
         // turned instead of leaving it to be found by re-running with a different `STEPS`.
         if eval_every > 0 && done.is_multiple_of(eval_every) {
-            let (curve_bits, curve_positions, _, _, _) =
-                price(&net, &eval_codes, &eval_flat, &teacher, stride, window);
+            // The curve is the same arm as the number it is compared with: `PRIOR=0` reads the head alone here too.
+            let (curve_bits, curve_positions, _, _, _) = if prior_on {
+                price(&net, &eval_codes, &eval_flat, &teacher, stride, window)
+            } else {
+                price_without_prior(&net, &eval_codes, stride, window)
+            };
             println!(
                 "AT|step {done}|bits per symbol {:.4}|positions {curve_positions}|measured",
                 curve_bits / curve_positions.max(1) as f64
