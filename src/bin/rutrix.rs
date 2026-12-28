@@ -209,12 +209,6 @@ pub fn backoff_price(
 ) -> (Vec<f64>, f64, f64, usize, usize, f64) {
     use std::collections::HashMap;
     let base = (alphabet + 1) as u64;
-    let mut unigrams = vec![0u32; alphabet];
-    for code in train {
-        unigrams[*code as usize] += 1;
-    }
-    let total: f64 = train.len() as f64;
-    let mut ranks: Vec<HashMap<u64, u32>> = vec![HashMap::new(); order + 1];
     let key = |window: &[u32]| -> u64 {
         let mut packed = 0u64;
         for code in window {
@@ -222,28 +216,42 @@ pub fn backoff_price(
         }
         packed
     };
+    // **The tables, from whatever slice of text is handed in.** They are counted twice: once from the first nine tenths of
+    // the learning text to fit the weights, and once over all of it for the price. Counting them once and fitting the
+    // weights by the likelihood of the same text always walked the mixture toward its highest rank, because a context that
+    // occurs once carries its own symbol with probability one.
+    let count = |text: &[u32]| -> (Vec<u32>, Vec<HashMap<u64, u32>>) {
+        let mut unigrams = vec![0u32; alphabet];
+        for code in text {
+            unigrams[*code as usize] += 1;
+        }
+        let mut ranks: Vec<HashMap<u64, u32>> = vec![HashMap::new(); order + 1];
+        for at in 0..text.len() {
+            *ranks[1].entry(key(&text[at..at + 1])).or_insert(0) += 1;
+        }
+        for rank in 2..=order {
+            let table = &mut ranks[rank];
+            for at in rank - 1..text.len() {
+                *table.entry(key(&text[at + 1 - rank..at + 1])).or_insert(0) += 1;
+            }
+        }
+        (unigrams, ranks)
+    };
     // **The rank below the first.** Rank 2's context is one symbol, so `ranks[1]` is the count of every symbol standing as a
     // context. It was never filled here: rank 2 read a context count of zero at every position, fell back to the unigram at
     // every position, and the mixture was priced without its bigram. The block's teacher was given the line and this path
     // was not, so the counts path and the teacher it is compared with were two different mixtures.
-    for at in 0..train.len() {
-        *ranks[1].entry(key(&train[at..at + 1])).or_insert(0) += 1;
-    }
-    for rank in 2..=order {
-        let table = &mut ranks[rank];
-        for at in rank - 1..train.len() {
-            // `at + 1 - rank` and not `at - rank + 1`: the first position of the loop is `rank - 1`, where `at - rank` is one
-            // below zero. Release wraps that and the `+ 1` lands on the right index, so the line read as working; a debug
-            // build, and this suite, panics on it.
-            *table.entry(key(&train[at + 1 - rank..at + 1])).or_insert(0) += 1;
-        }
-    }
     // **The component probabilities of one position**, the first rank that knows the context and every shorter one after it.
     // The context is packed as the loop walks back instead of being collected into a vector, and the answer is written into
     // the caller's buffer: a price is read once per position over the whole eval, and a vector per rank per position is
     // the whole cost of the pass. `None` anywhere in a context is a symbol the learning text never showed, and a rank whose
     // context holds one falls to the rank below.
-    let components_into = |buffer: &[Option<u32>], at: usize, out: &mut [f64]| {
+    let components_into = |unigrams: &[u32],
+                           total: f64,
+                           ranks: &[HashMap<u64, u32>],
+                           buffer: &[Option<u32>],
+                           at: usize,
+                           out: &mut [f64]| {
         let mut carried = 0.0f64;
         let mut packed = 0u64;
         let mut power = 1u64;
@@ -304,18 +312,23 @@ pub fn backoff_price(
         }
     };
     let mut buffer_of_ranks = vec![0.0f64; order];
-    let components = |buffer: &[Option<u32>], at: usize| -> Vec<f64> {
-        let mut out = vec![0.0f64; order];
-        components_into(buffer, at, &mut out);
-        out
+    let cut = if train.len() > order * 8 {
+        train.len() * 9 / 10
+    } else {
+        train.len()
     };
+    let (prefix_unigrams, prefix_ranks) = count(&train[..cut]);
+    let prefix_total = cut as f64;
     let as_optional: Vec<Option<u32>> = train.iter().map(|code| Some(*code)).collect();
     let mut fitting: Vec<(Vec<f64>, f64)> = Vec::new();
-    let mut at = order;
+    let span = train.len().saturating_sub(cut).max(1);
+    let stride = (span / sample.max(1)).max(1);
+    let mut at = cut.max(order);
     while at < train.len() && fitting.len() < sample {
-        let probs = components(&as_optional, at);
+        let mut probs = vec![0.0f64; order];
+        components_into(&prefix_unigrams, prefix_total, &prefix_ranks, &as_optional, at, &mut probs);
         fitting.push((probs, train[at] as f64));
-        at += 200;
+        at += stride;
     }
     let mut weights = vec![1.0f64 / order as f64; order];
     let mut steps = 0usize;
@@ -346,8 +359,11 @@ pub fn backoff_price(
         }
         steps += 1;
     }
+    // The tables the price reads cover the whole learning text; the weights above were fitted on text these did not see.
+    let (unigrams, ranks) = count(train);
+    let total: f64 = train.len() as f64;
     let price_of = |buffer: &[Option<u32>], at: usize, probs: &mut [f64]| -> f64 {
-        components_into(buffer, at, probs);
+        components_into(&unigrams, total, &ranks, buffer, at, probs);
         let mut mix = 0.0f64;
         for rank in 0..order {
             mix += weights[rank] * probs[rank];
@@ -418,7 +434,7 @@ pub fn backoff_price(
         if !clean_at(at) {
             continue;
         }
-        components_into(held, at, &mut buffer_of_ranks);
+        components_into(&unigrams, total, &ranks, held, at, &mut buffer_of_ranks);
         let mut mix = 0.0f64;
         for rank in 0..order {
             mix += flat[rank] * buffer_of_ranks[rank];

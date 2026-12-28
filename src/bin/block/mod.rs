@@ -1488,6 +1488,34 @@ impl Backoff {
     }
 
     fn new(train: &[u32], alphabet: usize, order: usize, smoothing: f64, sample: usize) -> Backoff {
+        // **The weights are fitted on text the counts did not see.** `lambda` was fitted by the likelihood of the same
+        // text the n-gram tables were counted from, so a context that occurs once pulls its own weight up: the fit always
+        // walked toward the highest rank and the mixture was priced as if every context had been seen twice. The tables
+        // are counted from the first nine tenths of the learning text, the weights are fitted on the last tenth, and the
+        // tables are then counted again over the whole text with the fitted weights kept.
+        let cut = if train.len() > order * 8 {
+            train.len() * 9 / 10
+        } else {
+            train.len()
+        };
+        let mut backoff = Backoff::counts(&train[..cut], alphabet, order, smoothing);
+        let mut fitting: Vec<(Vec<f64>, usize)> = Vec::new();
+        let span = train.len().saturating_sub(cut).max(1);
+        let step = (span / sample.max(1)).max(1);
+        let mut at = cut.max(order);
+        while at < train.len() && fitting.len() < sample {
+            fitting.push((backoff.components(train, at), train[at] as usize));
+            at += step;
+        }
+        backoff.fit(&fitting);
+        let fitted = backoff.weights.clone();
+        let mut full = Backoff::counts(train, alphabet, order, smoothing);
+        full.weights = fitted;
+        full
+    }
+
+    /// The counts, and no weights: the tables a price reads, built from a text.
+    fn counts(train: &[u32], alphabet: usize, order: usize, smoothing: f64) -> Backoff {
         let base = (alphabet + 1) as u64;
         let mut unigrams = vec![0u32; alphabet];
         for code in train {
@@ -1515,7 +1543,7 @@ impl Backoff {
                     .or_insert(0) += 1;
             }
         }
-        let mut backoff = Backoff {
+        Backoff {
             alphabet,
             order,
             smoothing,
@@ -1524,37 +1552,34 @@ impl Backoff {
             ranks,
             weights: vec![1.0 / order as f64; order],
             base,
-        };
-        // The weights are fitted the way the price path fits them: the gradient of the mixture's own
-        // price, one step at a time, renormalised after each.
-        let mut fitting: Vec<(Vec<f64>, usize)> = Vec::new();
-        let mut at = order;
-        while at < train.len() && fitting.len() < sample {
-            fitting.push((backoff.components(train, at), train[at] as usize));
-            at += 200;
         }
+    }
+
+    /// The weights, fitted the way the price path fits them: the gradient of the mixture's own price, one step at a
+    /// time, renormalised after each. The samples are handed in, so what they were counted from is the caller's choice.
+    fn fit(&mut self, fitting: &[(Vec<f64>, usize)]) {
+        let order = self.order;
         for _ in 0..60 {
             let mut gradient = vec![0.0f64; order];
-            for (rows, target) in &fitting {
-                let mix: f64 = (0..order).map(|r| backoff.weights[r] * rows[r]).sum();
+            for (rows, target) in fitting {
+                let mix: f64 = (0..order).map(|r| self.weights[r] * rows[r]).sum();
                 let mix = mix.max(1e-12);
                 for (r, grad) in gradient.iter_mut().enumerate() {
                     *grad -= rows[r] / mix;
                 }
                 let _ = target;
             }
-            for (r, weight) in backoff.weights.iter_mut().enumerate() {
+            for (r, weight) in self.weights.iter_mut().enumerate() {
                 *weight -= 0.02 * gradient[r] / fitting.len().max(1) as f64;
                 if *weight < 1e-9 {
                     *weight = 1e-9;
                 }
             }
-            let sum: f64 = backoff.weights.iter().sum();
-            for weight in backoff.weights.iter_mut() {
+            let sum: f64 = self.weights.iter().sum();
+            for weight in self.weights.iter_mut() {
                 *weight /= sum;
             }
         }
-        backoff
     }
 
     /// The price of the symbol that came next at each rank: a whole distribution per rank, backed off
@@ -3295,6 +3320,34 @@ mod tests {
             (total - 1.0).abs() < 1e-9,
             "the mixture over the alphabet sums to {total}, not one"
         );
+    }
+
+    /// **The counts cover the whole text, and the weights are fitted on its end.** `lambda` was fitted by the likelihood
+    /// of the same text the tables were counted from, which pulls the weight toward the highest rank for every context
+    /// that occurs once. The tables are counted twice here: once from the first nine tenths to fit the weights, and once
+    /// over everything for the price. The symbols of the last tenth must be counted, and the weights must not be the
+    /// uniform ones the fit starts from.
+    #[test]
+    fn the_weights_are_fitted_on_text_the_counts_did_not_see() {
+        // `a b` for the first nine tenths and `c d` for the last, so a fit that saw the suffix would put its weight where
+        // the prefix never reaches.
+        let mut text: Vec<u32> = Vec::new();
+        for _ in 0..90 {
+            text.extend([0u32, 1]);
+        }
+        for _ in 0..10 {
+            text.extend([2u32, 3]);
+        }
+        let backoff = Backoff::new(&text, 4, 2, 0.5, 64);
+        assert!(backoff.unigrams[2] > 0 && backoff.unigrams[3] > 0, "the tables cover the whole text");
+        let uniform = 1.0 / backoff.order as f64;
+        assert!(
+            backoff.weights.iter().any(|w| (w - uniform).abs() > 1e-6),
+            "the weights are the uniform ones, so nothing was fitted: {:?}",
+            backoff.weights
+        );
+        let sum: f64 = backoff.weights.iter().sum();
+        assert!((sum - 1.0).abs() < 1e-9, "the weights sum to {sum}");
     }
 
     /// The price before any learning is the uniform price exactly, which is what the first line of
