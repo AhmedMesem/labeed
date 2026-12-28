@@ -1,19 +1,7 @@
-//! The crate root: one model, and the corpus its measurements run on.
-//!
-//! `hex` is the whole engine in one file - the stack of floors and cells, the ring the arithmetic
-//! is written on, the cells as a unit of computation, the readout, the reference ladder every
-//! number is against, and the store that keeps a cell in `memory.bin`.
-//!
-//! `train` is the corpus and nothing else. The arms that used to reach the engine through the old
-//! module names are gone, so their thin paths into `hex` are gone with them: `hex` is the one path.
+//! The crate root: the counter the crawler counts with, the crawler itself, and the corpus the
+//! measurements run on. The model is not here; it is one binary, `src/bin/rutrix.rs`.
 
-pub mod hex;
-
-/// Bytes to symbols and back, total over every byte: the ground every measurement stands on.
-pub mod encode;
-
-/// A word as a set of points and the distance between two sets: the shape above the symbol.
-pub mod setword;
+pub mod counter;
 
 /// The corpus the measurements run on, and nothing else.
 pub mod train;
