@@ -331,7 +331,7 @@ number and the verdict. New experiments are appended here; this file is not repl
   numbers did not move: **4.1711 / 3.3911 / 2.8501 bits a character**, top-1 11,558 / 18,934 / 24,665, medians 5 / 3 / 2.
   The six numbers are cut out of the code's bits: the point takes the low nine, the dual the twelve above them plus their
   ones, **117 distinct points, 0 collisions**, and the round trip **23,900,000 in, 23,900,000 out, 0 differences**.
-- **Repo state:** `main` at `8831d0d` when this entry was written, which carries entries 50 to 70; entries 71 to 78's
+- **Repo state:** `main` at `8831d0d` when this entry was written, which carries entries 50 to 70; entries 71 to 79's
   patch is against it. Every experiment leaves as a patch against the main it was
   measured on, and the tree is returned to it. No branches are kept.
 - **The log domain (entry 75): no table, no division, and the cost is speed.** `ln2` from `2·atanh(1/3)` in 6 terms
@@ -2263,3 +2263,53 @@ gone the model reads exactly the reference - 4.1711, 3.3911, 2.8501 bits a chara
 top-1 11,558, 18,934, 24,665, medians 5, 3, 2 - and the price runs **1.78 times faster than the 810,653** entry 68
 recorded, because the row's own cells are read instead of the whole alphabet searched. What remains in the tree is the
 encoder, the omega counter, the integer comparison and the decoder, and one test, which passes.
+
+- **The state of the model (entry 79), the reference.** Four parts and only four: the encoder (a symbol to six numbers,
+  a point and its dual, both summing to zero), the counter by omega (15 digits of two bits, 4 bytes, raised by
+  multiplying by w, carried by `1 + w + w^2 = 0`), the price by comparing integer weights, and the decoder. Depth three:
+  **2.8501 bits a character, 1.5815 a byte, top-1 24,665 of 55,484, median 2, table 4,613,512 bytes, 1,443,907 positions
+  a second.** Out of the tree today: division, the logarithm (222 lines), every table in the price, the hash at depths
+  one to three, and the five old binaries. The rules the measurement made: powers of w are units and carry a sign and a
+  turn, not a size; sizes live in the coefficients; a count is a turn and the carry is `1 + w + w^2 = 0`; the order is a
+  comparison of two integers.
+### 79. The state of the model: four parts, the numbers, what left the tree, and the rules the measurement made
+This entry is a reference, not a step: the model as it stands at `f073f96`, written so that a later reader needs no other
+entry to know what is in the tree and what is not.
+
+**The four parts, and only these four.**
+1. **The encoder**: a symbol is its code's bits, and the encoder turns them into **six numbers** - a point `(a, b, c)`
+   whose three sum to zero, and its dual `(a', b', c')` whose three also sum to zero. 117 symbols give 117 distinct
+   six-number points and no collision; the corpus round trip is 23,900,000 bytes in, 23,900,000 out, 0 differences.
+2. **The counter, by omega**: the count is a base three number whose digits are the cyclic triples
+   `(w^k, w^(k+1), w^(k+2))`, whose sum is zero because `1 + w + w^2 = 0`. Raising the count by one is multiplying the
+   digit by `w`, which is a rotation of three stored values; a digit that turns all the way round comes back to the zero
+   triple and carries the turn to the digit above it. **Fifteen digits of two bits, four bytes**, holding
+   `3^15 - 1 = 14,348,906`, and the corpus has 13,150,019 characters. Five symbols counted both ways match to the unit:
+   2,080,938; 1,049,641; 1,040,617; 941,889; 545,541.
+3. **The price, by comparison**: a candidate's weight is the integer `(count·q - p)·N + p·D·f` - the row's discounted
+   count with the removed mass given back through the symbol's own share, multiplied through by `q·T·N`. Every
+   candidate of a row shares that denominator, so the candidates are ordered by their weights as they are, by comparing
+   two integers, and the price in bits is the measurement's own logarithm at the end, nowhere in the path.
+4. **The decoder**: a symbol comes back from its six numbers, and the one test in the tree is that round trip.
+
+**The numbers, on slice24 sha `e5059a34…` and eval w100k24 sha `ed769325…`.** Depth three: **2.8501 bits a character,
+1.5815 bits a byte, top-1 24,665 of 55,484, median rank 2**, the table **4,613,512 bytes**, **1,443,907 positions a
+second**. Depth two: 3.3911 and 1.8817 a byte, top-1 18,934, median 3, table 652,492 bytes. Depth one: 4.1711 and
+2.3145, top-1 11,558, median 5, table 41,304 bytes. The discounts are three fractions measured on each depth's own
+cells: 265/551, 9283/18513, 108344/196224.
+
+**What left the tree, and what it cost.** Division: the price is integers over a common denominator and the discount is
+a fraction, so no ratio is ever computed (entry 73). The logarithm: `ln2`'s series, the `2^-g` series, the conversion
+of a weight into an exponent and the twelve-bit scale all left, 222 lines with them, and the price went from 24,452
+back to 1,443,907 positions a second for two ten-thousandths of a bit (entries 75 to 78). Tables: nothing in the price
+is read from a table, and the hash is gone from depths one to three, which are a direct array and a compact index now;
+only depth four keeps the hash, because its array would need 2,998,219,536 bytes. The old binaries - counter, crawl,
+html, fetch, train - are out of the tree, and the lock file carries rutrix alone.
+
+**The rules the measurement made, and they are what a next step must obey.**
+- Powers of `w` are **units**: they carry a sign and a turn, never a size. Sizes live in the ring's coefficients.
+- A count is a **turn**, and the carry is `1 + w + w^2 = 0`; the count needs neither addition nor a population count.
+- The **order** is a comparison of two integers - the counts read out of their digits, and the weights compared as they
+  are - never a ratio and never a real number.
+- Reading a count out of its digits costs one multiplication by three and one addition a digit, and that is the only
+  place the shape needs either.
