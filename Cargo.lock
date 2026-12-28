@@ -5,39 +5,3 @@ version = 4
 [[package]]
 name = "rutrix"
 version = "0.1.0"
-dependencies = [
- "sigha-compress",
- "sigha-net",
-]
-
-[[package]]
-name = "sigha-base"
-version = "0.1.0"
-source = "git+https://github.com/sigha-app/Sigha?rev=ea4140d9123b55fe68d3b8b56f3c8dc95565ebe9#ea4140d9123b55fe68d3b8b56f3c8dc95565ebe9"
-dependencies = [
- "sigha-guardmax",
-]
-
-[[package]]
-name = "sigha-compress"
-version = "0.1.0"
-source = "git+https://github.com/sigha-app/Sigha?rev=ea4140d9123b55fe68d3b8b56f3c8dc95565ebe9#ea4140d9123b55fe68d3b8b56f3c8dc95565ebe9"
-
-[[package]]
-name = "sigha-guardmax"
-version = "0.1.0"
-source = "git+https://github.com/sigha-app/Sigha?rev=ea4140d9123b55fe68d3b8b56f3c8dc95565ebe9#ea4140d9123b55fe68d3b8b56f3c8dc95565ebe9"
-
-[[package]]
-name = "sigha-hash"
-version = "0.1.0"
-source = "git+https://github.com/sigha-app/Sigha?rev=ea4140d9123b55fe68d3b8b56f3c8dc95565ebe9#ea4140d9123b55fe68d3b8b56f3c8dc95565ebe9"
-
-[[package]]
-name = "sigha-net"
-version = "0.1.0"
-source = "git+https://github.com/sigha-app/Sigha?rev=ea4140d9123b55fe68d3b8b56f3c8dc95565ebe9#ea4140d9123b55fe68d3b8b56f3c8dc95565ebe9"
-dependencies = [
- "sigha-base",
- "sigha-hash",
-]
