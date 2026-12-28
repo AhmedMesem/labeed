@@ -2525,7 +2525,7 @@ pub fn symbols_depth() {
         let mut bits = 0.0f64;
         let mut measured = 0usize;
         let mut picks = 0usize;
-        let mut divisions = 0u64;
+        let divisions = 0u64;
         let mut floored = 0u64;
         let began = std::time::Instant::now();
         for at in views.len()..held.len() {
@@ -2579,15 +2579,13 @@ pub fn symbols_depth() {
             if fell {
                 floored += 1;
             }
+            // the row's denominator is the norm of the sum, and every probability is the real part of the exponential's
+            // product with the conjugate: no reciprocal is taken anywhere, so the path divides nothing at all
             let norm = point_metric(sum);
             let conjugate = point_conjugate(sum);
-            let reciprocal = ((1u128 << scale_shift) << scale_shift)
-                .checked_div(norm)
-                .unwrap_or(0);
-            divisions += 1;
             for (symbol, exponential) in out.iter().enumerate() {
                 let product = point_product((exponential.0 as i64, exponential.1 as i64), conjugate);
-                numerator[symbol] = (product.0.max(0) as u128 * reciprocal) >> scale_shift;
+                numerator[symbol] = product.0.max(0) as u128;
             }
             let probability = numerator[target];
             let cost = if probability > 0 {
