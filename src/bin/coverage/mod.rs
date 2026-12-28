@@ -89,6 +89,24 @@ fn cover(train: &[u32], eval: &[Option<u32>], rank: usize) -> (usize, usize) {
     (covered, counted)
 }
 
+/// **A count of zero is not a share.** With no position counted the fraction was `1 - 0/1`, printed as 100.00%
+/// uncovered: a number the run never measured, and one that reads as the worst possible coverage. The line says
+/// `not measured` instead, with the zero that made it so.
+fn coverage_line(size: usize, rank: usize, covered: usize, counted: usize, seconds: f64) -> String {
+    if counted == 0 {
+        return format!(
+            "COVER|size {size}|rank {rank}|context {}|not measured|0 positions counted|{seconds:.3} s|measured",
+            rank - 1
+        );
+    }
+    let uncovered = 1.0 - covered as f64 / counted as f64;
+    format!(
+        "COVER|size {size}|rank {rank}|context {}|uncovered {uncovered:.4}|{:.2}%|{covered} covered of {counted} positions|{seconds:.3} s|measured",
+        rank - 1,
+        uncovered * 100.0
+    )
+}
+
 pub fn run() {
     let corpus_path = crate::model::required("CORPUS");
     let eval_path = crate::model::required("EVAL");
@@ -130,14 +148,45 @@ pub fn run() {
         for rank in 1..=max_rank {
             let began = std::time::Instant::now();
             let (covered, counted) = cover(&train_codes, &eval_codes, rank);
-            let uncovered = 1.0 - covered as f64 / counted.max(1) as f64;
-            println!(
-                "COVER|size {take}|rank {rank}|context {}|uncovered {:.4}|{:.2}%|{covered} covered of {counted} positions|{:.3} s|measured",
-                rank - 1,
-                uncovered,
-                uncovered * 100.0,
-                began.elapsed().as_secs_f64()
-            );
+            println!("{}", coverage_line(take, rank, covered, counted, began.elapsed().as_secs_f64()));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// **A count of zero is not a share.** The line for a rank that counted nothing says `not measured` and not 100.00%,
+    /// and a rank that counted something still says the share.
+    #[test]
+    fn a_rank_with_no_position_says_not_measured() {
+        let none = coverage_line(1_000_000, 16, 0, 0, 0.5);
+        println!("TEST|{none}");
+        assert!(none.contains("not measured"), "a zero count printed {none}");
+        assert!(!none.contains("100.00"), "a zero count printed a share: {none}");
+        let some = coverage_line(1_000_000, 5, 2192700, 2192888, 0.5);
+        println!("TEST|{some}");
+        assert!(some.contains("uncovered 0.0001"), "a real count printed {some}");
+    }
+
+    /// The count itself: a context the text never showed is uncovered, one it showed is covered, and a symbol the learning
+    /// text does not hold is not a position at all.
+    #[test]
+    fn a_context_the_text_never_showed_is_uncovered() {
+        let train = vec![0u32, 1, 2, 0, 1, 2, 0, 1, 2];
+        let eval = vec![Some(0), Some(1), Some(2), Some(0), Some(1), Some(2)];
+        let (covered, counted) = cover(&train, &eval, 3);
+        println!("TEST|rank 3 on a repeating three|{covered} covered of {counted} positions|measured");
+        assert_eq!((covered, counted), (4, 4), "a context of two symbols that the text holds");
+        // Three contexts of three: `0 1 2` and `1 2 0` are in the text and `2 0 2` is not, so two of three are covered.
+        let other = vec![Some(0), Some(1), Some(2), Some(0), Some(2), Some(1)];
+        let (covered, counted) = cover(&train, &other, 4);
+        println!("TEST|rank 4 on the same text, one context it never showed|{covered} covered of {counted} positions|measured");
+        assert_eq!((covered, counted), (2, 3), "two contexts of three the text holds, one it does not");
+        let unknown = vec![Some(0), None, Some(1)];
+        let (covered, counted) = cover(&train, &unknown, 2);
+        println!("TEST|a symbol the learning text does not hold|{covered} covered of {counted} positions|measured");
+        assert_eq!((covered, counted), (0, 0), "an unknown symbol is not a position");
     }
 }
