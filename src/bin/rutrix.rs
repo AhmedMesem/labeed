@@ -276,6 +276,77 @@ impl Dual {
 /// log records were measured at a thousandth, and the run starts there so the default reproduces them.
 const RATE: f64 = 0.001;
 
+/// **The state of a learned tensor, written out and read back.** The weights as they stand, the number of positions already
+/// learned, and the rate they were learned at, so a run can stop and the next can carry on from the same place.
+fn save_state(path: &str, tensor: &[f64], trained: usize, rate: f64) -> Result<(), String> {
+    let mut bytes = format!("RUTRIX1 {trained} {rate} {}\n", tensor.len()).into_bytes();
+    for weight in tensor {
+        bytes.extend_from_slice(&weight.to_le_bytes());
+    }
+    std::fs::write(path, bytes).map_err(|error| format!("{error}"))
+}
+
+/// The state read back: the weights, the positions learned, and the rate.
+fn load_state(path: &str) -> Result<(Vec<f64>, usize, f64), String> {
+    let bytes = std::fs::read(path).map_err(|error| format!("{error}"))?;
+    let end = bytes
+        .iter()
+        .position(|byte| *byte == b'\n')
+        .ok_or_else(|| "the file has no header line".to_string())?;
+    let header = String::from_utf8_lossy(&bytes[..end]).to_string();
+    let parts: Vec<&str> = header.split(' ').collect();
+    if parts.len() != 4 || parts[0] != "RUTRIX1" {
+        return Err(format!("the header is not this model's: {header}"));
+    }
+    let trained: usize = parts[1]
+        .parse()
+        .map_err(|_| format!("the positions are not a number: {}", parts[1]))?;
+    let rate: f64 = parts[2]
+        .parse()
+        .map_err(|_| format!("the rate is not a number: {}", parts[2]))?;
+    let length: usize = parts[3]
+        .parse()
+        .map_err(|_| format!("the length is not a number: {}", parts[3]))?;
+    let body = &bytes[end + 1..];
+    if body.len() != length * 8 {
+        return Err(format!(
+            "the weights are {} bytes and the header says {}",
+            body.len(),
+            length * 8
+        ));
+    }
+    let mut tensor = Vec::with_capacity(length);
+    for at in 0..length {
+        let mut word = [0u8; 8];
+        word.copy_from_slice(&body[at * 8..at * 8 + 8]);
+        tensor.push(f64::from_le_bytes(word));
+    }
+    Ok((tensor, trained, rate))
+}
+
+/// The fingerprint of the weights as they stand: the same bytes the state is written from, hashed, so a run that carries a state
+/// in can print the fingerprint it read and the run that wrote it has a fingerprint to compare against.
+fn weights_sha(tensor: &[f64]) -> String {
+    let mut bytes = Vec::with_capacity(tensor.len() * 8);
+    for weight in tensor {
+        bytes.extend_from_slice(&weight.to_le_bytes());
+    }
+    sha256(&bytes)
+}
+
+/// A number kept in `bits` bits: the sign, the exponent, and the highest bits of the mantissa, the rest rounded away.
+fn round_to(number: f64, bits: u32) -> f64 {
+    if bits >= 64 || number == 0.0 {
+        return number;
+    }
+    let whole = number.to_bits();
+    let sign = whole & (1u64 << 63);
+    let magnitude = whole & !(1u64 << 63);
+    let keep = 64 - bits;
+    let mask = (1u64 << keep) - 1;
+    f64::from_bits(sign | ((magnitude + (mask >> 1) + 1) & !mask))
+}
+
 /// The rate this run steps at: the constant, unless the environment names another.
 fn rate() -> f64 {
     std::env::var("RATE")
@@ -531,6 +602,34 @@ pub fn learn() {
     }
     let pairs = pair_list.len();
     let mut tensor = vec![0.0f64; if tensor_mode { pairs * alphabet } else { 0 }];
+    let mut trained = 0usize;
+    let save_to = std::env::var("SAVE").ok();
+    if let Ok(path) = std::env::var("LOAD") {
+        let (saved, positions, saved_rate) = match load_state(&path) {
+            Ok(state) => state,
+            Err(reason) => {
+                // A state that cannot be read is refused out loud and the run stops: carrying on from no state would throw the
+                // saved work away in silence, and reading the part that arrived would be worse than either.
+                println!("STATE|refused|{path}|{reason}|measured");
+                std::process::exit(2);
+            }
+        };
+        if saved.len() != tensor.len() {
+            println!(
+                "STATE|refused|{path}|the weights are {} and this model's are {}|measured",
+                saved.len(),
+                tensor.len()
+            );
+            std::process::exit(2);
+        }
+        tensor = saved;
+        trained = positions;
+        println!(
+            "RESUME|{positions} positions carried in from the saved state|learned at rate {saved_rate}|{} bytes of weights|sha256 {}|measured",
+            tensor.len() * std::mem::size_of::<f64>(),
+            weights_sha(&tensor)
+        );
+    }
     let mut held_points = vec![(0.0f64, 0.0f64); alphabet];
     let mut products = vec![0.0f64; pairs];
     let mut scores = vec![0.0f64; alphabet];
@@ -543,12 +642,19 @@ pub fn learn() {
         .ok()
         .and_then(|value| value.parse().ok())
         .unwrap_or(train.len());
-    for (at, next) in train.iter().enumerate().skip(depth).take(cap.saturating_sub(depth)) {
+    let already = trained;
+    for (at, next) in train
+        .iter()
+        .enumerate()
+        .skip(depth + already)
+        .take(cap.saturating_sub(depth + already))
+    {
         let state = attend(at, &train_codes).expect("the training context is whole");
         for (symbol, point) in points.iter().enumerate() {
             held_points[symbol] = (point.0 - state.0, point.1 - state.1);
             closeness[symbol] = -distance(*point, state);
         }
+        trained += 1;
         let next = *next as usize;
         if tensor_mode {
             // The pair's products, once a position, carried by the dual numbers: the value is the ring product of the two
@@ -604,6 +710,28 @@ pub fn learn() {
         }
     }
     let learned = began.elapsed().as_secs_f64();
+    if let (Some(path), true) = (&save_to, tensor_mode) {
+        if let Err(reason) = save_state(path, &tensor, trained, rate) {
+            println!("STATE|refused to write|{path}|{reason}|measured");
+            std::process::exit(2);
+        }
+        let written = std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0);
+        println!(
+            "SAVE|{trained} positions and {} weights written|{written} bytes on disk|sha256 {}|measured",
+            tensor.len(),
+            weights_sha(&tensor)
+        );
+    }
+    // QUANT=n keeps every weight in n bits before the price, so the size and the price move together.
+    if let Some(bits) = std::env::var("QUANT").ok().and_then(|value| value.parse::<u32>().ok()) {
+        for weight in tensor.iter_mut() {
+            *weight = round_to(*weight, bits);
+        }
+        println!(
+            "QUANT|every weight kept in {bits} bits|{} bytes of weights|measured",
+            tensor.len() * bits as usize / 8
+        );
+    }
     if tensor_mode {
         let largest = tensor.iter().map(|weight| weight.abs()).fold(0.0f64, f64::max);
         let moved = tensor.iter().filter(|weight| **weight != 0.0).count();
