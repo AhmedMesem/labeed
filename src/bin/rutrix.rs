@@ -1919,6 +1919,8 @@ pub fn symbols_depth() {
     let mut touched: Vec<usize> = Vec::new();
     let mut previous_rows: HashMap<u64, u64> = HashMap::new();
     let mut j_on_eval: Vec<f64> = Vec::new();
+    let mut j_state_eval: Vec<f64> = Vec::new();
+    let mut j_state_corpus: Vec<f64> = Vec::new();
     let mut j_on_corpus: Vec<f64> = Vec::new();
     let mut j_on_information: Vec<f64> = Vec::new();
     let mut weights: Vec<i128> = vec![0; symbols];
@@ -2419,14 +2421,30 @@ pub fn symbols_depth() {
             (measured as f64 / priced.max(1e-9)) as u64
         );
         let a_byte = bits / measured as f64 * characters / bytes;
-        let table_bits = 8.0 * table_bytes as f64;
+        // Law 5 on the representation the run now has: the model's cost is the matrix it multiplies, one row of 4 bytes a
+        // symbol plus the row's total and its cell count, and not the packed bytes it is stored in.
+        let model_bytes = match &matrix {
+            Some(opened) => opened.bytes(),
+            None => table_bytes,
+        };
+        let table_bits = 8.0 * model_bytes as f64;
         let data_eval = a_byte * eval.len() as f64;
         let data_corpus = a_byte * corpus.len() as f64;
         j_on_eval.push(data_eval + table_bits);
         j_on_corpus.push(data_corpus + table_bits);
+        // Law 5 on the owner's definition of the model's variables: a word is a list of symbols over the alphabet, so the
+        // model's variables are the state - the depth's symbols and the counter - and the table is data, not variables.
+        let state_bits = depth as f64 * (symbols as f64).log2() + f64::from(TALLY_DIGITS) * 2.0;
+        j_state_eval.push(data_eval + state_bits);
+        j_state_corpus.push(data_corpus + state_bits);
+        println!(
+            "LAW|5|the state's own bits|depth {depth}|{state_bits:.0} bits of state|J {:.0} on the eval's scale and {:.0} on the corpus's|measured",
+            data_eval + state_bits,
+            data_corpus + state_bits
+        );
         j_on_information.push(data_corpus + table_information);
         println!(
-            "LAW|5|a depth pays only while the data it saves outweighs the table it costs|depth {depth}|the table {table_bits:.0} bits|the data {data_eval:.0} bits on the eval and {data_corpus:.0} on the corpus|J {:.0} and {:.0}|measured",
+            "LAW|5|a depth pays only while the data it saves outweighs the table it costs|depth {depth}|the matrix {model_bytes} bytes and {table_bits:.0} bits|the data {data_eval:.0} bits on the eval and {data_corpus:.0} on the corpus|J {:.0} and {:.0}|measured",
             data_eval + table_bits,
             data_corpus + table_bits
         );
@@ -2440,6 +2458,11 @@ pub fn symbols_depth() {
                 }
                 at + 1
             };
+            println!(
+                "LAW|5|the depth the law gives on the state's bits|{} on the eval's scale|{} on the corpus's scale|measured",
+                least(&j_state_eval),
+                least(&j_state_corpus)
+            );
             println!(
                 "LAW|5|the depth the law gives|{} on the eval's scale|{} on the corpus's scale|{} with a table that holds only its information|the run's default is {depths}|measured",
                 least(&j_on_eval),
