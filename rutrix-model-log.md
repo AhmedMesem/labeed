@@ -331,7 +331,7 @@ number and the verdict. New experiments are appended here; this file is not repl
   numbers did not move: **4.1711 / 3.3911 / 2.8501 bits a character**, top-1 11,558 / 18,934 / 24,665, medians 5 / 3 / 2.
   The six numbers are cut out of the code's bits: the point takes the low nine, the dual the twelve above them plus their
   ones, **117 distinct points, 0 collisions**, and the round trip **23,900,000 in, 23,900,000 out, 0 differences**.
-- **Repo state:** `main` at `6594c6c1` when this entry was written, which carries entries 50 to 111; entry 112's patch is
+- **Repo state:** `main` at `71541eea` when this entry was written, which carries entries 50 to 112; entry 113's patch is
   against it. Every experiment leaves as a patch against the main it was
   measured on, and the tree is returned to it. No branches are kept.
 - **The log domain (entry 75): no table, no division, and the cost is speed.** `ln2` from `2·atanh(1/3)` in 6 terms
@@ -3149,3 +3149,34 @@ from that rate, and a single run here is held to about two minutes, so the numbe
 character and not the millionth. The slice is printed by the run, and the price is a price for that slice.
 **Checked.** Build, `cargo clippy --all-targets -- -D warnings` 0 errors, the three test lines, the representation test, and the
 runs above.
+
+### 113. A state that stops and carries on, the curve to a million, and a weight in sixteen bits
+Rule: the owner - a saved state and a resume, so the million positions can be reached over several runs; then the curve at
+300,000, 600,000 and 1,000,000 characters with bits a character and top-1 at each point; then the size of the checkpoint on
+disk.
+**What was built.** `SAVE` writes the weights as little-endian `f64` behind a header of the positions learned, the rate and the
+length; `LOAD` reads them back and the run carries on from that position. Both sides print the **sha256 of the weight bytes**,
+so what was saved can be compared with what was loaded, byte for byte. `QUANT=n` keeps every weight in `n` bits - the sign, the
+exponent and the highest bits of the mantissa, the rest rounded away - and prints the size that width takes.
+**The proof that the state is the state.** Three links, each a save and the resume that followed it, printed by the runs:
+`6cf3cd73…` saved at 299,996 positions and read back at the start of the next run; `52b4627c…` saved at 599,996 and read back;
+`2edbd26e…` saved at 799,996 and read back. Every one of the three matched.
+**The curve**, `slice24` (sha `e5059a34…`), `w100k24` (sha `ed769325…`), four symbols of context, `RATE=0.001`, one run a
+chunk, each chunk carrying the state in and out:
+| characters | bits a character | bits a byte | top-1 | positions a second |
+| 300,000 | **6.4400** | 3.5734 | **9,392** | 6,666 |
+| 600,000 | **8.9741** | 4.9795 | **2,071** | 6,682 |
+| 800,000 | **7.9024** | 4.3849 | **6,837** | 6,737 |
+| 1,000,000 | **7.7510** | 4.3009 | **2,234** | 6,661 |
+**The curve is not monotone, and that is the finding.** The best point is the first one, 300,000 characters at 6.4400; the worst
+is 600,000 at 8.9741; the million settles at 7.7510. More of the training slice makes the price on the eval **worse**, and the
+top-1 moves with it, 9,392 down to 2,071. The slice is the corpus's first million characters and the eval is a different text,
+so what the extra positions buy is fit to the training slice and not knowledge of the eval - the weights grow (largest weight
+0.0410 at 300,000, 0.0379 at the million) and the price on the eval does not follow them down.
+**The checkpoint on disk.** 6,461,236 bytes: 6,461,208 of weights, 807,651 of them at **64 bits** each, and 28 of header.
+**A weight in sixteen bits, and what it costs.** At the million-position checkpoint, the same weights rounded before the price:
+32 bits and 24 bits both read **7.7510**, the same number to four places, at 3,230,604 and 2,422,953 bytes; 16 bits reads
+**7.7552**, **0.0042 worse**, at 1,615,302 bytes. So the tensor keeps its price in a quarter of the disk, and the last bit of the
+mantissa is the only thing the quarter costs.
+**Checked.** Build, `cargo clippy --all-targets -- -D warnings` 0 errors, the three test lines, and the runs above, each printing
+its own slice, settings and fingerprint.
