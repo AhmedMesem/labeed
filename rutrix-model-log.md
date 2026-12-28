@@ -115,6 +115,16 @@ number and the verdict. New experiments are appended here; this file is not repl
   top-1, better at every other measure - and against the floor's 1/9/30/57, 11,619.6, **333**. So it beat
   the count and lost to the floor, and the tail is still the floor's. The gain comes from putting the
   three terms on one scale, not from the exponential.
+- **The confidence (entry 37): it beat neither, and the only setting that does not lose is the count.**
+  Confidence is `p - z*sqrt(p(1-p)/n)` with `p` the count over the row total and `z` 1.96 at 95 per cent,
+  held as an integer by Newton's square root, so `z = 0` is the count itself. Swept 1.00, 1.64, 1.96,
+  2.58 on the 90 odd positions and reported on the 89 even ones: the pick is **z 1.00**, which reproduces
+  the count exactly (13/23/30/49, 43,411.2, 806 on the report half). At z 1.96 the full sample is
+  18/36/51/71, mean **98,700.0**, median **14,802** against the count's 21/42/60/87, 55,047.2, 1,342 and
+  the floor's 4/14/50/96, 19,155.6, 848. The margin is largest where the row is small, so it either
+  changes nothing or shuffles the tail, and a word that never followed the context word scores zero and
+  outranks every transition seen once. The text: at z 1.96 the three common seeds write the same twenty
+  words as the count and the two rare seeds stop at one word; at z 1.00 all five are the count's text.
 - **Repo state:** `main` at `798d594` when this entry was written; every experiment leaves as a patch
   against the main it was measured on, and the tree is returned to it. No branches are kept.
 
@@ -842,3 +852,59 @@ keeps between `e^-1` and 1 of the mass, so the exponential does almost nothing -
 which puts the count, the slope and the group on one scale so that the group's 916 can be added to the
 count's 1,342 without the count's raw size drowning it. The weights barely matter: at shift 0 all four
 give top-1 8 and top-100 32, and only the top-10 moves, between 21 and 23, which is 2 positions of 90.
+
+### 37. The confidence of a transition, instead of its count
+Rule: stated before measuring. The **proportion** of a transition is `count(i, j)` over the **row total**
+of the context word, which is how many followers that word was seen with, its frequency less the times
+it is the last word of the corpus. The **confidence** is that proportion less a margin of `z` standard
+errors of the proportion: `p - z * sqrt(p * (1 - p) / n)`, the lower end of a two-sided interval for `p`.
+**z is 1.96 at the 95 per cent level**, because 95 per cent is the conventional level and because the
+lower end is the statistic a pick should use: it answers how sure we are that the transition happens at
+least that often. The score is held as an integer so two transitions compare exactly:
+`100 * 10^6 * count - z * isqrt(10^12 * count * (n - count) / n)`, `z` in hundredths and the square root
+by Newton, so **z = 0 would be the count itself**; the sweep's z of 1.00 is the check on that and the
+count row is its control. `z` is swept over **1.00, 1.64, 1.96 and 2.58** on the **odd positions, the
+selection half, 90 of them**, and the result is reported on the **even positions, the report half, 89**;
+the pick is the most top-10 hits, ties by the lower mean rank, then the smaller z. A word that never
+followed the context word has confidence zero and **can outrank a transition seen once**, which is what
+the margin is for. Ties are broken by the higher count, then the vocabulary's index. References: the
+count 21/1,342 and the unigram floor 4/848. Same sample as entries 20 to 36.
+Number: M is **1,235,743 non-zero entries, 14,828,916 bytes**, built in 0.6 s; 179 positions scored, 22
+where the true word is not in the vocabulary. **Count reference** top-1 **21 of 179**, top-10 42, top-100
+60, top-1000 87, mean **55,047.2**, median **1,342**. **Unigram floor** top-1 **4**, top-10 14, top-100
+50, top-1000 **96**, mean **19,155.6**, median **848**. **Confidence, z 1.00** top-1 **21**, top-10 42,
+top-100 60, top-1000 87, mean **55,047.2**, median **1,342** - the count, number for number, as the check
+predicts. **z 1.64** top-1 **19**, top-10 38, top-100 54, top-1000 78, mean **82,724.4**, median
+**6,811**. **z 1.96** top-1 **18**, top-10 36, top-100 51, top-1000 71, mean **98,700.0**, median
+**14,802**. **z 2.58** top-1 **17**, top-10 33, top-100 45, top-1000 64, mean **112,852.6**, median
+**23,858**. On the 90 odd positions: count **8 / 19 / 30 / 38**, mean 66,553.8, median 4,898; floor
+3 / 5 / 20 / 39, 26,607.9, 1,672; **z 1.00** 8 / 19 / 30 / 38, 66,553.8, 4,898; **z 1.64** 8 / 19 / 29 /
+36, 82,001.7, 14,624; **z 1.96** 7 / 18 / 27 / 32, 101,783.7, 23,858; **z 2.58** 7 / 16 / 23 / 28,
+117,865.3, 33,944. The pick on the odd half is **z 1.00**, 19 top-10 hits and mean 66,553.8. On the 89
+even positions, which the pick never saw: **count** top-1 **13**, top-10 23, top-100 30, top-1000 49,
+mean **43,411.2**, median **806**; **floor** top-1 **1**, top-10 9, top-100 30, top-1000 **57**, mean
+**11,619.6**, median **333**; **the picked confidence** top-1 **13**, top-10 23, top-100 30, top-1000 49,
+mean **43,411.2**, median **806**. Cost: 387,027,714 score comparisons over the 179 positions in 0.5 s.
+Verdict: **it beat neither, and the reason is in the sweep: the only setting that does not lose is the
+one with no margin at all, which is the count.** Every margin above zero loses to the count on every
+measure and loses the tail to the floor as well: at z 1.96 the median is **14,802 against the count's
+1,342 and the floor's 848**, and the mean is **98,700.0 against 55,047.2 and 19,155.6**; the margin
+costs **3 top-1 hits** (18 against 21), **6 at top-10** (36 against 42) and **16 at top-1000** (71
+against 87). The selection half agrees, so this is not a split artefact: on the odd positions every
+positive margin is behind the count at the median (14,624, 23,858, 33,944 against 4,898), and the pick
+falls on z 1.00, which reproduces the count exactly - 13 / 23 / 30 / 49, 43,411.2 and 806 on the report
+half, number for number. The mechanism is plain in the arithmetic: the margin `z * sqrt(p(1-p)/n)` is
+large exactly where `n` is small, so it reorders the words of a rare row almost arbitrarily, and where
+`n` is large the row is already dominated by one count that no margin can overturn; between the two the
+score either changes nothing or shuffles the tail. And the confidence is not a better tail either: a
+word that never followed the context word scores zero, so the whole zero-count mass of the vocabulary
+sits above every transition seen once, which is why the median collapses from 1,342 to 14,802 and then to
+23,858.
+The text: the binary gained a `generate` command, the same five seeds as the hard argmax run (frequency
+rank 1, 5, 500, 5000 and 50000), twenty words at most, the count's pick and the confidence's pick side by
+side, printed with no cleanup. At **z 1.96** the three common seeds write **exactly the same twenty words
+as the count** and the two rare seeds, `وَلَكِنِّي` (34 occurrences) and `النّميرىّ` (4), stop at **1
+word**, because no successor in their rows has a confidence above zero: the row has no confident pick at
+all. At **z 1.00** all five write the same twenty words as the count. So on this corpus the confidence
+does not change the text where it speaks; it only refuses to speak where the evidence is thin, which is
+the same statement as the numbers above. The five outputs are in the message and not in this log.
