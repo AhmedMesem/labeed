@@ -277,42 +277,47 @@ impl Dual {
 const RATE: f64 = 0.001;
 
 /// **The state of a learned tensor, written out and read back.** The weights as they stand, the number of positions already
-/// learned, and the rate they were learned at, so a run can stop and the next can carry on from the same place.
-fn save_state(path: &str, tensor: &[f64], trained: usize, rate: f64) -> Result<(), String> {
+/// learned, and the rate they were learned at, so a run can stop and the next can carry on from the same place. A state that
+/// cannot be written, or cannot be read, or is not this model's, is **refused with the file and the reason and the run leaves by
+/// exit code two** - never a panic, because a saved file is an input and an input can be wrong.
+fn save_state(path: &str, tensor: &[f64], trained: usize, rate: f64) -> Result<u64, String> {
     let mut bytes = format!("RUTRIX1 {trained} {rate} {}\n", tensor.len()).into_bytes();
     for weight in tensor {
         bytes.extend_from_slice(&weight.to_le_bytes());
     }
-    std::fs::write(path, bytes).map_err(|error| format!("{error}"))
+    std::fs::write(path, bytes).map_err(|error| format!("{path}: {error}"))?;
+    std::fs::metadata(path)
+        .map(|data| data.len())
+        .map_err(|error| format!("{path}: {error}"))
 }
 
-/// The state read back: the weights, the positions learned, and the rate.
+/// The state read back: the weights, the positions learned, and the rate, or the reason it is refused.
 fn load_state(path: &str) -> Result<(Vec<f64>, usize, f64), String> {
-    let bytes = std::fs::read(path).map_err(|error| format!("{error}"))?;
+    let bytes = std::fs::read(path).map_err(|error| format!("{path}: {error}"))?;
     let end = bytes
         .iter()
         .position(|byte| *byte == b'\n')
-        .ok_or_else(|| "the file has no header line".to_string())?;
+        .ok_or_else(|| format!("{path}: the file has no header line"))?;
     let header = String::from_utf8_lossy(&bytes[..end]).to_string();
     let parts: Vec<&str> = header.split(' ').collect();
     if parts.len() != 4 || parts[0] != "RUTRIX1" {
-        return Err(format!("the header is not this model's: {header}"));
+        return Err(format!("{path}: {header:?} is not a RUTRIX1 header of four fields"));
     }
     let trained: usize = parts[1]
         .parse()
-        .map_err(|_| format!("the positions are not a number: {}", parts[1]))?;
+        .map_err(|error| format!("{path}: the positions {parts:?}: {error}"))?;
     let rate: f64 = parts[2]
         .parse()
-        .map_err(|_| format!("the rate is not a number: {}", parts[2]))?;
+        .map_err(|error| format!("{path}: the rate {parts:?}: {error}"))?;
     let length: usize = parts[3]
         .parse()
-        .map_err(|_| format!("the length is not a number: {}", parts[3]))?;
+        .map_err(|error| format!("{path}: the length {parts:?}: {error}"))?;
     let body = &bytes[end + 1..];
     if body.len() != length * 8 {
         return Err(format!(
-            "the weights are {} bytes and the header says {}",
-            body.len(),
-            length * 8
+            "{path}: {length} weights want {} bytes and the file has {} after the header",
+            length * 8,
+            body.len()
         ));
     }
     let mut tensor = Vec::with_capacity(length);
@@ -518,7 +523,10 @@ fn say_with_weights(weights: &Weights, prompt: &str, say: usize, depth: usize) -
 /// descent and no exponential in it; the price has one, built by squaring, from no table and no library.
 pub fn learn() {
     let (corpus_path, corpus, eval_path, eval, seed) = texts();
-    let depth = DEFAULT_DEPTH;
+    let depth: usize = std::env::var("DEPTH")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(DEFAULT_DEPTH);
     println!(
         "SETTINGS|corpus {corpus_path} sha {} {} bytes|eval {eval_path} sha {} {} bytes|seed {seed}|{depth} symbols of context, the run's default|every position of the context gets an attention weight by its closeness to the context's point, the weights are divided to come to one, the state is the weighted sum of the positions' points, x is the closeness of every symbol to the state, W is the pairs of the context by the alphabet, learned by the ordinary gradient of the loss - the derivative carried by the dual numbers and the step a subtraction at the rate the run prints - and the output W·x is taken under the model's own softmax|the step is a subtraction and not an addition or a turn, and the price is the model's own exponential, built by squaring, which is the only exponential in this path|measured",
         sha256(&corpus),
@@ -608,15 +616,13 @@ pub fn learn() {
         let (saved, positions, saved_rate) = match load_state(&path) {
             Ok(state) => state,
             Err(reason) => {
-                // A state that cannot be read is refused out loud and the run stops: carrying on from no state would throw the
-                // saved work away in silence, and reading the part that arrived would be worse than either.
-                println!("STATE|refused|{path}|{reason}|measured");
+                eprintln!("STATE|the saved state is refused|{reason}");
                 std::process::exit(2);
             }
         };
         if saved.len() != tensor.len() {
-            println!(
-                "STATE|refused|{path}|the weights are {} and this model's are {}|measured",
+            eprintln!(
+                "STATE|the saved state is refused|{path}: {} weights against this model's {}",
                 saved.len(),
                 tensor.len()
             );
@@ -637,17 +643,30 @@ pub fn learn() {
     // The score is the sum of the pairs divided by their count, so it stays a number of order one.
     let scale = 1.0 / pairs as f64;
     let rate = rate();
+    // HOLD keeps the last characters of the slice out of the learning, so the price on them is a price on positions the
+    // weights never saw. SAMPLE prices every n-th position of a range, so a range of a million can be priced.
+    let hold: usize = std::env::var("HOLD")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(0);
+    let sample: usize = std::env::var("SAMPLE")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(50);
     // TRAIN caps how much of the corpus is learned from, so a run that would take minutes can be measured in a slice.
     let cap: usize = std::env::var("TRAIN")
         .ok()
         .and_then(|value| value.parse().ok())
         .unwrap_or(train.len());
     let already = trained;
+    // The learning covers the slice less its held out tail, and the price on the tail is the price on what it never saw.
+    let held_out = hold.min(cap.saturating_sub(depth + 1));
+    let learned_to = cap - held_out;
     for (at, next) in train
         .iter()
         .enumerate()
         .skip(depth + already)
-        .take(cap.saturating_sub(depth + already))
+        .take(learned_to.saturating_sub(depth + already))
     {
         let state = attend(at, &train_codes).expect("the training context is whole");
         for (symbol, point) in points.iter().enumerate() {
@@ -711,11 +730,13 @@ pub fn learn() {
     }
     let learned = began.elapsed().as_secs_f64();
     if let (Some(path), true) = (&save_to, tensor_mode) {
-        if let Err(reason) = save_state(path, &tensor, trained, rate) {
-            println!("STATE|refused to write|{path}|{reason}|measured");
-            std::process::exit(2);
-        }
-        let written = std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0);
+        let written = match save_state(path, &tensor, trained, rate) {
+            Ok(bytes) => bytes,
+            Err(reason) => {
+                eprintln!("STATE|the saved state is refused|{reason}");
+                std::process::exit(2);
+            }
+        };
         println!(
             "SAVE|{trained} positions and {} weights written|{written} bytes on disk|sha256 {}|measured",
             tensor.len(),
@@ -735,8 +756,10 @@ pub fn learn() {
     if tensor_mode {
         let largest = tensor.iter().map(|weight| weight.abs()).fold(0.0f64, f64::max);
         let moved = tensor.iter().filter(|weight| **weight != 0.0).count();
+        let square = tensor.iter().map(|weight| weight * weight).sum::<f64>() / tensor.len().max(1) as f64;
+        let over_one = tensor.iter().filter(|weight| weight.abs() > 1.0).count();
         println!(
-            "GRADIENT|the step is a subtraction|rate {rate}|largest weight {largest:.4}|{moved} weights moved off zero|{} bytes of weights",
+            "GRADIENT|the step is a subtraction|rate {rate}|largest weight {largest:.4}|mean square {square:.6}|{over_one} weights over one|{moved} weights moved off zero|{} bytes of weights",
             tensor.len() * std::mem::size_of::<f64>()
         );
     }
@@ -755,101 +778,121 @@ pub fn learn() {
             matrix.len() * std::mem::size_of::<f64>()
         }
     );
-    // The judge: the same eval, the attention and the state, W·x, and the row normalized once.
-    let began = std::time::Instant::now();
-    let mut bits = 0.0f64;
-    let mut picks = 0usize;
-    let mut measured = 0usize;
-    let mut scores = vec![0.0f64; alphabet];
-    for at in depth..held.len() {
-        let target = match held[at] {
-            Some(code) => code as usize,
-            None => continue,
-        };
-        let state = match attend(at, &held) {
-            Some(state) => state,
-            None => continue,
-        };
-        measured += 1;
-        for (symbol, point) in points.iter().enumerate() {
-            closeness[symbol] = -distance(*point, state);
-        }
-        let mut top = f64::NEG_INFINITY;
-        let mut low = f64::INFINITY;
-        if tensor_mode {
-            // The prediction: the same triple product of the state's differences, read against every weight by the ring's own
-            // inner product, `a·conj(b)` - the first number times the first plus the second times the second.
+    // **The price of a range of positions**: the same attention, the same score at the same scale the learning read it at,
+    // and the row normalised once, over every `stride`th position of `codes` between `from` and `to`.
+    let price = |codes: &[Option<u32>], from: usize, to: usize, stride: usize| -> (f64, usize, usize) {
+        let began = std::time::Instant::now();
+        let _ = began;
+        let mut bits = 0.0f64;
+        let mut picks = 0usize;
+        let mut measured = 0usize;
+        let mut scores = vec![0.0f64; alphabet];
+        let mut held_points = vec![(0.0f64, 0.0f64); alphabet];
+        let mut closeness = vec![0.0f64; alphabet];
+        for at in (from..to).step_by(stride.max(1)) {
+            let target = match codes[at] {
+                Some(code) => code as usize,
+                None => continue,
+            };
+            let state = match attend(at, codes) {
+                Some(state) => state,
+                None => continue,
+            };
+            measured += 1;
             for (symbol, point) in points.iter().enumerate() {
-                held_points[symbol] = (point.0 - state.0, point.1 - state.1);
+                closeness[symbol] = -distance(*point, state);
             }
-            for score in scores.iter_mut() {
-                *score = 0.0;
-            }
-            for (k, (first, second)) in pair_list.iter().enumerate() {
-                let one = held_points[*first];
-                let other = held_points[*second];
-                let product = one.0 * other.0 - one.1 * other.1;
-                let twice = if first == second { 1.0 } else { 2.0 };
-                let base = k * alphabet;
-                for (symbol, score) in scores.iter_mut().enumerate() {
-                    *score += twice * product * tensor[base + symbol];
+            let mut top = f64::NEG_INFINITY;
+            let mut low = f64::INFINITY;
+            if tensor_mode {
+                for (symbol, point) in points.iter().enumerate() {
+                    held_points[symbol] = (point.0 - state.0, point.1 - state.1);
                 }
-            }
-            for score in scores.iter() {
-                top = top.max(*score);
-                low = low.min(*score);
-            }
-        } else {
-            for symbol in 0..alphabet {
-                let row = &matrix[symbol * alphabet..symbol * alphabet + alphabet];
-                let mut score = 0.0f64;
-                for (weight, value) in row.iter().zip(closeness.iter()) {
-                    score += *weight * *value;
+                for score in scores.iter_mut() {
+                    *score = 0.0;
                 }
-                scores[symbol] = score;
-                top = top.max(score);
-                low = low.min(score);
-            }
-        }
-        let cost = if plain {
-            let mut total = 0.0f64;
-            for score in scores.iter_mut() {
-                *score = *score - low + 1.0;
-                total += *score;
-            }
-            (total.log2()) - scores[target].log2()
-        } else {
-            let width = (top - low).max(1.0);
-            let scale = width / 32.0;
-            let mut total = 0u128;
-            let mut chosen = 0u128;
-            for (symbol, score) in scores.iter().enumerate() {
-                let exponent = ((*score - top) / scale) as i64;
-                let raised = exp_scaled(exponent, 10, SCALE_BITS);
-                total += raised;
-                if symbol == target {
-                    chosen = raised;
+                for (k, (first, second)) in pair_list.iter().enumerate() {
+                    let one = held_points[*first];
+                    let other = held_points[*second];
+                    let product = one.0 * other.0 - one.1 * other.1;
+                    let twice = if first == second { 1.0 } else { 2.0 };
+                    let base = k * alphabet;
+                    for (symbol, score) in scores.iter_mut().enumerate() {
+                        *score += twice * product * tensor[base + symbol];
+                    }
                 }
-            }
-            if chosen > 0 && total > 0 {
-                (total as f64).log2() - (chosen as f64).log2()
+                for score in scores.iter_mut() {
+                    *score *= scale;
+                }
+                for score in scores.iter() {
+                    top = top.max(*score);
+                    low = low.min(*score);
+                }
             } else {
-                (alphabet as f64).log2()
+                for symbol in 0..alphabet {
+                    let row = &matrix[symbol * alphabet..symbol * alphabet + alphabet];
+                    let mut score = 0.0f64;
+                    for (weight, value) in row.iter().zip(closeness.iter()) {
+                        score += *weight * *value;
+                    }
+                    scores[symbol] = score;
+                    top = top.max(score);
+                    low = low.min(score);
+                }
             }
-        };
-        bits += cost;
-        let reached = scores[target];
-        let mut better = 0u32;
-        for (symbol, score) in scores.iter().enumerate() {
-            if symbol != target && (*score > reached || (*score == reached && symbol < target)) {
-                better += 1;
+            let cost = if plain {
+                let mut total = 0.0f64;
+                for score in scores.iter_mut() {
+                    *score = *score - low + 1.0;
+                    total += *score;
+                }
+                (total.log2()) - scores[target].log2()
+            } else {
+                let width = (top - low).max(1.0);
+                let scale = width / 32.0;
+                let mut total = 0u128;
+                let mut chosen = 0u128;
+                for (symbol, score) in scores.iter().enumerate() {
+                    let exponent = ((*score - top) / scale) as i64;
+                    let raised = exp_scaled(exponent, 10, SCALE_BITS);
+                    total += raised;
+                    if symbol == target {
+                        chosen = raised;
+                    }
+                }
+                if chosen > 0 && total > 0 {
+                    (total as f64).log2() - (chosen as f64).log2()
+                } else {
+                    (alphabet as f64).log2()
+                }
+            };
+            bits += cost;
+            let reached = scores[target];
+            let mut better = 0u32;
+            for (symbol, score) in scores.iter().enumerate() {
+                if symbol != target && (*score > reached || (*score == reached && symbol < target)) {
+                    better += 1;
+                }
+            }
+            if better == 0 {
+                picks += 1;
             }
         }
-        if better == 0 {
-            picks += 1;
-        }
-    }
+        (bits, picks, measured)
+    };
+    let began = std::time::Instant::now();
+    let (bits, picks, measured) = price(&held, depth, held.len(), 1);
     let priced = began.elapsed().as_secs_f64();
+    if tensor_mode {
+        let (on_bits, on_picks, on_seen) = price(&train_codes, depth, learned_to, sample);
+        let (off_bits, off_picks, off_seen) = price(&train_codes, learned_to, cap, sample);
+        println!(
+            "PRICES|{cap} characters of the slice|learned on {} positions|held out {held_out} positions|every {sample}th position priced|trained {:.4} bits a character|top-1 {on_picks} of {on_seen}|holdout {:.4} bits a character|top-1 {off_picks} of {off_seen}|measured",
+            learned_to.saturating_sub(depth),
+            on_bits / on_seen.max(1) as f64,
+            off_bits / off_seen.max(1) as f64
+        );
+    }
     let characters = held.len() as f64;
     let bytes = eval.len() as f64;
     println!(

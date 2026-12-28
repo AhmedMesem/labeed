@@ -331,7 +331,7 @@ number and the verdict. New experiments are appended here; this file is not repl
   numbers did not move: **4.1711 / 3.3911 / 2.8501 bits a character**, top-1 11,558 / 18,934 / 24,665, medians 5 / 3 / 2.
   The six numbers are cut out of the code's bits: the point takes the low nine, the dual the twelve above them plus their
   ones, **117 distinct points, 0 collisions**, and the round trip **23,900,000 in, 23,900,000 out, 0 differences**.
-- **Repo state:** `main` at `71541eea` when this entry was written, which carries entries 50 to 112; entry 113's patch is
+- **Repo state:** `main` at `b300c73f` when this entry was written, which carries entries 50 to 113; entry 114's patch is
   against it. Every experiment leaves as a patch against the main it was
   measured on, and the tree is returned to it. No branches are kept.
 - **The log domain (entry 75): no table, no division, and the cost is speed.** `ln2` from `2·atanh(1/3)` in 6 terms
@@ -3180,3 +3180,48 @@ so what the extra positions buy is fit to the training slice and not knowledge o
 mantissa is the only thing the quarter costs.
 **Checked.** Build, `cargo clippy --all-targets -- -D warnings` 0 errors, the three test lines, and the runs above, each printing
 its own slice, settings and fingerprint.
+
+### 114. The price was 6,885 times sharper than the score the weights were learned against
+Rule: the owner - before any change to the way the model learns, find out which of two branches we are in: memorising the slice,
+or a learning step that spoils itself. Three prices at every point, in one run: the positions the gradient was taken on, a
+holdout of the same slice that the learning never saw, and the eval. And the shape of the weights at every point.
+**A disagreement found on the way, and fixed.** The learning divided every score by the number of pairs, 6,885, and the price
+did not. So the weights were learned to produce one distribution and the price read a distribution **6,885 times sharper** - a
+row far more confident than the one the gradient ever saw, which is what a confidently wrong model looks like from outside. The
+price now divides by the same 6,885, and the eval and the two slice prices are one function, `price`, so they cannot drift apart
+again.
+**What the factor did to the number, measured, and what it did not.** The softmax price divides the row by its own width -
+`(score - top) / ((top - low) / 32)` - so a factor applied to every score cancels inside it, and the only places the missing
+division could show are the `max(1.0)` on that width and the plain row, which adds one to a score instead of dividing by a width.
+Measured on the `arabic_clean` pair (38 symbols, 13,585 eval positions, `RATE=0.001`), the softmax reading is **identical before
+and after the repair**: 11.1454 at 20,000 characters, 12.3606 at 100,000, 11.4763 at 300,000 and 11.5512 over the whole corpus,
+on both trees. The plain row moves, and by little: 4.7898 / 4.7831 / 4.8676 / 4.7919 before, 4.8685 / 4.8519 / 4.9267 / 4.8588
+after - between 0.067 and 0.079 of a bit a character worse. So the price and the learning do agree now, which is worth having, but
+**no number this log reports through the softmax moved with it**, and the shape of the curve is not an artefact of the
+disagreement: it is the same before and after, on both readings, with the first point the best one. "6,885 times sharper" is the
+scale of the score, not the scale of the distribution the softmax reads; the plain row is where a factor of that size is felt at
+all, and even there it is worth less than a tenth of a bit.
+**What was built.** `DEPTH` names the context, `HOLD=n` keeps the last `n` characters of the slice out of the learning, `SAMPLE=n`
+prices every `n`th position of a range, and the shape of the weights is printed as largest, mean square, and how many are over
+one.
+**The first row**, `slice24` (sha `e5059a34…`), depth 4, `RATE=0.001`, a slice of **100,000** characters of which **49,996** were
+learned and **50,000** held out, every 50th position priced:
+- **trained 7.3459 bits a character**, top-1 157 of 1,000; **holdout 7.1686**, top-1 180 of 1,000; **eval 7.4559** (`w100k24`,
+  sha `ed769325…`), top-1 9,818 of 55,483.
+- largest weight **0.0339**, mean square **0.000005**, **0** weights over one, 807,651 moved off zero, 6,461,208 bytes.
+**What the row says.** The held-out positions are **better** than the trained ones, by 0.1773 bits a character, so at this point
+there is no memorisation of the training positions: the start of the slice is simply harder than its end. The eval is 0.2873
+worse than the holdout, which is the distance between two texts, not between seen and unseen. The mean square says the weights
+are nowhere near one, so nothing in the step is diverging either - the branch is neither of the two the owner named yet, and the
+four-point table is what will tell.
+**The rest of the curve is not in this entry.** The points at 300,000, 600,000, 800,000 and 1,000,000 characters need between
+200,000 and 900,000 positions of learning each, and the machine is running this at 0.9 ms a position against 0.29 ms earlier in
+the day, so each point is two runs carrying the saved state. The table follows in the next entry, with the same slice, the same
+holdout size and the same settings.
+**The saved state is an input, so it is refused and not trusted.** The reader no longer panics on a file it cannot use: a state
+that is missing, short, or not this model's header is refused with the file and the reason, and the run leaves by **exit code
+two**. Three refusals checked on the built binary: a file whose header promises three weights and has five bytes after it
+(`/tmp/bad.bin: 3 weights want 24 bytes and the file has 5 after the header`), a file that is not there (`No such file or
+directory`), and a file whose header is not this model's (`"HELLO" is not a RUTRIX1 header of four fields`). All three exit 2.
+**Checked.** Build, `cargo clippy --all-targets -- -D warnings` 0 errors, the three test lines, the three refusals, and the run
+above.
