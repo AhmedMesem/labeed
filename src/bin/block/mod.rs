@@ -51,14 +51,14 @@ const HEAD_SPREAD: f64 = 1.0;
 const BANDS: usize = 4;
 /// The claims: every named constant here whose value is a choice.
 const CLAIMS: [&str; 6] = ["EPS", "SPARK", "BANDS", "ORDER", "SMOOTH", "DEFAULT_RATE"];
-/// The knobs: every environment key this path reads, the forty-two reads less the three that are claims with an
+/// The knobs: every environment key this path reads, the forty-three reads less the three that are claims with an
 /// override - `RATE`, `ORDER` and `SMOOTH` - which are counted among the claims and not twice. A key read without a line
 /// here, or a line for a key nothing reads, makes the counter's count a false claim.
-const KNOBS: [&str; 39] = [
+const KNOBS: [&str; 40] = [
     "CORPUS", "EVAL", "SEED", "D", "HIDDEN", "WINDOW", "CYCLES", "SPLIT", "ORDINARY", "LAMBDA", "STEPS",
     "SAMPLE", "CAP", "FORWARD", "KEPT", "CLIP", "MODE", "CUT", "EVAL_OUT", "PAIRS", "TRAIN_OUT", "SQUASH",
     "SCHEDULE", "NORM", "WARM", "FLOOR", "EVAL_EVERY", "NORMSTATE", "DECAY", "SAVE", "LOAD", "PRIOR",
-    "TEACHER_IN", "TEACHER_OUT", "EVAL_POSITIONS", "HEAD_SPREAD", "WRAP", "HEAD_SCALE", "STATE_PROBE",
+    "TEACHER_IN", "TEACHER_OUT", "EVAL_POSITIONS", "HEAD_SPREAD", "WRAP", "HEAD_SCALE", "STATE_PROBE", "INJECT",
 ];
 /// The ranks of the backoff mixture the teacher is built from.
 const ORDER: usize = 5;
@@ -97,6 +97,10 @@ struct Net {
     /// The ordinary attention's two projections, `d by d` each; empty on the inter-dimensional arm.
     wq: Vec<f64>,
     wk: Vec<f64>,
+    /// How much of a step's output is added to the state. At one the window's contribution is the whole of the step, and the
+    /// state it is added to is the same size or larger, so the state barely moves with the window; above one the window can
+    /// move it.
+    inject: f64,
     /// Whether the state is normalised between two cycles, with the gain the block already holds.
     norm_state: bool,
     /// Where the nonlinearity stands in the cycle. 0: nowhere, so the cycle is a linear map of the window and n cycles
@@ -572,7 +576,7 @@ fn forward(net: &Net, codes: &[u32], prior: Option<&[f64]>) -> Cache {
                     }
                     let y = conv_forward(net, &two);
                     for (slot, b) in state.iter_mut().zip(y.iter()) {
-                        *slot += b;
+                        *slot += net.inject * b;
                     }
                     two.out = y;
                     steps.push(two);
@@ -595,7 +599,7 @@ fn forward(net: &Net, codes: &[u32], prior: Option<&[f64]>) -> Cache {
                     }
                     let y = conv_forward(net, &four);
                     for (slot, b) in state.iter_mut().zip(y.iter()) {
-                        *slot += b;
+                        *slot += net.inject * b;
                     }
                     four.out = y;
                     steps.push(four);
@@ -628,7 +632,7 @@ fn forward(net: &Net, codes: &[u32], prior: Option<&[f64]>) -> Cache {
                     }
                     let y = conv_forward(net, &five);
                     for (slot, b) in state.iter_mut().zip(y.iter()) {
-                        *slot += b;
+                        *slot += net.inject * b;
                     }
                     five.out = y;
                     steps.push(five);
@@ -645,7 +649,7 @@ fn forward(net: &Net, codes: &[u32], prior: Option<&[f64]>) -> Cache {
                     }
                     let y = conv_forward(net, &three);
                     for (slot, b) in state.iter_mut().zip(y.iter()) {
-                        *slot += b;
+                        *slot += net.inject * b;
                     }
                     three.out = y;
                     steps.push(three);
@@ -776,8 +780,9 @@ fn loss_and_grads(
             dstate = through;
             norm_at -= 1;
         }
+        // The step's output went into the state at `inject`, so the gradient comes back at the same factor.
         let mut dy = if cache.steps[t].added {
-            dstate.clone()
+            dstate.iter().map(|d| d * net.inject).collect()
         } else {
             vec![0.0f64; d]
         };
@@ -1690,6 +1695,10 @@ pub fn run() {
     // **The scale of the head.** The head's entries start at 0.025 and the row entering it is normalised, so the logits
     // start at a tenth of a nat: the softmax is nearly flat and the price sits at `log2(alphabet)` however right the
     // ranking is. `HEAD_SCALE` multiplies the initialisation, and the run prints the logits it produced.
+    let inject: f64 = std::env::var("INJECT")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1.0);
     let head_scale: f64 = std::env::var("HEAD_SCALE")
         .ok()
         .and_then(|v| v.parse().ok())
@@ -1733,6 +1742,7 @@ pub fn run() {
         t: (0..cells * d * d).map(|i| spark(seed, 6, i)).collect(),
         wq: if ordinary { vec![0.0f64; d * d] } else { Vec::new() },
         wk: if ordinary { vec![0.0f64; d * d] } else { Vec::new() },
+        inject,
         norm_state,
         squash,
     };
@@ -2207,6 +2217,7 @@ mod tests {
             } else {
                 Vec::new()
             },
+            inject: 1.0,
             norm_state: false,
             squash: 0,
         }
