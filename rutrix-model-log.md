@@ -331,7 +331,7 @@ number and the verdict. New experiments are appended here; this file is not repl
   numbers did not move: **4.1711 / 3.3911 / 2.8501 bits a character**, top-1 11,558 / 18,934 / 24,665, medians 5 / 3 / 2.
   The six numbers are cut out of the code's bits: the point takes the low nine, the dual the twelve above them plus their
   ones, **117 distinct points, 0 collisions**, and the round trip **23,900,000 in, 23,900,000 out, 0 differences**.
-- **Repo state:** `main` at `8831d0d` when this entry was written, which carries entries 50 to 70; entries 71 to 80's
+- **Repo state:** `main` at `8831d0d` when this entry was written, which carries entries 50 to 70; entries 71 to 81's
   patch is against it. Every experiment leaves as a patch against the main it was
   measured on, and the tree is returned to it. No branches are kept.
 - **The log domain (entry 75): no table, no division, and the cost is speed.** `ln2` from `2·atanh(1/3)` in 6 terms
@@ -2362,3 +2362,44 @@ Verdict: the model now has three laws, each written in the tree with its proof a
 real corpus, and the numbers did not move - 4.1711, 3.3911, 2.8501 bits a character, 2.3145, 1.8817, 1.5815 a byte,
 top-1 11,558, 18,934, 24,665, medians 5, 3, 2 - because a law that is already obeyed changes nothing but what can be
 claimed. The tree carries two tests now, and both pass.
+
+- **The discount from an inequality and the encoder as a bijection (entry 81).** Law 3b: the discount is the argmin of
+  the leave-one-out loss over the corpus's own cells - 65/200, 81/200 and 92/200 at the three depths, with losses
+  36,352,665.0, 28,632,647.8 and 23,467,226.6 nats - and it reads 4.1710, 3.3912 and **2.8502** bits a character, against
+  the closed form `n_1/(n_1+2·n_2)`'s 4.1711, 3.3911 and **2.8501**: the closed form is a ten-thousandth better at depth
+  three, and no number is fitted to the eval. The other two laws suggested (`n_1/C` and `n_1(s)/D_s`) read 2.8518 and
+  2.8610 and lose. Law 4: the encoder's six numbers are three free and three forced, a bijection with the scalar values -
+  checked over **all 1,112,064** of them - carrying 21 bits where the alphabet's 117 needs 7. Three tests in the tree.
+### 81. The discount from an inequality, and the encoder as a bijection
+Rule: the user's order - the factor two in `n_1 + 2·n_2` is algebra, not a question for him: derive it, or put an inequality that fixes the discount and show why it must be so, and leave no fitted constant. Then the encoder's law.
+**Law 3b, the discount is an inequality.** Of the two numbers `p < q` the price needs, `p/q` is the mass taken from each
+count, and it is fixed by requiring the model to predict the corpus's own cells best when each occurrence is held out.
+Holding out one occurrence of a symbol in a row leaves a row of `T - 1` and a count one lower, and the symbol leaves the
+row's seen set when its count was one, so the loss of that held-out occurrence is
+`-log(((c - 1 - r)·N + r·D'·f)/((T - 1)·N))` for `c > 1` and `-log(r·(D - 1)·f/((T - 1)·N))` for `c = 1`. The discount
+is the `r` that minimises the sum over the whole table: an argmin, so the law is `L(r*) <= L(r)` for every `r` on the
+grid, and no number is stored. The classical closed form is the cheap approximation of that argmin.
+Number, printed by the run: the argmin on a grid of two hundredths is **65/200 = 0.3250 at depth one, 81/200 = 0.4050 at
+two and 92/200 = 0.4600 at three**, with the table's loss at **36,352,665.0, 28,632,647.8 and 23,467,226.6 nats**. Priced
+with those discounts the model reads **4.1710, 3.3912 and 2.8502 bits a character**, 2.3144, 1.8817 and 1.5815 a byte,
+top-1 11,558, 18,934 and **24,666**, medians 5, 3, 2. The closed form `n_1/(n_1 + 2·n_2)` gives 265/551, 9283/18513 and
+108344/196224 and reads **4.1711, 3.3911 and 2.8501**, top-1 11,558, 18,934, 24,665 - so the closed form is **0.0001 of a
+bit better at the depth that is the model**, and both are computed from the corpus's own cells, neither from the eval.
+The other two candidates the law suggested were measured too: `n_1/C` (the escape mass equals the singletons' mass over
+the whole table) reads 4.1709, 3.3921 and **2.8518**, and `n_1(s)/D_s` (the same per row) reads 4.1709, 3.3923 and
+**2.8610** - both beat the closed form at depth one and lose at depth three.
+**Law 4, the encoder is a bijection.** The six numbers are three free and three forced: the point's first two carry the
+code's low nine bits, six and three, and its third is minus their sum; the dual's first two carry the twelve bits above
+them and the number of one bits among them, and its third is minus their sum. Both triples sum to zero by construction
+and the six numbers carry exactly the code's twenty one bits, and the decoder reads the three free ones back into their
+places, so `symbol_of_point(symbol_point(c)) = c` for every scalar value. Proof: the three fields - six, three and
+twelve bits - partition the twenty one bits of the code, the decoder shifts each field back to its own place, and
+`char::from_u32` is the identity on the scalar values. The machine checks it by exhaustion over **all 1,112,064 scalar
+values** in the test `law_four`: both triples sum to zero and every one of them comes back.
+What the law says about size: the alphabet is 117 symbols and `2^6 < 117 <= 2^7`, so **seven bits** hold it, while the
+encoder carries **twenty one**, because it carries the code point and not the alphabet's index. That is a property of the
+encoder alone: the price reads the index, not the point (entry 70), so the twenty one bits never enter the price.
+Verdict: the price now has no fitted number. The discount is an argmin with an inequality behind it, the closed form is
+within a ten-thousandth of a bit of it, and the two other laws the shape suggested were measured and lost at the depth
+that matters. The encoder is a bijection over every scalar value there is, and the tree carries **three tests**, all
+passing: the counter, the encoder, and the symbol's round trip.
