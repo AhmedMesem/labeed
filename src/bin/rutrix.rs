@@ -2293,32 +2293,49 @@ pub fn dimensions() {
     println!("DIMTOTAL|{cells_total} cells in the three levels|{spent:.1} s|measured");
 }
 
-/// The counter on the same corpus and the same bytes at every order, with what the order costs: the price in
-/// bits a byte and in bits a character, the contexts it holds, the entries those rows carry, the memory the
-/// tables take, and the work one byte costs. Beside it, the floor: the same eval counted against itself, which
-/// is the price a perfect counting model would pay if it already knew the eval's own statistics, and the number
-/// of positions whose context the eval itself never repeats.
+/// The counter at every order the machine can hold, with the cap taken from the data and not written down. The
+/// table is given no limit of its own: it grows to whatever the corpus's contexts are, and the only bound is the
+/// machine's available memory, read from `/proc/meminfo` at the time of the run. An order whose table would not fit
+/// is not measured and not priced: it prints how many contexts it needs, what the last measured order cost a
+/// context, and how much memory is available, so a refusal is a reason and never a number.
 pub fn counted() {
     let (corpus_path, corpus, eval_path, eval, seed) = texts();
     let characters = String::from_utf8_lossy(&eval).chars().count().max(1);
     let bytes_per_character = eval.len() as f64 / characters as f64;
+    let available = available_memory();
     println!(
-        "SETTINGS|corpus {corpus_path} sha {} {} bytes|eval {eval_path} sha {} {} bytes|seed {seed}|the counter counts the corpus and reads the eval byte by byte|bits a character is bits a byte times the eval's bytes over its characters, which is {bytes_per_character:.4}|the table is capped at {} contexts|the floor is the eval counted against itself at the same order, which is the price of a counting model that already knows the eval's statistics|measured",
+        "SETTINGS|corpus {corpus_path} sha {} {} bytes|eval {eval_path} sha {} {} bytes|seed {seed}|the counter counts the corpus and reads the eval byte by byte|bits a character is bits a byte times the eval's bytes over its characters, which is {bytes_per_character:.4}|the table has no cap of its own: it grows to the corpus's contexts and is bounded only by the machine's available memory, {available} bytes at the start of this run|an order whose table would not fit is refused with the reason and is not priced|measured",
         sha256(&corpus),
         corpus.len(),
         sha256(&eval),
-        eval.len(),
-        rutrix::counter::STREAM_CAP
+        eval.len()
     );
     println!(
         "UNITS|{} bytes|{characters} characters|{bytes_per_character:.4} bytes a character|measured",
         eval.len()
     );
+    let mut bytes_per_context = 0.0f64;
     for order in [3usize, 4, 5, 6, 7, 8, 10, 12, 16] {
-        let mut counter = rutrix::counter::Counter::new(order, rutrix::counter::STREAM_CAP);
+        if bytes_per_context > 0.0 {
+            let contexts = distinct_windows(&corpus, order);
+            let needed = contexts as f64 * bytes_per_context;
+            if needed > available as f64 {
+                println!(
+                    "REFUSED|order {order}|{contexts} contexts at {bytes_per_context:.1} bytes a context needs {needed:.0} bytes|the machine has {available} bytes available|not measured and not priced|measured"
+                );
+                continue;
+            }
+        }
+        let mut counter = rutrix::counter::Counter::new(order, usize::MAX);
         let began = std::time::Instant::now();
         let filled = counter.fill(&corpus);
         let built = began.elapsed().as_secs_f64();
+        if !filled {
+            println!(
+                "REFUSED|order {order}|the counter would not fill this order|not measured and not priced|measured"
+            );
+            continue;
+        }
         let began = std::time::Instant::now();
         let mut bits = 0.0f64;
         for byte in &eval {
@@ -2330,65 +2347,47 @@ pub fn counted() {
         let entries: usize = counter.fine_rows().map(|(_, row)| row.len()).sum();
         let coarse_entries: usize = counter.coarse_rows().map(|(_, row)| row.len()).sum();
         let coarse_contexts = counter.coarse_rows().count();
+        let held = counter.held();
+        bytes_per_context = held as f64 / contexts.max(1) as f64;
         println!(
-            "COUNTER|order {order}|{bits:.4} bits a byte|{:.4} bits a character|{contexts} contexts|{entries} entries|{} bytes of table|{:.2} operations a byte, the mean fine row and the mean coarse row|filled {filled} and refused {}|built in {built:.1} s and read in {walked:.1} s|measured",
+            "COUNTER|order {order}|{bits:.4} bits a byte|{:.4} bits a character|{contexts} contexts|{entries} entries|{held} bytes of table, {bytes_per_context:.1} a context|{:.2} operations a byte|built in {built:.1} s and read in {walked:.1} s|measured",
             bits * bytes_per_character,
-            counter.held(),
-            entries as f64 / contexts.max(1) as f64 + coarse_entries as f64 / coarse_contexts.max(1) as f64 + 1.0,
-            counter.refused()
+            entries as f64 / contexts.max(1) as f64 + coarse_entries as f64 / coarse_contexts.max(1) as f64 + 1.0
         );
     }
-    // The floor that can be measured: the eval counted on one half and read on the other, both ways. A model
-    // trained on half of this text and reading the other half cannot beat this without knowing more than the
-    // text holds, so it is the price a counting model of this order pays at this much text. A context the
-    // training half never repeats is counted as unanswerable and reported beside the price.
-    let half = eval.len() / 2;
-    for order in [3usize, 4, 5, 6, 7, 8, 10, 12, 16] {
-        let mut bits = 0.0f64;
-        let mut answered = 0usize;
-        let mut missed = 0usize;
-        for which in 0..2 {
-            let (train, test) = if which == 0 {
-                (&eval[..half], &eval[half..])
-            } else {
-                (&eval[half..], &eval[..half])
-            };
-            let mut counts: HashMap<Vec<u8>, HashMap<u8, u32>> = HashMap::new();
-            for at in order..train.len() {
-                let context = train[at - order..at].to_vec();
-                *counts.entry(context).or_default().entry(train[at]).or_insert(0) += 1;
-            }
-            let mut start = order;
-            if which == 1 {
-                start = order;
-            }
-            for at in start..test.len() {
-                let context = test[at - order..at].to_vec();
-                match counts.get(&context) {
-                    Some(row) => {
-                        let total: u32 = row.values().sum();
-                        match row.get(&test[at]) {
-                            Some(count) => {
-                                bits -= (*count as f64 / f64::from(total)).log2();
-                                answered += 1;
-                            }
-                            None => {
-                                bits -= 1.0 / f64::from(total).log2().max(1e-12) * 0.0;
-                                missed += 1;
-                            }
-                        }
-                    }
-                    None => missed += 1,
+}
+
+/// The bytes the machine has available right now, from `/proc/meminfo`. Zero when the file cannot be read, which
+/// makes every order refused rather than silently measured.
+fn available_memory() -> u64 {
+    match std::fs::read_to_string("/proc/meminfo") {
+        Ok(text) => {
+            for line in text.lines() {
+                if let Some(rest) = line.strip_prefix("MemAvailable:") {
+                    let number: u64 = rest.trim().trim_end_matches("kB").trim().parse().unwrap_or(0);
+                    return number * 1024;
                 }
             }
+            0
         }
-        let seen = answered.max(1) as f64;
-        println!(
-            "FLOOR|order {order}|{:.4} bits a byte over the answered|{:.4} bits a character|{answered} answered and {missed} missed, the eval counted on one half and read on the other|measured",
-            bits / seen,
-            bits / seen * bytes_per_character
-        );
+        Err(_) => 0,
     }
+}
+
+/// How many distinct windows of `order` bytes the text holds, counted by hashing each window and sorting the
+/// hashes. It is the number of contexts the table for that order will need.
+fn distinct_windows(text: &[u8], order: usize) -> u64 {
+    let mut hashes: Vec<u64> = Vec::with_capacity(text.len());
+    let mut key = 0u64;
+    for (at, byte) in text.iter().enumerate() {
+        key = key.wrapping_mul(0x0000_0100_0000_01b3).wrapping_add(u64::from(*byte));
+        if at + 1 >= order {
+            hashes.push(key);
+        }
+    }
+    hashes.sort_unstable();
+    hashes.dedup();
+    hashes.len() as u64
 }
 
 

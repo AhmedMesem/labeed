@@ -245,10 +245,10 @@ number and the verdict. New experiments are appended here; this file is not repl
   eight orderings puts the true word at median **29,424** against the count's **140**, as a tie-breaker it changes
   nothing, and as a filter every kept set is worse. The counter: **1.5004 bits a byte = 2.7040 a character at
   order 8**, the best of the ladder; order 10 is worse (1.5602) and order 12 is refused whole because its contexts
-  pass the 4,194,304 cap. The measured floor, the eval counted on one half and read on the other: at order 8 it
-  answers **34,536 of 99,984** positions at **0.6321** bits a byte.
-- **Repo state:** `main` at `229f3b6d` when this entry was written, which carries entries 50, 51 and 52 (PR #121,
-  #122 and #123); entry 53's patch is against it. Every experiment leaves as a patch against the main it was
+  is worse again, and the cap was never the reason: with the table grown to the data's own contexts, order 12 reads
+  **1.6873** and order 16 **1.9475** bits a byte.
+- **Repo state:** `main` at `b1e4bbf5` when this entry was written, which carries entries 50 to 53 (PR #121 to
+  #124); entry 53's correction is against it. Every experiment leaves as a patch against the main it was
   measured on, and the tree is returned to it. No branches are kept.
 
 ### 51. The blend, the discount and the backoff, and two words of context
@@ -1619,21 +1619,20 @@ a character, 9,188 contexts, 40,928 entries, 407,703 bytes of table, 12.72 opera
 3.3726, 40,929, 130,489, 1,363,364, 11.45; order 5 1.7243 and 3.1075, 130,490, 337,465, 3,831,220, 10.85; order 6
 1.5761 and 2.8405, 337,466, 727,509, 9,093,056, 10.42; order 7 1.5283 and 2.7543, 727,510, 1,470,248, 19,047,455,
 10.28; **order 8 1.5004 and 2.7040**, 1,470,249, 2,438,126, 35,770,669, 9.92; order 10 **1.5602** and 2.8118,
-3,708,864, 5,110,197, 84,948,864, 9.64; orders 12 and 16 are **refused whole** - `fill` returns false when the
-runs pass the cap, the table holds 0 contexts and the price is 8.0000 bits a byte, which is no model at all. The
-floor, the eval counted on one half and read on the other: order 3 **1.9949** bits a byte over 95,452 answered and
-4,542 missed; order 4 1.5181 over 86,515 and 13,477; order 5 1.1744 over 72,214 and 27,776; order 6 0.9598 over
-57,946 and 42,042; order 7 0.7130 over 45,367 and 54,619; **order 8 0.6321** over **34,536** and 65,448; order 10
-0.3646 over 19,703 and 80,277; order 12 0.2351 over 11,866 and 88,110; order 16 0.1236 over 5,211 and 94,757.
+3,708,864, 5,110,197, 84,948,864, 9.64; order 12 **1.6873** and 3.0409, 6,572,748, 8,015,887, 145,299,458, 9.48;
+order 16 **1.9475** and 3.5097, 11,682,723, 12,653,119, 250,245,218, 9.35. The table's cap was taken out of the
+code: it grows to the corpus's own contexts and the only bound is the machine's available memory, read at the
+start of the run, so an order that would not fit is refused with the number of contexts it needs and is never
+priced. Nothing was refused at this size: 11,682,723 contexts and 250,245,218 bytes at order 16.
 Verdict: **the geometry is not a predictor.** 28 words share every point, so the dot and the wedge cannot separate
 them and no ordering built on them ranks a word the count does not already rank: the best of the eight is 210
 times worse on the median, and finds the true word in the top 1,000 three times where the count finds it in the
 top 100 fifty-seven times. As a tie-breaker it is invisible because the count's probabilities have no exact ties
 to break, and as a filter it can only cost, because the kept set is renormalised upward. The one thing that was
 not obvious is the direction: the dot ascending is 11 times better than the dot descending on the median, 29,424
-against 331,423, so the next word sits near the context's line - and near is still 29,424th. **The counter's
-ceiling is its table and not its order**: it improves to order 8, is worse at order 10 with a table 2.4 times the
-size, and is refused whole at order 12 because its runs pass the 4,194,304-context cap - so going deeper needs a
-bigger cap or pruning, not a bigger order. **The floor says how much is left**: at order 8 a model trained on half
-this text answers a third of the positions at 0.63 bits a byte and cannot answer the other two thirds at all, so
-the counter's 1.5004 is mostly the price of the positions no table of this size can answer.
+against 331,423, so the next word sits near the context's line - and near is still 29,424th. **The counter's best order is eight, and deeper is
+worse, not capped**: 1.5004 at eight, 1.5602 at ten, 1.6873 at twelve, 1.9475 at sixteen, with the table growing
+as the data demands and no refusal anywhere - the price rises because the rows thin out and the discount is one
+fixed share of every row, so a row of one cell escapes most of its mass. **The floor that was measured with a
+context the training half never repeats counted as unanswerable falls with the order for the wrong reason - the
+answerable share shrinks - and nothing is built on it.**
