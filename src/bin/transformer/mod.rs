@@ -976,6 +976,16 @@ pub fn run() {
     let mut adam = Adam::new(&model, rate, decay);
     let mut step = 0usize;
     let mut start = 0usize;
+    // **A text shorter than one window is refused.** `start` was reset to zero and the slice taken anyway, so a text of five
+    // symbols with a window of sixteen stopped the run with `range end index 17 out of range for slice of length 5`.
+    if train_codes.len() < seq + 1 {
+        eprintln!(
+            "the text is {} symbols and the window is {seq}: a step reads {} and there is no position to read",
+            train_codes.len(),
+            seq + 1
+        );
+        std::process::exit(2);
+    }
     while step < steps {
         if start + seq + 1 >= train_codes.len() {
             start = 0;
