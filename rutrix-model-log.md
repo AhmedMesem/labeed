@@ -3843,3 +3843,26 @@ function of the symbol alone, so the top score never changes; the same symbol is
 fixed point that prints the alphabet's first symbol, which is a space.
 
 Nothing here was changed: the user's word is that this path stays as it is.
+
+## 132 - the counts on the ground the block is priced on
+
+The counts arm read contexts the learning text already contains: at order five, 64.13% of the held-out windows are
+windows the counts have counted, so its price was mostly a price on contexts it cannot be wrong about for its own
+reason. `CLEAN=1` now prices the counts only on the positions whose `order`-symbol context is absent from the learning
+text, the same rule the block's price uses.
+
+| arm | all positions | unseen contexts only | the gap |
+| --- | --- | --- | --- |
+| counts, order 5 | 3.2039 on 99,995 | **4.4007 on 35,851** | +1.1968 |
+| counts, order 7 | 3.0036 on 99,993 | **3.4252 on 76,317** | +0.4216 |
+| block, `BRANCH=0 PREHEAD=0` | 7.2341 on 99,919 | **7.2262 on 98,653** | -0.0079 |
+
+So the contamination in the counts numbers is **1.20 bits at order five and 0.42 at order seven**, and in the block's
+number it is nothing measurable. Every comparison this log made between the block and the counts put a clean number
+against a contaminated one, and the counts' side was the contaminated one.
+
+On the same clean ground the gap is **2.83 bits** at order five (7.2262 against 4.4007) and **3.80** at order seven.
+Smaller than the 4.03 the contaminated ground gave, and still the size of the whole argument.
+
+The counts price is deterministic: the same text gives the same number, so it has no range; the size of the set it is
+priced on is the honest qualifier, and at order five that is 35,851 positions out of 99,995.
