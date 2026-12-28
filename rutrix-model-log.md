@@ -272,7 +272,10 @@ number and the verdict. New experiments are appended here; this file is not repl
   2.4174 a byte**; the discounted count: **4.1711 and 2.3145**, top-1 11,558 of 55,486, median rank 5. The point built
   out of the codes' bits loses no symbol, and **0 of 55,486 positions had a tie holding the true symbol**, so it
   ordered nothing.
-- **Repo state:** `main` at `7b06f49` when this entry was written, which carries entries 50 to 57; entry 58's patch
+- **The round trip on the whole corpus (entry 60): nothing lost.** 117 symbols discovered from 13,150,019
+  characters, **2,249,249 characters carrying a combining mark** (17.10 per cent), and the corpus through the encoder
+  and back: **23,900,000 bytes in, 23,900,000 bytes out, 0 differences**, 0 points without a character, 0.6 s.
+- **Repo state:** `main` at `f28370f` when this entry was written, which carries entries 50 to 59; entry 60's patch
   is against it. Every experiment leaves as a patch against the main it was
   measured on, and the tree is returned to it. No branches are kept.
 
@@ -1780,3 +1783,19 @@ equal, so there is nothing for a tie-breaker to order. This is entry 23's findin
 the geometry, from the third side: a tie-breaker can only matter where the count ties, and the count does not tie. The
 price itself is the worst of the three models measured so far - 2.3145 against the word model's 1.5277 and the
 counter's 1.5004 - because a row here holds one symbol of context and nothing more.
+
+### 60. The whole corpus through the encoder and back, byte for byte
+Rule: stated before measuring. One command, `symbols_roundtrip`: the corpus is read once and every character in it
+becomes a symbol, discovered from the text and nothing written by hand; each symbol gets its point in the ring out of
+the bits of its own code; the text is encoded as its sequence of symbols and decoded back; the bytes are then compared
+one by one. A symbol carries a combining mark when its code falls in the diacritic range measured in the corpus,
+U+0610 to U+061A and U+064B to U+065F, and the count is of mark runs, so a letter carrying two marks counts once.
+Same slice, eval and seed; main `f28370f`.
+Number: **117 symbols discovered from 13,150,019 characters**, and **2,249,249 characters carry a combining mark**,
+17.10 per cent of the corpus. The round trip: **23,900,000 bytes in, 23,900,000 bytes out, 0 differences, the first at
+none**, **0 points had no character**, in 0.6 seconds.
+Verdict: **the encoder and the decoder lose nothing on the whole corpus.** The alphabet is discovered from the bytes
+and not written down, the points are built out of the codes' own bits, and 23,900,000 bytes come back identical, so
+nothing the counts in entries 53 to 59 were measured on is lost in the representation. The marks: 2,415,497 diacritic
+occurrences sit on 2,249,249 letters, so **166,248 marks sit second on a letter already marked** - the composite symbol
+is a letter and its marks, and it is 17.10 per cent of the corpus's characters.
