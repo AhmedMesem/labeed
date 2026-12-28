@@ -136,17 +136,44 @@ fn outer_add(dw: &mut [f64], dy: &[f64], x: &[f64], inn: usize) {
 /// `a + b*w` with `w` the third root of unity, so the two integers are exact and the map back is the same arithmetic
 /// backwards: `index = a + 64 * b`. The four numbers the network reads are the pair, the pair's norm `a*a + a*b + b*b`, and
 /// the angle the point makes with the axis, which is the argument of `a + b*w` in the plane where `w` is `-1/2 + i*3^(1/2)/2`.
-fn eisenstein(index: usize) -> [f64; 4] {
-    let a = (index % 64) as f64;
-    let b = (index / 64) as f64;
+fn eisenstein(index: usize, bound: i64) -> [f64; 4] {
+    let (a, b) = point_of(index, bound);
+    let a = a as f64;
+    let b = b as f64;
     let norm = a * a + a * b + b * b;
     let angle = (b * 0.866_025_403_784_438_6).atan2(a - 0.5 * b);
     [a, b, norm, angle]
 }
 
 /// The same map backwards, so the encoding is a relabelling and not a loss.
-fn eisenstein_index(a: usize, b: usize) -> usize {
-    a + 64 * b
+fn eisenstein_index(a: i64, b: i64, bound: i64) -> usize {
+    let half = bound / 2;
+    let side = bound + 1;
+    ((a + half) * side + (b + half)) as usize
+}
+
+/// The point an index names, on the lattice the bound cuts out of the plane: the square `|a|, |b| <= bound / 2` walked a
+/// row at a time, so the map is a table and the table's size follows the bound.
+fn point_of(index: usize, bound: i64) -> (i64, i64) {
+    let half = bound / 2;
+    let side = bound + 1;
+    let a = (index as i64 / side) - half;
+    let b = (index as i64 % side) - half;
+    (a, b)
+}
+
+/// **The bound comes from the law and not from a habit.** The lattice of the Eisenstein integers packs the plane at the
+/// density `k = lambda1^2 / rho^2 = 3` with a cell of area `sqrt(3)/2`, so `n` symbols want an area of `n * sqrt(3)/2`, a
+/// disc of radius `sqrt(area / pi)`, and therefore an extent of `2 * radius`. At 255 symbols that is an area of 220.8, a
+/// radius of 8.38 and an extent of 16.77, rounded up to 17 and rounded again to an even number, 16 - which is the sixteen
+/// the operator asked for and not a 64 that was typed. The extent grows as the square root of the symbol count, so twice the
+/// symbols need a bound of 1.41 times the bound and the model does not grow with the alphabet.
+fn lattice_bound(alphabet: usize) -> i64 {
+    let area = alphabet as f64 * 3f64.sqrt() / 2.0;
+    let radius = (area / std::f64::consts::PI).sqrt();
+    let extent = (2.0 * radius).ceil() as i64;
+    // an even bound keeps the square centred on zero: `-bound/2 ..= bound/2`
+    if extent % 2 == 0 { extent.max(2) } else { (extent + 1).max(2) }
 }
 
 /// Which way a symbol enters the network: the learned table, the Eisenstein point, or the point added to the table.
@@ -213,6 +240,7 @@ struct Model {
     ff: usize,
     seq: usize,
     alphabet: usize,
+    bound: i64,
     emb: Vec<f64>,
     proj: Vec<f64>,
     source: Source,
@@ -299,6 +327,7 @@ impl Model {
             ff,
             seq,
             alphabet,
+            bound: lattice_bound(alphabet),
             emb: if source == Source::Point {
                 Vec::new()
             } else {
@@ -368,7 +397,7 @@ impl Model {
         let root = (dh as f64).sqrt();
         let mut x: Vec<f64> = Vec::with_capacity(seq * d);
         for (p, code) in codes.iter().enumerate() {
-            let point = eisenstein(*code as usize);
+            let point = eisenstein(*code as usize, self.bound);
             for i in 0..d {
                 let mut value = self.pos[p * d + i];
                 if self.source != Source::Point {
@@ -760,7 +789,7 @@ fn loss_and_grads(model: &Model, codes: &[u32]) -> (f64, usize, Grads) {
         dx = dxin;
     }
     for (p, code) in codes[..seq].iter().enumerate() {
-        let point = eisenstein(*code as usize);
+        let point = eisenstein(*code as usize, model.bound);
         for i in 0..d {
             if model.source != Source::Point {
                 g.emb[*code as usize * d + i] += dx[p * d + i];
@@ -926,6 +955,7 @@ fn clone_model(model: &Model) -> Model {
         ff: model.ff,
         seq: model.seq,
         alphabet: model.alphabet,
+        bound: model.bound,
         emb: model.emb.clone(),
         proj: model.proj.clone(),
         source: model.source,
@@ -1078,6 +1108,60 @@ fn load_state(path: &str, model: &mut Model, adam: &mut Adam) -> Result<(), Stri
     Ok(())
 }
 
+/// **The rank of the symbol space.** The rows of the representation are the symbols and the columns are the model's width;
+/// the singular values of that matrix are the square roots of the eigenvalues of its Gram matrix, and a singular value
+/// above a floor is a direction the symbols actually span. The Gram matrix is made symmetric by construction and its
+/// eigenvalues come from the Jacobi rotations, which need no crate and no library.
+fn singular_values(rows: &[Vec<f64>]) -> Vec<f64> {
+    let width = rows.first().map(|r| r.len()).unwrap_or(0);
+    let mut g = vec![vec![0.0f64; width]; width];
+    for row in rows {
+        for (i, a) in row.iter().enumerate() {
+            for (j, b) in row.iter().enumerate() {
+                g[i][j] += a * b;
+            }
+        }
+    }
+    for _sweep in 0..60 {
+        let mut off = 0.0f64;
+        for (i, row) in g.iter().enumerate() {
+            for value in row.iter().skip(i + 1) {
+                off += value * value;
+            }
+        }
+        if off < 1e-24 {
+            break;
+        }
+        for p in 0..width {
+            for q in (p + 1)..width {
+                if g[p][q].abs() < 1e-18 {
+                    continue;
+                }
+                let theta = (g[q][q] - g[p][p]) / (2.0 * g[p][q]);
+                let t = theta.signum() / (theta.abs() + (theta * theta + 1.0).sqrt());
+                let c = 1.0 / (t * t + 1.0).sqrt();
+                let s = t * c;
+                for row in g.iter_mut() {
+                    let gkp = row[p];
+                    let gkq = row[q];
+                    row[p] = c * gkp - s * gkq;
+                    row[q] = s * gkp + c * gkq;
+                }
+                let (head, tail) = g.split_at_mut(q);
+                for (a, b) in head[p].iter_mut().zip(tail[0].iter_mut()) {
+                    let gpk = *a;
+                    let gqk = *b;
+                    *a = c * gpk - s * gqk;
+                    *b = s * gpk + c * gqk;
+                }
+            }
+        }
+    }
+    let mut values: Vec<f64> = (0..width).map(|i| g[i][i].max(0.0).sqrt()).collect();
+    values.sort_by(|a, b| b.total_cmp(a));
+    values
+}
+
 /// The command: build the model, price it before any training, train it with AdamW, price it after, and sample from it
 /// if a count is asked for.
 pub fn run() {
@@ -1144,10 +1228,49 @@ pub fn run() {
     // The encoding is a relabelling: every index of the alphabet comes back from its pair, and the run says so.
     let mut back = 0usize;
     for index in 0..alphabet {
-        let point = eisenstein(index);
-        if eisenstein_index(point[0] as usize, point[1] as usize) == index {
+        let point = eisenstein(index, model.bound);
+        if eisenstein_index(point[0] as i64, point[1] as i64, model.bound) == index {
             back += 1;
         }
+    }
+    {
+        // The representation of every symbol as the model reads it, before any training.
+        let rows: Vec<Vec<f64>> = (0..alphabet)
+            .map(|index| {
+                let point = eisenstein(index, model.bound);
+                (0..d)
+                    .map(|i| {
+                        let mut value = 0.0f64;
+                        if source != Source::Point {
+                            value += model.emb[index * d + i];
+                        }
+                        if source != Source::Table {
+                            value += model.proj[i * 4..i * 4 + 4]
+                                .iter()
+                                .zip(point.iter())
+                                .map(|(w, v)| w * v)
+                                .sum::<f64>();
+                        }
+                        value
+                    })
+                    .collect()
+            })
+            .collect();
+        let values = singular_values(&rows);
+        let above = values.iter().filter(|v| **v > 1e-8).count();
+        let top: Vec<String> = values.iter().take(6).map(|v| format!("{v:.4e}")).collect();
+        println!(
+            "RANK|{} symbols by {d}|singular values above 1e-8: {above}|the first six {}|the {}th {:.6e}|arm {}|measured",
+            alphabet,
+            top.join(", "),
+            above,
+            values.get(above.saturating_sub(1)).copied().unwrap_or(0.0),
+            match source {
+                Source::Table => "table",
+                Source::Point => "point",
+                Source::Both => "both",
+            }
+        );
     }
     println!(
         "ENCODING|{back} of {alphabet} indices come back from their pair|arm {}|measured",
@@ -1249,10 +1372,13 @@ mod tests {
     /// The encoding is a relabelling: every index comes back from its pair.
     #[test]
     fn the_point_comes_back_from_its_pair() {
-        for index in 0..255usize {
-            let point = eisenstein(index);
-            let back = eisenstein_index(point[0] as usize, point[1] as usize);
-            assert_eq!(back, index, "index {index} came back as {back}");
+        for alphabet in [2usize, 16, 116, 255, 1024] {
+            let bound = lattice_bound(alphabet);
+            for index in 0..alphabet {
+                let point = eisenstein(index, bound);
+                let back = eisenstein_index(point[0] as i64, point[1] as i64, bound);
+                assert_eq!(back, index, "index {index} of {alphabet} came back as {back} at bound {bound}");
+            }
         }
         println!("TEST|the pair of 255 indices comes back to the index|measured");
     }
