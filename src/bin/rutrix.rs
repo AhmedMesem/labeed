@@ -1101,11 +1101,16 @@ mod model {
 //! `epsilon` carries the count as a dual number: the count is the value part and the slope is the epsilon
 //! part, and inside an equal-count block the slope orders the block, compared by cross multiplication.
 //!
+//! `characters` measures the same line one level down: the vocabulary is the distinct characters of the
+//! corpus, the counts are character to character, and the text is generated character by character with the
+//! hard argmax, every number there being a character number and not a word number.
+//!
 //!     CORPUS=/tmp/corpus/slice24.txt EVAL=/tmp/corpus/w100k24.txt ./target/release/rutrix
 //!     CORPUS=/tmp/corpus/slice24.txt EVAL=/tmp/corpus/w100k24.txt ./target/release/rutrix class
 //!     CORPUS=/tmp/corpus/slice24.txt EVAL=/tmp/corpus/w100k24.txt ./target/release/rutrix signature
 //!     CORPUS=/tmp/corpus/slice24.txt EVAL=/tmp/corpus/w100k24.txt ./target/release/rutrix generalized
 //!     CORPUS=/tmp/corpus/slice24.txt EVAL=/tmp/corpus/w100k24.txt ./target/release/rutrix epsilon
+//!     CORPUS=/tmp/corpus/slice24.txt EVAL=/tmp/corpus/w100k24.txt ./target/release/rutrix characters
 //!     CORPUS=/tmp/corpus/slice24.txt EVAL=/tmp/corpus/w100k24.txt ./target/release/rutrix scaling
 //!     CORPUS=/tmp/corpus/slice24.txt Z=196 ./target/release/rutrix generate
 //!
@@ -2896,6 +2901,203 @@ pub fn epsilon() {
     );
 }
 
+/// The character level, on its own terms: the vocabulary is the distinct characters of the corpus, the counts
+/// are character to character, the same two-regime rule is measured on the eval text, and text is generated
+/// character by character with the hard argmax.
+pub fn characters() {
+    let (corpus_path, corpus, eval_path, eval, seed) = texts();
+    println!(
+        "SETTINGS|corpus {corpus_path} sha {} {} bytes|eval {eval_path} sha {} {} bytes|seed {seed}|the vocabulary is every distinct character of the corpus, diacritics counted as separate characters and the space a character like any other|the count is the count of the character after the previous character|the unigram floor orders the characters by how often they appear in the corpus|the rule is the two-regime switch: a character that appears in the previous character's row at all is ranked by its count rank, and a character that does not appear in the row is ranked by its frequency rank, placed below every character that is in the row|every number here is a character number: the ranks are among the characters, and chance is one over the character vocabulary, not one over the words|sampled every {SAMPLE}th character of the eval text from the first, the first character excluded, and only those whose previous character and true character are both in the vocabulary|generation is the hard argmax of the count row, no sampling, no smoothing, no cleanup|measured",
+        sha256(&corpus),
+        corpus.len(),
+        sha256(&eval),
+        eval.len()
+    );
+
+    let text: Vec<char> = String::from_utf8_lossy(&corpus).chars().collect();
+    let mut index: HashMap<char, u32> = HashMap::new();
+    let mut vocabulary: Vec<char> = Vec::new();
+    let mut frequency: Vec<u32> = Vec::new();
+    for ch in &text {
+        let at = match index.get(ch) {
+            Some(at) => *at,
+            None => {
+                let at = vocabulary.len() as u32;
+                index.insert(*ch, at);
+                vocabulary.push(*ch);
+                frequency.push(0);
+                at
+            }
+        };
+        frequency[at as usize] += 1;
+    }
+    let count_of_characters = vocabulary.len();
+    let mut by_frequency: Vec<u32> = (0..count_of_characters as u32).collect();
+    by_frequency.sort_by(|a, b| {
+        frequency[*b as usize]
+            .cmp(&frequency[*a as usize])
+            .then(a.cmp(b))
+    });
+    let mut frequency_rank: Vec<u32> = vec![0; count_of_characters];
+    for (rank, at) in by_frequency.iter().enumerate() {
+        frequency_rank[*at as usize] = rank as u32;
+    }
+    let mut rows: Vec<u32> = vec![0; count_of_characters * count_of_characters];
+    let mut row_total: Vec<u32> = vec![0; count_of_characters];
+    let mut pairs = 0usize;
+    for pair in text.windows(2) {
+        let from = index[&pair[0]] as usize;
+        let to = index[&pair[1]] as usize;
+        if rows[from * count_of_characters + to] == 0 {
+            pairs += 1;
+        }
+        rows[from * count_of_characters + to] += 1;
+        row_total[from] += 1;
+    }
+    println!(
+        "CHARACTERS|{count_of_characters} distinct characters over {} characters of corpus|the most frequent is {:?} at {}|the least frequent is {:?} at {}|chance is 1 in {count_of_characters}|measured",
+        text.len(),
+        by_frequency
+            .first()
+            .map(|at| vocabulary[*at as usize])
+            .unwrap_or(' '),
+        by_frequency
+            .first()
+            .map(|at| frequency[*at as usize])
+            .unwrap_or(0),
+        by_frequency
+            .last()
+            .map(|at| vocabulary[*at as usize])
+            .unwrap_or(' '),
+        by_frequency
+            .last()
+            .map(|at| frequency[*at as usize])
+            .unwrap_or(0)
+    );
+    println!(
+        "MATRIX|{pairs} non-zero pairs over {count_of_characters} characters|{} bytes as a dense matrix of four bytes a cell|measured",
+        count_of_characters * count_of_characters * 4
+    );
+
+    let held: Vec<char> = String::from_utf8_lossy(&eval).chars().collect();
+    let mut positions: Vec<usize> = Vec::new();
+    let mut skipped = 0usize;
+    for at in (SAMPLE..held.len()).step_by(SAMPLE) {
+        if index.contains_key(&held[at - 1]) && index.contains_key(&held[at]) {
+            positions.push(at);
+        } else {
+            skipped += 1;
+        }
+    }
+    let started = std::time::Instant::now();
+    let mut ranked: [Vec<u32>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+    let mut in_row = 0usize;
+    let mut out_row = 0usize;
+    let mut compared = 0u64;
+    for &at in &positions {
+        let previous = index[&held[at - 1]] as usize;
+        let target = index[&held[at]] as usize;
+        let row = &rows[previous * count_of_characters..(previous + 1) * count_of_characters];
+        let support = row.iter().filter(|count| **count > 0).count();
+        let count = row[target];
+        let mut better = 0u32;
+        for (k, value) in row.iter().enumerate() {
+            if *value > count || (*value == count && k < target) {
+                better += 1;
+            }
+        }
+        let rank_count = better + 1;
+        let rank_floor = frequency_rank[target] + 1;
+        let rank_switch = if count > 0 {
+            in_row += 1;
+            rank_count
+        } else {
+            out_row += 1;
+            let mut better = support as u32;
+            for (k, value) in row.iter().enumerate() {
+                if *value == 0
+                    && (frequency_rank[k] < frequency_rank[target]
+                        || (frequency_rank[k] == frequency_rank[target] && k < target))
+                {
+                    better += 1;
+                }
+            }
+            better + 1
+        };
+        ranked[0].push(rank_count);
+        ranked[1].push(rank_floor);
+        ranked[2].push(rank_switch);
+        compared += 3 * count_of_characters as u64;
+    }
+    let spent = started.elapsed().as_secs_f64();
+    println!(
+        "SAMPLE|{} positions|{skipped} skipped because a character was not in the vocabulary|{in_row} decided by the row and {out_row} by the frequency|measured",
+        positions.len()
+    );
+    let names = ["count_reference", "unigram_floor", "switch_two_regimes"];
+    for (which, name) in names.iter().enumerate() {
+        let mut sorted = ranked[which].clone();
+        sorted.sort_unstable();
+        print_rank(which, name, &sorted, count_of_characters);
+    }
+    println!(
+        "COST|{compared} comparisons over {} positions|{} comparisons and {} operations per position, three passes over the characters of {count_of_characters}|{spent:.1} s|no division and no ratio in the loop|measured",
+        positions.len(),
+        3 * count_of_characters,
+        3 * count_of_characters
+    );
+
+    let corpus_words: std::collections::HashSet<String> = words_of(&corpus).into_iter().collect();
+    let starts = [
+        by_frequency[0],
+        by_frequency[count_of_characters / 10],
+        by_frequency[count_of_characters / 2],
+    ];
+    for start in starts {
+        let mut current = start as usize;
+        let mut produced: Vec<char> = vec![vocabulary[current]];
+        let mut stop = "two hundred";
+        while produced.len() < 200 {
+            let row = &rows[current * count_of_characters..(current + 1) * count_of_characters];
+            let mut pick = usize::MAX;
+            let mut best = 0u32;
+            for (k, value) in row.iter().enumerate() {
+                if *value > best {
+                    best = *value;
+                    pick = k;
+                }
+            }
+            if pick == usize::MAX {
+                stop = "empty_row";
+                break;
+            }
+            produced.push(vocabulary[pick]);
+            current = pick;
+        }
+        let generated: String = produced.iter().collect();
+        println!(
+            "GEN|start {:?}|{} characters|stopped at {stop}|measured",
+            vocabulary[start as usize],
+            produced.len()
+        );
+        println!("TEXT|start {:?}|{generated}", vocabulary[start as usize]);
+        let tokens: Vec<&str> = generated.split_whitespace().collect();
+        let mut found: Vec<&str> = Vec::new();
+        for token in &tokens {
+            if corpus_words.contains(*token) {
+                found.push(token);
+            }
+        }
+        println!(
+            "WORDS|start {:?}|{} words produced|{} of them are words of the corpus|{}|measured",
+            vocabulary[start as usize],
+            tokens.len(),
+            found.len(),
+            found.join(" ")
+        );
+    }
+}
+
 /// The count model of a text: the vocabulary in the order of first appearance, the frequency of every
 /// word, the row of every word, and the row's total, which is how many followers that word was seen
 /// with. One definition, used by the measurement and by the generation alike.
@@ -3319,6 +3521,7 @@ fn main() {
         Some("signature") => model::signature(),
         Some("epsilon") => model::epsilon(),
         Some("generalized") => model::generalized(),
+        Some("characters") => model::characters(),
         Some("scaling") => model::scaling(),
         Some("generate") => model::generate(),
         _ => model::run(),
