@@ -96,7 +96,15 @@ number and the verdict. New experiments are appended here; this file is not repl
   848. Two words of context make it worse and cost evidence: **75** positions with none against 27. The
   row share times the column share gives 14 top-1 and median **2,590**, better than either column variant
   and still behind the row and the floor. None of the three fills any of the 27.
-- **Repo state:** `main` at `c1fbcdd` when this entry was written; every experiment leaves as a patch
+- **The slope (entry 35): the slope alone is not a ranking, and multiplied into the count it moves only
+  the head.** The slope alone gives top-1 **0** in both windows (the last 10 per cent and the last 1 per
+  cent) and never reaches the first thousand, with medians **49,217** and **8,145** against the count's
+  1,342. The count times the 10 per cent slope gives top-1 **19**, top-10 **49**, top-100 **63**,
+  top-1000 87, mean **55,406.1**, median **1,342**: **7 positions** better than the count at top-10, 3
+  at top-100, and 2 worse at top-1. It still loses the tail to the floor, **1,342 against 848** at the
+  median and **55,406.1 against 19,155.6** at the mean. The 1 per cent slope is worse than the count
+  everywhere (top-1 18, median 4,424).
+- **Repo state:** `main` at `a252f13` when this entry was written; every experiment leaves as a patch
   against the main it was measured on, and the tree is returned to it. No branches are kept.
 
 ## Entries
@@ -705,3 +713,44 @@ The combination is the best of the three (14 top-1, median 2,590) and is still b
 the floor. None of the three fills any of the 27 positions with no evidence, and the reason is the same as
 in entry 29: the column share needs the context word inside the candidate's column, and at those 27
 positions the context word is not in the vocabulary at all, so there is no column entry to share.
+
+### 35. The slope: whether a word is becoming more frequent, not how often it is
+Rule: stated before measuring. The **slope** of a word is its count in the last part of the corpus over
+its count over the whole corpus, on two windows reported separately: the last **10 per cent** of the
+corpus's words and the last **1 per cent**. A word with a **zero count in the window has a slope of
+zero**, and the zero-slope words are ordered by their place in the vocabulary, which is the order of
+first appearance; the denominator is the word's frequency floored at 1 so that a word with no
+occurrences cannot divide by zero, and that floor never fires because every word in the vocabulary
+occurs at least once. The **combined score** is the count after the context word multiplied by the
+slope, kept as a fraction (`count * window count / frequency`) and compared exactly by cross
+multiplication. The **slope alone** is a ranking by the slope with no counts in it at all. References:
+the count 21/1,342 and the unigram floor 4/848. Same sample as entries 20 to 34: every 50th position
+from the first, 179 positions with the true word in the vocabulary.
+Number: the corpus is 2,102,362 words; the last 10 per cent window holds **210,236** words and **55,988**
+of the 360,361 vocabulary appears in it; the last 1 per cent window holds **21,023** words and **8,796**
+of the vocabulary appears in it. **Count reference** top-1 **21 of 179**, top-10 42, top-100 60,
+top-1000 87, mean **55,047.2**, median **1,342**. **Unigram floor** top-1 **4**, top-10 14, top-100 50,
+top-1000 **96**, mean **19,155.6**, median **848**. **Slope alone, last 10 per cent** top-1 **0**,
+top-10 0, top-100 0, top-1000 **0**, mean **60,260.6**, median **49,217**. **Slope alone, last 1 per
+cent** top-1 **0**, top-10 0, top-100 0, top-1000 **0**, mean **54,614.0**, median **8,145**. **Count
+times slope, last 10 per cent** top-1 **19**, top-10 **49**, top-100 **63**, top-1000 87, mean
+**55,406.1**, median **1,342**. **Count times slope, last 1 per cent** top-1 **18**, top-10 42, top-100
+57, top-1000 80, mean **63,911.0**, median **4,424**. Cost: 387,027,714 score comparisons over the 179
+positions in 0.6 s, M built in 0.4 s.
+Verdict: **the slope alone is not a ranking at all, and multiplied into the count it moves the head by 7
+positions and leaves the tail where it was.** The slope alone puts the true word first **0 times of 179**
+in both windows and does not reach the first thousand at any position: with 8,796 words in the 1 per cent
+window its median rank is **8,145**, most of the window's own vocabulary, so the ranking is the window's
+word list rather than a prediction, and the 10 per cent window is worse at **49,217**, **47,875 ranks**
+behind the count's 1,342. Multiplied into the count, the 10 per cent slope is the only variant that beats
+anything: top-10 **49 against 42**, **7 positions** better, and top-100 **63 against 60**, 3 better; but
+top-1 is **19 against 21**, 2 short, the mean is **55,406.1 against 55,047.2**, **358.9 ranks** worse,
+and the median is the same **1,342**. The 1 per cent slope is worse everywhere that counts: top-1 18,
+top-10 42, top-100 57, top-1000 80, mean 63,911.0, median 4,424. Against the floor the 10 per cent
+combination wins the head at every measure (19 against 4, 49 against 14, 63 against 50) and loses the
+tail: top-1000 **87 against 96**, 9 positions; mean **55,406.1 against 19,155.6**, **36,250.5 ranks**;
+median **1,342 against 848**, **494 ranks**. So the answer to both questions is no on the tail and a
+narrow yes on the head: the slope beat the count at top-10 and top-100 by 7 and 3 positions, it beat the
+floor only inside the first hundred places, and **the tail is still the floor's**, unchanged at 848
+against 1,342, exactly as entry 33 found it. The slope is not a direction that carries the tail; it is a
+small reweighting of the head.
