@@ -364,9 +364,39 @@ pub fn backoff_price(
         train_bits += -mix.max(1e-12).log2();
         counted += 1;
     }
+    // **The ground at the window this arm reads.** `CLEAN=1` prices only the positions whose `order`-symbol context is
+    // absent from the learning text: a context the counts have already read is a position the counts cannot be wrong
+    // about for a reason that is the counts' own, and the block's ground is already cleaned the same way.
+    let clean: Option<std::collections::HashSet<u64>> = if std::env::var("CLEAN").is_ok() {
+        let mut seen = std::collections::HashSet::new();
+        if train.len() >= order {
+            for start in 0..=train.len() - order {
+                seen.insert(key(&train[start..start + order]));
+            }
+        }
+        Some(seen)
+    } else {
+        None
+    };
+    let clean_at = |at: usize| -> bool {
+        match &clean {
+            None => true,
+            Some(seen) => match held[at + 1 - order..=at]
+                .iter()
+                .copied()
+                .collect::<Option<Vec<u32>>>()
+            {
+                Some(window) => !seen.contains(&key(&window)),
+                None => false,
+            },
+        }
+    };
     let mut eval_bits = 0.0f64;
     let mut eval_counted = 0usize;
     for at in order..held.len() {
+        if !clean_at(at) {
+            continue;
+        }
         let price = price_of(held, at, &mut buffer_of_ranks);
         eval_bits += -price.max(1e-12).log2();
         eval_counted += 1;
@@ -377,6 +407,9 @@ pub fn backoff_price(
     let mut initial_bits = 0.0f64;
     let mut initial_counted = 0usize;
     for at in order..held.len() {
+        if !clean_at(at) {
+            continue;
+        }
         components_into(held, at, &mut buffer_of_ranks);
         let mut mix = 0.0f64;
         for rank in 0..order {
