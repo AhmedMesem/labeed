@@ -1500,6 +1500,11 @@ pub fn run() {
     }
 }
 
+// **The tape is checked before anything is moved onto it.** Nothing in the measuring path calls it yet, so it is compiled
+// where it is checked; the gate comes off the day the model is written on it and the two derivatives are compared.
+#[cfg(test)]
+mod autodiff;
+
 #[cfg(test)]
 mod tests {
     use super::*;
