@@ -1010,6 +1010,22 @@ pub fn symbol_table() {
 }
 
 
+/// **Law 1, the counter.** Let `w` satisfy `w^2 + w + 1 = 0` (so `w^3 = 1` and `w != 1`). A digit is the triple
+/// `D_k = (w^k, w^(k+1), w^(k+2))`, `k` in `Z/3`. Then: (1) the triple sums to zero for every `k`; (2) `D_k·w = D_(k+1)`,
+/// so raising the count is multiplying by `w`, which is a rotation of three stored values; (3) `w^3 = 1`, so three
+/// raises return the digit to its own state, the triple is the zero triple again and the turn passes to the digit above
+/// it - the digit has exactly three states and the counter is base three; (4) with digit `i` in state `k_i` the count is
+/// `n = sum k_i·3^i`, and `n` raises give `n`; (5) the digits needed are the least `d` with `3^d - 1 >= N`, an inequality
+/// and not a stored number.
+/// Proof. (1) `w^3 - 1 = (w - 1)(w^2 + w + 1)` and `w != 1`, so `w^2 + w + 1 = 0`, and multiplying by `w^k` gives the
+/// zero sum; in the ring's coordinates `1 + w + (-1 - w) = 0`. (2) multiplication by `w` shifts every exponent by one,
+/// and `w^3 = 1` turns `(w^(k+1), w^(k+2), w^(k+3))` into `D_(k+1)`. (3) the three states are the orbit of `D_0` under
+/// multiplication by `w`, closed by `w^3 = 1`, and the period is exactly three because the states are distinct: `w^i =
+/// w^j` with `0 < j - i < 3` would make `w^(j-i) = 1`. (4) by induction on `n`: if the lowest digit is below two it rises
+/// by one and the count grows by `3^0`; if it comes round, the carry chain from digit `0` to digit `j` changes the count
+/// by `-2·sum_(i<j) 3^i + 3^j = -(3^j - 1) + 3^j = +1`. (5) `3^14 - 1 = 4,782,968 < 13,150,019 <= 3^15 - 1 =
+/// 14,348,906`, so fifteen digits are the least that hold the corpus. The machine checks (1) to (4) in `law_one`.
+///
 /// The count as a base three number whose digits are the three cyclic states of the powers of omega. A digit is the
 /// triple `(w^k, w^(k+1), w^(k+2))`, whose sum is zero because `1 + w + w^2 = 0`, so the digit's state is that triple
 /// turned by one per event: **the count is raised by multiplying by `w`**, and the triple is a rotation of three stored
@@ -1062,6 +1078,17 @@ impl From<Tally> for u64 {
     }
 }
 
+/// **Law 3, the price is a probability.** For a row of total `T`, `D` distinct symbols, and an alphabet of `N` symbols
+/// with frequencies `f`, the weights `w(x) = (q·c(x) - p)·N + p·D·f(x)` for the seen `x` and `w(x) = p·D·f(x)` for the
+/// unseen ones sum to exactly `q·T·N`, the row's denominator - for every `p` and `q` with `0 <= p < q`.
+/// Proof. Summing over the alphabet: `sum w(x) = q·N·sum c(x) - p·N·D + p·D·sum f(x)`, and `sum c(x) = T` over the
+/// seen symbols, `sum f(x) = N` over all of them, so the middle term is `-p·N·D` and the last is `+p·D·N`, which cancel;
+/// what is left is `q·N·T`. The cancellation is the whole point of the escape term: the mass removed from the seen
+/// symbols is `p·D` a row, and it comes back as `p·D·f(x)/N` a symbol, which is a share of the alphabet's frequencies
+/// and so sums to `p·D`. A row never seen has no `D` and no `T`, and falls to the frequencies alone, whose sum is `N`.
+/// The machine checks the sum against the denominator at every priced position in `depth`, and prints the count of
+/// positions where they differ.
+///
 /// The weight of a candidate, an integer and nothing else: `(count·q - p)·N + p·D·f`, which is the row's discounted
 /// count with the removed mass given back through the symbol's own share, multiplied through by `q·T·N`. Every candidate
 /// of a row shares that denominator, so two of them are compared by their weights as they are, and the price is the
@@ -1117,6 +1144,18 @@ pub fn powers() {
     }
 }
 
+/// **Law 2, the state.** The state at a position is the `d` symbols before it, and the model reads the state only
+/// through the row it addresses: the multiset of `(symbol, count)` pairs whose context is that state, the row's total
+/// `T`, and its `D` distinct symbols. Three things follow and each is checked by the machine in `depth`.
+/// (a) **The rows partition the corpus**: every position after the first `d` belongs to exactly one row and to exactly
+/// one cell of it, so the row totals sum to the number of positions, and each row's cells sum to its own total with the
+/// number of non-zero cells equal to `D`. Proof: the map position -> (its `d` symbols, the symbol after them) is a
+/// function, and grouping the positions by the first coordinate gives the rows and by both the cells.
+/// (b) **The partitions refine with depth**: an occurrence of a context of `d` symbols is an occurrence of its suffix of
+/// `d - 1` symbols, so a row of depth `d` can only be smaller than the row of its suffix, `T_(d) <= T_(d-1)`. Proof:
+/// inject the occurrences of the longer context into those of the shorter one by forgetting the first symbol.
+/// (c) **The price of a row is a probability**, which is Law 3 below.
+/// What the law does not say is which `d` is the model: that is measured (entry 64), and the law holds for every `d`.
 pub fn symbols_depth() {
     let (corpus_path, corpus, eval_path, eval, seed) = texts();
     let depths: usize = std::env::var("DEPTHS")
@@ -1162,6 +1201,7 @@ pub fn symbols_depth() {
     );
     let mut row_counts: Vec<u32> = vec![0; symbols];
     let mut touched: Vec<usize> = Vec::new();
+    let mut previous_rows: HashMap<u64, u64> = HashMap::new();
     let mut weights: Vec<i128> = vec![0; symbols];
     let characters = held.len() as f64;
     let bytes = eval.len() as f64;
@@ -1259,6 +1299,57 @@ pub fn symbols_depth() {
                 compact_cells[at] += 1;
             }
         }
+        // Law 2 (a) and (b): the rows are a partition of the corpus and the partitions refine with depth.
+        let mut rows_broken = 0u64;
+        let mut partition_total = 0u64;
+        let mut row_totals: Vec<(u64, u64)> = Vec::new();
+        if fits {
+            let mut at = 0usize;
+            while at < array_cells.len() {
+                let context = array_cells[at].0 >> 7;
+                let mut sum = 0u64;
+                let mut cells = 0u64;
+                while at < array_cells.len() && array_cells[at].0 >> 7 == context {
+                    sum += array_cells[at].1.value();
+                    cells += 1;
+                    at += 1;
+                }
+                let where_at = compact_index(&compact_bits, &compact_blocks, context as usize);
+                if compact_totals[where_at].value() != sum
+                    || u64::from(compact_cells[where_at]) != cells
+                {
+                    rows_broken += 1;
+                }
+                partition_total += sum;
+                row_totals.push((context, sum));
+            }
+        }
+        let positions = train.len().saturating_sub(depth) as u64;
+        println!(
+            "LAW|2a|the rows partition the corpus|{} rows|{} cells|the row totals sum to {partition_total} and the corpus has {positions} positions|{rows_broken} rows whose cells do not sum to their own total|measured",
+            row_totals.len(),
+            array_cells.len()
+        );
+        let mut refine_broken = 0u64;
+        let mut refine_checked = 0u64;
+        if depth >= 2 && !previous_rows.is_empty() {
+            let shorter = power[depth - 1];
+            for (context, sum) in &row_totals {
+                if let Some(above) = previous_rows.get(&(context % shorter)) {
+                    refine_checked += 1;
+                    if *sum > *above {
+                        refine_broken += 1;
+                    }
+                }
+            }
+        }
+        println!(
+            "LAW|2b|the partitions refine with depth|{refine_checked} rows checked against the row of their suffix|{refine_broken} rows larger than their suffix|measured"
+        );
+        previous_rows.clear();
+        for (context, sum) in &row_totals {
+            previous_rows.insert(*context, *sum);
+        }
         let built = began.elapsed().as_secs_f64();
         let rows_held = if fits {
             compact_totals.len()
@@ -1306,6 +1397,7 @@ pub fn symbols_depth() {
         let mut ranks: Vec<u32> = Vec::new();
         let mut measured = 0usize;
         let mut fell = 0usize;
+        let mut law_broken = 0u64;
         let mut cells_seen = 0u64;
         let mut records: Vec<(f64, usize, u64, u64, u32, u64)> = Vec::new();
         for at in depth..held.len() {
@@ -1386,6 +1478,13 @@ pub fn symbols_depth() {
                     (weights[target], i128::from(symbols_total))
                 }
             };
+            let mut weight_sum = 0i128;
+            for other in &weights {
+                weight_sum += *other;
+            }
+            if weight_sum != denominator {
+                law_broken += 1;
+            }
             let cost = if weight > 0 {
                 (denominator as f64).log2() - (weight as f64).log2()
             } else {
@@ -1424,6 +1523,9 @@ pub fn symbols_depth() {
             ranks[ranks.len() / 2],
             cells_seen / measured.max(1) as u64,
             (measured as f64 / priced.max(1e-9)) as u64
+        );
+        println!(
+            "LAW|3|the price of a row is a probability|{law_broken} of {measured} positions whose weights do not sum to the row's denominator|measured"
         );
         println!(
             "MEMORY|depth {depth}|{}|the array is {table_bytes} bytes|the hash for the same rows would be {hash_would_be} bytes|{span} contexts of room|measured",
@@ -1618,6 +1720,59 @@ pub fn tally_check() {
         "TALLY|{matches} of 5 match|the omega count is the same number, raised by multiplication by w alone|measured"
     );
 }
+
+#[cfg(test)]
+mod law_one {
+    use super::*;
+
+    /// Law 1, checked by exhaustion on the same ring the code uses: the triple sums to zero, raising by `w` is the
+    /// next state, three states are distinct, and the count read out of the digits is the number of raises.
+    #[test]
+    fn the_counter_is_base_three_and_reads_what_it_counted() {
+        // the ring in the code's coordinates: x + y·w with w^2 = -1 - w
+        let mul = |first: (i64, i64), second: (i64, i64)| {
+            (
+                first.0 * second.0 - first.1 * second.1,
+                first.0 * second.1 + first.1 * second.0 - first.1 * second.1,
+            )
+        };
+        let power = |k: u32| {
+            let mut value = (1i64, 0i64);
+            for _ in 0..(k % 3) {
+                value = mul(value, (0, 1));
+            }
+            value
+        };
+        let sum = |first: (i64, i64), second: (i64, i64)| (first.0 + second.0, first.1 + second.1);
+        assert_eq!(sum(sum(power(0), power(1)), power(2)), (0, 0), "1 + w + w^2 is not zero");
+        for k in 0..3u32 {
+            let triple = sum(sum(power(k), power(k + 1)), power(k + 2));
+            assert_eq!(triple, (0, 0), "the triple of state {k} does not sum to zero");
+        }
+        for k in 0..3u32 {
+            let state = [power(k), power(k + 1), power(k + 2)];
+            let turned = [mul(state[0], (0, 1)), mul(state[1], (0, 1)), mul(state[2], (0, 1))];
+            assert_eq!(turned, [power(k + 1), power(k + 2), power(k + 3)], "the turn is not the next state");
+            assert!(state[0] != state[1] && state[1] != state[2] && state[0] != state[2], "the states are not distinct");
+        }
+        // the count: three to the twelfth raises, and every one of them reads back as the number of raises
+        let mut tally = Tally::ZERO;
+        for n in 0..3u64.pow(12) {
+            assert_eq!(tally.value(), n, "the count read back is not the number of raises");
+            tally.raise();
+        }
+        // the reach is an inequality: the least digits that hold the corpus
+        let corpus = 13_150_019u64;
+        let mut digits = 1u32;
+        while 3u64.pow(digits) - 1 < corpus {
+            digits += 1;
+        }
+        assert_eq!(digits, TALLY_DIGITS, "the digits in the code are not the least the corpus needs");
+        assert!(3u64.pow(TALLY_DIGITS) > corpus);
+    }
+}
+
+
 }
 
 fn main() {
