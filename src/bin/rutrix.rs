@@ -1070,13 +1070,14 @@ pub fn run() {
 }
 
 mod model {
-//! The slope: whether a word is becoming more or less frequent, instead of how often it is.
+//! The softmax: each term normalised on its own, then combined with weights.
 //!
-//! The slope of a word is its count in the last part of the corpus over its count over the whole corpus,
-//! on two windows, the last 10 per cent of the corpus's words and the last 1 per cent. A word with a zero
-//! count in the window has a slope of zero. Three readings: the slope alone as a ranking with no counts in
-//! it, the count after the context word multiplied by the slope, and both against the count and the
-//! unigram floor.
+//! The three terms are the count after the context word, the count times the slope at the ten per cent
+//! window, and the group score of entry 29, the count plus the mean of the counts of the context word's
+//! ten nearest rows. A softmax on one term cannot change that term's ranking, since it is monotone; the
+//! ranking changes only because each term is normalised on its own into a distribution over the same
+//! words and the three are then added with weights. The temperature is stated per term as a fraction of
+//! that term's own spread at the position.
 //!
 //!     CORPUS=/tmp/corpus/slice24.txt EVAL=/tmp/corpus/w100k24.txt ./target/release/rutrix
 //!
@@ -1197,14 +1198,14 @@ pub fn run() {
     }
 
     println!(
-        "SETTINGS|corpus {corpus_path} sha {} {} bytes|eval {eval_path} sha {} {} bytes|seed {seed}|the vocabulary is every distinct word of the corpus|the slope of a word is its count in the last part of the corpus over its count over the whole corpus, measured on two windows, the last 10 per cent of the corpus's words and the last 1 per cent|a word with a zero count in the window has a slope of zero, and the zero-slope words are ordered by their place in the vocabulary|the combined score is the count after the context word times the slope, kept as a fraction and compared exactly by cross multiplication|the slope alone is a ranking by the slope with no counts in it at all|references: the count 21/1,342 and the unigram floor 4/848|sampled every {SAMPLE}th position from the first, the first position excluded|measured",
+        "SETTINGS|corpus {corpus_path} sha {} {} bytes|eval {eval_path} sha {} {} bytes|seed {seed}|the vocabulary is every distinct word of the corpus|term 1 is the count of the candidate after the context word|term 2 is that count times the slope of the candidate at the last ten per cent window, kept as the count times the window count over the frequency in 20-bit fixed point|term 3 is the group score of entry 29: the count plus the mean of the counts of the context word's ten nearest rows over the three thousand most frequent words, kept here as the group's size times the count plus the group's rows summed|a softmax on one term is monotone and cannot change that term's ranking on its own, so each term is normalised on its own into a distribution over the same words and then the three are added with weights|the temperature of a term is stated as a fraction of that term's own spread at the position, the largest score less the smallest, cut into 2^shift steps, shift 0, 2, 4, 6 and 8, and the exponential is held at 64 parts per step|the literal temperature 1 is the score's own units, one step per unit|the weights are equal because after the softmax each term is a distribution over the same words that sums to one, so equal weight is the only choice that is not a preference, and the sweep up-weights one term at a time by 2|the selection half is the odd positions of the sample and the report half is the even ones|the setting is picked on the odd half by the most top-10 hits, ties by the lower mean rank, then the smaller shift, then the order of the weights|measured",
         sha256(&corpus),
         corpus.len(),
         sha256(&eval),
         eval.len()
     );
 
-    // the vocabulary, its frequency, and its counts in the two windows
+    // the vocabulary, its frequency, and the slope at the last ten per cent
     let mut index: HashMap<&str, u32> = HashMap::new();
     let mut vocabulary: Vec<&str> = Vec::new();
     for word in &train_words {
@@ -1225,27 +1226,17 @@ pub fn run() {
         }
     }
     let mut last_ten: Vec<u32> = vec![0; count_of_words];
-    let mut last_one: Vec<u32> = vec![0; count_of_words];
     let ten_start = corpus_words - corpus_words / 10;
-    let one_start = corpus_words - corpus_words / 100;
     for word in &train_words[ten_start..] {
         let at = index_of(word);
         if at != unknown {
             last_ten[at as usize] += 1;
         }
     }
-    for word in &train_words[one_start..] {
-        let at = index_of(word);
-        if at != unknown {
-            last_one[at as usize] += 1;
-        }
-    }
     let ten_present = last_ten.iter().filter(|c| **c > 0).count();
-    let one_present = last_one.iter().filter(|c| **c > 0).count();
     println!(
-        "VOCABULARY|{count_of_words} distinct words in the corpus|chance for top-1 is 1 in {count_of_words}|the corpus holds {corpus_words} words|the last 10 per cent window holds {} words and {ten_present} of the vocabulary appears in it|the last 1 per cent window holds {} words and {one_present} of the vocabulary appears in it|measured",
-        corpus_words - ten_start,
-        corpus_words - one_start
+        "VOCABULARY|{count_of_words} distinct words in the corpus|chance for top-1 is 1 in {count_of_words}|the corpus holds {corpus_words} words|the last 10 per cent window holds {} words and {ten_present} of the vocabulary appears in it|measured",
+        corpus_words - ten_start
     );
 
     // M
@@ -1260,6 +1251,18 @@ pub fn run() {
         rows[(key >> 32) as usize].push((*key as u32, *count));
     }
     let built = started.elapsed().as_secs_f64();
+    println!(
+        "MATRIX|{} non-zero entries in M over {} words|{} bytes|built in {:.1} s|measured",
+        pairs.len(),
+        count_of_words,
+        pairs.len() * 12,
+        built
+    );
+
+    // the groups of entry 29: the three thousand most frequent words, each with the ten rows nearest to
+    // its own by cosine, the rows taken over those same three thousand words
+    let group_started = std::time::Instant::now();
+    let top = 3_000usize.min(count_of_words);
     let mut by_frequency: Vec<u32> = (0..count_of_words as u32).collect();
     by_frequency.sort_by(|a, b| {
         frequency[*b as usize]
@@ -1270,82 +1273,145 @@ pub fn run() {
     for (rank, word) in by_frequency.iter().enumerate() {
         frequency_rank[*word as usize] = rank as u32;
     }
+    let mut place: Vec<u32> = vec![u32::MAX; count_of_words];
+    for (k, word) in by_frequency[..top].iter().enumerate() {
+        place[*word as usize] = k as u32;
+    }
+    let mut holders: Vec<Vec<(u32, u32)>> = vec![Vec::new(); top];
+    for (k, word) in by_frequency[..top].iter().enumerate() {
+        for (column, count) in &rows[*word as usize] {
+            let at = place[*column as usize];
+            if at != u32::MAX {
+                holders[at as usize].push((k as u32, *count));
+            }
+        }
+    }
+    let mut dot: Vec<u64> = vec![0; top * top];
+    let mut shared = 0u64;
+    for column in &holders {
+        for (a, count_a) in column {
+            for (b, count_b) in column {
+                dot[*a as usize * top + *b as usize] += u64::from(*count_a) * u64::from(*count_b);
+                shared += 1;
+            }
+        }
+    }
+    let mut group: Vec<Vec<u32>> = vec![Vec::new(); top];
+    let mut with_neighbour = 0usize;
+    let mut neighbour_total = 0usize;
+    let mut neighbour_most = 0usize;
+    for a in 0..top {
+        let own = dot[a * top + a] as f64;
+        let own_root = own.sqrt();
+        let mut nearest: Vec<(f64, u32)> = Vec::new();
+        if own > 0.0 {
+            for b in 0..top {
+                if a == b {
+                    continue;
+                }
+                let product = dot[a * top + b];
+                let other = dot[b * top + b] as f64;
+                if product == 0 || other == 0.0 {
+                    continue;
+                }
+                let cosine = product as f64 / (own_root * other.sqrt());
+                if cosine > 0.0 {
+                    nearest.push((cosine, b as u32));
+                }
+            }
+        }
+        nearest.sort_by(|x, y| {
+            y.0.partial_cmp(&x.0)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then(x.1.cmp(&y.1))
+        });
+        nearest.truncate(10);
+        if !nearest.is_empty() {
+            with_neighbour += 1;
+        }
+        neighbour_total += nearest.len();
+        neighbour_most = neighbour_most.max(nearest.len());
+        group[a] = nearest
+            .iter()
+            .map(|(_, b)| by_frequency[*b as usize])
+            .collect();
+    }
+    let grouped = group_started.elapsed().as_secs_f64();
     println!(
-        "MATRIX|{} non-zero entries in M over {} words|{} bytes|built in {:.1} s|measured",
-        pairs.len(),
-        count_of_words,
-        pairs.len() * 12,
-        built
+        "GROUPS|{top} most frequent words|{with_neighbour} of {top} have at least one neighbour|{:.1} neighbours on average, at most {neighbour_most}|{shared} shared-row accumulations|{} bytes of dot products|built in {grouped:.1} s|measured",
+        neighbour_total as f64 / top as f64,
+        top * top * 8
     );
 
-    let mut counts: Vec<u32> = vec![0; count_of_words];
-    let mut ranks: [Vec<u32>; 6] = [
-        Vec::new(),
-        Vec::new(),
-        Vec::new(),
-        Vec::new(),
-        Vec::new(),
-        Vec::new(),
-    ];
+    let terms = Terms {
+        rows: &rows,
+        frequency: &frequency,
+        last_ten: &last_ten,
+        group: &group,
+        place: &place,
+    };
+    let mut scratch: Vec<u32> = vec![0; count_of_words];
+    let mut s1: Vec<i64> = vec![0; count_of_words];
+    let mut s2: Vec<i64> = vec![0; count_of_words];
+    let mut s3: Vec<i64> = vec![0; count_of_words];
+    let mut p1: Vec<u64> = vec![0; count_of_words];
+    let mut p2: Vec<u64> = vec![0; count_of_words];
+    let mut p3: Vec<u64> = vec![0; count_of_words];
+    let mut combined: Vec<u64> = vec![0; count_of_words];
+    let shifts: [u32; 5] = [0, 2, 4, 6, 8];
+    let weightings: [(u64, u64, u64); 4] = [(1, 1, 1), (2, 1, 1), (1, 2, 1), (1, 1, 2)];
+    let resolution = 64u64;
+    let tables: Vec<Vec<u64>> = shifts
+        .iter()
+        .map(|shift| exp_table(1u64 << shift, resolution))
+        .collect();
+    let one_table = exp_table(60, 1);
+    let mut sweep: Vec<Vec<u32>> = vec![Vec::new(); shifts.len() * weightings.len()];
+    let mut full: Vec<[u32; 5]> = Vec::new();
+    let mut compared = 0u64;
     let mut scored = 0usize;
     let mut unranked = 0usize;
-    let mut compared = 0u64;
+    let mut empty_rows = 0usize;
     for (at, word) in held_words.iter().enumerate() {
         if at % SAMPLE == 0 && at > 0 {
             match index.get(word.as_str()) {
                 Some(target) => {
                     let target = *target as usize;
-                    let previous_word = index_of(&held_words[at - 1]);
-                    for value in counts.iter_mut() {
-                        *value = 0;
+                    let previous = index_of(&held_words[at - 1]);
+                    terms_at(&terms, previous, &mut scratch, &mut s1, &mut s2, &mut s3);
+                    if previous == unknown || rows[previous as usize].is_empty() {
+                        empty_rows += 1;
                     }
-                    if previous_word != unknown {
-                        for (column, count) in &rows[previous_word as usize] {
-                            counts[*column as usize] = *count;
-                        }
+                    let rank_count = rank_of(&s1, target, &mut compared);
+                    let rank_floor = rank_of(&frequency, target, &mut compared);
+                    let rank_slope = rank_of(&s2, target, &mut compared);
+                    let rank_group = rank_of(&s3, target, &mut compared);
+                    softmax_of(&s1, 1, 1, &one_table, &mut p1);
+                    softmax_of(&s2, 1, 1, &one_table, &mut p2);
+                    softmax_of(&s3, 1, 1, &one_table, &mut p3);
+                    for (((out, a), b), c) in
+                        combined.iter_mut().zip(p1.iter()).zip(p2.iter()).zip(p3.iter())
+                    {
+                        *out = a + b + c;
                     }
-                    let c_true = counts[target];
-                    let total_true = frequency[target].max(1) as u64;
-                    let ten_true = last_ten[target] as u64;
-                    let one_true = last_one[target] as u64;
-                    let mut better = [0u32; 6];
-                    for k in 0..count_of_words {
-                        let total = frequency[k].max(1) as u64;
-                        let ten = last_ten[k] as u64;
-                        let one = last_one[k] as u64;
-                        if counts[k] > c_true || (counts[k] == c_true && k < target) {
-                            better[0] += 1;
+                    let rank_one = rank_of(&combined, target, &mut compared);
+                    full.push([rank_count, rank_floor, rank_slope, rank_group, rank_one]);
+                    if scored % 2 == 0 {
+                        for (shift_at, shift) in shifts.iter().enumerate() {
+                            let table = &tables[shift_at];
+                            softmax_of(&s1, spread_temperature(&s1, *shift), resolution, table, &mut p1);
+                            softmax_of(&s2, spread_temperature(&s2, *shift), resolution, table, &mut p2);
+                            softmax_of(&s3, spread_temperature(&s3, *shift), resolution, table, &mut p3);
+                            for (weight_at, (w1, w2, w3)) in weightings.iter().enumerate() {
+                                for (((out, a), b), c) in
+                                    combined.iter_mut().zip(p1.iter()).zip(p2.iter()).zip(p3.iter())
+                                {
+                                    *out = w1 * a + w2 * b + w3 * c;
+                                }
+                                let rank = rank_of(&combined, target, &mut compared);
+                                sweep[shift_at * weightings.len() + weight_at].push(rank);
+                            }
                         }
-                        let floor_rank = frequency_rank[k];
-                        if floor_rank < frequency_rank[target]
-                            || (floor_rank == frequency_rank[target] && k < target)
-                        {
-                            better[1] += 1;
-                        }
-                        let left = ten * total_true;
-                        let right = ten_true * total;
-                        if left > right || (left == right && k < target) {
-                            better[2] += 1;
-                        }
-                        let left = one * total_true;
-                        let right = one_true * total;
-                        if left > right || (left == right && k < target) {
-                            better[3] += 1;
-                        }
-                        let left = counts[k] as u64 * ten * total_true;
-                        let right = c_true as u64 * ten_true * total;
-                        if left > right || (left == right && k < target) {
-                            better[4] += 1;
-                        }
-                        let left = counts[k] as u64 * one * total_true;
-                        let right = c_true as u64 * one_true * total;
-                        if left > right || (left == right && k < target) {
-                            better[5] += 1;
-                        }
-                        compared += 6;
-                    }
-                    for f in 0..6 {
-                        ranks[f].push(better[f] + 1);
                     }
                     scored += 1;
                 }
@@ -1353,52 +1419,282 @@ pub fn run() {
             }
         }
     }
-    let spent = started.elapsed().as_secs_f64();
 
+    // the setting is picked on the odd half and reported on the even half
+    let mut chosen = 0usize;
+    let mut chosen_top10 = 0usize;
+    let mut chosen_mean = f64::INFINITY;
+    for (combo, ranks) in sweep.iter().enumerate() {
+        let mut sorted = ranks.clone();
+        sorted.sort_unstable();
+        let top10 = sorted.iter().filter(|r| **r <= 10).count();
+        let mean = sorted.iter().map(|r| *r as f64).sum::<f64>() / sorted.len().max(1) as f64;
+        if top10 > chosen_top10 || (top10 == chosen_top10 && mean < chosen_mean) {
+            chosen_top10 = top10;
+            chosen_mean = mean;
+            chosen = combo;
+        }
+    }
+    let chosen_shift = shifts[chosen / weightings.len()];
+    let chosen_weights = weightings[chosen % weightings.len()];
+    let even_positions: Vec<(usize, usize)> = held_words
+        .iter()
+        .enumerate()
+        .filter(|(at, _)| at % SAMPLE == 0 && *at > 0)
+        .filter_map(|(at, word)| index.get(word.as_str()).map(|target| (at, *target as usize)))
+        .enumerate()
+        .filter(|(seen, _)| seen % 2 == 1)
+        .map(|(_, position)| position)
+        .collect();
+    let mut chosen_even: Vec<u32> = Vec::new();
+    for (at, target) in even_positions {
+        let previous = index_of(&held_words[at - 1]);
+        terms_at(&terms, previous, &mut scratch, &mut s1, &mut s2, &mut s3);
+        let table = &tables[shifts.iter().position(|s| *s == chosen_shift).unwrap_or(0)];
+        softmax_of(&s1, spread_temperature(&s1, chosen_shift), resolution, table, &mut p1);
+        softmax_of(&s2, spread_temperature(&s2, chosen_shift), resolution, table, &mut p2);
+        softmax_of(&s3, spread_temperature(&s3, chosen_shift), resolution, table, &mut p3);
+        let (w1, w2, w3) = chosen_weights;
+        for (((out, a), b), c) in combined.iter_mut().zip(p1.iter()).zip(p2.iter()).zip(p3.iter()) {
+            *out = w1 * a + w2 * b + w3 * c;
+        }
+        chosen_even.push(rank_of(&combined, target, &mut compared));
+    }
+
+    let spent = started.elapsed().as_secs_f64();
     println!(
-        "SAMPLE|every {SAMPLE}th position from the first, the first position excluded because it has no word before it|{} positions scored|{} positions where the true word is not in the vocabulary at all|{} words in the vocabulary|measured",
+        "SAMPLE|every {SAMPLE}th position from the first, the first position excluded because it has no word before it|{} positions scored|{} positions where the true word is not in the vocabulary at all|{empty_rows} of the scored positions have an empty row for the context word|the selection half is {of} odd positions, the report half {ef} even ones|{count_of_words} words in the vocabulary|measured",
         scored,
         unranked,
-        count_of_words
+        of = sweep[0].len(),
+        ef = chosen_even.len()
     );
     let names = [
         "count_reference",
         "unigram_floor",
-        "slope_alone_last_10",
-        "slope_alone_last_1",
-        "count_times_slope_last_10",
-        "count_times_slope_last_1",
+        "slope_count_times_slope_last_10",
+        "group_context_group",
+        "softmax_equal_temperature_1",
     ];
-    for f in 0..6 {
-        let mut sorted = ranks[f].clone();
+    for (which, name) in names.iter().enumerate() {
+        let mut sorted: Vec<u32> = full.iter().map(|r| r[which]).collect();
+        sorted.sort_unstable();
+        print_rank(which, name, &sorted, count_of_words);
+    }
+    for (which, name) in [(0usize, "count_reference_odd"), (1, "unigram_floor_odd")] {
+        let mut sorted: Vec<u32> = full.iter().enumerate().filter(|(at, _)| *at % 2 == 0).map(|(_, r)| r[which]).collect();
+        sorted.sort_unstable();
+        print_rank(5 + which, name, &sorted, count_of_words);
+    }
+    for (which, name) in [(0usize, "count_reference_even"), (1, "unigram_floor_even")] {
+        let mut sorted: Vec<u32> = full.iter().enumerate().filter(|(at, _)| *at % 2 == 1).map(|(_, r)| r[which]).collect();
+        sorted.sort_unstable();
+        print_rank(7 + which, name, &sorted, count_of_words);
+    }
+    let mut sorted = chosen_even.clone();
+    sorted.sort_unstable();
+    print_rank(9, "softmax_chosen_even", &sorted, count_of_words);
+    for (combo, ranks) in sweep.iter().enumerate() {
+        let mut sorted = ranks.clone();
         sorted.sort_unstable();
         let n = sorted.len().max(1);
         let top = |limit: u32| sorted.iter().filter(|r| **r <= limit).count();
         let mean = sorted.iter().map(|r| *r as f64).sum::<f64>() / n as f64;
         let median = sorted[sorted.len() / 2];
         println!(
-            "RANK|{f}|{}|{n} positions|top-1 {} of {}|top-10 {}|top-100 {}|top-1000 {}|mean rank {:.1}|median rank {}|chance 1 in {}|measured",
-            names[f],
-            top(1),
+            "SWEEP|{}|shift {}|weights {}.{}.{}|{} positions|top-1 {}|top-10 {}|top-100 {}|top-1000 {}|mean rank {:.1}|median rank {}|{}|measured",
+            combo,
+            shifts[combo / weightings.len()],
+            weightings[combo % weightings.len()].0,
+            weightings[combo % weightings.len()].1,
+            weightings[combo % weightings.len()].2,
             n,
+            top(1),
             top(10),
             top(100),
             top(1000),
             mean,
             median,
-            count_of_words
+            if combo == chosen { "picked" } else { "not picked" }
         );
     }
     println!(
-        "COST|{compared} score comparisons over {scored} positions in {:.1} s including {} s for M|measured",
+        "CHOSEN|shift {chosen_shift}|weights {}.{}.{}|picked on the odd half by the most top-10 hits, ties by the lower mean rank, then the smaller shift, then the order of the weights|{chosen_top10} top-10 hits and mean rank {chosen_mean:.1} on the odd half|measured",
+        chosen_weights.0, chosen_weights.1, chosen_weights.2
+    );
+    println!(
+        "COST|{compared} score comparisons over {scored} positions in {:.1} s including {} s for M and {grouped:.1} s for the groups|measured",
         spent, built
     );
 
 }
 
+/// The three terms at one position, as integers, so that a softmax can be taken of each on its own.
+struct Terms<'a> {
+    rows: &'a [Vec<(u32, u32)>],
+    frequency: &'a [u32],
+    last_ten: &'a [u32],
+    group: &'a [Vec<u32>],
+    place: &'a [u32],
+}
+
+/// The three terms of one position: the count after the context word, the count times the slope at the
+/// ten per cent window in 20-bit fixed point, and the group score of entry 29, the group's size times the
+/// count plus the group's rows summed, which is the same order as the count plus the mean of the group's
+/// counts of it. An unknown context word leaves the count at zero and the group at the count alone.
+fn terms_at(terms: &Terms, previous: u32, scratch: &mut [u32], s1: &mut [i64], s2: &mut [i64], s3: &mut [i64]) {
+    for value in s1.iter_mut() {
+        *value = 0;
+    }
+    if previous != u32::MAX {
+        for (column, count) in &terms.rows[previous as usize] {
+            s1[*column as usize] = i64::from(*count);
+        }
+    }
+    for (((out, count), window), total) in s2
+        .iter_mut()
+        .zip(s1.iter())
+        .zip(terms.last_ten.iter())
+        .zip(terms.frequency.iter())
+    {
+        *out = if *count == 0 {
+            0
+        } else {
+            (i128::from(*count) * i128::from(*window) * i128::from(1u64 << 20) / i128::from(*total)) as i64
+        };
+    }
+    for value in scratch.iter_mut() {
+        *value = 0;
+    }
+    let mut members = 0i64;
+    if previous != u32::MAX {
+        let at = terms.place[previous as usize];
+        if at != u32::MAX {
+            for member in &terms.group[at as usize] {
+                members += 1;
+                for (column, count) in &terms.rows[*member as usize] {
+                    scratch[*column as usize] += *count;
+                }
+            }
+        }
+    }
+    let members = members.max(1);
+    for ((out, count), extra) in s3.iter_mut().zip(s1.iter()).zip(scratch.iter()) {
+        *out = members * *count + i64::from(*extra);
+    }
+}
+
+/// `e` to the minus `num` over `den`, in 32-bit fixed point, by its own series and no table. Above sixty
+/// the value is zero in 32 bits, which is where the series would also land.
+fn exp_q32(num: u64, den: u64) -> u64 {
+    let one: i128 = 1 << 32;
+    if num >= 60 * den {
+        return 0;
+    }
+    let mut term: i128 = one;
+    let mut sum: i128 = one;
+    for k in 1..=64u64 {
+        term = -term * i128::from(num) / (i128::from(den) * i128::from(k));
+        if term == 0 {
+            break;
+        }
+        sum += term;
+    }
+    if sum < 0 {
+        0
+    } else {
+        sum as u64
+    }
+}
+
+/// The exponential of every step from zero to `most`, at `resolution` parts per step, once, so that a
+/// temperature costs no exponential at all.
+fn exp_table(most: u64, resolution: u64) -> Vec<u64> {
+    (0..=most * resolution)
+        .map(|index| exp_q32(index, resolution))
+        .collect()
+}
+
+/// The temperature of one term at one position: the term's own spread cut into 2 to the `shift` steps,
+/// and never below one unit of the score.
+fn spread_temperature(scores: &[i64], shift: u32) -> u64 {
+    let mut largest = scores[0];
+    let mut smallest = scores[0];
+    for score in scores {
+        if *score > largest {
+            largest = *score;
+        }
+        if *score < smallest {
+            smallest = *score;
+        }
+    }
+    let spread = (largest - smallest) as u64;
+    (spread >> shift).max(1)
+}
+
+/// The softmax of one integer score over the whole vocabulary in 40-bit fixed point: the exponential of
+/// the largest less the score over the temperature, over the sum of the same. Monotone in the score, so
+/// a softmax of one term alone ranks exactly as that term does.
+fn softmax_of(scores: &[i64], temperature: u64, resolution: u64, table: &[u64], out: &mut [u64]) {
+    let mut largest = scores[0];
+    for score in scores {
+        if *score > largest {
+            largest = *score;
+        }
+    }
+    let mut total: u128 = 0;
+    for (out, score) in out.iter_mut().zip(scores.iter()) {
+        let gap = (largest - *score) as u64;
+        let index = gap * resolution / temperature;
+        let value = if (index as usize) < table.len() {
+            table[index as usize]
+        } else {
+            0
+        };
+        *out = value;
+        total += u128::from(value);
+    }
+    for value in out.iter_mut() {
+        *value = (*value as u128 * (1u128 << 40) / total) as u64;
+    }
+}
+
+/// The rank of one candidate among the whole vocabulary, one being the best, the vocabulary's index
+/// breaking a tie.
+fn rank_of<T: PartialOrd>(scores: &[T], target: usize, compared: &mut u64) -> u32 {
+    let mut better = 0u32;
+    let truth = &scores[target];
+    for (k, score) in scores.iter().enumerate() {
+        if score > truth || (score == truth && k < target) {
+            better += 1;
+        }
+    }
+    *compared += scores.len() as u64;
+    better + 1
+}
+
+/// One ranked row: the counts in the first ten, the first hundred and the first thousand, the mean rank
+/// and the median rank.
+fn print_rank(which: usize, name: &str, sorted: &[u32], count_of_words: usize) {
+    let n = sorted.len().max(1);
+    let top = |limit: u32| sorted.iter().filter(|r| **r <= limit).count();
+    let mean = sorted.iter().map(|r| *r as f64).sum::<f64>() / n as f64;
+    let median = sorted[sorted.len() / 2];
+    println!(
+        "RANK|{which}|{name}|{n} positions|top-1 {} of {n}|top-10 {}|top-100 {}|top-1000 {}|mean rank {:.1}|median rank {}|chance 1 in {count_of_words}|measured",
+        top(1),
+        top(10),
+        top(100),
+        top(1000),
+        mean,
+        median
+    );
+}
+
 }
 
 mod collatz {
+
 //! The 3n+1 address of a number: an odd number goes to `3n+1`, an even one goes to `n/2`, and every
 //! step is one bit. Every character number the corpus holds gets an address this way, with no table,
 //! and two addresses are compared by the prefix they share.
