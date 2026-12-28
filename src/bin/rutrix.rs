@@ -1070,14 +1070,15 @@ pub fn run() {
 }
 
 mod model {
-//! The tensor product of the word vectors, and the softmax over the quadratic form it gives.
+//! The tensor over the triangles of the word's polygon, not over its points or pairs.
 //!
-//! A word's vector is the sum of its characters' points, which is `(S, 0, -S, P, 0, -P)` for `S` the
-//! sum of the character numbers and `P` the sum of their places. Variant 1 accumulates
-//! `T = sum over every word read so far of v outer v` and scores a candidate by `v_c x T x v_c`, the
-//! quadratic form. Variant 2 accumulates `T = sum over every consecutive pair of v_t outer v_(t+1)`
-//! and scores by `v_context x T x v_c`. Both are turned into a softmax with the largest score
-//! subtracted, at temperature 1, and the candidates are ordered by it.
+//! A word is its points, one per character, `(n, 0, -n, W, 0, -W)`, in reading order, and those points
+//! are the polygon's vertices in that order. The polygon is triangulated by the fan from the first
+//! point: `(v0, v1, v2), (v0, v2, v3), ...`, which is `n - 2` triangles. Each triangle's vector is the
+//! sum of its three vertex products, the two edges leaving each vertex multiplied and conjugated, so
+//! it carries the triangle's area and its three angles in the ring. `T` is the sum over every triangle
+//! of every word read so far of `t outer t`, and a candidate is scored by the sum over its own
+//! triangles of `t x T x t` divided by the number of its triangles.
 //!
 //!     CORPUS=/tmp/corpus/slice24.txt EVAL=/tmp/corpus/w100k24.txt ./target/release/rutrix
 //!
@@ -1087,24 +1088,150 @@ use std::collections::HashMap;
 /// The sampling: every this many positions is scored against the whole vocabulary.
 const SAMPLE: usize = 50;
 
-/// The temperature of the softmax: the scores are used as they are, the largest one subtracted.
-const TEMPERATURE: f64 = 1.0;
-
-/// The vector of a single character number, and the vector of a single place: every word vector is
-/// `S` times the first plus `P` times the second.
+/// The two unit vectors every point is built from: a point is `n` times the first plus `W` times the
+/// second.
 const UNIT_VALUE: [i128; 6] = [1, 0, -1, 0, 0, 0];
 const UNIT_PLACE: [i128; 6] = [0, 0, 0, 1, 0, -1];
 
-/// A word's vector: the sum of its characters' points, one point per character, which is
-/// `(S, 0, -S, P, 0, -P)` with `S` the sum of the character numbers and `P` the sum of their places.
-fn word_vector(word: &str) -> [i128; 6] {
-    let mut numbers = 0i128;
-    let mut places = 0i128;
-    for (place, character) in word.chars().enumerate() {
-        numbers += character as i128;
-        places += place as i128;
+/// A word's points, one per character, in reading order: `(n, 0, -n, W, 0, -W)` for character number
+/// `n` at place `W`. Nothing is merged and nothing is dropped.
+fn points_of(word: &str) -> Vec<[i128; 6]> {
+    word.chars()
+        .enumerate()
+        .map(|(place, character)| {
+            let n = character as i128;
+            let w = place as i128;
+            [n, 0, -n, w, 0, -w]
+        })
+        .collect()
+}
+
+/// The ring's negation, the way the ring writes it: minus an element is `w*u + w^2*u`, which is `-u`
+/// because `1 + w + w^2 = 0`. No subtraction appears in the compute path.
+fn negative6(u: &[i128; 6]) -> [i128; 6] {
+    let once = [u[2], u[0], u[1], u[5], u[3], u[4]];
+    let twice = [once[2], once[0], once[1], once[5], once[3], once[4]];
+    [
+        once[0] + twice[0],
+        once[1] + twice[1],
+        once[2] + twice[2],
+        once[3] + twice[3],
+        once[4] + twice[4],
+        once[5] + twice[5],
+    ]
+}
+
+fn add6(a: &[i128; 6], b: &[i128; 6]) -> [i128; 6] {
+    [
+        a[0] + b[0],
+        a[1] + b[1],
+        a[2] + b[2],
+        a[3] + b[3],
+        a[4] + b[4],
+        a[5] + b[5],
+    ]
+}
+
+/// The ring's product on the value part, with `w^3 = 1`.
+fn mul3(u: (i128, i128, i128), v: (i128, i128, i128)) -> (i128, i128, i128) {
+    (
+        u.0 * v.0 + u.1 * v.2 + u.2 * v.1,
+        u.0 * v.1 + u.1 * v.0 + u.2 * v.2,
+        u.0 * v.2 + u.1 * v.1 + u.2 * v.0,
+    )
+}
+
+/// The conjugate: the second and third coordinates change places, which sends `w` to `w^2`, on both
+/// the value part and the `e` part.
+fn conj6(u: &[i128; 6]) -> [i128; 6] {
+    [u[0], u[2], u[1], u[3], u[5], u[4]]
+}
+
+/// The product of two dual elements: the value parts multiply, and the `e` part is
+/// `value*e + e*value`.
+fn mul6(a: &[i128; 6], b: &[i128; 6]) -> [i128; 6] {
+    let value = mul3((a[0], a[1], a[2]), (b[0], b[1], b[2]));
+    let left = mul3((a[0], a[1], a[2]), (b[3], b[4], b[5]));
+    let right = mul3((a[3], a[4], a[5]), (b[0], b[1], b[2]));
+    [
+        value.0,
+        value.1,
+        value.2,
+        left.0 + right.0,
+        left.1 + right.1,
+        left.2 + right.2,
+    ]
+}
+
+/// One triangle's vector: the two edges leaving each vertex, multiplied, and the three products added.
+/// The value part of a product carries the angle's dot and its area, and the `e` part carries the same
+/// on the places, so one vector carries the triangle's area and its three angles at once.
+fn triangle_vector(a: &[i128; 6], b: &[i128; 6], c: &[i128; 6]) -> [i128; 6] {
+    let first = add6(b, &negative6(a));
+    let second = add6(c, &negative6(b));
+    let third = add6(a, &negative6(c));
+    let at_b = mul6(&negative6(&first), &conj6(&second));
+    let at_c = mul6(&negative6(&second), &conj6(&third));
+    let at_a = mul6(&negative6(&third), &conj6(&first));
+    add6(&add6(&at_b, &at_c), &at_a)
+}
+
+/// A word's triangles: the fan from its first point, `(v0, v1, v2), (v0, v2, v3), ...`, which is
+/// `n - 2` triangles for a word of `n` characters.
+fn triangles_of(points: &[[i128; 6]]) -> Vec<[i128; 6]> {
+    let mut out = Vec::new();
+    if points.len() < 3 {
+        return out;
     }
-    [numbers, 0, -numbers, places, 0, -places]
+    for at in 1..points.len() - 1 {
+        out.push(triangle_vector(&points[0], &points[at], &points[at + 1]));
+    }
+    out
+}
+
+/// The numbers a word carries through its triangles: how many, and the three sums of products of the
+/// two numbers each triangle's vector carries.
+#[derive(Clone, Copy)]
+struct Shape {
+    triangles: i128,
+    squares: i128,
+    crosses: i128,
+    places_squared: i128,
+}
+
+fn shape_of(triangles: &[[i128; 6]]) -> Shape {
+    let mut shape = Shape {
+        triangles: 0,
+        squares: 0,
+        crosses: 0,
+        places_squared: 0,
+    };
+    for triangle in triangles {
+        let value = triangle[0];
+        let place = triangle[3];
+        shape.triangles += 1;
+        shape.squares += value * value;
+        shape.crosses += value * place;
+        shape.places_squared += place * place;
+    }
+    shape
+}
+
+/// `a x T x b`, the bilinear form.
+fn bilinear(tensor: &[i128; 36], a: &[i128; 6], b: &[i128; 6]) -> i128 {
+    let mut total = 0i128;
+    for i in 0..6 {
+        if a[i] == 0 {
+            continue;
+        }
+        for j in 0..6 {
+            if b[j] == 0 {
+                continue;
+            }
+            total += a[i] * tensor[i * 6 + j] * b[j];
+        }
+    }
+    total
 }
 
 /// `a outer b`, added into the tensor.
@@ -1131,48 +1258,6 @@ fn quadratic(tensor: &[i128; 36], v: &[i128; 6]) -> i128 {
         }
     }
     total
-}
-
-/// `a x T x b`, the bilinear form.
-fn bilinear(tensor: &[i128; 36], a: &[i128; 6], b: &[i128; 6]) -> i128 {
-    let mut total = 0i128;
-    for i in 0..6 {
-        if a[i] == 0 {
-            continue;
-        }
-        for j in 0..6 {
-            if b[j] == 0 {
-                continue;
-            }
-            total += a[i] * tensor[i * 6 + j] * b[j];
-        }
-    }
-    total
-}
-
-/// The softmax of the scores with the largest one subtracted, at `TEMPERATURE`, and the rank of the
-/// target under it. Ties go to the smaller vocabulary index. Returns the rank, how many candidates
-/// end up with a probability that is not zero, and the largest probability.
-fn softmax_rank(scores: &[i128], target: usize, values: &mut [f64]) -> (u32, usize, f64) {
-    let largest = scores.iter().max().copied().unwrap_or(0);
-    let mut total = 0f64;
-    let mut non_zero = 0usize;
-    for (k, score) in scores.iter().enumerate() {
-        let weight = (((score - largest) as f64) / TEMPERATURE).exp();
-        if weight > 0.0 {
-            non_zero += 1;
-        }
-        values[k] = weight;
-        total += weight;
-    }
-    let own = values[target];
-    let mut better = 0u32;
-    for (k, value) in values.iter().enumerate() {
-        if *value > own || (*value == own && k < target) {
-            better += 1;
-        }
-    }
-    (better + 1, non_zero, 1.0 / total.max(f64::MIN_POSITIVE))
 }
 
 /// The words of a text, in order, split on the spaces: the same words every measurement on this line
@@ -1286,14 +1371,14 @@ pub fn run() {
     }
 
     println!(
-        "SETTINGS|corpus {corpus_path} sha {} {} bytes|eval {eval_path} sha {} {} bytes|seed {seed}|the vocabulary is every distinct word of the corpus|a word's vector is the sum of its characters' points, one point per character, which is (S, 0, -S, P, 0, -P) with S the sum of the character numbers and P the sum of their places|variant 1 accumulates T = the sum over every word read so far of v outer v and scores a candidate by v_c x T x v_c|variant 2 accumulates T = the sum over every consecutive pair read so far of v_t outer v_(t+1) and scores a candidate by v_context x T x v_c, the context being the word just read|both are softmaxed with the largest score subtracted and temperature 1|the control is the count alone with the vocabulary's index breaking its ties|sampled every {SAMPLE}th position from the first, the first position excluded|measured",
+        "SETTINGS|corpus {corpus_path} sha {} {} bytes|eval {eval_path} sha {} {} bytes|seed {seed}|the vocabulary is every distinct word of the corpus|a word is its points, one per character, each point (n, 0, -n, W, 0, -W), in reading order, and the points are the polygon's vertices in that order|the polygon is triangulated by the fan from its first point: the triangles are (v0, v1, v2), (v0, v2, v3) and so on, which is n-2 triangles for a word of n characters|each triangle's vector is the sum of the three vertex products, the two edges leaving each vertex multiplied and conjugated, so it carries the triangle's area and its three angles in the ring|T = the sum over every triangle of every word read so far of t outer t|a candidate is scored by the sum over its own triangles of t x T x t divided by the number of its triangles, and a word of fewer than three characters has no triangle and scores zero|the scores are kept as fractions and compared exactly by cross multiplication, so no division rounds|the control is the count alone with the vocabulary's index breaking its ties|sampled every {SAMPLE}th position from the first, the first position excluded|measured",
         sha256(&corpus),
         corpus.len(),
         sha256(&eval),
         eval.len()
     );
 
-    // the vocabulary, and the vector of every candidate
+    // the vocabulary, and the triangles every candidate carries
     let mut index: HashMap<&str, u32> = HashMap::new();
     let mut vocabulary: Vec<&str> = Vec::new();
     for word in &train_words {
@@ -1305,21 +1390,48 @@ pub fn run() {
     let unknown = u32::MAX;
     let index_of = |w: &str| -> u32 { index.get(w).copied().unwrap_or(unknown) };
     let count_of_words = vocabulary.len();
-    let candidates: Vec<[i128; 6]> = vocabulary
+    let started = std::time::Instant::now();
+    let shapes: Vec<Shape> = vocabulary
         .iter()
-        .map(|w| word_vector(w))
+        .map(|w| shape_of(&triangles_of(&points_of(w))))
         .collect();
-    let mut shapes: std::collections::HashSet<(i128, i128)> = std::collections::HashSet::new();
-    for v in &candidates {
-        shapes.insert((v[0], v[3]));
+    let shapes_built = started.elapsed().as_secs_f64();
+    let mut shortest = i128::MAX;
+    let mut longest = 0i128;
+    let mut classes: std::collections::HashSet<(i128, i128, i128, i128)> =
+        std::collections::HashSet::new();
+    let mut triangle_total = 0u64;
+    let mut without_triangle = 0usize;
+    for shape in &shapes {
+        let characters = shape.triangles + 2;
+        if shape.triangles > 0 {
+            if characters < shortest {
+                shortest = characters;
+            }
+            if characters > longest {
+                longest = characters;
+            }
+        } else {
+            without_triangle += 1;
+        }
+        triangle_total += shape.triangles as u64;
+        classes.insert((
+            shape.triangles,
+            shape.squares,
+            shape.crosses,
+            shape.places_squared,
+        ));
     }
     println!(
-        "VOCABULARY|{count_of_words} distinct words in the corpus|chance for top-1 is 1 in {count_of_words}|the vocabulary takes {} distinct (S, P) pairs|measured",
-        shapes.len()
+        "VOCABULARY|{count_of_words} distinct words in the corpus|chance for top-1 is 1 in {count_of_words}|a word of L characters carries 2L numbers for its points and L-2 triangles, each triangle one vector of 6 coordinates, so the triangles carry {} numbers over the vocabulary|{triangle_total} triangles over the vocabulary|{without_triangle} words are shorter than three characters and carry no triangle|measured",
+        triangle_total * 6
+    );
+    println!(
+        "CLASSES|the vocabulary's words take {} distinct (triangles, sum of V*V, sum of V*W, sum of W*W) classes|the words with a triangle run from {shortest} to {longest} characters|measured",
+        classes.len()
     );
 
     // the count, for the control
-    let started = std::time::Instant::now();
     let mut pairs: HashMap<u64, u32> = HashMap::new();
     for pair in train_words.windows(2) {
         let key = ((index_of(&pair[0]) as u64) << 32) | index_of(&pair[1]) as u64;
@@ -1329,40 +1441,24 @@ pub fn run() {
     for (key, count) in &pairs {
         rows[(key >> 32) as usize].push((*key as u32, *count));
     }
-    let built = started.elapsed().as_secs_f64();
     println!(
-        "COUNTS|{} bigram entries|{} bytes at a u64 key with a u32 count|built in {:.1} s|measured",
+        "COUNTS|{} bigram entries|{} bytes at a u64 key with a u32 count|measured",
         pairs.len(),
-        pairs.len() * 16,
-        built
+        pairs.len() * 16
     );
 
-    // the two tensors, and the scores they give
-    let mut tensor_words: [i128; 36] = [0; 36];
-    let mut tensor_pairs: [i128; 36] = [0; 36];
+    let mut tensor: [i128; 36] = [0; 36];
     let mut counts: Vec<u32> = vec![0; count_of_words];
     let mut scores: Vec<i128> = vec![0; count_of_words];
-    let mut values: Vec<f64> = vec![0.0; count_of_words];
-    let mut ranks: [Vec<u32>; 5] = [
-        Vec::new(),
-        Vec::new(),
-        Vec::new(),
-        Vec::new(),
-        Vec::new(),
-    ];
-    let mut tie_group = [0f64; 2];
-    let mut mismatch_quadratic = 0u64;
-    let mut mismatch_linear = 0u64;
-    let mut checked = 0u64;
+    let mut ranks: [Vec<u32>; 2] = [Vec::new(), Vec::new()];
     let mut distinct_scores = 0usize;
-    let mut non_zero_probability = 0f64;
-    let mut largest_probability = 0f64;
+    let mut mismatch = 0u64;
+    let mut compared_triangles = 0u64;
     let mut scored = 0usize;
     let mut unranked = 0usize;
     let mut compared = 0u64;
-    let mut previous_vector: [i128; 6] = [0; 6];
     for (at, word) in held_words.iter().enumerate() {
-        let vector = word_vector(word);
+        let triangles = triangles_of(&points_of(word));
         if at % SAMPLE == 0 && at > 0 {
             match index.get(word.as_str()) {
                 Some(target) => {
@@ -1387,93 +1483,62 @@ pub fn run() {
                     }
                     ranks[0].push(better_count + 1);
 
-                    // variant 1: the quadratic form in the tensor of the words read so far
-                    for k in 0..count_of_words {
-                        scores[k] = quadratic(&tensor_words, &candidates[k]);
+                    // the triangles: the mean over the candidate's own triangles of t x T x t
+                    let a = quadratic(&tensor, &UNIT_VALUE);
+                    let b = bilinear(&tensor, &UNIT_VALUE, &UNIT_PLACE);
+                    let c = quadratic(&tensor, &UNIT_PLACE);
+                    for (k, shape) in shapes.iter().enumerate() {
+                        scores[k] = a * shape.squares
+                            + 2 * b * shape.crosses
+                            + c * shape.places_squared;
                     }
                     if scored == 0 {
-                        let seen: std::collections::HashSet<i128> = scores.iter().copied().collect();
+                        let seen: std::collections::HashSet<(i128, i128)> = scores
+                            .iter()
+                            .zip(shapes.iter())
+                            .map(|(score, shape)| (*score, shape.triangles.max(1)))
+                            .collect();
                         distinct_scores = seen.len();
-                    }
-                    let a = quadratic(&tensor_words, &UNIT_VALUE);
-                    let b = bilinear(&tensor_words, &UNIT_VALUE, &UNIT_PLACE);
-                    let c = quadratic(&tensor_words, &UNIT_PLACE);
-                    for k in 0..count_of_words {
-                        let expected =
-                            a * candidates[k][0] * candidates[k][0]
-                                + 2 * b * candidates[k][0] * candidates[k][3]
-                                + c * candidates[k][3] * candidates[k][3];
-                        if expected != scores[k] {
-                            mismatch_quadratic += 1;
-                        }
-                        checked += 1;
-                    }
-                    let (rank_one, nonzero, largest) =
-                        softmax_rank(&scores, target, &mut values);
-                    ranks[1].push(rank_one);
-                    let own_score = scores[target];
-                    let mut better_score = 0u32;
-                    let mut same_score = 0u32;
-                    for (k, score) in scores.iter().enumerate() {
-                        if *score == own_score {
-                            same_score += 1;
-                        }
-                        if *score > own_score || (*score == own_score && k < target) {
-                            better_score += 1;
+                        for (k, shape) in shapes.iter().enumerate() {
+                            if shape.triangles == 0 {
+                                continue;
+                            }
+                            let mut full = 0i128;
+                            for triangle in triangles_of(&points_of(vocabulary[k])) {
+                                full += quadratic(&tensor, &triangle);
+                                compared_triangles += 1;
+                            }
+                            if full != scores[k] {
+                                mismatch += 1;
+                            }
                         }
                     }
-                    ranks[2].push(better_score + 1);
-                    tie_group[0] += same_score as f64;
-                    non_zero_probability += nonzero as f64;
-                    largest_probability += largest;
-
-                    // variant 2: the bilinear form in the tensor of consecutive pairs
-                    for k in 0..count_of_words {
-                        scores[k] = bilinear(&tensor_pairs, &previous_vector, &candidates[k]);
-                    }
-                    let alpha = bilinear(&tensor_pairs, &previous_vector, &UNIT_VALUE);
-                    let beta = bilinear(&tensor_pairs, &previous_vector, &UNIT_PLACE);
-                    for k in 0..count_of_words {
-                        let expected =
-                            alpha * candidates[k][0] + beta * candidates[k][3];
-                        if expected != scores[k] {
-                            mismatch_linear += 1;
+                    let own = scores[target];
+                    let own_count = shapes[target].triangles.max(1);
+                    let mut better = 0u32;
+                    for (k, shape) in shapes.iter().enumerate() {
+                        let left = scores[k] * own_count;
+                        let right = own * shape.triangles.max(1);
+                        if left > right || (left == right && k < target) {
+                            better += 1;
                         }
                     }
-                    let (rank_two, _, _) = softmax_rank(&scores, target, &mut values);
-                    ranks[3].push(rank_two);
-                    let own_score = scores[target];
-                    let mut better_score = 0u32;
-                    let mut same_score = 0u32;
-                    for (k, score) in scores.iter().enumerate() {
-                        if *score == own_score {
-                            same_score += 1;
-                        }
-                        if *score > own_score || (*score == own_score && k < target) {
-                            better_score += 1;
-                        }
-                    }
-                    ranks[4].push(better_score + 1);
-                    tie_group[1] += same_score as f64;
+                    ranks[1].push(better + 1);
                     scored += 1;
                 }
                 None => unranked += 1,
             }
         }
         // the state grows with the word, after the position has been scored
-        add_outer(&mut tensor_words, &vector, &vector);
-        if at > 0 {
-            add_outer(&mut tensor_pairs, &previous_vector, &vector);
+        for triangle in &triangles {
+            add_outer(&mut tensor, triangle, triangle);
         }
-        previous_vector = vector;
     }
     let spent = started.elapsed().as_secs_f64();
 
     println!(
-        "TENSOR|each tensor is 6 by 6|{} non-zero entries in the tensor of the words at the last sampled position|{} non-zero entries in the tensor of the pairs|{} bytes for both at 16 bytes an entry|measured",
-        tensor_words.iter().filter(|e| **e != 0).count(),
-        tensor_pairs.iter().filter(|e| **e != 0).count(),
-        72 * 16
+        "TENSOR|T is 6 by 6|{} non-zero entries at the last sampled position|576 bytes at 16 bytes an entry|measured",
+        tensor.iter().filter(|e| **e != 0).count()
     );
     println!(
         "SAMPLE|every {SAMPLE}th position from the first, the first position excluded because it has no word before it|{} positions scored|{} positions where the true word is not in the vocabulary at all|{} words in the vocabulary|measured",
@@ -1482,33 +1547,11 @@ pub fn run() {
         count_of_words
     );
     println!(
-        "COLLAPSE|variant 1 is exactly A*S*S + 2*B*S*P + C*P*P, a quadratic form in two numbers, with {mismatch_quadratic} mismatches over {checked} candidate scores|variant 2 is exactly alpha*S + beta*P, a plain dot product, with {mismatch_linear} mismatches|the {count_of_words} candidates take {distinct_scores} distinct scores at the first sampled position|measured"
+        "COLLAPSE|a triangle's score is exactly A*(sum of V*V) + 2*B*(sum of V*W) + C*(sum of W*W), with {mismatch} mismatches over {count_of_words} candidates at the first sampled position and {compared_triangles} triangles contracted|the {count_of_words} candidates take {distinct_scores} distinct scores at the first sampled position, over {} classes|measured",
+        classes.len()
     );
-    println!(
-        "SOFTMAX|temperature 1, the largest score subtracted|{:.1} of {} candidates get a non-zero probability on average|the mean largest probability is {:.4}|measured",
-        non_zero_probability / scored.max(1) as f64,
-        count_of_words,
-        largest_probability / scored.max(1) as f64
-    );
-    let same_rank = ranks[2]
-        .iter()
-        .zip(ranks[4].iter())
-        .filter(|(a, b)| a == b)
-        .count();
-    println!(
-        "TIES|the true word's score is shared by {:.1} candidates on average in variant 1 and by {:.1} in variant 2|the two variants give the true word the same rank at {same_rank} of {} positions|measured",
-        tie_group[0] / scored.max(1) as f64,
-        tie_group[1] / scored.max(1) as f64,
-        ranks[2].len()
-    );
-    let names = [
-        "count_control",
-        "quadratic_softmax",
-        "quadratic_score",
-        "pairs_softmax",
-        "pairs_score",
-    ];
-    for f in 0..5 {
+    let names = ["count_control", "triangle_quadratic"];
+    for f in 0..2 {
         let mut sorted = ranks[f].clone();
         sorted.sort_unstable();
         let n = sorted.len().max(1);
@@ -1529,8 +1572,8 @@ pub fn run() {
         );
     }
     println!(
-        "COST|{compared} count comparisons over {scored} positions in {:.1} s including {} s for the count|measured",
-        spent, built
+        "COST|{compared} count comparisons over {scored} positions in {:.1} s, with the {count_of_words} candidate shapes built in {:.1} s|measured",
+        spent, shapes_built
     );
 
 }
