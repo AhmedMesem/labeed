@@ -79,7 +79,13 @@ number and the verdict. New experiments are appended here; this file is not repl
   against 60) while losing top-1 by 2 and top-10 by 2. The class row is a superset of the word's own row,
   so no count is lost, only diluted: it carries **16,677.18, 7,696.05 and 4,995.22** times the word's own
   mass, and the positions with no evidence stay at **27** at every k.
-- **Repo state:** `main` at `b4ce0af` when this entry was written; every experiment leaves as a patch
+- **The frequency correction (entry 32): all three variants are the same ranking and all three lose.**
+  Dividing by the candidate's frequency gives top-1 **4** against 21 and median **3,564** against 1,342;
+  dividing by both and taking the log give the same six numbers, because the context's diagonal is one
+  number per position and the log is monotone. On the halves: the frequent half's median goes from
+  **1,163** to **3,368**, and the rare half is **339,635** in both, but it holds only **5** of the 179
+  positions, so the split cannot answer the rare-word question.
+- **Repo state:** `main` at `92e361c` when this entry was written; every experiment leaves as a patch
   against the main it was measured on, and the tree is returned to it. No branches are kept.
 
 ## Entries
@@ -603,3 +609,32 @@ costs is dilution and not missing mass - the class row is **16,677.18, 7,696.05 
 word's own row - and the positions with no evidence stay at **27** at every k, so the hidden layer fills
 none of them either. A layer of 1,024 classes costs 9.6 MB of H and 0.8 s and returns 85 ranks at the
 median worse than the plain count it was built from.
+
+### 32. The frequency correction before the softmax
+Rule: stated before measuring. The chain is `logits = D_c inverse x M x D_w inverse x context`, then a
+stable softmax over the logits with the largest subtracted at temperature 1. `D_w` is the diagonal of
+each candidate's own count in the corpus, so a frequent word does not win for being frequent; `D_c` is
+the diagonal of the context word's row total, which is one number for the whole position. Variant 1
+divides by the candidate's frequency only, variant 2 by both, variant 3 takes the log of variant 2 with a
+zero count placed below every positive count and the zeros tied, broken by the vocabulary index. The
+control is the count alone with the index breaking its ties. Same sample as entries 20 to 31: every 50th
+position from the first, 179 positions with the true word in the vocabulary.
+Number: **count control** top-1 **21 of 179**, top-10 42, top-100 60, top-1000 87, mean rank
+**55,047.2**, median rank **1,342**. **Divided by the candidate's frequency** top-1 **4**, top-10 10,
+top-100 32, top-1000 72, mean rank **55,487.6**, median rank **3,564**. **Divided by both** the same six
+numbers: top-1 **4**, top-10 10, top-100 32, top-1000 72, mean rank **55,487.6**, median rank **3,564**.
+**The log of both** the same six numbers again: top-1 **4**, top-10 10, top-100 32, top-1000 72, mean
+rank **55,487.6**, median rank **3,564**. The halves, control against the best variant: the true word is
+in the frequent half at **174** positions, median rank **1,163** for the count and **3,368** for the
+corrected one; it is in the rare half at **5** positions, median rank **339,635** for both. Cost:
+64,504,619 comparisons over the 179 positions in 2.0 s, M built in 0.4 s.
+Verdict: **all three variants are the same ranking and all three lose.** They are the same ranking for
+two reasons, both structural: `D_c` is one number for the whole position, so dividing by it multiplies
+every candidate by the same constant and cannot reorder anything, and the log is monotone, so it cannot
+reorder either. What the correction actually does is divide by the candidate's frequency, and that costs
+**17 top-1 hits** (4 against 21), **32 at top-10**, **28 at top-100**, **15 at top-1000**, and **2,222
+ranks at the median** (3,564 against 1,342) while leaving the mean almost where it was (55,487.6 against
+55,047.2). On the question the correction was supposed to answer: it does not help rare words here,
+because the sample has only **5** positions where the true word is in the rare half, and their median is
+**339,635** in both the plain and the corrected version; where the correction does act, on the 174
+frequent-half positions, it makes the median **2,205 ranks worse** (1,163 to 3,368).
