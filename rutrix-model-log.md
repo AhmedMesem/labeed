@@ -184,6 +184,13 @@ number and the verdict. New experiments are appended here; this file is not repl
   positions, moving the true word **12** toward and **2** away. Ranks: switch with the index tie
   **22/45/69/105**, mean 16,055.2, median **299**; switch with the class tie **20/44/68/105**, mean 16,055.9,
   median **258**. The index tie stays.
+- **The factorization signature (entry 45): a lossy copy of the count, and blind exactly where a tie is.**
+  Primes classified by residue mod 3 with their exponents, as one packed key: the 737 distinct frequencies
+  take **116 distinct signatures**, one of them covering **73** counts and another all 70 counts that are a
+  single prime congruent to 2 mod 3. At the 179 positions, 70 have a count and take **21** signatures, and the
+  medians per signature run from 1 to 141 against the count's 1,342 - but the group is fixed by the count, so
+  what moves them is the count. The count holds more than one candidate at **33** positions and at **0** of
+  them do two candidates differ in signature, so the factorization cannot order a count tie.
 - **Repo state:** `main` at `f75457a` when this entry was written; every experiment leaves as a patch
   against the main it was measured on, and the tree is returned to it. No branches are kept.
 
@@ -1245,3 +1252,38 @@ median, **258 against 299**, 41 ranks better. The block sizes say why. A tie can
 deep in the order anyway: moving 12 of those closer does not put any of them on top, while the class order
 moves the rank away at 2 positions and top-1 falls by exactly 2. So the class sequence is a refinement that
 trades the head for the body, and the switch keeps the vocabulary's index as its tie-break.
+
+### 45. The factorization signature of the count
+Rule: stated before measuring. Every count is factored by trial division, which is enough because the largest
+count in the rows is **9,526**. Every prime factor is classified by its residue modulo three: 1 split, 2
+inert, and 3 the only prime that is ramified. The signature of a count is the multiset of its factors' classes
+with their exponents, sorted and packed into one integer, so two counts share a signature exactly when they
+share their factorization. Two levels are measured: every word's corpus frequency, **737 distinct values over
+360,361 words**, and the count of the candidate after the context word at the 179 sample positions, grouped by
+the true word's count signature, the rank inside a group being the count's own rank. **Nothing is ranked by
+the signature in this entry**: it is measurement only. Same sample as entries 20 to 44, on `main` `f75457a`.
+Number: the 737 distinct frequencies take **116 distinct signatures**; **67** of those signatures cover more
+than one distinct frequency and the largest covers **73**. The largest groups: signature **33**, one inert
+prime to the first power, covers **70** counts, every count that is a single prime congruent to 2 mod 3 (2, 5,
+11, 17, 23, ...); signature **4385** covers **73**; signature **8481** covers **61**; signature **17**, one
+split prime to the first power, covers **60** (7, 13, 19, 31, ...); signature **69921** covers **31**. So the
+signature is not the count again and it does not separate counts: it is a many-to-one coarsening, 737 counts
+onto 116 signatures, and every distinction it makes the count already made. At the 179 positions: 70 have a
+count above zero and they take **21 distinct signatures**, 9 of which hold a single position. The medians:
+count 1 (signature 0) **12** positions, median rank **40**; count 11 (signature 33) **11** positions, **14**;
+count 3 (signature 1) **8** positions, **141**; count 4 (signature 34) **5** positions, **7**; count 15
+(signature 289) 4 positions, **2**; count 7 (signature 17) 4 positions, **47**; count 704 (signature 8486) 4
+positions, **1**; count 35 (signature 4385) 4 positions, **11**; count 310 (signature 1122593) 3 positions,
+**3**; counts 32, 21 and 174, 2 positions each, medians **1**, **4** and **6**. Against the overall median of
+the count, **1,342**.
+Verdict: **the signature is the count in a coarser dress, and it cannot break a count tie at all.** The group
+medians do move, from 1 to 141, so the grouping carries rank information - but what carries it is the count,
+which fixes the group, and the median inside a group is the median of the count's own rank over those
+positions. The decisive number is the tie block: the count holds more than one candidate at **33** of the 179
+positions, and at **0** of those do two candidates in the block have different signatures, because the
+signature is a function of the count and two candidates with the same count have the same factorization by
+definition. So the factorization enters exactly where the count is blind and says nothing there: ordering by
+the count and breaking ties by the signature is ordering by the count, because there is no tie the signature
+can see. Entry 46 measures that combination and prints its numbers, but its outcome follows from this
+definition, and this entry states it plainly: the factorization of the count is not a second opinion on the
+count, it is a lossy copy of it.
