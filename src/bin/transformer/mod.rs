@@ -869,20 +869,28 @@ fn touch(model: &mut Model, index: usize, at: usize, by: f64) {
     }
 }
 
+/// **The name of a field, by the index `fields` gives it.** The check below used to walk a list of eleven names against
+/// an order of twenty-eight fields: it reported `l0.g1` under the name `w1`, and it stopped before the second layer, so a
+/// group that was wrong there was never looked at. The name is computed from the index now, and every field is checked.
+fn field_name(index: usize) -> String {
+    if index < 4 {
+        return ["emb", "head", "gf", "bf"][index].to_string();
+    }
+    let layer = (index - 4) / 12;
+    let which = [
+        "wq", "wk", "wv", "wo", "g1", "b1", "w1", "c1", "w2", "c2", "g2", "b2",
+    ][(index - 4) % 12];
+    format!("l{layer}.{which}")
+}
+
 /// The gradient check: the analytic gradient of every group against a central difference on the same window, with both
 /// lengths printed and a group whose numeric length is zero named as one the price does not read.
 fn gradient_check(model: &Model, codes: &[u32]) {
     let (base, _, g) = loss_and_grads(model, codes);
     let h = 1e-6f64;
-    let names = [
-        "emb", "head", "gf", "bf", "wq", "wk", "wv", "wo", "g1", "b1", "w1", "c1", "w2", "c2", "g2", "b2",
-    ];
     let analytic = g.fields();
-    for (index, name) in names.iter().enumerate() {
-        if index >= analytic.len() {
-            break;
-        }
-        let grad = analytic[index];
+    for (index, grad) in analytic.iter().enumerate() {
+        let name = field_name(index);
         let mut numeric_sq = 0.0f64;
         let mut analytic_sq = 0.0f64;
         let mut worst = 0.0f64;
@@ -1034,10 +1042,16 @@ mod tests {
         println!("TEST|loss {loss:.6} bits on {counted} positions|weights {}|measured", model.weights());
         assert!(counted == 8, "the window prices {counted} positions");
         let h = 1e-6f64;
-        for (index, name) in ["emb", "head", "gf", "wq", "wk", "wv", "wo", "w1", "w2", "g1", "g2"].iter().enumerate() {
-            let grad = g.fields()[index];
+        let analytic = g.fields();
+        let mut checked = 0usize;
+        for (index, grad) in analytic.iter().enumerate() {
+            let name = field_name(index);
             let mut numeric_sq = 0.0f64;
             let mut analytic_sq = 0.0f64;
+            // **Every element, and not the length of the list.** Comparing the two lengths lets a group whose elements
+            // are permuted, or whose signs are all flipped, pass: the derivative that is checked is the derivative of
+            // each weight, so each weight is what is compared.
+            let mut worst = 0.0f64;
             for (i, slot) in grad.iter().enumerate() {
                 let mut up = clone_model(&model);
                 let mut down = clone_model(&model);
@@ -1046,18 +1060,31 @@ mod tests {
                 let numeric = (loss_and_grads(&up, codes).0 - loss_and_grads(&down, codes).0) / (2.0 * h);
                 numeric_sq += numeric * numeric;
                 analytic_sq += slot * slot;
+                let gap = (numeric - slot).abs() / (1.0 + numeric.abs());
+                if gap > worst {
+                    worst = gap;
+                }
             }
             let numeric = numeric_sq.sqrt();
             let analytic = analytic_sq.sqrt();
-            println!("TEST|{name}|numeric {numeric:.6e}|analytic {analytic:.6e}|measured");
+            println!(
+                "TEST|{name}|numeric {numeric:.6e}|analytic {analytic:.6e}|worst gap {worst:.3e}|measured"
+            );
             assert!(
                 numeric > 1e-6,
                 "{name}: the numeric gradient is {numeric}, and a gradient of zero is a loss that does not move"
             );
             assert!(
-                (numeric - analytic).abs() / (1.0 + numeric) < 1e-5,
-                "{name}: numeric {numeric} against analytic {analytic}"
+                worst < 1e-5,
+                "{name}: worst element gap {worst:.3e}, numeric {numeric:.6e} against analytic {analytic:.6e}"
             );
+            checked += 1;
         }
+        assert_eq!(
+            checked,
+            analytic.len(),
+            "every field the model has was checked, not a subset of them"
+        );
+        assert_eq!(analytic.len(), 4 + 12 * model.block.len(), "the field order this test names");
     }
 }
