@@ -1586,10 +1586,12 @@ pub fn run() {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(1);
+    // the bound is a function of the step: sixty-four steps of room, so a weight can move in big
+    // steps without sticking to the ceiling on the first one. BOUND overrides it.
     let bound: i64 = std::env::var("BOUND")
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or(44);
+        .unwrap_or(64 * step_units);
     let seed: u64 = std::env::var("SEED")
         .ok()
         .and_then(|v| v.parse().ok())
