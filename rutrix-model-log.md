@@ -2879,3 +2879,12 @@ moves the file onto it, so the memory on the disk is always a whole file, the on
 `MEMORY` lines also print where the path came from, so the run says when it is writing the default file. Truncated at 1,000 /
 10,000 / 50,000 / 100,000 / 200,000 / 224,100 bytes: exit 0 at every length, and the build that follows reads 47,446 rows and
 127,796 cells on my corpus, the same as a first run with no file at all.
+**The checks the file is held to.** A cell's symbol is stored as the gap from the symbol before it, so one bad byte can carry a
+symbol past the alphabet - the lane saw 21 of 25 corrupted positions crash with `the len is 117 but the index is 32014` - and a
+cell's count is a number that can be pushed out of its range the same way. So the file is read against four conditions and any
+one of them failing is no memory at all: a cell's symbol is inside the alphabet, a cell's count is at least one (the second
+number is checked before it is added to two, so it cannot wrap), the reader has reached the last byte of the file, and the write
+went beside the name and was moved onto it. On my corpus, 25 memory files each with one byte overwritten at a random position:
+**no crash at any of them**, 19 refused and built from the text again, and 6 that stayed inside every range and were read as
+they stood - the format carries no checksum, so a byte that lands inside every bound cannot be told from a true one, and closing
+that needs a hash in the header and not another bound.
