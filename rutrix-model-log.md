@@ -3791,3 +3791,15 @@ them back, so a walk of twenty-one thousand steps is three pieces of seven and n
 The small model, `RATE=1e-3`, `WARM=200`, `SCHEDULE_STEPS=21000`: 7.0837 before any training, 3.7376 at seven thousand,
 3.6461 at fourteen, 3.5301 at twenty-one, with the lowest point read 3.3272 at twenty thousand. The price is still falling
 at twenty-one thousand and the count's rank seven on this text is 2.2447.
+
+**Two faults the audit found, and what they cost.** The salts were `10 + l` with six to a layer, so `layer[l + 1].wq` was
+`layer[l].wk` to the bit: the second layer was the first with the names moved. They are `10 + l * 8` now, and the two
+layers' gradients at the same position differ (layer0 `wq` 5.030049e-2 against layer1 `wq` 2.169886e-2). The gradient check
+compared the length of a group and not its elements, and it named eleven groups by an index that did not match
+`Grads::fields`, so the second layer was never checked: it now walks every field of `Grads::fields()` and every element,
+prints the worst element and its index, and fails a group that is only right on average. On the fixed model every field of
+both layers matches its own numeric derivative to 1e-9.
+
+**The walk again, from zero, on the fixed seeds.** `D=64`, two layers, four heads, `FF=256`, `RATE=1e-3`, `WARM=200`,
+`SCHEDULE_STEPS=21000`, 7,936 positions of the eval: 7.0840 before any training, 3.7626 at seven thousand, 3.5127 at
+fourteen, 3.3932 at twenty-one. The numbers of the broken seeds (3.7376, 3.6461, 3.5301) are void.
