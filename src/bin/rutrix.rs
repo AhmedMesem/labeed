@@ -76,8 +76,6 @@ const DEFAULT_SAY: usize = 200;
 const KEPT_CHARACTERS: usize = 2000;
 /// The divisor that keeps a timing from dividing by zero.
 const TINY: f64 = 1e-9;
-/// The fixed point the exponential is held at.
-const SCALE_BITS: u32 = 40;
 
 pub fn sha256(bytes: &[u8]) -> String {
     const K: [u32; 64] = [
@@ -224,25 +222,6 @@ fn point_of(code: u32) -> (i64, i64) {
 /// back each time - multiplication and shifts only, no table and no library - applied to each of the point's two numbers.
 /// The sum of the exponentials is a point of the ring, and multiplying it by its conjugate gives the single integer
 /// `a² - a·b + b²`: the row's one denominator, and every probability is a multiplication by the conjugate.
-fn exp_scaled(y: i64, shift: u32, scale_shift: u32) -> u128 {
-    if y >= 0 {
-        return 1u128 << scale_shift;
-    }
-    if y <= -(1i64 << shift) {
-        return 0;
-    }
-    let scale: i128 = 1i128 << scale_shift;
-    let mut value: i128 = scale + ((i128::from(y)) << scale_shift >> shift);
-    for _ in 0..shift {
-        value = (value * value) >> scale_shift;
-        if value == 0 {
-            return 0;
-        }
-    }
-    value.max(0) as u128
-}
-
-
 /// A dual number over the ring: a value and a part whose square is zero, so a product carries the derivative with it.
 #[derive(Clone, Copy, Default)]
 struct Dual {
@@ -845,6 +824,17 @@ pub fn learn() {
                     low = low.min(score);
                 }
             }
+            // **The price's exponential is the learning's exponential.** The same `exp` on the same scores at the same
+            // temperature, so a weight is measured by the distribution it was trained against.
+            let mut row_total = 0.0f64;
+            let mut row_chosen = 0.0f64;
+            for (symbol, score) in scores.iter().enumerate() {
+                let chance = (*score - top).exp();
+                row_total += chance;
+                if symbol == target {
+                    row_chosen = chance;
+                }
+            }
             let cost = if plain {
                 let mut total = 0.0f64;
                 for score in scores.iter_mut() {
@@ -852,41 +842,19 @@ pub fn learn() {
                     total += *score;
                 }
                 (total.log2()) - scores[target].log2()
+            } else if row_chosen > 0.0 && row_total > 0.0 {
+                row_total.log2() - row_chosen.log2()
             } else {
-                let width = (top - low).max(1.0);
-                let scale = width / 32.0;
-                let mut total = 0u128;
-                let mut chosen = 0u128;
-                for (symbol, score) in scores.iter().enumerate() {
-                    let exponent = ((*score - top) / scale) as i64;
-                    let raised = exp_scaled(exponent, 10, SCALE_BITS);
-                    total += raised;
-                    if symbol == target {
-                        chosen = raised;
-                    }
-                }
-                if chosen > 0 && total > 0 {
-                    (total as f64).log2() - (chosen as f64).log2()
-                } else {
-                    (alphabet as f64).log2()
-                }
+                (alphabet as f64).log2()
             };
             bits += cost;
-            if probe && sums.len() < 20 {
-                let width = (top - low).max(1.0);
-                let scale = width / 32.0;
-                let mut total = 0u128;
-                let mut raised: Vec<u128> = Vec::with_capacity(alphabet);
-                for score in scores.iter() {
-                    let exponent = ((*score - top) / scale) as i64;
-                    let one = exp_scaled(exponent, 10, SCALE_BITS);
-                    total += one;
-                    raised.push(one);
-                }
+            if probe && sums.len() < 20 && row_total > 0.0 {
                 let mut sum = 0.0f64;
-                for one in raised.iter() {
-                    if *one > 0 && total > 0 {
-                        sum += (*one as f64) / (total as f64);
+                for score in scores.iter() {
+                    let chance = (*score - top).exp();
+                    if chance > 0.0 {
+                        let price_of = row_total.log2() - chance.log2();
+                        sum += 2.0f64.powf(-price_of);
                     }
                 }
                 sums.push(sum);
