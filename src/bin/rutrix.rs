@@ -1538,6 +1538,7 @@ pub fn agent() {
 /// The block: one tensor in three dimensions, the slices and the extension it carries, and the
 /// backoff mixture as a loss. `block` is its command and `src/bin/block.rs` its file.
 mod block;
+mod transformer;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -1545,6 +1546,7 @@ fn main() {
         Some("talk") => model::talk(),
         Some("agent") => model::agent(),
         Some("block") => block::run(),
+        Some("transformer") => transformer::run(),
         Some("corpus") => block::corpus(),
         _ => model::learn(),
     }
