@@ -1070,13 +1070,12 @@ pub fn run() {
 }
 
 mod model {
-//! The frequency correction before the softmax: the diagonal matrices on both sides of M.
+//! The zero-information floor: what a model that knows nothing but frequency gets.
 //!
-//! The chain is `logits = D_c inverse x M x D_w inverse x context`, then a stable softmax with the
-//! largest logit subtracted. `D_w` is the diagonal of each candidate's own count in the corpus, so a
-//! frequent word does not win for being frequent; `D_c` is the diagonal of the context word's row total,
-//! one number for the whole position. Three variants: the candidate's frequency only, both, and the log
-//! of the second, which is the standard association measure.
+//! Two floors and one reference. The unigram floor orders the candidates by how often they appear in the
+//! corpus, so the rank of the true word is its frequency rank and the pick is the most frequent word. The
+//! dictionary floor orders them by their place in the vocabulary, which is the order of first appearance,
+//! so the rank of the true word is its own index. The reference is the count of the transition matrix.
 //!
 //!     CORPUS=/tmp/corpus/slice24.txt EVAL=/tmp/corpus/w100k24.txt ./target/release/rutrix
 //!
@@ -1085,40 +1084,6 @@ use std::collections::HashMap;
 
 /// The sampling: every this many positions is scored against the whole vocabulary.
 const SAMPLE: usize = 50;
-
-/// The temperature of the softmax over the logits.
-const TEMPERATURE: f64 = 1.0;
-
-/// The logit a candidate with no count gets in the log variant, far below every positive one.
-const NO_COUNT: f64 = -1.0e18;
-
-/// The softmax over the logits, the largest subtracted, and the rank of the target under it. Ties go
-/// to the smaller vocabulary index.
-fn softmax_rank(logits: &[f64], target: usize) -> (u32, usize) {
-    let largest = logits.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
-    let mut total = 0f64;
-    let mut non_zero = 0usize;
-    let mut own = 0f64;
-    for (k, logit) in logits.iter().enumerate() {
-        let weight = ((logit - largest) / TEMPERATURE).exp();
-        if weight > 0.0 {
-            non_zero += 1;
-        }
-        total += weight;
-        if k == target {
-            own = weight;
-        }
-    }
-    let own_value = own / total;
-    let mut better = 0u32;
-    for (k, logit) in logits.iter().enumerate() {
-        let value = ((logit - largest) / TEMPERATURE).exp() / total;
-        if value > own_value || (value == own_value && k < target) {
-            better += 1;
-        }
-    }
-    (better + 1, non_zero)
-}
 
 /// The words of a text, in order, split on the spaces: the same words every measurement on this line
 /// has been taken on.
@@ -1231,14 +1196,14 @@ pub fn run() {
     }
 
     println!(
-        "SETTINGS|corpus {corpus_path} sha {} {} bytes|eval {eval_path} sha {} {} bytes|seed {seed}|the vocabulary is every distinct word of the corpus|M is the transition matrix, M[i][j] the number of times word j came after word i|the chain is logits = D_c inverse x M x D_w inverse x context, then a stable softmax with the largest logit subtracted at temperature {TEMPERATURE}|D_w is the diagonal of each candidate's own count in the corpus, D_c the diagonal of the context word's row total, which is one number for the whole position|variant 1 divides by the candidate's frequency only, variant 2 by both, variant 3 takes the log of variant 2 with a zero count placed below every positive count and the zeros tied, broken by the vocabulary index|the control is the count alone with the index breaking its ties|sampled every {SAMPLE}th position from the first, the first position excluded|measured",
+        "SETTINGS|corpus {corpus_path} sha {} {} bytes|eval {eval_path} sha {} {} bytes|seed {seed}|the vocabulary is every distinct word of the corpus|the unigram floor orders the candidates by how often they appear in the corpus, so the rank of the true word is its frequency rank and the pick is the corpus's most frequent word|the dictionary floor orders them by their place in the vocabulary, which is the order of first appearance, so the rank of the true word is its own index|the count reference is the row of the transition matrix for the word before the position, the index breaking its ties|sampled every {SAMPLE}th position from the first, the first position excluded|measured",
         sha256(&corpus),
         corpus.len(),
         sha256(&eval),
         eval.len()
     );
 
-    // the vocabulary, how often each word appears, and its half by frequency
+    // the vocabulary, its frequencies, and the two orders
     let mut index: HashMap<&str, u32> = HashMap::new();
     let mut vocabulary: Vec<&str> = Vec::new();
     for word in &train_words {
@@ -1257,22 +1222,22 @@ pub fn run() {
             frequency[at as usize] += 1;
         }
     }
-    let mut order: Vec<u32> = (0..count_of_words as u32).collect();
-    order.sort_by(|a, b| {
+    let mut by_frequency: Vec<u32> = (0..count_of_words as u32).collect();
+    by_frequency.sort_by(|a, b| {
         frequency[*b as usize]
             .cmp(&frequency[*a as usize])
             .then(a.cmp(b))
     });
-    let mut frequent_half: Vec<bool> = vec![false; count_of_words];
-    for word in order.iter().take(count_of_words / 2) {
-        frequent_half[*word as usize] = true;
+    let mut frequency_rank: Vec<u32> = vec![0; count_of_words];
+    for (rank, word) in by_frequency.iter().enumerate() {
+        frequency_rank[*word as usize] = rank as u32;
     }
     println!(
-        "VOCABULARY|{count_of_words} distinct words in the corpus|chance for top-1 is 1 in {count_of_words}|the frequent half is the {} most frequent words|measured",
-        count_of_words / 2
+        "VOCABULARY|{count_of_words} distinct words in the corpus|chance for top-1 is 1 in {count_of_words}|the most frequent word appears {} times|measured",
+        frequency[by_frequency[0] as usize]
     );
 
-    // M
+    // the count
     let started = std::time::Instant::now();
     let mut pairs: HashMap<u64, u32> = HashMap::new();
     for pair in train_words.windows(2) {
@@ -1280,11 +1245,8 @@ pub fn run() {
         *pairs.entry(key).or_insert(0) += 1;
     }
     let mut rows: Vec<Vec<(u32, u32)>> = vec![Vec::new(); count_of_words];
-    let mut row_total: Vec<u64> = vec![0; count_of_words];
     for (key, count) in &pairs {
-        let at = (key >> 32) as usize;
-        rows[at].push((*key as u32, *count));
-        row_total[at] += *count as u64;
+        rows[(key >> 32) as usize].push((*key as u32, *count));
     }
     let built = started.elapsed().as_secs_f64();
     println!(
@@ -1296,9 +1258,11 @@ pub fn run() {
     );
 
     let mut counts: Vec<u32> = vec![0; count_of_words];
-    let mut values: Vec<f64> = vec![0.0; count_of_words];
-    let mut ranks: [Vec<u32>; 4] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
-    let mut halves: [[Vec<u32>; 2]; 2] = [[Vec::new(), Vec::new()], [Vec::new(), Vec::new()]];
+    let mut ranks: [Vec<u32>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+    let mut differences: Vec<i64> = Vec::new();
+    let mut count_better = 0usize;
+    let mut count_worse = 0usize;
+    let mut count_level = 0usize;
     let mut scored = 0usize;
     let mut unranked = 0usize;
     let mut compared = 0u64;
@@ -1316,55 +1280,28 @@ pub fn run() {
                             counts[*column as usize] = *count;
                         }
                     }
-                    let total = if previous_word == unknown {
-                        0u64
-                    } else {
-                        row_total[previous_word as usize]
-                    };
                     let c_true = counts[target];
-                    let mut better = [0u32; 4];
+                    let mut better = 0u32;
                     for (k, count) in counts.iter().enumerate() {
                         if *count > c_true || (*count == c_true && k < target) {
-                            better[0] += 1;
+                            better += 1;
                         }
                         compared += 1;
                     }
-                    ranks[0].push(better[0] + 1);
-                    halves[0][usize::from(!frequent_half[target])].push(better[0] + 1);
-
-                    // variant 1: the count over the candidate's frequency, kept as a fraction
-                    let own = (c_true as u64, frequency[target].max(1) as u64);
-                    let mut better_first = 0u32;
-                    for (k, count) in counts.iter().enumerate() {
-                        let left = *count as u64 * own.1;
-                        let right = own.0 * frequency[k].max(1) as u64;
-                        if left > right || (left == right && k < target) {
-                            better_first += 1;
-                        }
+                    let unigram_rank = frequency_rank[target] + 1;
+                    let dictionary_rank = target as u32 + 1;
+                    let count_rank = better + 1;
+                    ranks[0].push(unigram_rank);
+                    ranks[1].push(dictionary_rank);
+                    ranks[2].push(count_rank);
+                    differences.push(unigram_rank as i64 - count_rank as i64);
+                    if count_rank < unigram_rank {
+                        count_better += 1;
+                    } else if count_rank > unigram_rank {
+                        count_worse += 1;
+                    } else {
+                        count_level += 1;
                     }
-                    ranks[1].push(better_first + 1);
-                    halves[1][usize::from(!frequent_half[target])].push(better_first + 1);
-
-                    // variant 2: divided by both, the context's diagonal being one number here
-                    for (k, count) in counts.iter().enumerate() {
-                        let first = *count as f64 / frequency[k].max(1) as f64;
-                        values[k] = first / (total.max(1) as f64);
-                    }
-                    let (rank_two, _) = softmax_rank(&values, target);
-                    ranks[2].push(rank_two);
-
-                    // variant 3: the log of variant 2, with the zeros placed below every positive
-                    for (k, count) in counts.iter().enumerate() {
-                        values[k] = if *count == 0 {
-                            NO_COUNT
-                        } else {
-                            (*count as f64).ln()
-                                - (frequency[k].max(1) as f64).ln()
-                                - (total.max(1) as f64).ln()
-                        };
-                    }
-                    let (rank_three, _) = softmax_rank(&values, target);
-                    ranks[3].push(rank_three);
                     scored += 1;
                 }
                 None => unranked += 1,
@@ -1379,13 +1316,8 @@ pub fn run() {
         unranked,
         count_of_words
     );
-    let names = [
-        "count_control",
-        "divided_by_candidate_frequency",
-        "divided_by_both",
-        "log_of_both",
-    ];
-    for f in 0..4 {
+    let names = ["unigram_floor", "dictionary_floor", "count_reference"];
+    for f in 0..3 {
         let mut sorted = ranks[f].clone();
         sorted.sort_unstable();
         let n = sorted.len().max(1);
@@ -1405,23 +1337,15 @@ pub fn run() {
             count_of_words
         );
     }
-    for (f, half_ranks) in halves.iter().enumerate() {
-        for (half, list) in half_ranks.iter().enumerate() {
-            let mut sorted = list.clone();
-            sorted.sort_unstable();
-            let n = sorted.len();
-            let median = if n == 0 { 0 } else { sorted[n / 2] };
-            println!(
-                "HALVES|{}|{}|{n} positions|median rank {median}|measured",
-                names[f],
-                if half == 0 {
-                    "true word in the frequent half"
-                } else {
-                    "true word in the rare half"
-                }
-            );
-        }
-    }
+    differences.sort_unstable();
+    let n = differences.len().max(1);
+    let difference_mean = differences.iter().map(|d| *d as f64).sum::<f64>() / n as f64;
+    let difference_median = differences[differences.len() / 2];
+    let big = differences.iter().filter(|d| **d > 1_000).count();
+    let small = differences.iter().filter(|d| **d >= -1_000 && **d <= 1_000).count();
+    println!(
+        "GAP|the count beats the unigram floor at {count_better} of {scored} positions, loses to it at {count_worse} and ties at {count_level}|the mean of (floor rank minus count rank) is {difference_mean:.1} and its median is {difference_median}|{big} positions are more than 1,000 ranks better than the floor and {small} are within 1,000 either way|measured"
+    );
     println!(
         "COST|{compared} comparisons over {scored} positions in {:.1} s including {} s for M|measured",
         spent, built
