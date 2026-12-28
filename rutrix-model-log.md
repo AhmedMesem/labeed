@@ -211,7 +211,13 @@ number and the verdict. New experiments are appended here; this file is not repl
   12.0, 6; the switch identical to the count because the frequency regime decides **0** of the 1,109. The three
   200-character generations all collapse into `الَالَالَا` repeated: **4** tokens, **1** of them a corpus word,
   the single letter `ه`. None of these numbers is comparable with the word numbers.
-- **Repo state:** `main` at `3efc1a7` when this entry was written; every experiment leaves as a patch
+- **The cleanup (entry 49): the rule is 501 lines, the losing experiments were 3,028.** Three parts left: the
+  encoder, the heart (the count matrix and the two-regime rule in one definition) and the decoder, driven by
+  `run` and `roundtrip`. 3,529 lines before, 501 after, 86 per cent deleted; 15 tests before, 3 after, one per
+  part. The cleaned build reproduces the switch **22/45/69/105**, mean **16,055.2**, median **299** number for
+  number, the count 21/42/60/87 and the floor 4/14/50/96 unchanged, the split 70/109 with 27 empty rows, and
+  the round trip 2,102,362 of 2,102,362 words.
+- **Repo state:** `main` at `0b3f2b2` when this entry was written; every experiment leaves as a patch
   against the main it was measured on, and the tree is returned to it. No branches are kept.
 
 ## Entries
@@ -1426,3 +1432,35 @@ also adds less than it did at the word level: 14 positions at top-1 (240 against
 against 666), against a chance of 1 in 117, so most of the character-level accuracy is the frequency alone.
 The second regime never fires here - 0 of 1,109 - because with 3,362 non-zero pairs over 117 characters the
 previous character's row is never empty, so the switch has nothing to add at this level.
+
+### 49. The cleanup: three parts and nothing else
+Rule: the code is stripped to the three parts the line needs and every experiment that lost is deleted. Kept:
+the **encoder** (text to numbers: `point_of_char` and `word_points`), the **heart** (the count matrix, the
+frequency table and the two-regime rule, the rule itself in one definition, `two_regime_rank`), and the
+**decoder** (`decode_word`, driven by the `roundtrip` command). Deleted: the ring and the dual arithmetic, the
+spiral, the set operations, the chamfer distance and its tests, the checks module, the plain counts module, the
+scaling curve, the trigram table, the loop of base three, the class tie-break, the factorization signature, the
+generalized signature, the slope and the epsilon tie, the character level and its generation, the confidence, the
+integer square root, the power-law fit, the ten-word overlap, the word hash, and the word generation. The log
+keeps every one of them with its numbers; the code keeps only what won. Built on `main` `0b3f2b2`.
+Number: **3,529 lines before, 501 after: 3,028 lines deleted, 86 per cent of the file.** Where they were: the
+ring and the dual arithmetic with their tests **167** lines, the representation's spiral, set operations and
+chamfer **272**, the chamfer's tests **51**, the old representation tests **96**, the checks module **257**, the
+plain counts module **220**, and the model's experiments **2,457**, the character level's 203 of them - and
+**250** of those lines survived as the heart. Tests: **15 before, 3 after**, and each of the three protects one
+part: `a_point_returns_its_character_and_its_position` protects the encoder (a point carries the character's
+number and its place, and decodes back to the character); `a_word_comes_back_from_its_points` protects the
+decoder (a whole word, one with a doubled character and one with a diacritic, comes back from its points);
+`the_row_is_ranked_above_the_frequency` protects the heart (the two regimes on a hand-built row: the count
+inside the row, the frequency outside it below the row, one number). The reproduced numbers, from the cleaned
+build on the same slice: **switch top-1 22, top-10 45, top-100 69, top-1000 105, mean 16,055.2, median 299** -
+entry 40's numbers, number for number; the count **21/42/60/87**, mean 55,047.2, median 1,342 and the floor
+**4/14/50/96**, 19,155.6, 848 are unchanged too, and the split is **70** in the row and **109** outside, **27**
+empty rows, the count better than the floor at **64** inside the row and worse at **94** outside. The round trip:
+**2,102,362 words** of the corpus, **2,102,362 came back exactly**. Cost: 193,513,857 comparisons over the 179
+positions, **1,081,083 comparisons and operations per position**, three passes over the vocabulary, 0.3 s.
+Verdict: **the winning rule is 501 lines and the losing experiments were 3,028** - 86 per cent of the file was
+measurement that answered a question and was then answered. Nothing is lost from the record: the log holds every
+number with the slice it was measured on, so a later reader can rebuild any experiment from its entry. What is
+left is the three parts and the two commands that drive them, and the cleaned build gives the winning rule's
+numbers exactly, which is the check that the deletion took nothing the rule needs.
