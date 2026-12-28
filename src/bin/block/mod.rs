@@ -828,14 +828,18 @@ fn forward(net: &Net, codes: &[u32], prior: Option<&[f64]>) -> Cache {
     for cycle in 0..net.cycles {
         let before = state.clone();
         let only = net.mode;
-        for mode in [1usize, 0, 2, 3, 1] {
+        // **The cycle is eight steps and the closing one is the fifth mode.** A cycle pushes eight steps, and the
+        // closing 3D step is the last of the five modes; the condition below used to ask `steps.len() % 5 == 4`, which
+        // is a position inside the cycle and not the end of it, so the step that was meant to read the state read the
+        // window in the first cycle and the answer moved from cycle to cycle.
+        for (place, mode) in [1usize, 0, 2, 3, 1].into_iter().enumerate() {
             if let Some(one) = only
                 && mode != one
             {
                 continue;
             }
             let (from, to) = mode_range(mode, net.cells, net.split);
-            let back_to_three = mode == 1 && only.is_none() && steps.len() % 5 == 4;
+            let back_to_three = mode == 1 && only.is_none() && place == 4;
             match mode {
                 0 => {
                     let held = state.clone();
@@ -1810,7 +1814,13 @@ fn price(
                 }
             }
         }
-        if !whole {
+        // **The same window the model never saw.** `CLEAN=1` was checked in `price_without_prior` and not here, so a
+        // run priced with the prior on counted every position including the ones the model was trained on, and its
+        // `skipped` was zero however much of the eval the training text covered.
+        let seen = CLEAN_WINDOWS
+            .get()
+            .is_some_and(|windows| windows.contains(&window_hash(&win)));
+        if !whole || seen {
             skipped += 1;
         } else if let Some(target) = codes[at + 1] {
             let prior = teacher.distribution(flat, at + 1);
@@ -1820,7 +1830,7 @@ fn price(
             measured += 1;
             let mut better = 0usize;
             for (symbol, chance) in p.iter().enumerate() {
-                if symbol != target as usize && *chance > p[target as usize] {
+                if beaten(symbol, *chance, target as usize, p[target as usize]) {
                     better += 1;
                 }
             }
@@ -1831,6 +1841,13 @@ fn price(
         at += sample.max(1);
     }
     (bits, measured, picks, skipped, began.elapsed().as_secs_f64())
+}
+
+/// **A tie is not a win.** `top-1` counted a symbol as beaten only when it was strictly less likely, so a uniform
+/// distribution scored a hundred per cent on every position. The pick is the most likely symbol and the smaller index
+/// when two are equally likely, which is how `rutrix.rs` breaks the same tie, so the two files count the same thing.
+fn beaten(symbol: usize, chance: f64, target: usize, at_target: f64) -> bool {
+    symbol != target && (chance > at_target || (chance == at_target && symbol < target))
 }
 
 /// The mixture's own price on the same eval positions, so the block's number stands beside the baseline it is measured
@@ -1857,7 +1874,13 @@ fn teacher_price(
     let mut at = window;
     while at + 1 < codes.len() {
         let from = (at + 1).saturating_sub(reach);
-        if (from..=at + 1).all(|i| shown[i]) {
+        // **The mixture is priced on the block's own positions.** Its window is the block's window, and a position the
+        // block skipped is a position the mixture is not measured on: two numbers over two position sets are not a
+        // comparison, and `CLEAN=1` was only skipping them on one side.
+        let seen = CLEAN_WINDOWS.get().is_some_and(|windows| {
+            windows.contains(&window_hash(&plain[at + 1 - window..=at]))
+        });
+        if (from..=at + 1).all(|i| shown[i]) && !seen {
             let mix = teacher.distribution(&plain, at + 1);
             let target = plain[at + 1] as usize;
             bits += -mix[target].max(1e-30).log2();
@@ -1865,7 +1888,7 @@ fn teacher_price(
             let better = mix
                 .iter()
                 .enumerate()
-                .filter(|(symbol, chance)| *symbol != target && **chance > mix[target])
+                .filter(|(symbol, chance)| beaten(*symbol, **chance, target, mix[target]))
                 .count();
             if better == 0 {
                 picks += 1;
@@ -2081,7 +2104,7 @@ fn price_without_prior(
             measured += 1;
             let mut better = 0usize;
             for (symbol, chance) in p.iter().enumerate() {
-                if symbol != target as usize && *chance > p[target as usize] {
+                if beaten(symbol, *chance, target as usize, p[target as usize]) {
                     better += 1;
                 }
             }
@@ -2148,7 +2171,10 @@ pub fn run() {
     // are bounded by this number and not by how many times the cycle is repeated.
     // **The cut covers the cycle.** A cycle is five steps, so `KEPT=8` with two cycles left the second cycle outside
     // the backward pass and its steps carried no gradient at all: the run trained half a block and priced all of it.
-    let per_cycle = if std::env::var("MODE").is_ok() { 1 } else { 5 };
+    // **A cycle is eight steps.** The five modes push eight: the 2D, 4D and 5D steps push a hop and a second step each.
+    // `kept` is counted in steps and the backward pass stops after it, so a cycle counted as five cut the first cycle's
+    // gradient short by three steps at `CYCLES=2`, which is the cut this line exists to prevent.
+    let per_cycle = if std::env::var("MODE").is_ok() { 1 } else { 8 };
     let kept = number("KEPT", 8).max(1).max(per_cycle * cycles);
     // **The clip.** The gradient's norm is cut at this value before the step, so one position cannot
     // move the weights by more than the clip allows.
@@ -3210,6 +3236,25 @@ mod tests {
             let worst = probe(&net, &name, &g.e, |n, i, d| n.e[i] += d);
             assert!(worst < 1e-5, "mode {mode}: the worst relative gap is {worst:.3e}");
         }
+    }
+
+    /// **A tie is not a win.** The top-1 count asked whether any symbol was strictly more likely than the target, so a
+    /// distribution with no favourite scored a hundred per cent on every position. The pick is the most likely symbol and
+    /// the smaller index when two are equal, which is `rutrix.rs`'s rule, so a uniform alphabet over five symbols picks
+    /// the target on the one position where it is the first and not on the other four.
+    #[test]
+    fn a_tie_is_not_a_win() {
+        let uniform = [0.2f64; 5];
+        let picks = (0..5)
+            .filter(|target| {
+                !(0..5).any(|symbol| beaten(symbol, uniform[symbol], *target, uniform[*target]))
+            })
+            .count();
+        assert_eq!(picks, 1, "a uniform alphabet over five symbols picks the target once, not five times");
+        assert!(beaten(0, 0.5, 1, 0.5), "a tie at the smaller index beats the target");
+        assert!(!beaten(3, 0.5, 1, 0.5), "a tie at the larger index does not");
+        assert!(beaten(2, 0.51, 1, 0.5), "a strictly more likely symbol beats the target");
+        assert!(!beaten(1, 0.9, 1, 0.5), "the target is not its own rival");
     }
 
     /// The price before any learning is the uniform price exactly, which is what the first line of
