@@ -233,9 +233,16 @@ number and the verdict. New experiments are appended here; this file is not repl
   and top-1 **5**, so the count earns **1.7974** bits and the pick. The chain with two words of context:
   **11.4211** bits, top-1 **23**, median **234** — 0.1086 better than Kneser-Ney and level with the count on the
   pick — at **721,790** operations per position, 720,722 of them the vocabulary pass.
-- **Repo state:** `main` at `09017ca` when this entry was written, which carries entry 50's matrix and
-  Kneser-Ney (PR #121); entry 51's patch is against it. Every experiment leaves as a patch against the main it
-  was measured on, and the tree is returned to it. No branches are kept.
+- **The contract and the dimensions (entry 52): each level written as one contract, and the gain per level
+  collapses by 13.4 times.** `p(w | c) = M_c^w · q_w ÷ Z` with `M_c^w` the count in the context's row capped by
+  the level's discount, `q_w` the prior the level below gives the word, and `Z` the row's total. Level 1:
+  **11.5297** bits, top-1 21, median 234, **361,423** operations per position. Level 2: **11.4211**, 23, 234,
+  0.1087 better, **721,790**. Level 3: **11.4130**, 23, 234, 0.0081 better, **1,082,151**. The step falls by
+  13.4 times per dimension, so everything beyond level 3 together is worth about **0.0088** bits, and each level
+  costs one more pass over the vocabulary.
+- **Repo state:** `main` at `32df1835` when this entry was written, which carries entries 50 and 51 (PR #121
+  and #122); entry 52's patch is against it. Every experiment leaves as a patch against the main it was measured
+  on, and the tree is returned to it. No branches are kept.
 
 ### 51. The blend, the discount and the backoff, and two words of context
 Rule: stated before measuring, all three on the same 179 positions, the same slice, eval and seed as entry 50.
@@ -267,6 +274,36 @@ against 21 and the median unchanged at 234, so the sharper pair distribution buy
 costing either. Its price is the second level of counting: 1,235,742 rows and 1,669,327 cells on top of the
 1,235,743 cells of the one-word matrix, and the vocabulary pass that dominates the 721,790 operations per
 position.
+
+### 52. The contract at each level, and the gain of each dimension
+Rule: stated before measuring. The model is one contract, and a level is one instance of it:
+`p(w | c) = M_c^w · q_w ÷ Z`, where `M_c^w` is the weight the context's row gives the word - its count in the
+row, capped from below at zero by that level's discount - plus the share of the mass the cap removes, that share
+being the discount times the row's cell count over the row's total, times the prior `q_w` the level below gives
+the word; and `Z` is the row's total, which is what makes the weights sum to one over the vocabulary. Level one's
+prior is the word's appearance share of the corpus's cells, so the chain is: appearance, then the row of the word
+before, then the row of the two words before, then the row of the three. Each level's discount is measured on
+that level's own cells, once over once plus twice twice. Each level is written as its own call in the code, so
+adding a word of context adds one row and one call and nothing else. Same slice, eval, seed and the 179
+positions, on `09017ca`.
+Number: the levels - **level 1**: 360,361 rows, 1,235,743 cells, 1,048,621 seen once and 100,594 seen twice,
+discount **0.839025**, giving **11.5297** bits, top-1 **21**, median rank **234**, at **361,423** operations per
+position. **Level 2**: 1,235,742 rows, 1,669,327 cells, 1,536,052 seen once and 81,856 seen twice, discount
+**0.903685**, giving **11.4211** bits, top-1 **23**, median **234**, at **721,790** operations. **Level 3**:
+1,669,326 rows, 1,831,675 cells, 1,735,098 seen once and 61,829 seen twice, discount **0.933473**, giving
+**11.4130** bits, top-1 **23**, median **234**, at **1,082,151** operations. The steps: **0.1087** bits for the
+second word, **0.0081** for the third, a factor of **13.4** between them. The three levels hold 4,736,745 cells.
+Verdict: **the dimensions are exhausted.** The second word is worth 0.1087 bits and the third 0.0081, so at the
+same ratio the fourth is about 0.0006 and the fifth about 0.00005, and every dimension after the third together
+is worth about **0.0088** bits - less than a hundredth of a bit per word. The cost does not fall with it: each
+level adds a pass over the whole vocabulary, 360,361 operations, plus its row, so the price per level stays flat
+or doubles while the gain divides by thirteen. On `J = H·N + 8·V` this is decisive: the corpus is 23,900,000
+bytes over 2,102,362 words, 11.37 bytes a word, so the third level's 0.0081 bits is 0.000712 bits a byte and
+17,020 bits over the corpus, 2,128 bytes, against 1,831,675 cells of table - 7,326,700 bytes even at four bytes
+a cell. The second level: 0.00956 bits a byte, 228,500 bits, 28,562 bytes, against 1,669,327 cells. **Each added
+dimension raises J, and only the first level pays for itself.** The two-word number is the same 11.4211 that
+entry 51's chain printed from a different construction of the same table, which is the check that the contract
+and the chain agree.
 
 ## Entries
 
