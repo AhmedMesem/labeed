@@ -132,6 +132,31 @@ fn outer_add(dw: &mut [f64], dy: &[f64], x: &[f64], inn: usize) {
     }
 }
 
+/// **A symbol as a point of the Eisenstein integers.** The index is written as a pair `(a, b)` and the pair is the number
+/// `a + b*w` with `w` the third root of unity, so the two integers are exact and the map back is the same arithmetic
+/// backwards: `index = a + 64 * b`. The four numbers the network reads are the pair, the pair's norm `a*a + a*b + b*b`, and
+/// the angle the point makes with the axis, which is the argument of `a + b*w` in the plane where `w` is `-1/2 + i*3^(1/2)/2`.
+fn eisenstein(index: usize) -> [f64; 4] {
+    let a = (index % 64) as f64;
+    let b = (index / 64) as f64;
+    let norm = a * a + a * b + b * b;
+    let angle = (b * 0.866_025_403_784_438_6).atan2(a - 0.5 * b);
+    [a, b, norm, angle]
+}
+
+/// The same map backwards, so the encoding is a relabelling and not a loss.
+fn eisenstein_index(a: usize, b: usize) -> usize {
+    a + 64 * b
+}
+
+/// Which way a symbol enters the network: the learned table, the Eisenstein point, or the point added to the table.
+#[derive(Clone, Copy, PartialEq)]
+enum Source {
+    Table,
+    Point,
+    Both,
+}
+
 /// The alphabet of the training text and both texts in it, with a symbol the training never showed left out of the price
 /// rather than priced on a symbol the model cannot see.
 fn encode(train: &[u8], eval: &[u8]) -> (Vec<char>, Vec<u32>, Vec<Option<u32>>) {
@@ -189,6 +214,8 @@ struct Model {
     seq: usize,
     alphabet: usize,
     emb: Vec<f64>,
+    proj: Vec<f64>,
+    source: Source,
     head: Vec<f64>,
     gf: Vec<f64>,
     bf: Vec<f64>,
@@ -224,8 +251,26 @@ struct Cache {
     inv_f: Vec<f64>,
 }
 
+/// The model's shape, so the constructor is three arguments and a run's settings are one object.
+struct Shape {
+    d: usize,
+    heads: usize,
+    layers: usize,
+    ff: usize,
+    seq: usize,
+    alphabet: usize,
+}
+
 impl Model {
-    fn new(d: usize, heads: usize, layers: usize, ff: usize, seq: usize, alphabet: usize, seed: u64) -> Model {
+    fn new(shape: Shape, seed: u64, source: Source) -> Model {
+        let Shape {
+            d,
+            heads,
+            layers,
+            ff,
+            seq,
+            alphabet,
+        } = shape;
         let scale = 1.0 / (d as f64).sqrt();
         let mut block = Vec::new();
         for l in 0..layers {
@@ -254,7 +299,17 @@ impl Model {
             ff,
             seq,
             alphabet,
-            emb: (0..alphabet * d).map(|i| spark(seed, 1, i) * 0.1).collect(),
+            emb: if source == Source::Point {
+                Vec::new()
+            } else {
+                (0..alphabet * d).map(|i| spark(seed, 1, i) * 0.1).collect()
+            },
+            proj: if source == Source::Table {
+                Vec::new()
+            } else {
+                (0..d * 4).map(|i| spark(seed, 8, i) * 0.1).collect()
+            },
+            source,
             head: (0..alphabet * d).map(|i| spark(seed, 2, i) * scale).collect(),
             gf: vec![1.0; d],
             bf: vec![0.0; d],
@@ -265,6 +320,7 @@ impl Model {
 
     fn weights(&self) -> usize {
         self.emb.len()
+            + self.proj.len()
             + self.head.len()
             + self.gf.len()
             + self.bf.len()
@@ -284,7 +340,7 @@ impl Model {
 
     /// Every parameter as one list of slices, so AdamW and the gradient check walk the model once.
     fn fields(&self) -> Vec<&Vec<f64>> {
-        let mut out = vec![&self.emb, &self.head, &self.gf, &self.bf];
+        let mut out = vec![&self.emb, &self.proj, &self.head, &self.gf, &self.bf];
         for l in &self.block {
             out.extend([
                 &l.wq, &l.wk, &l.wv, &l.wo, &l.g1, &l.b1, &l.w1, &l.c1, &l.w2, &l.c2, &l.g2, &l.b2,
@@ -294,7 +350,7 @@ impl Model {
     }
 
     fn fields_mut(&mut self) -> Vec<&mut Vec<f64>> {
-        let mut out = vec![&mut self.emb, &mut self.head, &mut self.gf, &mut self.bf];
+        let mut out = vec![&mut self.emb, &mut self.proj, &mut self.head, &mut self.gf, &mut self.bf];
         for l in &mut self.block {
             out.extend([
                 &mut l.wq, &mut l.wk, &mut l.wv, &mut l.wo, &mut l.g1, &mut l.b1, &mut l.w1, &mut l.c1,
@@ -312,8 +368,20 @@ impl Model {
         let root = (dh as f64).sqrt();
         let mut x: Vec<f64> = Vec::with_capacity(seq * d);
         for (p, code) in codes.iter().enumerate() {
+            let point = eisenstein(*code as usize);
             for i in 0..d {
-                x.push(self.emb[*code as usize * d + i] + self.pos[p * d + i]);
+                let mut value = self.pos[p * d + i];
+                if self.source != Source::Point {
+                    value += self.emb[*code as usize * d + i];
+                }
+                if self.source != Source::Table {
+                    value += self.proj[i * 4..i * 4 + 4]
+                        .iter()
+                        .zip(point.iter())
+                        .map(|(w, v)| w * v)
+                        .sum::<f64>();
+                }
+                x.push(value);
             }
         }
         let mut caches = Vec::new();
@@ -460,6 +528,7 @@ struct LayerGrad {
 
 struct Grads {
     emb: Vec<f64>,
+    proj: Vec<f64>,
     head: Vec<f64>,
     gf: Vec<f64>,
     bf: Vec<f64>,
@@ -470,6 +539,7 @@ impl Grads {
     fn zeros(model: &Model) -> Grads {
         Grads {
             emb: vec![0.0; model.emb.len()],
+            proj: vec![0.0; model.proj.len()],
             head: vec![0.0; model.head.len()],
             gf: vec![0.0; model.gf.len()],
             bf: vec![0.0; model.bf.len()],
@@ -495,7 +565,7 @@ impl Grads {
     }
 
     fn fields(&self) -> Vec<&Vec<f64>> {
-        let mut out = vec![&self.emb, &self.head, &self.gf, &self.bf];
+        let mut out = vec![&self.emb, &self.proj, &self.head, &self.gf, &self.bf];
         for l in &self.block {
             out.extend([
                 &l.wq, &l.wk, &l.wv, &l.wo, &l.g1, &l.b1, &l.w1, &l.c1, &l.w2, &l.c2, &l.g2, &l.b2,
@@ -690,8 +760,16 @@ fn loss_and_grads(model: &Model, codes: &[u32]) -> (f64, usize, Grads) {
         dx = dxin;
     }
     for (p, code) in codes[..seq].iter().enumerate() {
+        let point = eisenstein(*code as usize);
         for i in 0..d {
-            g.emb[*code as usize * d + i] += dx[p * d + i];
+            if model.source != Source::Point {
+                g.emb[*code as usize * d + i] += dx[p * d + i];
+            }
+            if model.source != Source::Table {
+                for (k, value) in point.iter().enumerate() {
+                    g.proj[i * 4 + k] += dx[p * d + i] * value;
+                }
+            }
         }
     }
     (bits / counted.max(1) as f64, counted, g)
@@ -829,7 +907,7 @@ fn generate(model: &Model, prompt: &[u32], count: usize, temperature: f64, seed:
 
 /// The name of a field by the index `Grads::fields` gives it: four at the top and twelve a layer.
 fn field_name(index: usize) -> String {
-    const TOP: [&str; 4] = ["emb", "head", "gf", "bf"];
+    const TOP: [&str; 5] = ["emb", "proj", "head", "gf", "bf"];
     const LAYER: [&str; 12] = [
         "wq", "wk", "wv", "wo", "g1", "b1", "w1", "c1", "w2", "c2", "g2", "b2",
     ];
@@ -849,6 +927,8 @@ fn clone_model(model: &Model) -> Model {
         seq: model.seq,
         alphabet: model.alphabet,
         emb: model.emb.clone(),
+        proj: model.proj.clone(),
+        source: model.source,
         head: model.head.clone(),
         gf: model.gf.clone(),
         bf: model.bf.clone(),
@@ -876,17 +956,18 @@ fn clone_model(model: &Model) -> Model {
 
 /// One weight of the model, by the same index `fields` uses.
 fn touch(model: &mut Model, index: usize, at: usize, by: f64) {
-    if index < 4 {
+    if index < 5 {
         match index {
             0 => model.emb[at] += by,
-            1 => model.head[at] += by,
-            2 => model.gf[at] += by,
+            1 => model.proj[at] += by,
+            2 => model.head[at] += by,
+            3 => model.gf[at] += by,
             _ => model.bf[at] += by,
         }
         return;
     }
-    let layer = (index - 4) / 12;
-    let which = (index - 4) % 12;
+    let layer = (index - 5) / 12;
+    let which = (index - 5) % 12;
     let l = &mut model.block[layer];
     match which {
         0 => l.wq[at] += by,
@@ -1025,7 +1106,23 @@ pub fn run() {
     });
     let (symbols, train_codes, eval_codes) = encode(&corpus, &eval);
     let alphabet = symbols.len();
-    let mut model = Model::new(d, heads, layers, ff, seq, alphabet, seed);
+    let source = match std::env::var("ARM").as_deref() {
+        Ok("point") => Source::Point,
+        Ok("both") => Source::Both,
+        _ => Source::Table,
+    };
+    let mut model = Model::new(
+        Shape {
+            d,
+            heads,
+            layers,
+            ff,
+            seq,
+            alphabet,
+        },
+        seed,
+        source,
+    );
     println!(
         "SETTINGS|corpus {corpus_path} sha {} {} bytes|eval {eval_path} sha {} {} bytes|d {d}|heads {heads}|layers {layers}|ff {ff}|seq {seq}|steps {steps}|rate {rate}|wd {decay}|seed {seed}|adamw|clip {clip}|measured",
         crate::model::sha256(&corpus),
@@ -1034,10 +1131,31 @@ pub fn run() {
         eval.len()
     );
     println!(
-        "SHAPE|alphabet {alphabet}|log2 {:.4}|weights {}|of which attention and feed-forward {}|measured",
+        "SHAPE|alphabet {alphabet}|log2 {:.4}|weights {}|of which attention and feed-forward {}|arm {}|measured",
         (alphabet as f64).log2(),
         model.weights(),
-        model.weights() - model.emb.len() - model.head.len()
+        model.weights() - model.emb.len() - model.head.len(),
+        match source {
+            Source::Table => "table",
+            Source::Point => "point",
+            Source::Both => "both",
+        }
+    );
+    // The encoding is a relabelling: every index of the alphabet comes back from its pair, and the run says so.
+    let mut back = 0usize;
+    for index in 0..alphabet {
+        let point = eisenstein(index);
+        if eisenstein_index(point[0] as usize, point[1] as usize) == index {
+            back += 1;
+        }
+    }
+    println!(
+        "ENCODING|{back} of {alphabet} indices come back from their pair|arm {}|measured",
+        match source {
+            Source::Table => "table",
+            Source::Point => "point",
+            Source::Both => "both",
+        }
     );
     let slice = eval_codes.len().min(eval_chars);
     let (init_bits, init_positions, init_seconds) = price(&model, &eval_codes[..slice], sample);
@@ -1128,13 +1246,35 @@ pub fn run() {
 mod tests {
     use super::*;
 
+    /// The encoding is a relabelling: every index comes back from its pair.
+    #[test]
+    fn the_point_comes_back_from_its_pair() {
+        for index in 0..255usize {
+            let point = eisenstein(index);
+            let back = eisenstein_index(point[0] as usize, point[1] as usize);
+            assert_eq!(back, index, "index {index} came back as {back}");
+        }
+        println!("TEST|the pair of 255 indices comes back to the index|measured");
+    }
+
     /// A tiny model on a tiny text, priced and differentiated. The analytic gradient of every group is compared with a
     /// central difference on the same window, and both lengths are printed: a group whose numeric length is zero is a
     /// group the price does not read, and a comparison of zero with zero is not a test.
     #[test]
     fn the_gradient_of_every_group_is_the_numeric_one() {
         let text: Vec<u32> = (0..64).map(|i| ((i * 7) % 5) as u32).collect();
-        let model = Model::new(4, 2, 2, 8, 8, 5, 3);
+        let model = Model::new(
+            Shape {
+                d: 4,
+                heads: 2,
+                layers: 2,
+                ff: 8,
+                seq: 8,
+                alphabet: 5,
+            },
+            3,
+            Source::Both,
+        );
         let codes = &text[..9];
         let (loss, counted, g) = loss_and_grads(&model, codes);
         println!("TEST|loss {loss:.6} bits on {counted} positions|weights {}|measured", model.weights());

@@ -3803,3 +3803,12 @@ both layers matches its own numeric derivative to 1e-9.
 **The walk again, from zero, on the fixed seeds.** `D=64`, two layers, four heads, `FF=256`, `RATE=1e-3`, `WARM=200`,
 `SCHEDULE_STEPS=21000`, 7,936 positions of the eval: 7.0840 before any training, 3.7626 at seven thousand, 3.5127 at
 fourteen, 3.3932 at twenty-one. The numbers of the broken seeds (3.7376, 3.6461, 3.5301) are void.
+
+**The symbol as a point of the Eisenstein integers.** `ARM=point` replaces the learned table with a map from the index to
+the pair `(a, b)` with `index = a + 64 * b`, and the four numbers the network reads are `a`, `b`, the norm `a*a + a*b + b*b`
+and the angle of `a + b*w` in the plane. `ARM=both` adds the point's projection to the table and `ARM=table` is the table
+alone. The map back is the same arithmetic, and the run prints it: `ENCODING|255 of 255 indices come back from their pair`.
+The gradient of the projection is checked with every other group, element by element: on a window of nine codes `proj` reads
+3.148540e0 numeric against 3.148540e0 analytic in the `both` arm and 3.380823e0 against 3.380823e0 in the `point` arm.
+The price before any training on the clean ground, `D=64`, two layers, four heads: 8.2227 with both and 8.2226 with the
+point alone, against `log2(255)` 7.9944.
