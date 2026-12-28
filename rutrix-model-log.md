@@ -262,8 +262,13 @@ number and the verdict. New experiments are appended here; this file is not repl
   single bit of information and not a letter: 2,080,937 spaces and 21,424 newlines in the corpus, 10,049 and 48 in
   the eval. Priced from the corpus's counts the eval's 10,097 separators cost **465.9** bits, not 26,831.8, and the
   whole eval is **152,769.3 bits over 100,000 bytes, 1.5277 bits a byte**.
-- **Repo state:** `main` at `f1722f68` when this entry was written, which carries entries 50 to 53 (PR #121 to
-  #125); entries 54 to 56's patches are against it. Every experiment leaves as a patch against the main it was
+- **The bit as the symbol (entry 58): 1.6893 bits a byte at forty-eight bits of context, and the counter still wins.**
+  The same tables priced two ways: the count against independence gives 4.3919 at thirty-two bits and never better than
+  4.19, the discounted count gives **2.0232 at 32, 1.7936 at 40, 1.6893 at 48 and 1.8733 at 64**, at 48 operations a
+  byte and 175,812,800 bytes of table at forty-eight. Against the counter's 1.5004 with 35,770,669 bytes: **the bit is
+  0.1889 worse with 4.9 times the table**.
+- **Repo state:** `main` at `7b06f49` when this entry was written, which carries entries 50 to 57; entry 58's patch
+  is against it. Every experiment leaves as a patch against the main it was
   measured on, and the tree is returned to it. No branches are kept.
 
 ### 51. The blend, the discount and the backoff, and two words of context
@@ -1725,3 +1730,28 @@ they were letters; priced as what they are, a single bit of information between 
 and the two models are within two per cent of each other on the same 100,000 bytes. **The word model is no longer losing
 on the boundary. What is left is the two thirds of the words it prices at 11.35 bits and the counter's eight bytes of
 context pricing the same text at 1.5004 without knowing what a word is.**
+
+
+### 58. The bit as the symbol
+Rule: stated before measuring. The alphabet is two, the context is the last `order` bits of the text read from the most
+significant bit of each byte, and the matrix's rows are the contexts with two columns. Two prices are measured on the
+same tables: the count against what independence predicts, `(c·N + R·C)/(2·R·N)` as in entry 50, and the discounted
+count, the count minus a discount measured on that level's own cells with the removed mass given back through the bit's
+own share. A context the corpus does not hold is priced by the bit's share. The table grows to the corpus's contexts and
+is bounded only by the machine's memory. Same slice, eval and seed; main `7b06f49`.
+Number: the count against independence: order 8 **5.5153**, 16 **4.6511**, 24 **4.5080**, 32 **4.3919**, 40 **4.2644**,
+48 **4.1915**, 64 **4.2148**. The discounted count on the same tables: order 8 4.1162 with the discount degenerate at
+**1.000000** (no cell of that level is seen twice, so the number is not to be trusted), 16 **2.4797** at 0.473034, 24
+**2.2189** at 0.479109, 32 **2.0232** at 0.537713, 40 **1.7936** at 0.575961, 48 **1.6893** at 0.601687, 64 **1.8733**
+at 0.622891. Contexts and table: 255 at order 8, 12,097 at 16, 90,951 at 24, 357,474 at 32, 1,113,064 at 40, 2,747,075
+at 48 and 11,939,549 at 64, which at sixty-four bytes a row is 16,320, 774,208, 5,820,864, 22,878,336, 71,236,096,
+175,812,800 and 764,131,136 bytes. The whole corpus is counted at every order. The work is six operations a bit, **48 a
+byte**, at every order.
+Verdict: **the formula was the ceiling, and the symbol is not the limit.** On the same table the count against
+independence loses more than a bit a bit: 4.3919 against 2.0232 at thirty-two bits, because with an alphabet of two the
+formula's answer for a row that always saw the same bit is `(1 + C/N)/2`, which costs a whole bit for a bit that is
+certain. The discounted count reaches **1.6893** at forty-eight bits and turns back at sixty-four, where the rows thin
+to one cell each. **The counter still wins: 1.5004 with 35,770,669 bytes against 1.6893 with 175,812,800** - 0.1889
+better for 4.9 times less table and 4.8 times fewer operations. The reason is counted, not argued: a byte keeps its
+eight bits in one row, so the counts pile up eight times faster on the same data, and a row that has seen a million
+bytes can say what a row of bits seen once cannot.
