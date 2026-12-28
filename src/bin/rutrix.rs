@@ -1831,10 +1831,6 @@ fn exp_scaled(y: i64, shift: u32, scale_shift: u32) -> u128 {
     value.max(0) as u128
 }
 
-/// The conjugate of a point: `w` becomes `w²`, which is `-1 - w`, so `a + b·w` becomes `(a - b) - b·w`.
-fn point_conjugate(point: (i64, i64)) -> (i64, i64) {
-    (point.0 - point.1, -point.1)
-}
 
 /// The row of the ring's softmax: the exponentials of the scores into `out`, and the sum of those exponentials as a point
 /// of the ring.
@@ -1844,31 +1840,27 @@ fn w_row(
     points: &[(i64, i64)],
     shift: u32,
     scale_shift: u32,
-    out: &mut [(u128, u128)],
-) -> (i64, i64) {
-    let mut best = (i64::MIN, i64::MIN);
-    let mut scores: Vec<(i64, i64)> = vec![(0, 0); out.len()];
+    out: &mut [u128],
+) -> u128 {
+    let mut scores: Vec<i64> = vec![0; out.len()];
+    let mut best = i64::MIN;
     for (symbol, point) in points.iter().enumerate() {
         let product = point_product(aggregate, *point);
-        let count = i64::from(counts[symbol]);
-        scores[symbol] = (product.0 * count, product.1 * count);
-        if scores[symbol].0 > best.0 {
-            best.0 = scores[symbol].0;
-        }
-        if scores[symbol].1 > best.1 {
-            best.1 = scores[symbol].1;
+        // the point's three coordinates sum to zero, and the score is the sum of their squares: the third coordinate is the
+        // negative of the other two as a coordinate of its own, not a sign, and the sum of squares is twice the metric
+        let third = -product.0 - product.1;
+        let squared = product.0 * product.0 + product.1 * product.1 + third * third;
+        scores[symbol] = squared.saturating_mul(i64::from(counts[symbol]));
+        if scores[symbol] > best {
+            best = scores[symbol];
         }
     }
-    let mut sum = (0u128, 0u128);
+    let mut sum: u128 = 0;
     for (symbol, score) in scores.iter().enumerate() {
-        out[symbol] = (
-            exp_scaled(score.0 - best.0, shift, scale_shift),
-            exp_scaled(score.1 - best.1, shift, scale_shift),
-        );
-        sum.0 += out[symbol].0;
-        sum.1 += out[symbol].1;
+        out[symbol] = exp_scaled(score - best, shift, scale_shift);
+        sum += out[symbol];
     }
-    (sum.0 as i64, sum.1 as i64)
+    sum
 }
 
 pub fn symbols_depth() {
@@ -2510,8 +2502,9 @@ pub fn symbols_depth() {
             });
         }
     }
-    // Law 17: the attention and the softmax on the eval - the score a multiplication, the exponential by repeated squaring,
-    // the normalisation a multiplication by the row's conjugate, and one integer denominator.
+    // Law 17: the attention and the softmax on the eval - the score is the metric of the ring's product times the row's
+    // count, the exponential is repeated squaring, and the price is the difference of the logarithms of the row's sum and the
+    // symbol's own exponential. No reciprocal, and no division at all.
     if std::env::var("W").map(|v| v == "1").unwrap_or(false) {
         let shift: u32 = std::env::var("SHIFT")
             .ok()
@@ -2519,9 +2512,8 @@ pub fn symbols_depth() {
             .unwrap_or(16);
         let scale_shift: u32 = 40;
         let points: Vec<(i64, i64)> = codes.iter().map(|code| point_of(*code as u32)).collect();
-        let mut out = vec![(0u128, 0u128); symbols];
+        let mut out = vec![0u128; symbols];
         let mut counts = vec![0u32; symbols];
-        let mut numerator = vec![0u128; symbols];
         let mut bits = 0.0f64;
         let mut measured = 0usize;
         let mut picks = 0usize;
@@ -2562,41 +2554,27 @@ pub fn symbols_depth() {
                 .last()
                 .and_then(|view| view_row(view, context, &mut counts));
             measured += 1;
-            let (sum, fell) = match row {
-                Some((row_total, _)) if row_total > 0 => (
-                    w_row(&counts, aggregate, &points, shift, scale_shift, &mut out),
-                    false,
-                ),
+            let sum = match row {
+                Some((row_total, _)) if row_total > 0 => {
+                    w_row(&counts, aggregate, &points, shift, scale_shift, &mut out)
+                }
                 _ => {
+                    floored += 1;
                     let frequency_counts: Vec<u32> =
                         frequency.iter().map(|count| *count as u32).collect();
-                    (
-                        w_row(&frequency_counts, aggregate, &points, shift, scale_shift, &mut out),
-                        true,
-                    )
+                    w_row(&frequency_counts, aggregate, &points, shift, scale_shift, &mut out)
                 }
             };
-            if fell {
-                floored += 1;
-            }
-            // the row's denominator is the norm of the sum, and every probability is the real part of the exponential's
-            // product with the conjugate: no reciprocal is taken anywhere, so the path divides nothing at all
-            let norm = point_metric(sum);
-            let conjugate = point_conjugate(sum);
-            for (symbol, exponential) in out.iter().enumerate() {
-                let product = point_product((exponential.0 as i64, exponential.1 as i64), conjugate);
-                numerator[symbol] = product.0.max(0) as u128;
-            }
-            let probability = numerator[target];
-            let cost = if probability > 0 {
-                (norm as f64).log2() - (probability as f64).log2()
+            let numerator = out[target];
+            let cost = if numerator > 0 && sum > 0 {
+                (sum as f64).log2() - (numerator as f64).log2()
             } else {
                 (symbols_total as f64).log2()
             };
             bits += cost;
             let mut best = 0usize;
-            for symbol in 1..numerator.len() {
-                if numerator[symbol] > numerator[best] {
+            for symbol in 1..out.len() {
+                if out[symbol] > out[best] {
                     best = symbol;
                 }
             }
@@ -2606,7 +2584,7 @@ pub fn symbols_depth() {
         }
         let priced = began.elapsed().as_secs_f64();
         println!(
-            "W|shift {shift}|the score is a multiplication in the ring|the exponential is repeated squaring at a fixed scale|the normalisation is a multiplication by the row's conjugate|the eval {:.4} bits a character|{:.4} bits a byte|top-1 {picks} of {measured}|{divisions} divisions for {measured} positions|{floored} positions fell back|{} positions a second|measured",
+            "W|shift {shift}|the score is the sum of squares of the product's three coordinates times the row's count|the exponential is repeated squaring at a fixed scale|the price is the difference of the logarithms of the row's sum and the symbol's own|the eval {:.4} bits a character|{:.4} bits a byte|top-1 {picks} of {measured}|{divisions} divisions for {measured} positions|{floored} positions fell back|{} positions a second|measured",
             bits / measured.max(1) as f64,
             bits / measured.max(1) as f64 * characters / bytes,
             (measured as f64 / priced.max(1e-9)) as u64
