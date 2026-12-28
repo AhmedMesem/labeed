@@ -242,6 +242,38 @@ fn exp_scaled(y: i64, shift: u32, scale_shift: u32) -> u128 {
     value.max(0) as u128
 }
 
+
+/// A dual number over the ring: a value and a part whose square is zero, so a product carries the derivative with it.
+#[derive(Clone, Copy, Default)]
+struct Dual {
+    value: (f64, f64),
+    part: (f64, f64),
+}
+
+/// The ring's product of two points.
+fn ring_product(one: (f64, f64), other: (f64, f64)) -> (f64, f64) {
+    (
+        one.0 * other.0 - one.1 * other.1,
+        one.0 * other.1 + one.1 * other.0 - one.1 * other.1,
+    )
+}
+
+impl Dual {
+    /// The product of two dual numbers: the values multiply, and the parts add through the rule `ε² = 0`.
+    fn times(self, other: Dual) -> Dual {
+        let value = ring_product(self.value, other.value);
+        let first = ring_product(self.part, other.value);
+        let second = ring_product(self.value, other.part);
+        Dual {
+            value,
+            part: (first.0 + second.0, first.1 + second.1),
+        }
+    }
+}
+
+/// The ring's unit that is a third of a turn: `ω = (0, 1)`, whose cube is one.
+const OMEGA: (f64, f64) = (0.0, 1.0);
+
 /// The weights of the second path, and the alphabet they are written in.
 struct Weights {
     index: HashMap<char, u32>,
@@ -494,18 +526,32 @@ pub fn learn() {
         }
         let next = *next as usize;
         if tensor_mode {
+            // The learning is a rotation and not an addition: the weight is turned by a third of a turn in the direction the
+            // derivative of the loss points. The derivative comes with the weight itself, as the dual part of the product.
             let base = next * square;
             for first in 0..alphabet {
-                let one = held_points[first];
+                let one = Dual {
+                    value: held_points[first],
+                    part: (1.0, 0.0),
+                };
                 let row = base + first * alphabet;
                 for second in first..alphabet {
-                    let other = held_points[second];
-                    let product = (
-                        one.0 * other.0 - one.1 * other.1,
-                        one.0 * other.1 + one.1 * other.0 - one.1 * other.1,
-                    );
-                    tensor[row + second].0 += product.0;
-                    tensor[row + second].1 += product.1;
+                    let other = Dual {
+                        value: held_points[second],
+                        part: (0.0, 0.0),
+                    };
+                    let product = one.times(other);
+                    let weight = tensor[row + second];
+                    // The derivative of the loss against this weight is the product's own part read on the weight; its sign
+                    // picks the direction, and the weight turns by ω or by ω² and never by an addition.
+                    let derivative = product.part.0 * weight.0 + product.part.1 * weight.1;
+                    tensor[row + second] = if derivative < 0.0 {
+                        ring_product(weight, OMEGA)
+                    } else if derivative > 0.0 {
+                        ring_product(weight, ring_product(OMEGA, OMEGA))
+                    } else {
+                        weight
+                    };
                 }
             }
         } else {
