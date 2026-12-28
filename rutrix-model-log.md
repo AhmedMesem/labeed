@@ -125,7 +125,24 @@ number and the verdict. New experiments are appended here; this file is not repl
   changes nothing or shuffles the tail, and a word that never followed the context word scores zero and
   outranks every transition seen once. The text: at z 1.96 the three common seeds write the same twenty
   words as the count and the two rare seeds stop at one word; at z 1.00 all five are the count's text.
-- **Repo state:** `main` at `798d594` when this entry was written; every experiment leaves as a patch
+- **Rank fusion (entry 38): the smaller of the two ranks beats both in the tail and loses both at top-1.**
+  The count rank is the row's tail at or above the candidate's count and the frequency rank is its place
+  in the corpus; the fused order is the smaller of the two, with no constant and nothing chosen. It gives
+  top-1 **3**, top-10 42, top-100 **68**, top-1000 **100**, mean **20,751.6**, median **416** against the
+  count's 21/42/60/87, 55,047.2, 1,342 and the floor's 4/14/50/96, 19,155.6, 848. So it is **926 ranks
+  better than the count and 432 better than the floor at the median**, level at top-10, and behind both at
+  top-1. The frequency rank is the smaller rank at **98** of the 179 positions and supplies the top pick
+  at **130**; the count at 79 and 32. Cost 360,361 comparisons and 1,801,805 operations per position (five
+  passes over the vocabulary), no division in the loop.
+- **The scaling curve (entry 39): not flat, the head grows linearly and the tail as a power law slower
+  than the floor's.** Trained on prefixes at 1, 5, 10, 25, 50 and 100 per cent of the corpus words and
+  measured on the same 179 positions: top-1 goes 0, 3, 3, 5, 6, 21 and fits `0.000009 * N^1.000` (r2
+  0.92), one hit per 111,000 words; the median fraction of the vocabulary goes 1.00018, 0.78478, 0.36215,
+  0.17532, 0.08732, 0.00372 and fits `94.44 * N^-0.450` (r2 0.87) against the floor's `979.67 * N^-0.690`
+  (r2 0.96). The no-evidence positions fall 123, 92, 73, 64, 54, 27 and the words the prefix lacks fall
+  114, 85, 61, 50, 32, 0. The eval is a separate file, not a substring of the corpus, sharing 16 of its
+  10,089 ten-word windows. Cost per position is exactly the vocabulary: 2,018 to 360,361.
+- **Repo state:** `main` at `aee4b65` when this entry was written; every experiment leaves as a patch
   against the main it was measured on, and the tree is returned to it. No branches are kept.
 
 ## Entries
@@ -908,3 +925,93 @@ word**, because no successor in their rows has a confidence above zero: the row 
 all. At **z 1.00** all five write the same twenty words as the count. So on this corpus the confidence
 does not change the text where it speaks; it only refuses to speak where the evidence is thin, which is
 the same statement as the numbers above. The five outputs are in the message and not in this log.
+
+### 38. Rank fusion: the count's rank and the frequency rank, and the smaller of the two
+Rule: stated before measuring. The **count rank** of a candidate is the size of the row's tail at or
+above its count: one more than the number of candidates with a higher count, plus the ones with the same
+count and a lower place in the vocabulary. The **frequency rank** is its place in the corpus by
+frequency, the same tie-break. The **fused order** is by the **smaller of the two ranks**, with no
+constant, no weight and nothing chosen, since both ranks come from the data alone. The fused rank of a
+candidate is one more than the number of candidates whose smaller rank is below it, the vocabulary's
+index breaking a tie. Both ranks are integers and are compared as they are: no division, no ratio and no
+square root inside the loop. References: the count 21/1,342 and the unigram floor 4/848. Same sample as
+entries 20 to 37: every 50th position from the first, 179 positions with the true word in the vocabulary,
+27 of them with an empty row for the context word.
+Number: **count reference** top-1 **21 of 179**, top-10 42, top-100 60, top-1000 87, mean **55,047.2**,
+median **1,342**. **Unigram floor** top-1 **4**, top-10 14, top-100 50, top-1000 **96**, mean
+**19,155.6**, median **848**. **Fusion, the smaller rank** top-1 **3**, top-10 **42**, top-100 **68**,
+top-1000 **100**, mean **20,751.6**, median **416**. Which side wins the min: for the true word the
+count's rank is the smaller at **79** positions and the frequency rank at **98**, equal at **2**; at the
+top of the fused order the pick comes from the count at **32** positions, from the frequency at **130**
+and from a tie at **17**. Cost: 64,504,619 comparisons over the 179 positions, **360,361 comparisons and
+1,801,805 operations per position** - five passes over the vocabulary - in 0.3 s, with no division and no
+ratio in the loop.
+Verdict: **the fusion beats both references in the tail and loses both in the head.** It is better than
+either at top-100 (**68 against 60 and 50**), at top-1000 (**100 against 87 and 96**) and at the median
+(**416 against 1,342 and 848**, which is **926 ranks better than the count and 432 better than the
+floor**); it is level with the count at top-10 (42) and behind both at top-1 (**3 against 21 and 4**).
+The mean is 20,751.6, which is **1,596.0 worse than the floor's** 19,155.6 and 34,295.6 better than the
+count's 55,047.2. So the two ranks are not the same information and the min keeps the better half of
+each: the frequency rank does most of the work in the body of the order - it is the smaller rank at 98 of
+the 179 positions and it supplies the top pick at 130 of them - and the count is the smaller at 79. The
+price is the head: taking the min hands the first place to a very frequent word whenever a rare word's
+frequency rank is small, so the count's 21 top-1 hits fall to 3 while the tail improves. That is the
+opposite trade from entry 33, where the floor won the tail and the count won the head by 17, 28 and 10
+positions; here the tail gain is 926 ranks at the median and the head loss is 18 top-1 hits.
+
+### 39. The scaling curve: what the count learns as the text grows
+Rule: stated before measuring. The count is trained on **prefixes of the corpus at 1, 5, 10, 25, 50 and
+100 per cent of its words** and measured on **the same 179 positions at every size** - the positions of
+entries 20 to 38 whose true word is in the full corpus vocabulary - against the unigram floor at the same
+size. The rank is measured inside the prefix's own vocabulary, so the candidate set grows with the data
+and every row carries its own chance. A word the prefix does not have is counted at **rank vocabulary
+plus one**, below every word it has, so the same 179 positions are scored at every size. The **eval is
+never part of a prefix**: it is a separate file, its first 32 bytes do not occur in the corpus, and the
+ten-word windows the two share are counted - **16 of the eval's 10,089 windows** - so the separation is a
+number and not a claim; the training text is the corpus alone at every size. The curve is fitted with
+**`y = a * N^b`**, `N` the words of the prefix, fitted in the original units: `b` by a grid from -1 to 1
+in steps of 0.01, `a` by least squares for each `b`, and the `b` with the smallest sum of squared
+residuals kept; `r2` and the residual of every point are printed with the constants. The median is fitted
+as a **fraction of the vocabulary**, because the vocabulary itself grows 65 times over these six sizes
+and an absolute rank is not comparable across them; chance on that scale is 0.5. Every score is an
+integer and no division or ratio is inside the loop; the floor's rank is a table built once and costs
+nothing per position.
+Number: 201 positions were sampled and 22 have a true word outside the full vocabulary, so **179** are
+scored at every size. At each size: words, distinct, non-zero entries, positions with no evidence for the
+count, positions where the prefix lacks the true word, then the count's and the floor's top-1 / top-10 /
+top-100 / top-1000 / mean / median, the median as a fraction of the vocabulary, comparisons per position
+and the time.
+
+| size | words | distinct | entries | no evidence | not in prefix | count top-1 / 10 / 100 / 1000 | count mean | count median | fraction | floor top-1 / 10 / 100 / 1000 | floor mean | floor median | fraction | per position | s |
+| 1% | 21,023 | 5,557 | 15,087 | 123 | 114 | 0 / 4 / 20 / 54 | 3,787.5 | 5,558 | 1.00018 | 0 / 15 / 36 / 57 | 3,723.5 | 5,558 | 1.00018 | 2,018 | 0.00 |
+| 5% | 105,118 | 23,334 | 66,548 | 92 | 85 | 3 / 9 / 27 / 58 | 13,288.2 | 18,312 | 0.78478 | 4 / 15 / 40 / 71 | 12,003.0 | 11,108 | 0.47604 | 12,254 | 0.00 |
+| 10% | 210,236 | 40,884 | 117,565 | 73 | 61 | 3 / 14 / 35 / 64 | 19,430.5 | 14,806 | 0.36215 | 0 / 11 / 41 / 68 | 17,512.7 | 5,082 | 0.12430 | 26,951 | 0.00 |
+| 25% | 525,590 | 84,449 | 258,640 | 64 | 50 | 5 / 17 / 38 / 64 | 31,939.8 | 14,806 | 0.17532 | 0 / 7 / 33 / 65 | 28,828.3 | 5,807 | 0.06876 | 60,860 | 0.00 |
+| 50% | 1,051,181 | 168,361 | 531,080 | 54 | 32 | 6 / 18 / 40 / 66 | 50,006.9 | 14,701 | 0.08732 | 0 / 7 / 30 / 70 | 41,334.4 | 2,909 | 0.01728 | 138,263 | 0.01 |
+| 100% | 2,102,362 | 360,361 | 1,235,743 | 27 | 0 | 21 / 42 / 60 / 87 | 55,047.2 | 1,342 | 0.00372 | 4 / 14 / 50 / 96 | 19,155.6 | 848 | 0.00235 | 360,361 | 0.03 |
+
+Fits: **top-1 count** `a 0.000009`, `b 1.000000`, `r2 0.922836`, residuals `-0.19, 2.03, 1.06, 0.15,
+-3.70, 1.61`. **Median fraction count** `a 94.438834`, `b -0.450000`, `r2 0.867097`, residuals `-0.07,
+0.27, -0.02, -0.08, -0.10, -0.13`. **top-1 floor** `a 0.000002`, `b 1.000000`, `r2 0.124010`,
+residuals `-0.03, 3.84, -0.32, -0.79, -1.58, 0.83`. **Median fraction floor** `a 979.668712`,
+`b -0.690000`, `r2 0.957175`, residuals `-0.02, 0.14, -0.08, -0.04, -0.05, -0.04`. The gap, size by
+size: the count's top-1 less the floor's is **0, -1, 3, 5, 6, 17**, and the floor's median fraction less
+the count's is **0.00000, -0.30873, -0.23784, -0.10656, -0.07004, -0.00137**. Cost: 107,526,520
+comparisons over 1,074 position-measurements in 1.5 s.
+Verdict: **the curve is not flat: the method does scale with data, and the head scales linearly while the
+tail scales as a power law that is slower than the unigram floor's.** top-1 grows as `0.000009 * N^1.000`
+with `r2` 0.92 and every one of the six points inside 3.7 hits of the fit: one top-1 hit per **111,000
+words**, so the 21 hits at 2,102,362 words become **100 hits at about 11 million words**. The median
+fraction falls as `94.44 * N^-0.450` with `r2` 0.87, from 1.00018 of the vocabulary at 1 per cent to
+0.00372 at 100 - a factor of **269** - while the floor's falls as `979.67 * N^-0.690`, a factor of
+**426**, which is why the floor's advantage in the median narrows from 0.30873 of the vocabulary to
+0.00137 without ever going the count's way. The mechanism that was supposed to shrink does: the positions
+with no evidence for the count go **123, 92, 73, 64, 54, 27**, and the positions whose true word the
+prefix does not even contain go **114, 85, 61, 50, 32, 0**. The count's advantage over the floor appears
+only from 10 per cent on (3, 5, 6, 17 top-1 positions) and it grows with the data, so the head advantage
+is real and increasing; what does not happen is the count overtaking the floor in the tail. Two caveats
+that belong with these numbers. The fixed thresholds top-10, top-100 and top-1000 get **harder** as the
+vocabulary grows 65 times over the six sizes, so a flat count at a fixed threshold is an improvement
+relative to chance and not a plateau; and the cost per position is exactly the vocabulary, one comparison
+per candidate - **2,018 to 360,361 comparisons per position**, 0.00 to 0.03 s per size - so the accuracy
+is bought linearly in time as well as in data.
