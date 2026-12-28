@@ -130,7 +130,7 @@ fn every_knob_runs_without_stopping() {
         if !done.status.success() {
             let stderr = String::from_utf8_lossy(&done.stderr);
             let tail: String = stderr.lines().rev().take(3).collect::<Vec<_>>().join(" | ");
-            failures.insert(key.clone(), format!("{tail}"));
+            failures.insert(key.clone(), tail);
         }
     }
     assert!(
