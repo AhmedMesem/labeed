@@ -1368,6 +1368,7 @@ fn speak(prompt: &str, order: usize, say: usize, came_at: u64) -> String {
 
 /// The command line that speaks: a prompt on stdin, the model's continuation on stdout.
 pub fn talk() {
+    warn_counts_keys();
     let (corpus_path, corpus, _, _, _) = texts();
     let order: usize = std::env::var("ORDER")
         .ok()
@@ -1407,6 +1408,7 @@ pub fn talk() {
 /// rule that picks one is a word in the request: `read` or `اقرأ` takes the word after it as a path, `run` or `شغّل` takes
 /// the rest of the line as a command. Whatever comes back joins the context, and the model speaks from the whole of it.
 pub fn agent() {
+    warn_counts_keys();
     let (_, corpus, _, _, _) = texts();
     let order: usize = std::env::var("ORDER")
         .ok()
@@ -1538,34 +1540,104 @@ fn closeness_of(point: (f64, f64), state: (f64, f64)) -> f64 {
 /// **The state of a context: the attention over its positions, and the weighted sum of their points.** Every position gets a
 /// weight by its closeness to the point of the whole context, the weights are divided so they come to one, and the state is the
 /// weighted sum of the points. A context that is not whole has no state.
-fn attention_state(points: &[(f64, f64)], held: &[Option<u32>], end: usize, depth: usize) -> Option<(f64, f64)> {
+fn attention_state(points: &[(f64, f64)], held: &[Option<u32>], end: usize, depth: usize) -> (f64, f64) {
     let mut centre = (0.0f64, 0.0f64);
+    let mut known = 0usize;
     for back in 1..=depth {
-        let code = held[end - back]?;
-        let point = points[code as usize];
-        centre = (centre.0 + point.0, centre.1 + point.1);
+        if end < back {
+            continue;
+        }
+        if let Some(code) = held[end - back] {
+            let point = points[code as usize];
+            centre = (centre.0 + point.0, centre.1 + point.1);
+            known += 1;
+        }
+    }
+    if known == 0 {
+        // Nothing of the context is in the alphabet - a word the corpus never held, or the line's own newline. The state falls
+        // back to the alphabet's own share, the mean of its points, so the speaker still has something to say.
+        let mut mean = (0.0f64, 0.0f64);
+        for point in points {
+            mean = (mean.0 + point.0, mean.1 + point.1);
+        }
+        let count = points.len().max(1) as f64;
+        return (mean.0 / count, mean.1 / count);
     }
     let mut weights = vec![0.0f64; depth];
     let mut low = f64::INFINITY;
     for back in 1..=depth {
-        let code = held[end - back]?;
-        let span = -closeness_of(points[code as usize], centre);
-        weights[back - 1] = span;
-        low = low.min(span);
+        if end < back {
+            continue;
+        }
+        if let Some(code) = held[end - back] {
+            let span = -closeness_of(points[code as usize], centre);
+            weights[back - 1] = span;
+            low = low.min(span);
+        }
     }
     let mut total = 0.0f64;
-    for weight in weights.iter_mut() {
-        *weight = *weight - low + 1.0;
-        total += *weight;
+    for back in 1..=depth {
+        if end < back {
+            continue;
+        }
+        if held[end - back].is_some() {
+            weights[back - 1] = weights[back - 1] - low + 1.0;
+            total += weights[back - 1];
+        }
     }
     let mut state = (0.0f64, 0.0f64);
     for back in 1..=depth {
-        let code = held[end - back]?;
-        let point = points[code as usize];
-        let weight = weights[back - 1] / total;
-        state = (state.0 + weight * point.0, state.1 + weight * point.1);
+        if end < back {
+            continue;
+        }
+        if let Some(code) = held[end - back] {
+            let point = points[code as usize];
+            let weight = weights[back - 1] / total;
+            state = (state.0 + weight * point.0, state.1 + weight * point.1);
+        }
     }
-    Some(state)
+    state
+}
+
+/// The keys the counts path reads and the second path does not. A run that sets one of them and does not set `COUNT=1` would
+/// be steered by nothing and told nothing, so it says so.
+const COUNTS_KEYS: [&str; 16] = [
+    "DEPTHS",
+    "CHECK",
+    "MERGE",
+    "DISCOUNT",
+    "IN_SAMPLE",
+    "TABLE",
+    "SHIFT",
+    "W",
+    "ATT",
+    "K",
+    "ORDER",
+    "MEMORY",
+    "NOW",
+    "CHARACTERS_A_DAY",
+    "WINDOW",
+    "STREAM",
+];
+
+/// One line, naming the counts path's keys this run was given and cannot use.
+fn warn_counts_keys() {
+    if std::env::var("COUNT").is_ok() {
+        return;
+    }
+    let held: Vec<&str> = COUNTS_KEYS
+        .iter()
+        .copied()
+        .filter(|key| std::env::var(key).is_ok())
+        .collect();
+    if !held.is_empty() {
+        println!(
+            "WARNING|{} {} of the counts path and this run is the second path|set COUNT=1 to use {}|measured",
+            held.join(" "),
+            if held.len() == 1 { "is a key" } else { "are keys" },
+            if held.len() == 1 { "it" } else { "them" }
+        );
+    }
 }
 
 /// The alphabet of a text, its symbols' points, and the matrix learned on it by the outer product.
@@ -1591,10 +1663,7 @@ fn weights_of(corpus: &[u8], depth: usize) -> Weights {
     let mut matrix = vec![0.0f64; alphabet * alphabet];
     let mut closeness = vec![0.0f64; alphabet];
     for at in depth..held.len() {
-        let state = match attention_state(&points, &held, at, depth) {
-            Some(state) => state,
-            None => continue,
-        };
+        let state = attention_state(&points, &held, at, depth);
         for (symbol, point) in points.iter().enumerate() {
             closeness[symbol] = closeness_of(*point, state);
         }
@@ -1624,14 +1693,8 @@ fn say_with_weights(weights: &Weights, prompt: &str, say: usize, depth: usize) -
     let mut scores = vec![0.0f64; alphabet];
     let mut said = String::new();
     for _ in 0..say {
-        if held.len() < depth {
-            break;
-        }
         let end = held.len();
-        let state = match attention_state(&weights.points, &held, end, depth) {
-            Some(state) => state,
-            None => break,
-        };
+        let state = attention_state(&weights.points, &held, end, depth);
         for (symbol, point) in weights.points.iter().enumerate() {
             closeness[symbol] = closeness_of(*point, state);
         }
@@ -1662,6 +1725,7 @@ fn say_with_weights(weights: &Weights, prompt: &str, say: usize, depth: usize) -
 /// with `y` the row of the symbol that came next; and the output is `W·x` under the model's own softmax. The learning has no
 /// descent and no exponential in it; the price has one, built by squaring, from no table and no library.
 pub fn learn() {
+    warn_counts_keys();
     let (corpus_path, corpus, eval_path, eval, seed) = texts();
     let depth = DEFAULT_DEPTH;
     println!(
