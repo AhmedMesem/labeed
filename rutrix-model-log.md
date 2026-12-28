@@ -3756,3 +3756,21 @@ worse than uniform. `PREHEAD=1` keeps the arm that leaves it out.
 **What the block buys, on the clean eval.** 6,786 positions, 4,000 steps, `EMB=4`, `INJECT=1`, one cycle: 8.0804
 before training and **7.6057** after, so the block moves the price 0.47 bits. The states of a hundred windows are
 0.5480 apart and one changed symbol moves the logits 1.0831.
+
+## 127 - the two branches at the gain's scale, and a curve that turns up
+
+**The branches were along for the ride.** The attention added 0.24% of the row's energy and the feed-forward 0.38%, so the
+block was a raw sum with two branches underneath it. Each branch is now measured to the scale the gain already sets
+before it is added, and the backward goes through that measure on both: into the branch, into the `wo` and `w2` behind
+it, and into the `gain`. `BRANCH=0` leaves the raw sum.
+
+On the clean eval at 6,786 positions, one cycle, `EMB=4`, `INJECT=1`, `PRIOR=0`:
+
+| arm | INIT | 5,000 | 10,000 | 15,000 | 20,000 |
+| --- | --- | --- | --- | --- | --- |
+| `BRANCH=0` | 8.0804 | | | | |
+| `BRANCH=1` | 7.9955 | 7.8518 | 7.6518 | **7.2083** | 7.2825 |
+
+The branch measure buys 0.07 bits at 4,000 steps and 0.79 by 15,000, and then the curve **turns up**: 7.2083 at fifteen
+thousand becomes 7.2825 at twenty. The price getting worse with more training is a property of this arm, not of the
+number of steps: something in the walk is undoing what it learned after fifteen thousand positions.
