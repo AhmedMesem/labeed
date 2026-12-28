@@ -51,15 +51,15 @@ const HEAD_SPREAD: f64 = 1.0;
 const BANDS: usize = 4;
 /// The claims: every named constant here whose value is a choice.
 const CLAIMS: [&str; 6] = ["EPS", "SPARK", "BANDS", "ORDER", "SMOOTH", "DEFAULT_RATE"];
-/// The knobs: every environment key this path reads, the forty-four reads less the three that are claims with an
+/// The knobs: every environment key this path reads, the forty-five reads less the three that are claims with an
 /// override - `RATE`, `ORDER` and `SMOOTH` - which are counted among the claims and not twice. A key read without a line
 /// here, or a line for a key nothing reads, makes the counter's count a false claim.
-const KNOBS: [&str; 44] = [
+const KNOBS: [&str; 45] = [
     "CORPUS", "EVAL", "SEED", "D", "HIDDEN", "WINDOW", "CYCLES", "SPLIT", "ORDINARY", "LAMBDA", "STEPS",
     "SAMPLE", "CAP", "FORWARD", "KEPT", "CLIP", "MODE", "CUT", "EVAL_OUT", "PAIRS", "TRAIN_OUT", "SQUASH",
     "SCHEDULE", "NORM", "WARM", "FLOOR", "EVAL_EVERY", "NORMSTATE", "DECAY", "SAVE", "LOAD", "PRIOR",
     "TEACHER_IN", "TEACHER_OUT", "EVAL_POSITIONS", "HEAD_SPREAD", "WRAP", "HEAD_SCALE", "STATE_PROBE", "INJECT",
-    "PREHEAD", "EMB", "METRICS", "EVEN",
+    "PREHEAD", "EMB", "METRICS", "EVEN", "BRANCH",
 ];
 /// The ranks of the backoff mixture the teacher is built from.
 const ORDER: usize = 5;
@@ -107,6 +107,8 @@ struct Net {
     /// state it is added to is the same size or larger, so the state barely moves with the window; above one the window can
     /// move it.
     inject: f64,
+    /// Whether each branch is measured to the gain's scale before it is added. Off leaves the raw sum.
+    branch: bool,
     /// Whether the head reads the state as it stands. Off puts a second measure back before the head.
     prehead: bool,
     /// Whether the state is normalised between two cycles, with the gain the block already holds.
@@ -420,6 +422,13 @@ struct Cache {
     o: Vec<f64>,
     ff: Vec<f64>,
     ff_inv: f64,
+    /// The attention's contribution per position after it was measured to the gain's scale, and the inverse spread it
+    /// took, so the backward goes through the measure instead of treating it as the identity.
+    branch: Vec<f64>,
+    branch_inv: Vec<f64>,
+    /// The feed-forward's contribution after the same measure.
+    feed_norm: Vec<f64>,
+    feed_inv: f64,
     u: Vec<f64>,
     steps: Vec<Step>,
     hn: Vec<f64>,
@@ -544,6 +553,8 @@ fn forward(net: &Net, codes: &[u32], prior: Option<&[f64]>) -> Cache {
     let mut alpha = vec![0.0f64; l * l];
     let mut h = vec![0.0f64; l * d];
     let mut o = vec![0.0f64; l * d];
+    let mut branch_all = vec![0.0f64; l * d];
+    let mut branch_inv_all = vec![0.0f64; l];
     for q in 0..l {
         let gq = z[q * d..q * d + d].to_vec();
         let mut scores = vec![0.0f64; q + 1];
@@ -581,9 +592,19 @@ fn forward(net: &Net, codes: &[u32], prior: Option<&[f64]>) -> Cache {
         }
         let oo = o[q * d..q * d + d].to_vec();
         let projected = mat_vec(&net.wo, &oo, d);
+        // **The branch at the gain's scale before it is added.** The attention's contribution was 0.24% of the row's
+        // energy and the feed-forward's 0.38%: the block was a raw sum with two branches along for the ride. Each is
+        // measured to the scale the gain already sets, so it stands beside the residual instead of under it.
+        let (branch, branch_inv) = if net.branch {
+            norm_forward(&projected, &net.gain)
+        } else {
+            (projected.clone(), 1.0)
+        };
+        branch_all[q * d..q * d + d].copy_from_slice(&branch);
+        branch_inv_all[q] = branch_inv;
         for (slot, (a, b)) in h[q * d..q * d + d]
             .iter_mut()
-            .zip(x[q * d..q * d + d].iter().zip(projected.iter()))
+            .zip(x[q * d..q * d + d].iter().zip(branch.iter()))
         {
             *slot = a + b;
         }
@@ -659,12 +680,20 @@ fn forward(net: &Net, codes: &[u32], prior: Option<&[f64]>) -> Cache {
             norm_of(&feed)
         );
     }
-    for (i, slot) in state.iter_mut().enumerate() {
-        let mut sum = 0.0f64;
-        for (k, uk) in u.iter().enumerate() {
-            sum += net.w2[i * net.hidden + k] * uk;
-        }
-        *slot += sum;
+    let feed: Vec<f64> = (0..d)
+        .map(|i| {
+            (0..net.hidden)
+                .map(|k| net.w2[i * net.hidden + k] * u[k])
+                .sum::<f64>()
+        })
+        .collect();
+    let (feed_norm, feed_inv) = if net.branch {
+        norm_forward(&feed, &net.gain)
+    } else {
+        (feed.clone(), 1.0)
+    };
+    for (slot, v) in state.iter_mut().zip(feed_norm.iter()) {
+        *slot += v;
     }
     // **The cycle: 3D, 2D, 4D, 5D, and back to 3D.** Every step reads the one tensor. The 3D step
     // contracts it with the window; the 2D step reads one cell of it as a matrix on the state itself;
@@ -907,6 +936,10 @@ fn forward(net: &Net, codes: &[u32], prior: Option<&[f64]>) -> Cache {
         o,
         ff,
         ff_inv,
+        branch: branch_all,
+        branch_inv: branch_inv_all,
+        feed_norm,
+        feed_inv,
         u,
         steps,
         hn,
@@ -1025,15 +1058,21 @@ fn loss_and_grads(
     }
     // The feed-forward, from the state's gradient.
     let mut dlast = dstate.clone();
+    let mut dfeed = vec![0.0f64; d];
+    if net.branch {
+        norm_backward(&dstate, &cache.feed_norm, &net.gain, cache.feed_inv, &mut dfeed, &mut g.gain);
+    } else {
+        dfeed.copy_from_slice(&dstate);
+    }
     for (k, uk) in cache.u.iter().enumerate() {
-        for (i, db) in dstate.iter().enumerate() {
+        for (i, db) in dfeed.iter().enumerate() {
             g.w2[i * net.hidden + k] += db * uk;
         }
     }
     let mut dpre = vec![0.0f64; net.hidden];
     for (k, slot) in dpre.iter_mut().enumerate() {
         let mut sum = 0.0f64;
-        for (i, db) in dstate.iter().enumerate() {
+        for (i, db) in dfeed.iter().enumerate() {
             sum += db * net.w2[i * net.hidden + k];
         }
         *slot = sum * (1.0 - cache.u[k] * cache.u[k]);
@@ -1065,12 +1104,25 @@ fn loss_and_grads(
     for q in 0..l {
         let dq = dh[q * d..q * d + d].to_vec();
         let oo = cache.o[q * d..q * d + d].to_vec();
-        for (i, di) in dq.iter().enumerate() {
+        let mut dproj = vec![0.0f64; d];
+        if net.branch {
+            norm_backward(
+                &dq,
+                &cache.branch[q * d..q * d + d],
+                &net.gain,
+                cache.branch_inv[q],
+                &mut dproj,
+                &mut g.gain,
+            );
+        } else {
+            dproj.copy_from_slice(&dq);
+        }
+        for (i, di) in dproj.iter().enumerate() {
             for (j, oj) in oo.iter().enumerate() {
                 g.wo[i * d + j] += di * oj;
             }
         }
-        let doo = mat_tvec(&net.wo, &dq, d);
+        let doo = mat_tvec(&net.wo, &dproj, d);
         let mut dscore = vec![0.0f64; q + 1];
         let mut mean = 0.0f64;
         for (rr, slot) in dscore.iter_mut().enumerate() {
@@ -1921,6 +1973,7 @@ pub fn run() {
     // start at a tenth of a nat: the softmax is nearly flat and the price sits at `log2(alphabet)` however right the
     // ranking is. `HEAD_SCALE` multiplies the initialisation, and the run prints the logits it produced.
     let prehead: bool = std::env::var("PREHEAD").is_ok_and(|value| value != "0");
+    let branch: bool = std::env::var("BRANCH").map_or(true, |value| value != "0");
     let inject: f64 = std::env::var("INJECT")
         .ok()
         .and_then(|v| v.parse().ok())
@@ -1980,6 +2033,7 @@ pub fn run() {
         wk: if ordinary { vec![0.0f64; d * d] } else { Vec::new() },
         inject,
         prehead,
+        branch,
         norm_state,
         squash,
     };
@@ -2469,6 +2523,7 @@ mod tests {
             },
             inject: 1.0,
             prehead: false,
+            branch: false,
             norm_state: false,
             squash: 0,
         }
