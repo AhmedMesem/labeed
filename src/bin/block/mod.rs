@@ -1110,6 +1110,126 @@ impl Backoff {
         out
     }
 
+    /// The mixture as bytes, sorted by key so the same counts write the same file: a state that is the same state has to
+    /// have the same fingerprint, and a hash map's own order is not a fact about the mixture.
+    fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(
+            format!(
+                "MIX1 {} {} {} {} {} {}\n",
+                self.alphabet,
+                self.order,
+                self.smoothing,
+                self.base,
+                self.total,
+                self.unigrams.len()
+            )
+            .as_bytes(),
+        );
+        for count in &self.unigrams {
+            out.extend_from_slice(&count.to_le_bytes());
+        }
+        for weight in &self.weights {
+            out.extend_from_slice(&weight.to_le_bytes());
+        }
+        for table in self.ranks.iter().skip(1) {
+            let mut keys: Vec<&u64> = table.keys().collect();
+            keys.sort_unstable();
+            out.extend_from_slice(&(keys.len() as u64).to_le_bytes());
+            for key in keys {
+                out.extend_from_slice(&key.to_le_bytes());
+                out.extend_from_slice(&table[key].to_le_bytes());
+            }
+        }
+        out
+    }
+
+    /// The same mixture read back, or the reason the bytes are not one.
+    fn from_bytes(bytes: &[u8]) -> Result<Backoff, String> {
+        let end = bytes
+            .iter()
+            .position(|byte| *byte == b'\n')
+            .ok_or_else(|| "the mixture has no header line".to_string())?;
+        let header = String::from_utf8_lossy(&bytes[..end]).to_string();
+        let parts: Vec<&str> = header.split(' ').collect();
+        if parts.len() != 7 || parts[0] != "MIX1" {
+            return Err(format!("{header:?} is not a MIX1 header of seven fields"));
+        }
+        let number = |at: usize| -> Result<f64, String> {
+            parts[at]
+                .parse()
+                .map_err(|error| format!("the mixture header {header:?}: {error}"))
+        };
+        let alphabet = number(1)? as usize;
+        let order = number(2)? as usize;
+        let smoothing = number(3)?;
+        let base = number(4)? as u64;
+        let total = number(5)?;
+        let unigrams_length = number(6)? as usize;
+        if alphabet == 0 || order == 0 || unigrams_length != alphabet {
+            return Err(format!(
+                "the mixture header {header:?} names {alphabet} symbols, {order} ranks and {unigrams_length} counts"
+            ));
+        }
+        let mut at = end + 1;
+        let mut take = |size: usize| -> Result<&[u8], String> {
+            if at + size > bytes.len() {
+                return Err(format!(
+                    "the mixture wants {size} bytes at {at} and holds {}",
+                    bytes.len()
+                ));
+            }
+            let slice = &bytes[at..at + size];
+            at += size;
+            Ok(slice)
+        };
+        let mut unigrams = Vec::with_capacity(alphabet);
+        for _ in 0..alphabet {
+            let word = take(4)?;
+            unigrams.push(u32::from_le_bytes([word[0], word[1], word[2], word[3]]));
+        }
+        let mut weights = Vec::with_capacity(order);
+        for _ in 0..order {
+            let word = take(8)?;
+            let mut eight = [0u8; 8];
+            eight.copy_from_slice(word);
+            weights.push(f64::from_le_bytes(eight));
+        }
+        let mut ranks: Vec<HashMap<u64, u32>> = vec![HashMap::new(); order + 1];
+        for slot in ranks.iter_mut().skip(1) {
+            let word = take(8)?;
+            let mut eight = [0u8; 8];
+            eight.copy_from_slice(word);
+            let count = u64::from_le_bytes(eight);
+            let mut table: HashMap<u64, u32> = HashMap::with_capacity(count as usize);
+            for _ in 0..count {
+                let word = take(8)?;
+                let mut eight = [0u8; 8];
+                eight.copy_from_slice(word);
+                let key = u64::from_le_bytes(eight);
+                let value = take(4)?;
+                table.insert(
+                    key,
+                    u32::from_le_bytes([value[0], value[1], value[2], value[3]]),
+                );
+            }
+            *slot = table;
+        }
+        if at != bytes.len() {
+            return Err(format!("{} bytes are left over after the mixture", bytes.len() - at));
+        }
+        Ok(Backoff {
+            alphabet,
+            order,
+            smoothing,
+            unigrams,
+            total,
+            ranks,
+            weights,
+            base,
+        })
+    }
+
     /// The mixture at one position, as a distribution over the whole alphabet.
     fn distribution(&self, buffer: &[u32], at: usize) -> Vec<f64> {
         let a = self.alphabet;
@@ -1451,8 +1571,9 @@ pub fn run() {
     // weights, the positions already learned and the rate they were learned at; a step reads it back
     // and carries on from the position it names instead of starting again.
     let mut already = 0usize;
+    let mut saved_teacher: Option<Backoff> = None;
     if let Ok(path) = std::env::var("LOAD") {
-        let (saved, positions, saved_rate) = match crate::model::load_state(&path) {
+        let (saved, positions, saved_rate, extra) = match crate::model::load_state_extra(&path) {
             Ok(state) => state,
             Err(reason) => {
                 eprintln!("STATE|the saved state is refused|{reason}");
@@ -1464,9 +1585,19 @@ pub fn run() {
             std::process::exit(2);
         }
         already = positions;
+        if !extra.is_empty() {
+            match Backoff::from_bytes(&extra) {
+                Ok(mixture) => saved_teacher = Some(mixture),
+                Err(reason) => {
+                    eprintln!("STATE|the saved state is refused|{path}: {reason}");
+                    std::process::exit(2);
+                }
+            }
+        }
         println!(
-            "RESUME|{positions} positions carried in from the saved state|learned at rate {saved_rate}|weights sha {}|measured",
-            net.fingerprint()
+            "RESUME|{positions} positions carried in from the saved state|learned at rate {saved_rate}|weights sha {}|mixture {}|measured",
+            net.fingerprint(),
+            if extra.is_empty() { "absent".to_string() } else { format!("{} bytes", extra.len()) }
         );
     }
     let cap = if cap_setting == 0 {
@@ -1501,7 +1632,28 @@ pub fn run() {
     );
     let began = std::time::Instant::now();
     let limit = cap.min(train_codes.len().saturating_sub(1));
-    let teacher = Backoff::new(&train_codes[..limit], alphabet, order, smoothing, 4000);
+    let mut teacher = Backoff::new(&train_codes[..limit], alphabet, order, smoothing, 4000);
+    if let Some(mixture) = saved_teacher {
+        if mixture.alphabet != alphabet || mixture.order != order {
+            eprintln!(
+                "STATE|the saved state is refused|the mixture is {} symbols and {order_was} ranks against this run's {alphabet} and {order}",
+                mixture.alphabet,
+                order_was = mixture.order
+            );
+            std::process::exit(2);
+        }
+        println!(
+            "RESUME|the mixture carried in from the saved state|{} symbols|{order} ranks|weights {}|measured",
+            mixture.alphabet,
+            mixture
+                .weights
+                .iter()
+                .map(|weight| format!("{weight:.4}"))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        teacher = mixture;
+    }
     let mut done = 0usize;
     let mut last_lambda = 0.0f64;
     // The positions whose gradient is largest, kept so a spike can be named instead of described: a spike that lands on
@@ -1604,10 +1756,12 @@ pub fn run() {
     }
     let trained = began.elapsed().as_secs_f64();
     if let Ok(path) = std::env::var("SAVE") {
-        match crate::model::save_state(&path, &net.flat(), already + done, rate) {
+        let mixture = teacher.to_bytes();
+        match crate::model::save_state_extra(&path, &net.flat(), already + done, rate, &mixture) {
             Ok(bytes) => println!(
-                "SAVE|{} positions and {weights} weights written|{bytes} bytes on disk|sha256 {}|measured",
+                "SAVE|{} positions and {weights} weights written|{bytes} bytes on disk|of which the mixture is {}|sha256 {}|measured",
                 already + done,
+                mixture.len(),
                 net.fingerprint()
             ),
             Err(reason) => {
@@ -1800,6 +1954,37 @@ mod tests {
             back.fingerprint(),
             before,
             "a refused vector must leave the weights as they were"
+        );
+    }
+
+    /// The mixture written down and read back: the bytes are the same bytes twice (the ranks are sorted, so a hash map's
+    /// own order is not in the file), the counts and the weights come back equal, and a run that resumes against it learns
+    /// against the mixture the writing run learned against.
+    #[test]
+    fn the_mixture_comes_back_from_its_bytes() {
+        let train: Vec<u32> = (0..400).map(|i| ((i * 7) % 5) as u32).collect();
+        let mixture = Backoff::new(&train, 5, 4, 0.5, 64);
+        let bytes = mixture.to_bytes();
+        assert_eq!(bytes, mixture.to_bytes(), "the same mixture has to write the same bytes");
+        let back = Backoff::from_bytes(&bytes).expect("its own bytes are a mixture");
+        assert_eq!(back.alphabet, mixture.alphabet);
+        assert_eq!(back.order, mixture.order);
+        assert_eq!(back.unigrams, mixture.unigrams);
+        assert_eq!(back.weights, mixture.weights);
+        for rank in 1..=mixture.order {
+            assert_eq!(
+                back.ranks[rank], mixture.ranks[rank],
+                "rank {rank} came back with different counts"
+            );
+            assert!(
+                !mixture.ranks[rank].is_empty(),
+                "rank {rank} is empty, so the round trip is not testing a count"
+            );
+        }
+        assert_eq!(back.to_bytes(), bytes);
+        assert!(
+            Backoff::from_bytes(&bytes[..bytes.len() - 4]).is_err(),
+            "a truncated mixture has to be refused"
         );
     }
 
