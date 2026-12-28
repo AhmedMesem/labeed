@@ -1384,6 +1384,9 @@ pub fn run() {
     let teacher = Backoff::new(&train_codes[..limit], alphabet, order, smoothing, 4000);
     let mut done = 0usize;
     let mut last_lambda = 0.0f64;
+    // The positions whose gradient is largest, kept so a spike can be named instead of described: a spike that lands on
+    // the same step under three seeds is a property of the text and not of the weights.
+    let mut worst: Vec<(f64, usize, f64)> = Vec::new();
     for step in 0..steps {
         let at = window - 1 + step;
         if at + 1 >= limit {
@@ -1395,7 +1398,7 @@ pub fn run() {
         // The mixture's distribution for the symbol at `at + 1` is the one with the context ending at `at`, so the index
         // is the target's and not the last symbol read: at `at` it taught the block the symbol it had already seen.
         let mix = teacher.distribution(&train_codes[..=at + 1], at + 1);
-        let (_, g) = loss_and_grads(&net, codes, target, &mix, lambda_t, kept);
+        let (here_loss, g) = loss_and_grads(&net, codes, target, &mix, lambda_t, kept);
         last_lambda = lambda_t;
         // The clip: the norm of the whole gradient, cut at `clip` before anything moves.
         let mut norm = 0.0f64;
@@ -1403,6 +1406,11 @@ pub fn run() {
             norm += field.iter().map(|d| d * d).sum::<f64>();
         }
         let norm = norm.sqrt();
+        worst.push((norm, at, here_loss));
+        if worst.len() > 5 {
+            worst.sort_by(|a, b| b.0.total_cmp(&a.0));
+            worst.truncate(5);
+        }
         let shrink = if normed {
             if norm > 0.0 { 1.0 / norm } else { 0.0 }
         } else if norm > clip {
@@ -1446,6 +1454,20 @@ pub fn run() {
         }
     }
     let trained = began.elapsed().as_secs_f64();
+    worst.sort_by(|a, b| b.0.total_cmp(&a.0));
+    for (norm, at, loss) in worst.iter() {
+        let from = (at + 1).saturating_sub(8);
+        let text: String = train_codes[from..=at + 1]
+            .iter()
+            .map(|code| {
+                let c = symbols[*code as usize];
+                if c == '\n' { '|' } else { c }
+            })
+            .collect();
+        println!(
+            "SPIKE|gradient {norm:.4}|at {at}|loss {loss:.4}|the text `{text}`|measured"
+        );
+    }
     let (bits, measured, picks, skipped, seconds) = price(&net, &eval_codes, sample, window);
     let per = bits / measured.max(1) as f64;
     // **The same price on the text it learned.** One number on the eval cannot tell learning from memorising: a block that
