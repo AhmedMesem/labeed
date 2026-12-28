@@ -2322,27 +2322,35 @@ pub fn run() {
                 }
             }
         }
-        if let Ok(teacher_path) = std::env::var("TEACHER_IN") {
-            let bytes = match std::fs::read(&teacher_path) {
-                Ok(bytes) => bytes,
-                Err(reason) => {
-                    eprintln!("STATE|the teacher is refused|{teacher_path}: {reason}");
-                    std::process::exit(2);
-                }
-            };
-            match Backoff::from_bytes(&bytes) {
-                Ok(mixture) => saved_teacher = Some(mixture),
-                Err(reason) => {
-                    eprintln!("STATE|the teacher is refused|{teacher_path}: {reason}");
-                    std::process::exit(2);
-                }
-            }
-        }
         println!(
             "RESUME|{positions} positions carried in from the saved state|learned at rate {saved_rate}|weights sha {}|mixture {}|measured",
             net.fingerprint(),
             if extra.is_empty() { "absent".to_string() } else { format!("{} bytes", extra.len()) }
         );
+    }
+    // **The mixture, whether or not there is a state beside it.** `TEACHER_IN` was read inside the `LOAD` branch, so a run
+    // that named a mixture and no state was trained against the one it built for itself and said nothing about it.
+    if let Ok(teacher_path) = std::env::var("TEACHER_IN") {
+        let bytes = match std::fs::read(&teacher_path) {
+            Ok(bytes) => bytes,
+            Err(reason) => {
+                eprintln!("STATE|the teacher is refused|{teacher_path}: {reason}");
+                std::process::exit(2);
+            }
+        };
+        match Backoff::from_bytes(&bytes) {
+            Ok(mixture) => {
+                println!(
+                    "TEACHER|{teacher_path}|{} bytes|the mixture this run is taught by|measured",
+                    bytes.len()
+                );
+                saved_teacher = Some(mixture);
+            }
+            Err(reason) => {
+                eprintln!("STATE|the teacher is refused|{teacher_path}: {reason}");
+                std::process::exit(2);
+            }
+        }
     }
     // **The cap counts the positions the run will read.** A step reads `batch` positions now, so the walk's reach is
     // `steps * batch` and not `steps`: with a batch of sixty-four the old count stopped the walk after a sixty-fourth of
@@ -2495,7 +2503,11 @@ pub fn run() {
             // The mixture's distribution for the symbol at `at_b + 1` is the one with the context ending at `at_b`, so
             // the index is the target's and not the last symbol read: at `at_b` it taught the symbol it had seen.
             let mix = teacher.distribution(&train_codes[..=at_b + 1], at_b + 1);
-            let (one_loss, one) = loss_and_grads(&net, codes, target, &mix, lambda_t, kept, Some(&mix));
+            // **The prior, only on the arm that has one.** `PRIOR=0` was checked at the init, at every `AT` line and at
+            // both final prices, and not here: the training pass put `log(q)` on the logits anyway and the run was then
+            // priced on the block alone, so every `PRIOR=0` arm was trained on one function and measured on another.
+            let prior = if prior_on { Some(mix.as_slice()) } else { None };
+            let (one_loss, one) = loss_and_grads(&net, codes, target, &mix, lambda_t, kept, prior);
             here_loss += one_loss;
             g.add_scaled(&one, 1.0);
             last_lambda = lambda_t;
