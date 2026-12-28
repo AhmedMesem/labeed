@@ -692,17 +692,38 @@ struct At<'a> {
     stage: &'a str,
 }
 
-/// The price of a day, read in one place: the named number, or the run's own `CHARACTERS_A_DAY` when it is given one. The
-/// window is `RECENT_DAYS` times it, so changing the price changes the window and nothing else changes with it.
-fn characters_a_day() -> usize {
-    std::env::var("CHARACTERS_A_DAY")
+/// The price of a day, read in one place: the named number, the run's own `CHARACTERS_A_DAY` when it is given one, or
+/// `WINDOW` - the older name for the same dial, which is the recent window in characters. `WINDOW` is read as a price of a
+/// day rather than ignored in silence: the window is `RECENT_DAYS` times the price, so a window of sixty thousand is a day of
+/// twenty thousand, and the run says which of the three it used. The price changes the window and nothing else does.
+fn price_of_a_day() -> (usize, String) {
+    if let Some(rate) = std::env::var("CHARACTERS_A_DAY")
         .ok()
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(CHARACTERS_A_DAY)
+        .and_then(|value| value.parse::<usize>().ok())
+    {
+        return (rate, format!("CHARACTERS_A_DAY={rate}"));
+    }
+    if let Some(window) = std::env::var("WINDOW")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+    {
+        let rate = window / RECENT_DAYS;
+        return (
+            rate,
+            format!("WINDOW={window} read as a price of a day, {rate}"),
+        );
+    }
+    (CHARACTERS_A_DAY, format!("the named default {CHARACTERS_A_DAY}"))
 }
 
 /// The moment the run is at, in seconds since the epoch.
 fn now_seconds() -> u64 {
+    if let Some(at) = std::env::var("NOW")
+        .ok()
+        .and_then(|value| value.parse().ok())
+    {
+        return at;
+    }
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|since| since.as_secs())
@@ -824,6 +845,242 @@ fn tiers_in_place(
     }
 }
 
+/// Where the memory lives between the runs, unless the run is given another path.
+const MEMORY_PATH: &str = "/tmp/rutrix-memory.bin";
+
+/// The path the memory is read from and written to, and where the path came from: the run says when it is writing the
+/// default file and not one it was given, so a file on the machine is never a surprise.
+fn memory_path() -> (String, String) {
+    match std::env::var("MEMORY") {
+        Ok(path) => (path.clone(), format!("MEMORY={path}")),
+        Err(_) => (
+            MEMORY_PATH.to_string(),
+            format!("the named default {MEMORY_PATH}"),
+        ),
+    }
+}
+
+/// The bytes of the memory, read one field at a time.
+struct Fields<'a> {
+    at: &'a [u8],
+    pos: usize,
+}
+
+impl Fields<'_> {
+    fn u32(&mut self) -> Option<u32> {
+        let field = self.at.get(self.pos..self.pos + 4)?;
+        self.pos += 4;
+        Some(u32::from_le_bytes(field.try_into().ok()?))
+    }
+
+    /// A number written seven bits at a time, low bits first, the eighth bit saying another byte follows. A count of one is
+    /// one byte, a context of sixty three bits is ten: the file pays for the size of the number and not for the width of its
+    /// type.
+    fn varint(&mut self) -> Option<u64> {
+        let mut value = 0u64;
+        let mut shift = 0u32;
+        loop {
+            let byte = *self.at.get(self.pos)?;
+            self.pos += 1;
+            value |= u64::from(byte & 0x7f) << shift;
+            if byte & 0x80 == 0 {
+                return Some(value);
+            }
+            shift += 7;
+            if shift > 63 {
+                return None;
+            }
+        }
+    }
+}
+
+/// A number written seven bits at a time, low bits first.
+fn put_varint(out: &mut Vec<u8>, value: u64) {
+    let mut rest = value;
+    loop {
+        let byte = (rest & 0x7f) as u8;
+        rest >>= 7;
+        if rest == 0 {
+            out.push(byte);
+            break;
+        }
+        out.push(byte | 0x80);
+    }
+}
+
+/// A difference that can be negative, folded so that a small difference is a small number either way.
+fn zigzag(value: i64) -> u64 {
+    ((value << 1) ^ (value >> 63)) as u64
+}
+
+/// The difference back out of its fold.
+fn unzigzag(value: u64) -> i64 {
+    ((value >> 1) as i64) ^ -((value & 1) as i64)
+}
+
+/// **The memory as it was left, and only what the next run cannot work out for itself.** The alphabet with its counts, then,
+/// level by level, every row: the gap from the row before it, how many cells it holds, how far its moment is from the moment
+/// of the write, and then the cells as the gap from the symbol before and the count. Two things are not written because the
+/// row already says them: the row's total, which is the sum of its cells, and the place it was last seen, which no row that
+/// carries a time is ever judged by. A row that was written without a time was stamped with the moment of the write, so the
+/// next run can say how old it is. The file is checked before it is trusted: the four bytes, the version, every field, and
+/// every cell's symbol against the alphabet the file itself carries, and anything short of that reads as no memory at all.
+/// The check is done on rows and cells of its own, so a file that fails leaves the run with no memory and not with the part
+/// of it that arrived before the failure.
+fn load_memory(
+    path: &str,
+    rows: &mut [Level],
+    cells: &mut [HashMap<(u64, u32), u32>],
+) -> Option<(Vec<char>, Vec<u64>, u64)> {
+    let bytes = std::fs::read(path).ok()?;
+    if bytes.len() < 8 || &bytes[0..4] != b"RTXM" {
+        return None;
+    }
+    let mut read = Fields { at: &bytes, pos: 4 };
+    if read.u32()? != 2 {
+        return None;
+    }
+    let levels = read.varint()? as usize;
+    let alphabet = read.varint()? as usize;
+    let mut symbols: Vec<char> = Vec::with_capacity(alphabet);
+    let mut frequency: Vec<u64> = Vec::with_capacity(alphabet);
+    for _ in 0..alphabet {
+        symbols.push(char::from_u32(read.varint()? as u32)?);
+        frequency.push(read.varint()?);
+    }
+    let written_at = read.varint()? as i64;
+    let total: u64 = frequency.iter().sum();
+    // Nothing touches the caller's rows and cells until the whole file has been read: a file that runs out in the middle
+    // leaves the run with no memory at all and not with the half of it that happened to arrive first.
+    let mut built_rows: Vec<Level> = vec![HashMap::new(); rows.len()];
+    let mut built_cells: Vec<HashMap<(u64, u32), u32>> = vec![HashMap::new(); cells.len()];
+    let mut spare_rows: Level = HashMap::new();
+    let mut spare_cells: HashMap<(u64, u32), u32> = HashMap::new();
+    for level in 0..levels {
+        let held = read.varint()? as usize;
+        let keep = level < built_rows.len() && level < built_cells.len();
+        let mut context = 0u64;
+        for _ in 0..held {
+            context = context.wrapping_add(read.varint()?);
+            let count = read.varint()? as usize;
+            let moment = (written_at + unzigzag(read.varint()?)) as u64;
+            let mut row_total = 0u64;
+            let mut symbol = 0u32;
+            for _ in 0..count {
+                let cell = read.varint()?;
+                symbol = symbol.wrapping_add((cell >> 1) as u32);
+                let seen = if cell & 1 == 0 {
+                    1
+                } else {
+                    read.varint()? as u32 + 2
+                };
+                row_total += u64::from(seen);
+                if keep {
+                    built_cells[level].insert((context, symbol), seen);
+                } else {
+                    spare_cells.insert((context, symbol), seen);
+                }
+            }
+            if keep {
+                built_rows[level].insert(context, (row_total, count as u32, 0, Some(moment)));
+            } else {
+                spare_rows.insert(context, (row_total, count as u32, 0, Some(moment)));
+            }
+        }
+    }
+    // The file is trusted only if every cell it carries names a symbol the alphabet it carries actually has: a cell that
+    // names a symbol outside it is a file that cannot be read, and the run reads it as no memory at all.
+    let outside = built_cells
+        .iter()
+        .chain(std::iter::once(&spare_cells))
+        .any(|level| level.keys().any(|(_, symbol)| *symbol as usize >= symbols.len()));
+    if outside {
+        return None;
+    }
+    for level in 0..built_rows.len().min(rows.len()) {
+        rows[level] = std::mem::take(&mut built_rows[level]);
+    }
+    for level in 0..built_cells.len().min(cells.len()) {
+        cells[level] = std::mem::take(&mut built_cells[level]);
+    }
+    Some((symbols, frequency, total))
+}
+
+/// **The memory as it is left.** Every row is written with the moment it was last seen: the time it came with when it had one,
+/// and the moment of the write when it had none, which is the base every row's moment is measured from. The rows and their
+/// cells are written in context order, so the file is read back without a search, and the alphabet is written with its counts
+/// so the symbols come back as the same symbols. The bytes go to a file beside the name and are moved onto it, so the memory
+/// on the disk is always a whole file: the one from before the write or the one after it.
+fn save_memory(
+    path: &str,
+    symbols: &[char],
+    frequency: &[u64],
+    rows: &[Level],
+    cells: &[HashMap<(u64, u32), u32>],
+    now: u64,
+) -> Option<u64> {
+    let mut out: Vec<u8> = Vec::new();
+    out.extend_from_slice(b"RTXM");
+    out.extend_from_slice(&2u32.to_le_bytes());
+    put_varint(&mut out, rows.len() as u64);
+    put_varint(&mut out, symbols.len() as u64);
+    for (character, seen) in symbols.iter().zip(frequency.iter()) {
+        put_varint(&mut out, *character as u64);
+        put_varint(&mut out, *seen);
+    }
+    // The moment the rows are measured from is the oldest moment written, so a row is a small number away from it and not a
+    // large one: the base is the write when every row was seen now, and the oldest row when the memory carries older days.
+    let mut base = now;
+    for level in rows {
+        for row in level.values() {
+            base = base.min(row.3.unwrap_or(now));
+        }
+    }
+    put_varint(&mut out, base);
+    for level in 0..rows.len() {
+        let mut ordered: Vec<(u64, Row)> = rows[level]
+            .iter()
+            .map(|(context, row)| (*context, *row))
+            .collect();
+        ordered.sort_unstable_by_key(|entry| entry.0);
+        let mut flat: Vec<(u64, u32, u32)> = cells[level]
+            .iter()
+            .map(|((context, symbol), count)| (*context, *symbol, *count))
+            .collect();
+        flat.sort_unstable();
+        put_varint(&mut out, ordered.len() as u64);
+        let mut previous = 0u64;
+        let mut walk = 0usize;
+        for (context, row) in &ordered {
+            put_varint(&mut out, context.wrapping_sub(previous));
+            previous = *context;
+            let start = walk;
+            while walk < flat.len() && flat[walk].0 == *context {
+                walk += 1;
+            }
+            put_varint(&mut out, (walk - start) as u64);
+            put_varint(&mut out, zigzag(row.3.unwrap_or(now) as i64 - base as i64));
+            let mut symbol = 0u32;
+            for cell in &flat[start..walk] {
+                // One number for the cell: the gap from the symbol before, shifted up one place, and the low bit saying
+                // whether the count is one - which it usually is - or whether a second number follows with the count.
+                let gap = u64::from(cell.1.wrapping_sub(symbol));
+                symbol = cell.1;
+                put_varint(&mut out, gap << 1 | u64::from(cell.2 > 1));
+                if cell.2 > 1 {
+                    put_varint(&mut out, u64::from(cell.2 - 2));
+                }
+            }
+        }
+    }
+    // The file is written beside its own name and moved onto it, so a run that stops in the middle of a write leaves the
+    // old memory as it was and never a half of a new one.
+    let beside = format!("{path}.writing");
+    std::fs::write(&beside, &out).ok()?;
+    std::fs::rename(&beside, path).ok()?;
+    Some(out.len() as u64)
+}
+
 fn speak(prompt: &str, order: usize, say: usize, came_at: u64) -> String {
     let (_, corpus, _, _, _) = texts();
     let text: Vec<char> = String::from_utf8_lossy(&corpus).chars().collect();
@@ -836,6 +1093,41 @@ fn speak(prompt: &str, order: usize, say: usize, came_at: u64) -> String {
     let mut cells: Vec<HashMap<(u64, u32), u32>> = vec![HashMap::new(); order];
     let mut once: Vec<u64> = vec![0; order];
     let mut twice: Vec<u64> = vec![0; order];
+    let (path, path_from) = memory_path();
+    let now = now_seconds();
+    let mut read_back: Option<(usize, usize)> = None;
+    let loaded = load_memory(&path, &mut rows, &mut cells);
+    if let Some((alphabet, counts, seen)) = loaded {
+        for (code, character) in alphabet.iter().enumerate() {
+            index.insert(*character, code as u32);
+        }
+        symbols = alphabet;
+        frequency = counts;
+        total = seen;
+        base = symbols.len().max(1) as u64;
+        for level in 0..order {
+            let mut singles = 0u64;
+            let mut pairs = 0u64;
+            for count in cells[level].values() {
+                match *count {
+                    1 => singles += 1,
+                    2 => pairs += 1,
+                    _ => {}
+                }
+            }
+            once[level] = singles;
+            twice[level] = pairs;
+        }
+        read_back = Some((
+            rows.iter().map(|level| level.len()).sum::<usize>(),
+            cells.iter().map(|level| level.len()).sum::<usize>(),
+        ));
+        println!(
+            "MEMORY|read {path} from {path_from}|{} rows|{} cells|{total} symbols counted|the memory is what the last run left, and every row carries the moment it was last seen|measured",
+            read_back.map_or(0, |(held, _)| held),
+            read_back.map_or(0, |(_, cells)| cells)
+        );
+    } else {
     for at in 0..text.len() {
         let character = text[at];
         let code = match index.get(&character).copied() {
@@ -882,11 +1174,16 @@ fn speak(prompt: &str, order: usize, say: usize, came_at: u64) -> String {
             }
         }
     }
-    let now = now_seconds();
-    let rate = characters_a_day();
+        println!(
+            "MEMORY|built {path} from {path_from}|{} rows|{} cells|{total} symbols counted|there was no memory to read, so the text was counted|measured",
+            rows.iter().map(|level| level.len()).sum::<usize>(),
+            cells.iter().map(|level| level.len()).sum::<usize>()
+        );
+    }
+    let (rate, from) = price_of_a_day();
     let window = RECENT_DAYS * rate;
     println!(
-        "WINDOW|{RECENT_DAYS} days|{window} characters at {rate} characters a day|{now} seconds since the epoch, so the recent window by time begins at {}|a row that carries a time is recent inside those days and a row that carries none is recent inside those characters|measured",
+        "WINDOW|{RECENT_DAYS} days|{window} characters at {rate} characters a day from {from}|{now} seconds since the epoch, so the recent window by time begins at {}|a row that carries a time is recent inside those days and a row that carries none is recent inside those characters|measured",
         now.saturating_sub(RECENT_DAYS as u64 * SECONDS_A_DAY)
     );
     let at = At {
@@ -894,7 +1191,11 @@ fn speak(prompt: &str, order: usize, say: usize, came_at: u64) -> String {
         length: text.len(),
         window,
         now,
-        stage: "the text",
+        stage: if read_back.is_some() {
+            "the memory as it was read"
+        } else {
+            "the text"
+        },
     };
     tiers_in_place(
         &mut rows,
@@ -969,6 +1270,14 @@ fn speak(prompt: &str, order: usize, say: usize, came_at: u64) -> String {
         &frequency,
         total,
         &at,
+    );
+    let written = save_memory(&path, &symbols, &frequency, &rows, &cells, now);
+    println!(
+        "MEMORY|wrote {path} from {path_from}|{} bytes|{} rows|{} cells|the file is written beside its name and moved onto it, so a run that stops in the middle leaves the old memory whole|every row was written with the moment it was last seen, and a row that had none was written with {}|measured",
+        written.unwrap_or(0),
+        rows.iter().map(|level| level.len()).sum::<usize>(),
+        cells.iter().map(|level| level.len()).sum::<usize>(),
+        now
     );
     let mut said = String::new();
     for _ in 0..say {
@@ -3033,10 +3342,10 @@ pub fn symbols_depth() {
 pub fn memory_tiers() {
     let (corpus_path, corpus, eval_path, eval, seed) = texts();
     let depth = DEFAULT_DEPTH;
-    let rate = characters_a_day();
+    let (rate, from) = price_of_a_day();
     let window = RECENT_DAYS * rate;
     println!(
-        "SETTINGS|corpus {corpus_path} sha {} {} bytes|eval {eval_path} sha {} {} bytes|seed {seed}|depth {depth}, the run's default|the memory is two tiers: the last {RECENT_DAYS} days of the corpus, {window} characters, are read as they stand, a row older than that is kept only when the bits it saves on its own occurrences are at least the bits it costs to store, and the rest is the routine and is dropped|the window is {RECENT_DAYS} days at {rate} characters a day, because the corpus carries no clock|measured",
+        "SETTINGS|corpus {corpus_path} sha {} {} bytes|eval {eval_path} sha {} {} bytes|seed {seed}|depth {depth}, the run's default|the memory is two tiers: the last {RECENT_DAYS} days of the corpus, {window} characters, are read as they stand, a row older than that is kept only when the bits it saves on its own occurrences are at least the bits it costs to store, and the rest is the routine and is dropped|the window is {RECENT_DAYS} days at {rate} characters a day from {from}, because the corpus carries no clock|measured",
         sha256(&corpus),
         corpus.len(),
         sha256(&eval),
