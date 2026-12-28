@@ -41,6 +41,9 @@ enum State {
     Inside,
     /// Inside an attribute value, with the quote that opened it.
     Quoted(u8),
+    /// Inside an attribute value that was not quoted: it runs to the next space or to the
+    /// `>` that ends the tag.
+    Bare,
     /// `<!` has been read: a comment if two dashes follow it, a declaration otherwise.
     Bang { dashes: u8 },
     /// A comment, with the last three bytes and whether anything has been read yet: `<!-->` closes
@@ -59,13 +62,17 @@ pub struct Reader {
     /// The tag name being read, lowercased, so `script` is recognised whatever case
     /// the page writes it in.
     name: Vec<u8>,
-    /// The raw element being skipped, `script` or `style`.
-    raw: Vec<u8>,
+    /// The last eight bytes of the body of the raw element being skipped: `</script` and
+    /// `</style` are eight bytes long, so nothing longer than that can end the element.
+    window: Window,
     /// The attribute name being read, for `href` and `charset`.
     attribute: Vec<u8>,
     /// Whether the last byte was part of an attribute's name: a name is read letter
     /// by letter and only starts over when something else comes between them.
     naming: bool,
+    /// Whether the `=` that ends an attribute's name has been read, so the next byte that
+    /// is not a space starts its value.
+    awaiting: bool,
     /// The attribute value being read.
     value: Vec<u8>,
     /// Whether the tag being read is a closing one.
@@ -86,9 +93,10 @@ impl Reader {
         Reader {
             state: State::Text,
             name: Vec::new(),
-            raw: Vec::new(),
+            window: Window::EMPTY,
             attribute: Vec::new(),
             naming: false,
+            awaiting: false,
             value: Vec::new(),
             closing: false,
             last: b' ',
@@ -106,9 +114,25 @@ impl Reader {
     }
 
     /// Walk a piece of the page, handing text to `out` as it is found.
+    ///
+    /// A run of bytes that is text and nothing else - no `<`, no `&`, no whitespace - cannot
+    /// change the state, so it is walked as a run rather than a byte at a time: the counters
+    /// move by the run's length, and the sink is the only per-byte cost left. That run is most
+    /// of a page.
     pub fn feed(&mut self, piece: &[u8], out: &mut impl FnMut(u8)) {
-        for byte in piece.iter().copied() {
+        let mut at = 0usize;
+        while let Some(byte) = piece.get(at).copied() {
+            if let State::Text = self.state {
+                let rest = piece.get(at..).unwrap_or(&[]);
+                let run = rest.iter().position(|byte| !PLAIN[*byte as usize]).unwrap_or(rest.len());
+                if let Some(plain) = rest.get(..run).filter(|plain| !plain.is_empty()) {
+                    self.text_run(plain, out);
+                    at += plain.len();
+                    continue;
+                }
+            }
             self.step(byte, out);
+            at += 1;
         }
     }
 
@@ -137,11 +161,15 @@ impl Reader {
                     self.state = State::Bang { dashes: 0 };
                 }
                 b'/' => {
+                    // A tag is counted where it starts, once, so a tag with attributes is
+                    // one tag and not two: the count is what a run reports.
                     self.closing = true;
+                    self.page.tags += 1;
                     self.state = State::Name;
                 }
                 b if b.is_ascii_alphabetic() => {
                     self.name.push(b.to_ascii_lowercase());
+                    self.page.tags += 1;
                     self.state = State::Name;
                 }
                 b'>' => {
@@ -160,10 +188,8 @@ impl Reader {
                 b'>' => self.close_tag(out),
                 _ => {
                     // The name ended and the attributes begin.
-                    self.page.tags += 1;
                     if !self.closing && (self.name.as_slice() == b"script" || self.name.as_slice() == b"style") {
-                        self.raw.clear();
-                        self.raw.extend_from_slice(&self.name);
+                        self.window = Window::EMPTY;
                         self.state = State::Raw;
                         return;
                     }
@@ -177,9 +203,27 @@ impl Reader {
                 b'>' => self.close_tag(out),
                 b'"' | b'\'' => {
                     self.value.clear();
+                    self.awaiting = false;
                     self.state = State::Quoted(byte);
                 }
-                b if b.is_ascii_alphabetic() => {
+                b'=' => {
+                    // The name is done, and the value starts at the next byte that is not a
+                    // space: quoted, or bare and running to the next space or to the `>`.
+                    self.naming = false;
+                    self.awaiting = true;
+                    self.value.clear();
+                }
+                b if b.is_ascii_whitespace() => self.naming = false,
+                b if self.awaiting => {
+                    self.value.clear();
+                    self.value.push(b);
+                    self.awaiting = false;
+                    self.state = State::Bare;
+                }
+                b if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b':') => {
+                    // A name is a whole name: `data-href` is not `href`, and a reader that
+                    // stopped at the dash recorded the wrong attribute and followed an
+                    // address the page never offered.
                     if !self.naming {
                         self.attribute.clear();
                         self.naming = true;
@@ -187,6 +231,17 @@ impl Reader {
                     self.attribute.push(b.to_ascii_lowercase());
                 }
                 _ => self.naming = false,
+            },
+            State::Bare => match byte {
+                b'>' => {
+                    self.attribute_done();
+                    self.close_tag(out);
+                }
+                b if b.is_ascii_whitespace() => {
+                    self.attribute_done();
+                    self.state = State::Inside;
+                }
+                b => self.value.push(b),
             },
             State::Quoted(quote) => {
                 self.naming = false;
@@ -231,18 +286,10 @@ impl Reader {
                 // ignores ASCII case, because a page writes `</SCRIPT` as readily as `</script`
                 // and a close tag this reader does not recognise leaves it inside the element,
                 // where every word after the script is dropped as script text.
-                self.raw.push(byte);
-                let tail = self.raw.len().saturating_sub(9);
-                let end = self.raw.get(tail..).unwrap_or(&[]);
-                if ends_with_ascii_case(end, b"</script") || ends_with_ascii_case(end, b"</style") {
+                self.window.push(byte);
+                if self.window.holds(b"</script") || self.window.holds(b"</style") {
                     self.state = State::Skip;
                     self.block(out);
-                }
-                if self.raw.len() > 4096 {
-                    // A `<script` that never closes would otherwise hold the run's
-                    // memory and never read a word. Keep the tail, drop the rest.
-                    let keep = self.raw.len().saturating_sub(16);
-                    self.raw.drain(..keep);
                 }
             }
             State::Entity { mut buffer, mut len, mut numeric } => {
@@ -288,12 +335,10 @@ impl Reader {
     }
 
     fn close_tag(&mut self, out: &mut impl FnMut(u8)) {
-        self.page.tags += 1;
         if !self.closing && (self.name.as_slice() == b"script" || self.name.as_slice() == b"style") {
             // `<script>` with no attribute at all: the name ends at the `>` and the
             // body still has to be skipped.
-            self.raw.clear();
-            self.raw.extend_from_slice(&self.name);
+            self.window = Window::EMPTY;
             self.state = State::Raw;
             return;
         }
@@ -326,12 +371,26 @@ impl Reader {
         }
         self.attribute.clear();
         self.value.clear();
+        self.awaiting = false;
     }
 
     /// A block ends: the next word does not run into this one.
     fn block(&mut self, out: &mut impl FnMut(u8)) {
         if self.last != b' ' {
             self.text(b' ', out);
+        }
+    }
+
+    /// A run of bytes that is text with no state in it: counted in one go and handed on one
+    /// byte at a time, because the sink is a byte.
+    fn text_run(&mut self, run: &[u8], out: &mut impl FnMut(u8)) {
+        self.page.bytes += run.len() as u64;
+        self.page.chars += run.iter().filter(|byte| **byte & 0b1100_0000 != 0b1000_0000).count() as u64;
+        if let Some(last) = run.last() {
+            self.last = *last;
+        }
+        for byte in run.iter().copied() {
+            out(byte);
         }
     }
 
@@ -360,13 +419,61 @@ impl Reader {
     }
 }
 
-/// Every entity in a string decoded, which is what an address needs before it is
-/// asked for.
-/// Whether `haystack` ends with `needle`, ignoring ASCII case.
-fn ends_with_ascii_case(haystack: &[u8], needle: &[u8]) -> bool {
-    haystack.len() >= needle.len() && haystack[haystack.len() - needle.len()..].eq_ignore_ascii_case(needle)
+/// The bytes a page's text is made of when nothing happens: not the `<` that opens a tag, not
+/// the `&` that opens an entity, and not one of the five whitespace bytes the walk collapses
+/// to a space. A run of these cannot change the state, which is what makes the run worth
+/// walking as a run.
+static PLAIN: [bool; 256] = {
+    let mut table = [true; 256];
+    let mut byte = 0usize;
+    while byte < table.len() {
+        let value = byte as u8;
+        table[byte] = !matches!(value, b'<' | b'&' | b'\n' | b'\r' | b'\t' | 0x0b | 0x0c | b' ');
+        byte += 1;
+    }
+    table
+};
+
+/// The last eight bytes of a raw element's body.
+///
+/// `</script` and `</style` are eight bytes long, so the only thing that can still end the
+/// element is the last eight bytes of what has arrived. The body used to be kept in a `Vec`
+/// and cut back to sixteen bytes whenever it passed four thousand: a bound on memory written
+/// as a drain rather than as a type. The window is eight bytes and there is nothing to bound.
+#[derive(Clone, Copy)]
+struct Window {
+    bytes: [u8; 8],
+    filled: usize,
 }
 
+impl Window {
+    const EMPTY: Window = Window { bytes: [0; 8], filled: 0 };
+
+    fn push(&mut self, byte: u8) {
+        if let Some(slot) = self.bytes.get_mut(self.filled) {
+            *slot = byte;
+            self.filled += 1;
+        } else {
+            self.bytes.rotate_left(1);
+            if let Some(slot) = self.bytes.last_mut() {
+                *slot = byte;
+            }
+        }
+    }
+
+    /// Whether the bytes end with the closing tag asked about, whatever case the page wrote
+    /// it in. The tag is seven bytes for `</style` and eight for `</script`, so the end is
+    /// measured from what has arrived rather than from the width of the window.
+    fn holds(&self, close: &[u8]) -> bool {
+        self.filled
+            .checked_sub(close.len())
+            .and_then(|at| self.bytes.get(at..self.filled))
+            .is_some_and(|tail| tail.eq_ignore_ascii_case(close))
+    }
+}
+
+/// Every entity in a string decoded, which is what an address needs before it is
+/// asked for.
 fn decode_entities(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len());
@@ -509,6 +616,53 @@ mod tests {
         reader.feed(br#"<meta charset="windows-1256"><p>x</p>"#, &mut |_| sink += 1);
         assert_eq!(reader.page().charset.as_deref(), Some("windows-1256"));
         assert!(sink > 0);
+    }
+
+    /// An attribute name is a name, not the tail of one: `data-href` is not `href`, and
+    /// a reader that stops the name at the dash records the wrong attribute and follows
+    /// an address the page never offered.
+    #[test]
+    fn an_attribute_that_ends_in_href_is_not_a_link() {
+        let page = br#"<a data-href="/fake">x</a><a href="/real">y</a>"#;
+        let (_, links, _) = read(page, 3);
+        assert_eq!(links, vec!["/real".to_string()]);
+    }
+
+    /// A value need not be quoted: the format lets it run to the next space or to the
+    /// `>` that ends the tag, and a page that writes `href=/one` is naming a link.
+    #[test]
+    fn an_unquoted_value_is_read() {
+        let page = br#"<a href=/one>1</a><a href = /two class=x>2</a>"#;
+        let (_, links, _) = read(page, 4);
+        assert_eq!(links, vec!["/one".to_string(), "/two".to_string()]);
+    }
+
+    /// The same for the charset a page declares, which is the other attribute the reader
+    /// keeps: `<meta charset=utf-8>` is a declaration and not a word.
+    #[test]
+    fn an_unquoted_charset_is_found() {
+        let mut reader = Reader::new();
+        reader.feed(br#"<meta charset=utf-8><p>x</p>"#, &mut |_| {});
+        assert_eq!(reader.page().charset.as_deref(), Some("utf-8"));
+    }
+
+    /// A tag is one tag whether or not it carries attributes: the count is what a run
+    /// reports, and a page counted twice per tag reports a page that is not there.
+    #[test]
+    fn a_tag_is_counted_once() {
+        let (_, _, tags) = read(br#"<p class="a">x</p><a href="/y">y</a><br>"#, 4);
+        assert_eq!(tags, 5);
+    }
+
+    /// The body of a script is not kept, only the eight bytes that can still close it,
+    /// so a long one is walked past and the page after it is read.
+    #[test]
+    fn a_long_script_body_ends_at_its_closing_tag() {
+        let mut page = b"<script>".to_vec();
+        page.extend(std::iter::repeat_n(b'x', 100_000));
+        page.extend_from_slice(b"</SCRIPT><p>after</p>");
+        let (text, _, _) = read(&page, 4096);
+        assert_eq!(text, "after");
     }
 
     /// A page cut in the middle of a tag says so instead of passing for a whole page.
