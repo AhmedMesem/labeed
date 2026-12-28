@@ -3800,3 +3800,46 @@ Every pair differs by less than the range of the points it is made of, so **none
 That includes the one the single-window ground gave a clear answer for: with one window a step, leaving out the measure
 before the head cost 0.78 bits; with a batch of sixty-four it costs nothing measurable. The batch is what the measure
 was paying for, and the two knobs it was hiding are no longer separable.
+
+## 130 - the held-out text is not clean at the window, and how much of it is
+
+**The check I ran was too weak.** I sampled forty windows of sixty characters, found none of them in the learning text,
+and called the split clean. The model does not read sixty characters: it reads sixteen symbols. At the length it reads,
+a held-out text assembled from the tail of the same corpus carries windows the walk has already seen.
+
+Counted over every window of the held-out hundred thousand characters against the learning text:
+
+| the window the check reads | windows | found in the learning text | absent |
+| --- | --- | --- | --- |
+| 5 symbols (the mixture's order) | 99,996 | 64,124 (64.13%) | 35.87% |
+| 8 symbols | 99,993 | 12,577 (12.58%) | 87.42% |
+| 16 symbols (the block's window) | 99,985 | 1,266 (**1.27%**) | **98.73%** |
+
+So at the block's window the ground is 98.73% unseen, and at the mixture's order it is 35.87% unseen. A price from the
+counts arm on this text is mostly a price on contexts the counts have already read; a price from the block is not.
+
+`CLEAN=1` builds the set of windows the learning text contains and prices only the positions whose window is absent
+from it. It leaves out 1,266 of 99,919 positions, and the four arms move by less than their own ranges:
+
+| arm | all positions | unseen windows only |
+| --- | --- | --- |
+| `BRANCH=0 PREHEAD=0` | 7.2341 (0.1102) | 7.2262 (0.1105) |
+| `BRANCH=1 PREHEAD=0` | 7.2832 (0.2130) | 7.2758 (0.2147) |
+| `BRANCH=0 PREHEAD=1` | 7.2614 (0.1941) | 7.2533 (0.1978) |
+| `BRANCH=1 PREHEAD=1` | 7.2416 (0.0824) | 7.2332 (0.0827) |
+
+The difference between the two grounds is 0.008 bits against a range of 0.11: **not measured**. Every price in this log
+taken before this entry is on a ground that is 98.73% unseen at the window the block reads, and the numbers from the
+counts arm are on a ground that is 35.87% unseen at theirs.
+
+## 131 - `talk` prints spaces, and the chain that makes it
+
+The path is not weak; it does nothing. Read off the run, not off a reconstruction: the state's length is **2.0589**
+against the points' **30.7898**, the spread of the scores is **1.5e14**, **8 of 8** rows carry a single live symbol, and
+the rank of the score vectors is **3 of 257**. The output is eight spaces.
+
+The chain: four points turned sixty degrees apart sum to zero, so the state is zero; a zero state makes every score a
+function of the symbol alone, so the top score never changes; the same symbol is said at every step; the walk is a
+fixed point that prints the alphabet's first symbol, which is a space.
+
+Nothing here was changed: the user's word is that this path stays as it is.
