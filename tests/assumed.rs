@@ -21,7 +21,7 @@ const REGISTRY: [&str; 11] = [
     "src/bin/eisen.rs::ROWS",
     "src/bin/eisen.rs::SCALE",
     "src/bin/eisen.rs::READ_SHIFT",
-    "src/lib.rs::HANDOFF",
+    "src/compute.rs::HANDOFF",
     "src/bin/state.rs::RATE",
     "src/bin/state.rs::STEPS",
     "src/bin/state.rs::SAMPLE",
