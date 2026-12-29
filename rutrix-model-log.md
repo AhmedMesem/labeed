@@ -4096,3 +4096,28 @@ weights and not information.
 **The state of the code is worse than the number.** `WINDOW` defaults to four in `src/bin/transformer/mod.rs`, which is the
 value that lost: every run on `main` is running the arm this measurement closed. The removal was written, measured against
 and then never pushed, so it comes out in a commit of its own and not by a default moved back to one.
+
+## 142 - local objectives steady the gradient and lose the price
+
+**The walk was cut into three that do not talk.** The head's cross-entropy stops at the head; the attention block is asked to
+give its values back, `||wo·att − v||²`; the feed-forward is asked to give its row back, `||w2·gelu(w1·bn) − bn||²`. No
+block's error is multiplied by the next block's weights, which is the path that grew the joint walk's gradient to 55.
+
+**Measured, one ground and one slice.** D=20, layers 1, heads 4, ff 224, 14,864 weights, SEQ 64, rate 3e-4, warm 200, seed
+11, `CLIP=100`, 199,936 positions of evaluation.
+
+The gradient: 7.97e-1 at 3000, 7.58e-1 at 6000, 7.27e-1 at 9000, 8.31e-1 at 12000, 8.52e-1 at 18000, 8.28e-1 at 24000. It
+never reaches the clip, and it does not grow.
+
+The price: 4.6270 at 3000, 4.5111 at 6000, 4.4743 at 9000, 4.5200 at 12000, 4.4592 at 18000, 4.4717 at 24000.
+
+**The joint walk on the same ground, same weights, same seed, `CLIP=100`:** 4.1850, 3.9440, 3.8748, 3.8676, 3.8051, 3.7746
+at the same steps, with the gradient 2.54, 5.71, 7.49, 19.15, 10.26, 28.93.
+
+**So the cut buys stability and costs 0.65 bits.** At 18,000 the local walk reads 4.4592 against the joint walk's 3.8051, and
+its gradient is 8.5e-1 against 1.03e1. A gradient that is steady because nothing downstream is asking the block for
+anything is not the same as a gradient that is steady because the walk has settled, and the price is what tells the two
+apart: the local walk never beats the joint one at any of the six points.
+
+**What it says for the next shape.** The blocks have to be given a target that carries what the head wants, not a target
+that only asks them to reconstruct themselves; a reconstruction target is satisfied by a block that keeps its input.
