@@ -63,6 +63,9 @@ struct Weights {
     /// commitment and predicts the next word's, so the term reaches the representation through the commitment and the
     /// character head never sees it. Last in `fields_mut`, so adding it moved no other field's seed.
     pred: Vec<f64>,
+    /// **The cumulative channel.** `d` by `d`, and the state carries `α` times its reading of every row so far: the first
+    /// path in this model from one position's state to the next, which the probe measured at exactly zero before it.
+    chan: Vec<f64>,
 }
 
 impl Weights {
@@ -91,6 +94,7 @@ impl Weights {
             wo2: vec![0.0; d * d],
             head: vec![0.0; alphabet * d],
             pred: vec![0.0; d * d],
+            chan: vec![0.0; d * d],
         }
     }
 
@@ -98,7 +102,7 @@ impl Weights {
         vec![
             &mut self.embed, &mut self.lift, &mut self.pos, &mut self.wq1, &mut self.wk1, &mut self.wv1, &mut self.wo1, &mut self.wc,
             &mut self.w1, &mut self.c1, &mut self.w2, &mut self.c2,
-            &mut self.wq2, &mut self.wk2, &mut self.wv2, &mut self.wo2, &mut self.head, &mut self.pred,
+            &mut self.wq2, &mut self.wk2, &mut self.wv2, &mut self.wo2, &mut self.head, &mut self.pred, &mut self.chan,
         ]
     }
 
@@ -252,6 +256,7 @@ fn forward(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len: usiz
     // once a word, the same numbers come out and the cost is the attention itself.
     let mut out: Vec<Vec<f64>> = Vec::new();
     let mut commit: Vec<Vec<f64>> = Vec::new();
+    let mut rows_flat: Vec<Vec<f64>> = Vec::new();
     for word in words {
         let rows: Vec<Vec<f64>> = word
             .symbols
@@ -259,9 +264,10 @@ fn forward(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len: usiz
             .enumerate()
             .map(|(t, symbol)| row_of(w, *symbol, t, d, max_len, w.bound))
             .collect();
+        rows_flat.extend(rows.iter().cloned());
         let keys: Vec<Vec<f64>> = rows.iter().map(|row| row_times(&w.wk1, row, d, d)).collect();
         let values: Vec<Vec<f64>> = rows.iter().map(|row| row_times(&w.wv1, row, d, d)).collect();
-        let mut local = Vec::with_capacity(rows.len());
+        let mut local: Vec<Vec<f64>> = Vec::with_capacity(rows.len());
         let window = number("CHARMASK", 0);
         for (t, row) in rows.iter().enumerate() {
             let query = row_times(&w.wq1, row, d, d);
@@ -330,6 +336,28 @@ fn forward(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len: usiz
             (0..d).map(|k| row[k] + context[wi][k]).collect::<Vec<f64>>()
         })
         .collect();
+    // **The channel, on the way to the head.** `c_i = λ·c_{i-1} + (1-λ)·g·row_i`, and the state the head reads is the old
+    // state plus the carry. The convex form is the correction: the cumulative one grew without bound and priced `inf` at
+    // α=0.1 and 34.6286 at α=0.001, while λ keeps the state bounded and still gives `dh'/dh = λ`.
+    let lambda = real("LAMBDA", 0.0);
+    let states: Vec<Vec<f64>> = if lambda <= 0.0 {
+        states
+    } else {
+        let gain = 1.0 - lambda;
+        let mut carry = vec![0.0f64; d];
+        let mut carried = Vec::with_capacity(states.len());
+        for (i, state) in states.into_iter().enumerate() {
+            for a in 0..d {
+                let mut moved = 0.0;
+                for k in 0..d {
+                    moved += w.chan[a * d + k] * rows_flat[i][k];
+                }
+                carry[a] = lambda * carry[a] + gain * moved;
+            }
+            carried.push((0..d).map(|k| state[k] + carry[k]).collect::<Vec<f64>>());
+        }
+        carried
+    };
     let logits = states.iter().map(|state| row_times(&w.head, state, d, alphabet)).collect();
     (logits, states)
 }
@@ -462,13 +490,29 @@ fn price_and_grads(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_l
         context[wi] = row_times(&w.wo2, &mixed, d, d);
         beta[wi] = b;
     }
-    let logits: Vec<Vec<f64>> = (0..flat.len())
-        .map(|i| {
-            let wi = word_of[i];
-            let mixed: Vec<f64> = (0..d).map(|k| out[i][k] + context[wi][k]).collect();
-            row_times(&w.head, &mixed, d, alphabet)
-        })
-        .collect();
+    // The channel, the same as the forward's: the carry is kept so the backward can walk it in reverse.
+    let lambda = real("LAMBDA", 0.0);
+    let mut carried: Vec<Vec<f64>> = Vec::with_capacity(flat.len());
+    let mut carry = vec![0.0f64; d];
+    for i in 0..flat.len() {
+        let wi = word_of[i];
+        let mut state: Vec<f64> = (0..d).map(|k| out[i][k] + context[wi][k]).collect();
+        if lambda > 0.0 {
+            let gain = 1.0 - lambda;
+            for a in 0..d {
+                let mut moved = 0.0;
+                for k in 0..d {
+                    moved += w.chan[a * d + k] * rows[i][k];
+                }
+                carry[a] = lambda * carry[a] + gain * moved;
+            }
+            for k in 0..d {
+                state[k] += carry[k];
+            }
+        }
+        carried.push(state);
+    }
+    let logits: Vec<Vec<f64>> = carried.iter().map(|state| row_times(&w.head, state, d, alphabet)).collect();
     let mut grads = Weights::zeros(alphabet, d, max_len);
     let mut bits = 0.0f64;
     let mut counted = 0usize;
@@ -487,15 +531,17 @@ fn price_and_grads(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_l
     }
     let mut dout = vec![vec![0.0f64; d]; flat.len()];
     let mut dcontext = vec![vec![0.0f64; d]; words.len()];
+    let mut dstates = vec![vec![0.0f64; d]; flat.len()];
     for i in 0..flat.len() {
         let wi = word_of[i];
-        let mixed: Vec<f64> = (0..d).map(|k| out[i][k] + context[wi][k]).collect();
+        let mixed: Vec<f64> = carried[i].clone();
         for (a, delta) in dlogits[i].iter().enumerate() {
             for k in 0..d {
                 grads.head[a * d + k] += delta * mixed[k];
             }
         }
         let dmixed = row_times_t(&w.head, &dlogits[i], d, alphabet);
+        dstates[i] = dmixed.clone();
         for k in 0..d {
             dout[i][k] += dmixed[k];
             dcontext[wi][k] += dmixed[k];
@@ -691,6 +737,32 @@ fn price_and_grads(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_l
         let dq_row = row_times_t(&w.wq1, &dq, d, d);
         for k in 0..d {
             drow[i][k] += dq_row[k];
+        }
+    }
+    // **The channel, walked backwards.** `c_i = lambda*c_{i-1} + (1-lambda)*g*row_i`: the carry's gradient arrives from
+    // every later position, multiplied by lambda at each step, and the gain splits it between the matrix and the row.
+    if lambda > 0.0 {
+        let gain = 1.0 - lambda;
+        let mut dcarry = vec![0.0f64; d];
+        for i in (0..flat.len()).rev() {
+            for (k, value) in dcarry.iter_mut().enumerate() {
+                *value += dstates[i][k];
+            }
+            for a in 0..d {
+                for k in 0..d {
+                    grads.chan[a * d + k] += gain * dcarry[a] * rows[i][k];
+                }
+            }
+            for k in 0..d {
+                let mut share = 0.0;
+                for a in 0..d {
+                    share += w.chan[a * d + k] * dcarry[a];
+                }
+                drow[i][k] += gain * share;
+            }
+            for value in dcarry.iter_mut() {
+                *value *= lambda;
+            }
         }
     }
     for i in 0..flat.len() {
@@ -1403,7 +1475,7 @@ fn main() {
         let step = 1e-6;
         let mut worst = 0.0f64;
         let mut worst_at = String::new();
-        let names = ["embed", "pos", "wq1", "wk1", "wv1", "wo1", "wc", "wq2", "wk2", "wv2", "wo2", "head"];
+        let names = ["embed", "pos", "wq1", "wk1", "wv1", "wo1", "wc", "wq2", "wk2", "wv2", "wo2", "head", "chan"];
         for (field, name) in names.iter().enumerate() {
             let mut probe = Weights::zeros(alphabet, d, max_len);
             probe.turned = w.turned;
