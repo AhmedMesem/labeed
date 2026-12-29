@@ -47,7 +47,7 @@ knobs! {
     "EVAL_CHARS" => "20000", "EVAL_OUT" => "", "FF" => "128", "GRADCHECK" => "", "GROUND_D" => "20", "INPUT" => "", "LAMBDA" => "0.0", "LOAD" => "",
     "MAXLEN" => "36", "UNKNOWN" => "1", "JEPA" => "0", "JEPA_DIST" => "", "JEPA_SHUFFLE" => "0", "LYAP" => "", "RESUME" => "", "VOLUME" => "", "JEPA_RATIO" => "0.10", "WR" => "0", "DESTINY_T" => "0.01", "PAIRS" => "", "PERTURB" => "", "PERTURB_IN" => "", "PROBE" => "", "QUANT" => "", "QUANT_GRAN" => "",
     "QUANT_SCOPE" => "", "RATE" => "3e-4", "SAVE" => "", "SAY" => "", "SEED" => "11", "SOLVE" => "",
-    "HALLUC" => "", "CONF" => "", "ZEROS" => "", "BOOTS" => "0", "CALIB_CHARS" => "4000", "SOLVE_TARGET" => "", "SOLVE_WORDS" => "20000", "SPAN" => "12", "STEPS" => "0", "TIE" => "", "TIEAVG" => "",
+    "HALLUC" => "", "ACT" => "", "CONF" => "", "ZEROS" => "", "BOOTS" => "0", "CALIB_CHARS" => "4000", "SOLVE_TARGET" => "", "SOLVE_WORDS" => "20000", "SPAN" => "12", "STEPS" => "0", "TIE" => "", "TIEAVG" => "",
     "TOPN" => "0", "TRAIN_CHARS" => "4000000", "TRAIN_OUT" => "", "WINDOW" => "8", "TEMPERATURE" => "1.2",
 }
 
@@ -156,6 +156,10 @@ static ZERO_EXACT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsi
 static ZERO_TINY: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static ZERO_SMALL: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static ZERO_ALL: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static ZERO_B4: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static ZERO_N4: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static ZERO_B8: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static ZERO_N8: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 fn counting_zeros() -> bool {
     *COUNTING.get_or_init(|| std::env::var("ZEROS").is_ok())
@@ -182,11 +186,13 @@ fn zeros() {
     let all = ZERO_ALL.load(std::sync::atomic::Ordering::Relaxed).max(1) as f64;
     let share = |count: &std::sync::atomic::AtomicUsize| count.load(std::sync::atomic::Ordering::Relaxed) as f64 / all;
     println!(
-        "ZEROS|{all:.0} units|pre below zero {:.4}|exactly zero {:.4}|under 1e-6 {:.4}|under 1e-2 {:.4}|measured",
+        "ZEROS|{all:.0} units|pre below zero {:.4}|exactly zero {:.4}|under 1e-6 {:.4}|under 1e-2 {:.4}|blocks of 4 dead {:.4}|blocks of 8 dead {:.4}|measured",
         share(&ZERO_PRE),
         share(&ZERO_EXACT),
         share(&ZERO_TINY),
-        share(&ZERO_SMALL)
+        share(&ZERO_SMALL),
+        ZERO_B4.load(std::sync::atomic::Ordering::Relaxed) as f64 / ZERO_N4.load(std::sync::atomic::Ordering::Relaxed).max(1) as f64,
+        ZERO_B8.load(std::sync::atomic::Ordering::Relaxed) as f64 / ZERO_N8.load(std::sync::atomic::Ordering::Relaxed).max(1) as f64
     );
 }
 
@@ -292,6 +298,32 @@ fn segment(codes: &[usize], space: usize, max_len: usize) -> Vec<Word> {
         words.push(Word { symbols: codes[begin..at].to_vec() });
     }
     words
+}
+
+/// **Whether the feed-forward's activation is the squared rectifier.** Read once: `ACT=relu2` replaces the smooth
+/// activation with `max(0,x)^2`, whose derivative is `2*max(0,x)` and whose output is exactly zero for every negative
+/// pre-activation, which is the only activation under which a block of units can be skipped whole.
+static SQUARED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+fn squared_rectifier() -> bool {
+    *SQUARED.get_or_init(|| std::env::var("ACT").map(|v| v == "relu2").unwrap_or(false))
+}
+
+fn act(v: f64) -> f64 {
+    if squared_rectifier() {
+        let rectified = v.max(0.0);
+        rectified * rectified
+    } else {
+        gelu(v)
+    }
+}
+
+fn act_back(v: f64) -> f64 {
+    if squared_rectifier() {
+        2.0 * v.max(0.0)
+    } else {
+        gelu_back(v)
+    }
 }
 
 fn gelu(v: f64) -> f64 {
@@ -458,7 +490,7 @@ fn forward(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len: usiz
                 .zip(w.c1.iter())
                 .map(|(v, b)| v + b)
                 .collect();
-            let hidden: Vec<f64> = pre.iter().map(|v| gelu(*v)).collect();
+            let hidden: Vec<f64> = pre.iter().map(|v| act(*v)).collect();
             if counting_zeros() {
                 for value in &pre {
                     if *value <= 0.0 {
@@ -476,6 +508,23 @@ fn forward(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len: usiz
                         ZERO_SMALL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     }
                     ZERO_ALL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                // **A block is skipped or nothing is.** A unit is not what a machine skips: a vector of four or eight
+                // units that are all zero is a multiply nobody issues, and a vector with one live unit in it is a
+                // multiply as expensive as any other.
+                for block in [4usize, 8] {
+                    let mut at = 0;
+                    while at + block <= hidden.len() {
+                        let dead = hidden[at..at + block].iter().all(|value| *value == 0.0);
+                        if block == 4 {
+                            ZERO_B4.fetch_add(dead as usize, std::sync::atomic::Ordering::Relaxed);
+                            ZERO_N4.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        } else {
+                            ZERO_B8.fetch_add(dead as usize, std::sync::atomic::Ordering::Relaxed);
+                            ZERO_N8.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        at += block;
+                    }
                 }
             }
             let back = row_times(&w.w2, &hidden, hidden.len(), d);
@@ -718,7 +767,7 @@ fn price_and_grads(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_l
     let ff = w.w1.len() / d;
     for row in out.iter_mut() {
         let pre: Vec<f64> = row_times(&w.w1, row, d, ff).iter().zip(w.c1.iter()).map(|(v, b)| v + b).collect();
-        let hidden: Vec<f64> = pre.iter().map(|v| gelu(*v)).collect();
+        let hidden: Vec<f64> = pre.iter().map(|v| act(*v)).collect();
         let back = row_times(&w.w2, &hidden, ff, d);
         for k in 0..d {
             row[k] += back[k] + w.c2[k];
@@ -918,7 +967,7 @@ fn price_and_grads(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_l
             .zip(w.c1.iter())
             .map(|(v, b)| v + b)
             .collect();
-        let hidden: Vec<f64> = pre.iter().map(|v| gelu(*v)).collect();
+        let hidden: Vec<f64> = pre.iter().map(|v| act(*v)).collect();
         for (a, delta) in dout[i].iter().enumerate() {
             for k in 0..ff {
                 grads.w2[a * ff + k] += delta * hidden[k];
@@ -926,7 +975,7 @@ fn price_and_grads(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_l
             grads.c2[a] += delta;
         }
         let dh = row_times_t(&w.w2, &dout[i], ff, d);
-        let dpre: Vec<f64> = dh.iter().zip(pre.iter()).map(|(d, v)| d * gelu_back(*v)).collect();
+        let dpre: Vec<f64> = dh.iter().zip(pre.iter()).map(|(d, v)| d * act_back(*v)).collect();
         for (a, delta) in dpre.iter().enumerate() {
             for k in 0..d {
                 grads.w1[a * d + k] += delta * residual[i][k];
