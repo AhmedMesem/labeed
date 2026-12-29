@@ -438,9 +438,41 @@ pub fn matvec<R: Repr + ?Sized>(
     let per_piece = per_piece(rows, pieces_for(work));
     // **The range checked once for the product and not once for every four rows.** `out` rows of `inn` numbers is the most
     // this call can read, so a matrix that holds them all is read by the kernel that tests nothing, and one that does not
-    // say is read by `dots4`, which does. The test is outside the loop and the branch inside it is the same answer every
-    // time, so it costs a compare and not a check a group of four.
+    // say is read by `dots4`, which does. Which of the two it is is a `const` at the call, so the loop below is built twice
+    // and the branch is made once instead of once for every group of four rows.
     let trusted = w.numbers().is_some_and(|numbers| out.checked_mul(inn).is_some_and(|end| end <= numbers));
+    let job = Product { w, x, inn, out, y, bias, per_piece };
+    if trusted {
+        // SAFETY: `trusted` says the matrix holds `out * inn` numbers, which is every row this product reads.
+        unsafe { matvec_rows::<R, true>(job) };
+    } else {
+        // SAFETY: nothing is promised when the matrix did not say how much it holds, and the untrusted arm checks.
+        unsafe { matvec_rows::<R, false>(job) };
+    }
+}
+
+/// **The product's shape and the three buffers it reads and writes.** Eight arguments were one job written out in order,
+/// and `too_many_arguments` said so; they are the matrix, the row of positions, the two numbers that say the shape, the
+/// buffer written, the bias and the piece width, and the two arms below take one thing and not eight.
+struct Product<'a, R: ?Sized> {
+    w: &'a R,
+    x: &'a [f64],
+    inn: usize,
+    out: usize,
+    y: &'a mut [f64],
+    bias: Option<&'a [f64]>,
+    per_piece: usize,
+}
+
+/// `matvec`'s loop, built once for a matrix whose rows were checked against its own length and once for one that was not.
+/// `TRUSTED` is the answer `matvec` got from `numbers`, and it is the same for the whole product.
+///
+/// # Safety
+///
+/// With `TRUSTED`, every row of `out * inn` numbers is inside the matrix and `x` holds `rows` rows of `inn` numbers. With
+/// `false` nothing is promised and the checked entry is the one the loop calls.
+unsafe fn matvec_rows<R: Repr + ?Sized, const TRUSTED: bool>(job: Product<'_, R>) {
+    let Product { w, x, inn, out, y, bias, per_piece } = job;
     parallel(y, per_piece * out, |first, piece| {
         for (j, row) in piece.chunks_mut(out).enumerate() {
             let p = first / out + j;
@@ -448,9 +480,9 @@ pub fn matvec<R: Repr + ?Sized>(
             let mut i = 0;
             while i + 4 <= out {
                 let mut four = [0.0f64; 4];
-                if trusted {
-                    // SAFETY: `trusted` says the matrix holds `out * inn` numbers, so the four rows `i .. i + 4` end
-                    // inside it, and `source` is one row of `inn` numbers.
+                if TRUSTED {
+                    // SAFETY: the caller of `matvec_rows::<_, true>` checked the whole matrix against `out * inn`, so the
+                    // four rows `i .. i + 4` end inside it, and `source` is one row of `inn` numbers.
                     unsafe { w.dots4_trusted([i, i + 1, i + 2, i + 3], inn, source, &mut four) };
                 } else {
                     w.dots4([i, i + 1, i + 2, i + 3], inn, source, &mut four);
