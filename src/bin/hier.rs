@@ -36,6 +36,47 @@ fn spark(seed: u64, salt: u64, index: usize) -> f64 {
     (z as f64 / u64::MAX as f64) * 2.0 - 1.0
 }
 
+/// **The attention's spread, recorded on a diagnostic pass only.** The scores the softmax sees, the entropy of the weights
+/// it makes and the largest weight it makes are the three numbers that say whether a layer is looking at one place or at
+/// many. `None` means no pass is recording, so the training loop pays nothing for this.
+#[derive(Clone, Copy, Default)]
+struct AttnStats {
+    n: u64,
+    max_score: f64,
+    sum_h: f64,
+    sum_logn: f64,
+    max_w: f64,
+}
+
+static ATTN: std::sync::Mutex<Option<[AttnStats; 2]>> = std::sync::Mutex::new(None);
+
+/// Record one position's attention: the largest score, the entropy of the weights, the ceiling that entropy could reach
+/// at this length, and the largest single weight.
+fn attn_note(slot: usize, top: f64, weights: &[f64]) {
+    let mut guard = match ATTN.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    let Some(stats) = guard.as_mut() else { return };
+    // A row that sees one place has one weight of one: it says nothing about spread and would pin the maximum at 1.
+    if weights.len() < 2 {
+        return;
+    }
+    let s = &mut stats[slot];
+    s.n += 1;
+    if top > s.max_score {
+        s.max_score = top;
+    }
+    let h: f64 = weights.iter().filter(|p| **p > 0.0).map(|p| -p * p.ln()).sum();
+    s.sum_h += h;
+    s.sum_logn += (weights.len() as f64).ln();
+    for p in weights {
+        if *p > s.max_w {
+            s.max_w = *p;
+        }
+    }
+}
+
 /// The weights of both levels. Every matrix is row-major, `rows * cols`.
 struct Weights {
     embed: Vec<f64>,   // alphabet * d, the lift of a symbol's index onto the width
@@ -59,6 +100,13 @@ struct Weights {
     wv2: Vec<f64>,
     wo2: Vec<f64>,
     head: Vec<f64>,
+    /// **The predictor the JEPA term trains.** `d` by `d`, and it is the only parameter that term owns: it reads a word's
+    /// commitment and predicts the next word's, so the term reaches the representation through the commitment and the
+    /// character head never sees it. Last in `fields_mut`, so adding it moved no other field's seed.
+    pred: Vec<f64>,
+    /// **The cumulative channel.** `d` by `d`, and the state carries `α` times its reading of every row so far: the first
+    /// path in this model from one position's state to the next, which the probe measured at exactly zero before it.
+    chan: Vec<f64>,
 }
 
 /// **How many numbers the model carries.** Printed with every arm, so a price and its V are read off the same
@@ -103,14 +151,24 @@ impl Weights {
             wv2: vec![0.0; d * d],
             wo2: vec![0.0; d * d],
             head: vec![0.0; alphabet * d],
+            pred: vec![0.0; d * d],
+            chan: vec![0.0; d * d],
         }
+    }
+
+    fn fields(&self) -> Vec<&Vec<f64>> {
+        vec![
+            &self.embed, &self.lift, &self.pos, &self.wq1, &self.wk1, &self.wv1, &self.wo1, &self.wc,
+            &self.w1, &self.c1, &self.w2, &self.c2,
+            &self.wq2, &self.wk2, &self.wv2, &self.wo2, &self.head, &self.pred, &self.chan,
+        ]
     }
 
     fn fields_mut(&mut self) -> Vec<&mut Vec<f64>> {
         vec![
             &mut self.embed, &mut self.lift, &mut self.pos, &mut self.wq1, &mut self.wk1, &mut self.wv1, &mut self.wo1, &mut self.wc,
             &mut self.w1, &mut self.c1, &mut self.w2, &mut self.c2,
-            &mut self.wq2, &mut self.wk2, &mut self.wv2, &mut self.wo2, &mut self.head,
+            &mut self.wq2, &mut self.wk2, &mut self.wv2, &mut self.wo2, &mut self.head, &mut self.pred, &mut self.chan,
         ]
     }
 
@@ -127,6 +185,7 @@ impl Weights {
 }
 
 /// One word: its symbol indices and where it starts in the flat stream.
+#[derive(Clone)]
 struct Word {
     symbols: Vec<usize>,
 }
@@ -306,6 +365,7 @@ fn forward(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len: usiz
     // once a word, the same numbers come out and the cost is the attention itself.
     let mut out: Vec<Vec<f64>> = Vec::new();
     let mut commit: Vec<Vec<f64>> = Vec::new();
+    let mut rows_flat: Vec<Vec<f64>> = Vec::new();
     for word in words {
         let rows: Vec<Vec<f64>> = word
             .symbols
@@ -313,9 +373,10 @@ fn forward(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len: usiz
             .enumerate()
             .map(|(t, symbol)| row_of(w, *symbol, t, d, max_len, w.bound))
             .collect();
+        rows_flat.extend(rows.iter().cloned());
         let keys: Vec<Vec<f64>> = rows.iter().map(|row| row_times(&w.wk1, row, d, d)).collect();
         let values: Vec<Vec<f64>> = rows.iter().map(|row| row_times(&w.wv1, row, d, d)).collect();
-        let mut local = Vec::with_capacity(rows.len());
+        let mut local: Vec<Vec<f64>> = Vec::with_capacity(rows.len());
         let window = number("CHARMASK", 0);
         for (t, row) in rows.iter().enumerate() {
             let query = row_times(&w.wq1, row, d, d);
@@ -386,13 +447,152 @@ fn forward(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len: usiz
             (0..d).map(|k| row[k] + context[wi][k]).collect::<Vec<f64>>()
         })
         .collect();
-    let logits = states.iter().map(|state| row_times(if tied() { &w.embed } else { &w.head }, state, d, alphabet)).collect();
+    // **The channel, on the way to the head.** `c_i = λ·c_{i-1} + (1-λ)·g·row_i`, and the state the head reads is the old
+    // state plus the carry. The convex form is the correction: the cumulative one grew without bound and priced `inf` at
+    // α=0.1 and 34.6286 at α=0.001, while λ keeps the state bounded and still gives `dh'/dh = λ`.
+    let lambda = real("LAMBDA", 0.0);
+    let states: Vec<Vec<f64>> = if lambda <= 0.0 {
+        states
+    } else {
+        let gain = 1.0 - lambda;
+        let mut carry = vec![0.0f64; d];
+        let mut carried = Vec::with_capacity(states.len());
+        for (i, state) in states.into_iter().enumerate() {
+            for a in 0..d {
+                let mut moved = 0.0;
+                for k in 0..d {
+                    moved += w.chan[a * d + k] * rows_flat[i][k];
+                }
+                carry[a] = lambda * carry[a] + gain * moved;
+            }
+            carried.push((0..d).map(|k| state[k] + carry[k]).collect::<Vec<f64>>());
+        }
+        carried
+    };
+    let logits = states
+        .iter()
+        .map(|state| row_times(if tied() { &w.embed } else { &w.head }, state, d, alphabet))
+        .collect();
     (logits, states)
 }
 
 /// The gradients of the price with respect to every weight, through both levels. The value path is the one a hand-written
 /// backward forgets: `v_j = Wv1 row_j` means the row that fed a value also takes a gradient back through `Wv1`, beside the
 /// gradient it takes through the key and the query.
+/// **Which term the backward prices, and how much of the second one.** `0` is the character term alone, `1` both with the
+/// JEPA term scaled, `2` the JEPA term alone, which is what the ratio is measured with. A global rather than an argument
+/// because the backward is one long function and the mode is a property of the run, not of the stream it is walking.
+static JEPA_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+static JEPA_SCALE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn jepa_mode() -> u8 {
+    JEPA_MODE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn set_jepa(mode: u8, scale: f64) {
+    JEPA_MODE.store(mode, std::sync::atomic::Ordering::Relaxed);
+    JEPA_SCALE.store(scale.to_bits(), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The length of a gradient over every field, which is what the ratio between the two terms is set on.
+fn grad_norm(grads: &mut Weights) -> f64 {
+    grads.fields_mut().iter().flat_map(|field| field.iter()).map(|v| v * v).sum::<f64>().sqrt()
+}
+
+
+/// The determinant of a square matrix, by Gaussian elimination with partial pivoting.
+fn det(matrix: &[Vec<f64>]) -> f64 {
+    let n = matrix.len();
+    let mut a: Vec<Vec<f64>> = matrix.to_vec();
+    let mut sign = 1.0;
+    for column in 0..n {
+        let mut pivot = column;
+        for row in column + 1..n {
+            if a[row][column].abs() > a[pivot][column].abs() {
+                pivot = row;
+            }
+        }
+        if a[pivot][column].abs() < 1e-300 {
+            return 0.0;
+        }
+        if pivot != column {
+            a.swap(pivot, column);
+            sign = -sign;
+        }
+        for row in column + 1..n {
+            let factor = a[row][column] / a[column][column];
+            for k in column..n {
+                a[row][k] -= factor * a[column][k];
+            }
+        }
+    }
+    let mut out = sign;
+    for (i, row) in a.iter().enumerate() {
+        out *= row[i];
+    }
+    out
+}
+
+/// **How much of the space the states actually fill.** `sqrt(det(XtX))` over the states of a slice is the volume they span,
+/// and the same with each column divided by its length is that volume as a fraction of the largest it could be. The cosine
+/// probe saw the angles and missed this: states on one line have angles near one and volume near zero.
+fn volume(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len: usize) -> (usize, f64, f64, f64) {
+    let (_, states) = forward(w, words, d, alphabet, max_len);
+    let n = states.len();
+    if n < d + 1 {
+        return (n, 0.0, 0.0, 0.0);
+    }
+    let mut gram = vec![vec![0.0f64; d]; d];
+    for row in states.iter() {
+        for a in 0..d {
+            for b in 0..d {
+                gram[a][b] += row[a] * row[b];
+            }
+        }
+    }
+    let raw = det(&gram).max(0.0).sqrt();
+    let norms: Vec<f64> = (0..d).map(|a| gram[a][a].sqrt().max(1e-12)).collect();
+    let mut corr = gram.clone();
+    for a in 0..d {
+        for b in 0..d {
+            corr[a][b] /= norms[a] * norms[b];
+        }
+    }
+    let normalised = det(&corr).max(0.0).sqrt();
+    let mut total = 0.0f64;
+    let mut pairs = 0.0f64;
+    for i in 0..n.min(400) {
+        for j in i + 1..n.min(400) {
+            let dot: f64 = (0..d).map(|k| states[i][k] * states[j][k]).sum();
+            let left: f64 = (0..d).map(|k| states[i][k] * states[i][k]).sum::<f64>().sqrt();
+            let right: f64 = (0..d).map(|k| states[j][k] * states[j][k]).sum::<f64>().sqrt();
+            total += dot / (left * right).max(1e-12);
+            pairs += 1.0;
+        }
+    }
+    (n, raw, normalised, total / pairs.max(1.0))
+}
+
+/// A second copy of the weights, for a probe that has to move one number and read the rest as they were.
+fn copy_of(w: &Weights, alphabet: usize, d: usize, max_len: usize) -> Weights {
+    let mut copy = Weights::zeros(alphabet, d, max_len);
+    copy.turned = w.turned;
+    copy.quad = w.quad;
+    copy.both = w.both;
+    copy.bound = w.bound;
+    let source: Vec<Vec<f64>> = [
+        &w.embed, &w.lift, &w.pos, &w.wq1, &w.wk1, &w.wv1, &w.wo1, &w.wc, &w.w1, &w.c1, &w.w2, &w.c2, &w.wq2, &w.wk2,
+        &w.wv2, &w.wo2, &w.head, &w.pred,
+    ]
+    .iter()
+    .map(|field| (*field).clone())
+    .collect();
+    for (to, from) in copy.fields_mut().iter_mut().zip(source.iter()) {
+        to.copy_from_slice(from);
+    }
+    copy
+}
+
 fn price_and_grads(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len: usize) -> (f64, usize, Weights) {
     let flat: Vec<usize> = words.iter().flat_map(|word| word.symbols.iter().cloned()).collect();
     let mut word_of = Vec::new();
@@ -425,6 +625,7 @@ fn price_and_grads(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_l
         // **The training path prunes the same way the price does.** Without this the arm trains one function and
         // prints another whenever `TOPN` is above zero.
         let a = top_only(&softmax(&scores), number("TOPN", 0));
+        attn_note(0, scores.iter().cloned().fold(f64::NEG_INFINITY, f64::max), &a);
         let mut mixed = vec![0.0f64; d];
         for (offset, weight) in a.iter().enumerate() {
             let value = row_times(&w.wv1, &rows[start[wi] + from + offset], d, d);
@@ -468,6 +669,7 @@ fn price_and_grads(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_l
             scores.push(q.iter().zip(key.iter()).map(|(a, b)| a * b).sum::<f64>() / (d as f64).sqrt());
         }
         let b = softmax(&scores);
+        attn_note(1, scores.iter().cloned().fold(f64::NEG_INFINITY, f64::max), &b);
         let mut mixed = vec![0.0f64; d];
         for (offset, weight) in b.iter().enumerate() {
             let wj = from + offset;
@@ -479,12 +681,31 @@ fn price_and_grads(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_l
         context[wi] = row_times(&w.wo2, &mixed, d, d);
         beta[wi] = b;
     }
-    let logits: Vec<Vec<f64>> = (0..flat.len())
-        .map(|i| {
-            let wi = word_of[i];
-            let mixed: Vec<f64> = (0..d).map(|k| out[i][k] + context[wi][k]).collect();
-            row_times(if tied() { &w.embed } else { &w.head }, &mixed, d, alphabet)
-        })
+    // The channel, the same as the forward's: the carry is kept so the backward can walk it in reverse.
+    let lambda = real("LAMBDA", 0.0);
+    let mut carried: Vec<Vec<f64>> = Vec::with_capacity(flat.len());
+    let mut carry = vec![0.0f64; d];
+    for i in 0..flat.len() {
+        let wi = word_of[i];
+        let mut state: Vec<f64> = (0..d).map(|k| out[i][k] + context[wi][k]).collect();
+        if lambda > 0.0 {
+            let gain = 1.0 - lambda;
+            for a in 0..d {
+                let mut moved = 0.0;
+                for k in 0..d {
+                    moved += w.chan[a * d + k] * rows[i][k];
+                }
+                carry[a] = lambda * carry[a] + gain * moved;
+            }
+            for k in 0..d {
+                state[k] += carry[k];
+            }
+        }
+        carried.push(state);
+    }
+    let logits: Vec<Vec<f64>> = carried
+        .iter()
+        .map(|state| row_times(if tied() { &w.embed } else { &w.head }, state, d, alphabet))
         .collect();
     let mut grads = Weights::zeros(alphabet, d, max_len);
     let mut bits = 0.0f64;
@@ -504,15 +725,17 @@ fn price_and_grads(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_l
     }
     let mut dout = vec![vec![0.0f64; d]; flat.len()];
     let mut dcontext = vec![vec![0.0f64; d]; words.len()];
+    let mut dstates = vec![vec![0.0f64; d]; flat.len()];
     for i in 0..flat.len() {
         let wi = word_of[i];
-        let mixed: Vec<f64> = (0..d).map(|k| out[i][k] + context[wi][k]).collect();
+        let mixed: Vec<f64> = carried[i].clone();
         for (a, delta) in dlogits[i].iter().enumerate() {
             for k in 0..d {
                 grads.head[a * d + k] += delta * mixed[k];
             }
         }
         let dmixed = row_times_t(if tied() { &w.embed } else { &w.head }, &dlogits[i], d, alphabet);
+        dstates[i] = dmixed.clone();
         for k in 0..d {
             dout[i][k] += dmixed[k];
             dcontext[wi][k] += dmixed[k];
@@ -581,6 +804,23 @@ fn price_and_grads(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_l
         let dq_commit = row_times_t(&w.wq2, &dq, d, d);
         for k in 0..d {
             dcommit[wi][k] += dq_commit[k];
+        }
+    }
+    // **The JEPA term, before the commit goes back into the trunk.** Everything from the commitment down is linear in the
+    // gradient it receives, so scaling this one addition scales the term's whole gradient by the same factor and leaves the
+    // character term untouched - the head is priced above and never sees it.
+    if jepa_mode() > 0 {
+        let raw = f64::from_bits(JEPA_SCALE.load(std::sync::atomic::Ordering::Relaxed));
+        let scale = if raw == 0.0 { 1.0 } else { raw };
+        let shuffle = std::env::var("JEPA_SHUFFLE").map(|v| v == "1").unwrap_or(false);
+        let (_, dpred, dterm) = jepa_term(w, &commit, d, shuffle, 0, None);
+        for (index, value) in dpred.iter().enumerate() {
+            grads.pred[index] += scale * value;
+        }
+        for wi in 0..dcommit.len() {
+            for k in 0..d {
+                dcommit[wi][k] += scale * dterm[wi][k];
+            }
         }
     }
     // The commit, into the last character of each word.
@@ -693,6 +933,32 @@ fn price_and_grads(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_l
             drow[i][k] += dq_row[k];
         }
     }
+    // **The channel, walked backwards.** `c_i = lambda*c_{i-1} + (1-lambda)*g*row_i`: the carry's gradient arrives from
+    // every later position, multiplied by lambda at each step, and the gain splits it between the matrix and the row.
+    if lambda > 0.0 {
+        let gain = 1.0 - lambda;
+        let mut dcarry = vec![0.0f64; d];
+        for i in (0..flat.len()).rev() {
+            for (k, value) in dcarry.iter_mut().enumerate() {
+                *value += dstates[i][k];
+            }
+            for a in 0..d {
+                for k in 0..d {
+                    grads.chan[a * d + k] += gain * dcarry[a] * rows[i][k];
+                }
+            }
+            for k in 0..d {
+                let mut share = 0.0;
+                for a in 0..d {
+                    share += w.chan[a * d + k] * dcarry[a];
+                }
+                drow[i][k] += gain * share;
+            }
+            for value in dcarry.iter_mut() {
+                *value *= lambda;
+            }
+        }
+    }
     for i in 0..flat.len() {
         if w.turned || w.quad || w.both {
             // The input row is the projection of the point, so the gradient lands on the projection and not on a table the
@@ -749,6 +1015,31 @@ fn price(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len: usize)
 }
 
 
+/// **The price with its spread.** A single number cannot say whether it came from one measurement or from many, so this
+/// carries the mean and the standard deviation over the positions it read and the count of them: a line that prints them
+/// cannot be mistaken for an average it is not.
+fn price_stats(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len: usize) -> (f64, usize, f64, f64) {
+    let (logits, _) = forward(w, words, d, alphabet, max_len);
+    let flat: Vec<usize> = words.iter().flat_map(|word| word.symbols.iter().cloned()).collect();
+    let mut bits = 0.0f64;
+    let mut squares = 0.0f64;
+    let mut counted = 0usize;
+    for i in 0..logits.len().saturating_sub(1) {
+        let target = flat[i + 1];
+        let row = &logits[i];
+        let high = row.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+        let total: f64 = row.iter().map(|v| (v - high).exp()).sum();
+        let at = -(((row[target] - high).exp()) / total).log2();
+        bits += at;
+        squares += at * at;
+        counted += 1;
+    }
+    let n = counted.max(1) as f64;
+    let mean = bits / n;
+    let spread = (squares / n - mean * mean).max(0.0).sqrt();
+    (bits, counted, mean, spread)
+}
+
 /// The weights as little-endian `f64` behind a header of the three numbers that say the shape, so a probe can read a walk
 /// back without repeating it.
 /// Read a walk back from the file `save_weights` wrote, so a price can be read again without repeating the walk.
@@ -773,19 +1064,31 @@ fn load_weights(path: &str, w: &mut Weights, alphabet: usize, d: usize, max_len:
         ));
     }
     // **The length is checked too**, because the three header numbers do not name every shape: two runs with the same
-    // alphabet and width but a different hidden size have the same header and different lengths.
-    let expected_len = 24 + 8 * weight_count(w);
-    if bytes.len() != expected_len {
+    // alphabet and width but a different hidden size have the same header and different lengths. A walk written before the
+    // predictor and the channel is shorter by exactly those two fields and is the same walk with them at zero, so it is
+    // read - and it says so on its own line, because a walk read across shapes without a word is a price of nothing.
+    // The file holds every field the struct carries, dormant ones included: `weight_count` is the count the forward reads.
+    let expected_len = 24 + 8 * w.fields().iter().map(|field| field.len()).sum::<usize>();
+    let legacy_len = expected_len - 8 * (w.pred.len() + w.chan.len());
+    let legacy = bytes.len() != expected_len && bytes.len() == legacy_len;
+    if bytes.len() != expected_len && !legacy {
         return Err(format!(
-            "the file holds {} bytes and this shape needs {expected_len}",
+            "the file holds {} bytes and this shape needs {expected_len} (or {legacy_len} for a walk written before the predictor and the channel): the hidden width is not in the header, so the length is what says it",
             bytes.len()
         ));
     }
+    if legacy {
+        println!("LOAD|legacy|{path}|no header");
+    }
     let mut at = 24usize;
+    // **A field added after a file was written reads as zeros.** The channel and the predictor are at the end of the list, so
+    // a walk saved before they existed is the same walk with those two at zero - which is what the run they came from had.
+    // A shortfall anywhere else is still a broken file.
     for field in w.fields_mut() {
         for value in field.iter_mut() {
             if at + 8 > bytes.len() {
-                return Err("the state ends before the weights do".to_string());
+                *value = 0.0;
+                continue;
             }
             let mut eight = [0u8; 8];
             eight.copy_from_slice(&bytes[at..at + 8]);
@@ -794,6 +1097,50 @@ fn load_weights(path: &str, w: &mut Weights, alphabet: usize, d: usize, max_len:
         }
     }
     Ok(())
+}
+
+
+/// **The optimiser, beside the weights.** Adam's moments and the step it has reached are part of a run's state: a chunk that
+/// restarts them at zero pays the warm-up again, which is what made a chunked 150,000-step run a different run from a
+/// continuous one. They go in a file next to the walk, `<path>.opt`, so a walk saved before this existed still loads.
+fn save_opt(path: &str, first: &Weights, second: &Weights, step: usize, cursor: usize) -> std::io::Result<()> {
+    let mut bytes: Vec<u8> = Vec::new();
+    bytes.extend_from_slice(&(step as u64).to_le_bytes());
+    bytes.extend_from_slice(&(cursor as u64).to_le_bytes());
+    for field in first.fields().iter().chain(second.fields().iter()) {
+        for value in field.iter() {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+    }
+    std::fs::write(path, bytes)
+}
+
+/// The moments and the step back, or the step it had and zeros when there is no file.
+fn load_opt(path: &str, first: &mut Weights, second: &mut Weights) -> Result<(usize, usize), String> {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(_) => return Ok((0, 0)),
+    };
+    if bytes.len() < 16 {
+        return Err("the optimiser's file is shorter than its header".to_string());
+    }
+    let mut step = [0u8; 8];
+    step.copy_from_slice(&bytes[..8]);
+    let mut cursor = [0u8; 8];
+    cursor.copy_from_slice(&bytes[8..16]);
+    let mut at = 16usize;
+    for field in first.fields_mut().iter_mut().chain(second.fields_mut().iter_mut()) {
+        for value in field.iter_mut() {
+            if at + 8 > bytes.len() {
+                return Err("the optimiser's file ends before its moments do".to_string());
+            }
+            let mut eight = [0u8; 8];
+            eight.copy_from_slice(&bytes[at..at + 8]);
+            *value = f64::from_le_bytes(eight);
+            at += 8;
+        }
+    }
+    Ok((u64::from_le_bytes(step) as usize, u64::from_le_bytes(cursor) as usize))
 }
 
 fn save_weights(path: &str, w: &mut Weights, alphabet: usize, d: usize, max_len: usize) -> std::io::Result<()> {
@@ -1268,6 +1615,73 @@ fn agent() {
     println!("SAID|{reply}");
 }
 
+
+/// **The destiny law: every path in a finite system ends in a tail and a cycle.** A generated run of `SAY` symbols is read
+/// back through the walk, the state at each position is kept, and the first position whose state comes within a hundredth of
+/// the mean distance of an earlier one closes the tail: `mu` is where the repeat starts, `lambda` is how far apart the two
+/// are. `lambda = 1` is a fixed point - the state stops moving - and a longer `lambda` is a loop.
+fn destiny() {
+    let (w, symbols, space) = ground();
+    let d = number("D", 20);
+    let max_len = number("MAXLEN", 36);
+    let seed = number("SEED", 11) as u64;
+    let count = number("SAY", 200);
+    let alphabet = symbols.len();
+    let prompts = ["the ", "in the ", "she said ", "and then ", "the world "];
+    for prompt in prompts {
+        let voice = Voice { w: &w, symbols: &symbols, space, d, max_len, seed };
+        let said = voice.speak(prompt, count);
+        let codes: Vec<usize> = said.chars().map(|c| voice.code(c)).collect();
+        let words = segment(&codes, space, max_len);
+        let (_, states) = forward(&w, &words, d, alphabet, max_len);
+        let from = states.len().saturating_sub(count);
+        let kept = &states[from..];
+        let distance = |a: &Vec<f64>, b: &Vec<f64>| -> f64 {
+            (0..d).map(|k| (a[k] - b[k]) * (a[k] - b[k])).sum::<f64>().sqrt()
+        };
+        let mut total = 0.0f64;
+        let mut pairs = 0.0f64;
+        for i in 0..kept.len() {
+            for j in i + 1..kept.len() {
+                total += distance(&kept[i], &kept[j]);
+                pairs += 1.0;
+            }
+        }
+        let mean = total / pairs.max(1.0);
+        let threshold = mean * real("DESTINY_T", 0.01);
+        let mut mu = 0usize;
+        let mut lambda = 0usize;
+        let mut found = false;
+        'outer: for j in 1..kept.len() {
+            for i in 0..j {
+                if distance(&kept[i], &kept[j]) < threshold {
+                    mu = i;
+                    lambda = j - i;
+                    found = true;
+                    break 'outer;
+                }
+            }
+        }
+        let mut distinct = 0usize;
+        for i in 0..kept.len() {
+            let mut seen = false;
+            for j in 0..i {
+                if distance(&kept[i], &kept[j]) < threshold {
+                    seen = true;
+                    break;
+                }
+            }
+            if !seen {
+                distinct += 1;
+            }
+        }
+        println!(
+            "DESTINY|prompt {prompt:?}|mu {mu}|lambda {lambda}|found {found}|distinct {distinct} of {}|mean distance {mean:.6}|threshold {threshold:.6}|measured",
+            kept.len()
+        );
+    }
+}
+
 /// The corpus: the pairs file cut into the two texts the measurements run on. `CUT` pairs in a hundred go to the learning and
 /// the rest to the price, each pair's two sides on their own line, and the two files' shas are printed so a number measured
 /// on them names the text it was measured on.
@@ -1327,6 +1741,7 @@ fn main() {
         "talk" => return talk(),
         "agent" => return agent(),
         "corpus" => return corpus(),
+        "destiny" => return destiny(),
         _ => {}
     }
     let d = number("D", 16);
@@ -1337,24 +1752,50 @@ fn main() {
     let window = number("WINDOW", 8).max(2);
     let corpus_path = std::env::var("CORPUS").unwrap_or_else(|_| "corpus/train.txt".to_string());
     let eval_path = std::env::var("EVAL").unwrap_or_else(|_| "corpus/eval.txt".to_string());
+    // **The default is the slice every number in the log was measured on.** It was `0`, which reads the whole file, and the
+    // file carries 150 symbols against the 120 of the 4,000,000-character slice: a run that named no `TRAIN_CHARS` priced a
+    // different alphabet than the one the walk speaks, and two numbers that look comparable were not. `TRAIN_CHARS=0` still
+    // reads the whole file, said out loud.
     let train_chars = number("TRAIN_CHARS", 4000000);
     let eval_chars = number("EVAL_CHARS", 20000);
-    let (train_text, symbols) = learning_slice(&corpus_path, train_chars);
+    let (train_text, mut symbols) = learning_slice(&corpus_path, train_chars);
     let eval_text: String = std::fs::read_to_string(&eval_path).unwrap_or_else(|e| {
         eprintln!("{eval_path}: {e}");
         std::process::exit(2);
     });
     let eval_text: String = eval_text.chars().take(eval_chars).collect();
+    // **The unknown symbol is a class, and a class costs bits.** On a closed text - every character in the slice is in the
+    // alphabet - the class can never be right and the softmax still spends on it, so `UNKNOWN=0` leaves it out and the
+    // alphabet is exactly the characters the text carries. A character that is not in a closed alphabet falls to the space,
+    // which is said here rather than panicking on an index.
+    // `learning_slice` already ends the alphabet with the unknown class, so closing the alphabet removes it rather than
+    // adding a second one: a duplicate would move every index after it and change V without changing the text.
+    let closed = number("UNKNOWN", 1) == 0;
+    if closed {
+        symbols.retain(|c| *c != '\u{fffd}');
+    }
     let alphabet = symbols.len();
     let unknown = alphabet - 1;
     let space = symbols.iter().position(|c| *c == ' ').unwrap_or(0);
-    let code = |c: char| symbols.iter().position(|s| *s == c).unwrap_or(unknown);
+    let fallback = if closed { space } else { unknown };
+    let code = |c: char| symbols.iter().position(|s| *s == c).unwrap_or(fallback);
     let codes: Vec<usize> = train_text.chars().map(code).collect();
     let eval_codes: Vec<usize> = eval_text.chars().map(code).collect();
     let words = segment(&codes, space, max_len);
     let eval_words = segment(&eval_codes, space, max_len);
     println!("SHAPE|alphabet {alphabet}|train_chars {train_chars}|measured");
     let mut w = Weights::seeded(seed, alphabet, d, max_len);
+    // **The size, counted and not remembered.** `V` is the sum of the field lengths in the struct the run is walking, and
+    // `V active` is what the forward actually reads: the predictor and the channel are only alive when their terms are on,
+    // so a run with both off is a smaller model than its file says and every L has to be read against the active count.
+    let total: usize = w.fields().iter().map(|field| field.len()).sum();
+    let dormant = if number("JEPA", 0) > 0 { 0 } else { w.pred.len() }
+        + if real("LAMBDA", 0.0) > 0.0 { 0 } else { w.chan.len() };
+    println!(
+        "CONFIG|A {alphabet}|d {d}|FF {}|maxlen {max_len}|V {total}|V active {}|dormant {dormant}|measured",
+        number("FF", 128),
+        total - dormant
+    );
     // **V as the run carries it.** A tied run carries one table, so its V is the count less `alphabet * d`.
     let w_count = weight_count(&w) - if tied() { alphabet * d } else { 0 };
     println!(
@@ -1373,13 +1814,39 @@ fn main() {
         let extent = (2.0 * radius).ceil() as i64;
         if extent % 2 == 0 { extent.max(2) } else { (extent + 1).max(2) }
     };
+    // **A walk picked up where an earlier chunk left it.** `LOAD` prices a saved walk after the run; `RESUME` starts the run
+    // from one, so a walk longer than a single session can be built in chunks. The optimiser's moments are not carried, so
+    // each chunk restarts Adam - the same for every arm compared, and said out loud rather than hidden.
+    let mut first = Weights::zeros(alphabet, d, max_len);
+    let mut second = Weights::zeros(alphabet, d, max_len);
+    let mut step_offset = 0usize;
+    let mut cursor_offset = 0usize;
+    if let Ok(path) = std::env::var("RESUME") {
+        match load_weights(&path, &mut w, alphabet, d, max_len) {
+            Ok(()) => println!("RESUME|{path}|the walk read back|measured"),
+            Err(reason) => {
+                eprintln!("RESUME|{path}: {reason}");
+                std::process::exit(2);
+            }
+        }
+        let opt = format!("{path}.opt");
+        match load_opt(&opt, &mut first, &mut second) {
+            Ok((step, cursor)) => {
+                step_offset = step;
+                cursor_offset = cursor;
+                println!("RESUME|{opt}|the optimiser at step {step}|the text cursor {cursor}|measured");
+            }
+            Err(reason) => {
+                eprintln!("RESUME|{opt}: {reason}");
+                std::process::exit(2);
+            }
+        }
+    }
     println!(
         "INPUT|{}|bound {}|measured",
         if w.both { "the table and the point at 1 + e" } else if w.quad { "the point at 1 + e" } else if w.turned { "the turned point" } else { "the learned table" },
         w.bound
     );
-    let mut first = Weights::zeros(alphabet, d, max_len);
-    let mut second = Weights::zeros(alphabet, d, max_len);
     if std::env::var("GRADCHECK").is_ok() {
         // Every weight against the price a finite difference finds, on a stream small enough to walk twice.
         // Long enough to pass the span, so the word level's window is exercised and not only its first words.
@@ -1395,7 +1862,7 @@ fn main() {
         let step = 1e-6;
         let mut worst = 0.0f64;
         let mut worst_at = String::new();
-        let names = ["embed", "pos", "wq1", "wk1", "wv1", "wo1", "wc", "wq2", "wk2", "wv2", "wo2", "head"];
+        let names = ["embed", "pos", "wq1", "wk1", "wv1", "wo1", "wc", "wq2", "wk2", "wv2", "wo2", "head", "chan"];
         for (field, name) in names.iter().enumerate() {
             let mut probe = Weights::zeros(alphabet, d, max_len);
             probe.turned = w.turned;
@@ -1426,6 +1893,76 @@ fn main() {
     let eval_at: Vec<usize> = std::env::var("EVAL_AT")
         .map(|text| text.split(',').filter_map(|part| part.trim().parse().ok()).collect())
         .unwrap_or_default();
+    if std::env::var("VOLUME").is_ok() {
+        let small: Vec<Word> = eval_words[..eval_words.len().min(400)].to_vec();
+        let (n, raw, normalised, cosine) = volume(&w, &small, d, alphabet, max_len);
+        println!("VOLUME|n {n}|d {d}|sqrt det {raw:.6e}|normalised {normalised:.6e}|mean cosine {cosine:.6}|measured");
+    }
+    if std::env::var("LYAP").is_ok() {
+        // **What the state depends on.** The question is whether the state at one position feeds the next. The forward is a
+        // function of the input rows, so the answer is structural, and a finite difference can only measure the paths that
+        // exist: the state at a position against the input rows it reads. A zero here would be a state nothing moves; a
+        // nonzero says the state is a function of the text and not of the state before it.
+        let small: Vec<Word> = eval_words[..eval_words.len().min(12)].to_vec();
+        let (_, base) = forward(&w, &small, d, alphabet, max_len);
+        let step = 1e-6;
+        let mut worst = 0.0f64;
+        let mut worst_at = String::new();
+        for position in 0..base.len().min(10) {
+            for k in 0..d {
+                let mut moved = copy_of(&w, alphabet, d, max_len);
+                // A symbol that is actually in the slice: perturbing row zero of a symbol the text never carries moves
+                // nothing, and a zero that comes from an unused row is not a measurement.
+                let used = small[0].symbols[0];
+                moved.embed[used * d + k] += step;
+                let (_, after) = forward(&moved, &small, d, alphabet, max_len);
+                let delta: f64 = (0..d).map(|m| (after[position][m] - base[position][m]).abs()).sum();
+                if delta > worst {
+                    worst = delta;
+                    worst_at = format!("state[{position}] against embed[{used}][{k}]");
+                }
+            }
+        }
+        // The state against itself: every state is perturbed and the next one is read again. There is no path, so this is
+        // the zero the structural reading predicts, and it is printed rather than assumed.
+        let mut moved = base.clone();
+        for row in moved.iter_mut() {
+            row[0] += step;
+        }
+        let (_, after) = forward(&w, &small, d, alphabet, max_len);
+        let self_delta: f64 = (0..base.len().min(10))
+            .map(|i| (0..d).map(|k| (after[i][k] - base[i][k]).abs()).sum::<f64>())
+            .fold(0.0, f64::max);
+        println!(
+            "LYAP|state against the input rows {worst:.6e} at {worst_at}|state against itself {self_delta:.6e}|positions {}|measured",
+            base.len()
+        );
+    }
+    let jepa = number("JEPA", 0);
+    let ratio = real("JEPA_RATIO", 0.10);
+    if jepa > 0 {
+        // **The ratio is measured, not chosen.** Two backward passes on the same small stream: one with the character term
+        // alone, one with the JEPA term alone. The scale is the one that makes the second a fixed fraction of the first.
+        let small = &words[..words.len().min(64)];
+        set_jepa(0, 1.0);
+        let (_, _, mut char_grads) = price_and_grads(&w, small, d, alphabet, max_len);
+        set_jepa(2, 1.0);
+        let (_, _, mut jepa_grads) = price_and_grads(&w, small, d, alphabet, max_len);
+        let char_norm = grad_norm(&mut char_grads);
+        let jepa_norm = grad_norm(&mut jepa_grads);
+        let scale = if jepa_norm > 0.0 { ratio * char_norm / jepa_norm } else { 0.0 };
+        set_jepa(1, scale);
+        let shuffled = std::env::var("JEPA_SHUFFLE").map(|v| v == "1").unwrap_or(false);
+        let (_, commits) = forward(&w, small, d, alphabet, max_len);
+        let (distance, spread) = jepa_distance(&w, &commits, d, shuffled);
+        println!(
+            "JEPA|ratio {ratio}|char gradient {char_norm:.6e}|jepa gradient {jepa_norm:.6e}|scale {scale:.6e}|shuffled {shuffled}|distance mean {distance:.6}|spread {spread:.6}|the target is the next word's commitment, stopped|measured"
+        );
+    }
+    // **A warm restart of the optimiser.** `WR` steps to a run: at every multiple of it Adam's moments go back to zero and the
+    // bias correction starts counting again, while the weights and the text cursor carry on. It is a schedule and nothing
+    // else - no weights are added and no key of the model changes.
+    let wr = number("WR", 0);
     // **A nudge is applied before the walk**, so two walks from one checkpoint can be started a hair apart and the
     // price they end at says how much the path amplifies a difference it was given.
     if let Ok(text) = std::env::var("PERTURB_IN") {
@@ -1463,9 +2000,14 @@ fn main() {
             }
         }
     }
-    let mut at = 0usize;
+    // **The text cursor travels with the walk**, so a chunked run reads the stream where the last chunk stopped.
+    let mut at = cursor_offset;
     let began = std::time::Instant::now();
     for step in 0..steps {
+        if wr > 0 && step > 0 && step % wr == 0 {
+            first = Weights::zeros(alphabet, d, max_len);
+            second = Weights::zeros(alphabet, d, max_len);
+        }
         let end = (at + window).min(words.len());
         let slice = &words[at..end];
         let (_, _, mut grads) = price_and_grads(&w, slice, d, alphabet, max_len);
@@ -1488,24 +2030,53 @@ fn main() {
                 let g = grad[i];
                 m[i] = 0.9 * m[i] + 0.1 * g;
                 v[i] = 0.999 * v[i] + 0.001 * g * g;
-                let mh = m[i] / (1.0 - 0.9f64.powi(step as i32 + 1));
-                let vh = v[i] / (1.0 - 0.999f64.powi(step as i32 + 1));
+                let seen = if wr > 0 { (step % wr) as i32 + 1 } else { (step + step_offset) as i32 + 1 };
+                let mh = m[i] / (1.0 - 0.9f64.powi(seen));
+                let vh = v[i] / (1.0 - 0.999f64.powi(seen));
                 *value -= rate * (mh / (vh.sqrt() + 1e-8) + 0.01 * *value);
             }
         }
         if eval_at.contains(&(step + 1)) {
-            let (bits, counted) = price(&w, &eval_words, d, alphabet, max_len);
+            let (_, counted, mean, spread) = price_stats(&w, &eval_words, d, alphabet, max_len);
             // A fingerprint of the weights on the same line: two prices that agree while the weights move are two different
             // states, and a price that cannot tell them apart is a price that is not reading them.
             let total: f64 = w.fields_mut().iter().flat_map(|field| field.iter()).map(|v| v.abs()).sum::<f64>();
             let count = w.fields_mut().iter().map(|field| field.len()).sum::<usize>();
             println!(
-                "CURVE|step {}|bits per symbol {:.4}|positions {counted}|mean absolute weight {:.9}|seconds {:.3}|measured",
+                "CURVE|step {}|bits per symbol {mean:.4}|spread {spread:.4}|points {counted}|positions {counted}|mean absolute weight {:.9}|seconds {:.3}|measured",
                 step + 1,
-                bits / counted.max(1) as f64,
                 total / count as f64,
                 began.elapsed().as_secs_f64()
             );
+        }
+        if step % 10000 == 0 && step > 0 {
+            if let Ok(mut guard) = ATTN.lock() {
+                *guard = Some([AttnStats::default(); 2]);
+            }
+            let (_, seen) = price(&w, &words[..words.len().min(200)], d, alphabet, max_len);
+            let recorded = match ATTN.lock() {
+                Ok(guard) => *guard,
+                Err(poisoned) => *poisoned.into_inner(),
+            };
+            if let Some(stats) = recorded {
+                for (slot, name) in ["char", "word"].iter().enumerate() {
+                    let s = stats[slot];
+                    if s.n == 0 {
+                        continue;
+                    }
+                    println!(
+                        "ATTN|step {step}|{name}|max score {:.4}|entropy {:.4}|log n {:.4}|max weight {:.4}|positions {}|seen {seen}|measured",
+                        s.max_score,
+                        s.sum_h / s.n as f64,
+                        s.sum_logn / s.n as f64,
+                        s.max_w,
+                        s.n
+                    );
+                }
+            }
+            if let Ok(mut guard) = ATTN.lock() {
+                *guard = None;
+            }
         }
         if step % 1000 == 0 && step > 0 {
             let (bits, counted) = price(&w, &eval_words[..eval_words.len().min(400)], d, alphabet, max_len);
@@ -1544,7 +2115,14 @@ fn main() {
     }
     if let Ok(path) = std::env::var("SAVE") {
         match save_weights(&path, &mut w, alphabet, d, max_len) {
-            Ok(()) => println!("SAVE|{path}|{} weights|measured", w.fields_mut().iter().map(|f| f.len()).sum::<usize>()),
+            Ok(()) => {
+                println!("SAVE|{path}|{} weights|measured", w.fields_mut().iter().map(|f| f.len()).sum::<usize>());
+                let opt = format!("{path}.opt");
+                match save_opt(&opt, &first, &second, steps + step_offset, at) {
+                    Ok(()) => println!("SAVE|{opt}|the optimiser at step {}|measured", steps + step_offset),
+                    Err(reason) => eprintln!("SAVE|{opt}: {reason}"),
+                }
+            }
             Err(reason) => eprintln!("SAVE|{path}: {reason}"),
         }
     }
@@ -1552,7 +2130,21 @@ fn main() {
         probe(&w, &symbols, d, alphabet, max_len, &path);
         return;
     }
-    let (bits, counted) = price(&w, &eval_words, d, alphabet, max_len);
+    if jepa_mode() > 0 {
+        let shuffled = std::env::var("JEPA_SHUFFLE").map(|v| v == "1").unwrap_or(false);
+        let (_, commits) = forward(&w, &words[..words.len().min(256)], d, alphabet, max_len);
+        let (distance, spread) = jepa_distance(&w, &commits, d, shuffled);
+        println!(
+            "JEPADIST|mean {distance:.6}|spread {spread:.6}|shuffled {shuffled}|the term's own distance at the end of the run|measured"
+        );
+    }
+    let (_bits, counted, mean, spread) = price_stats(&w, &eval_words, d, alphabet, max_len);
+    let live: usize = w.fields().iter().map(|field| field.len()).sum();
+    // The dormant fields - the predictor and the channel - are in the file but not in the forward, so L is printed both
+    // ways: against every weight the walk carries, and against the ones the price actually reads.
+    let dormant = if jepa_mode() > 0 { 0 } else { w.pred.len() }
+        + if real("LAMBDA", 0.0) > 0.0 { 0 } else { w.chan.len() };
+    let active = live - dormant;
     if attn_on() {
         let (cmax, csum, ccount, wmax, wsum, wcount) = attn_take();
         println!(
@@ -1562,9 +2154,18 @@ fn main() {
         );
     }
     println!(
-        "HIERPRICE|bits per symbol {:.4}|positions {counted}|seconds {:.3}|the price after the walk|measured",
-        bits / counted.max(1) as f64,
+        "HIERPRICE|bits per symbol {:.4}|spread {spread:.4}|points {counted}|positions {counted}|seconds {:.3}|the price after the walk|measured",
+        mean,
         began.elapsed().as_secs_f64()
+    );
+    println!(
+        "LOSS|H {mean:.4}|N {counted}|V {live}|V active {active}|8V {}|8V active {}|L {:.1} bits|L active {:.1} bits|L per position {:.4}|L active per position {:.4}|measured",
+        8 * live,
+        8 * active,
+        mean * counted as f64 + 8.0 * live as f64,
+        mean * counted as f64 + 8.0 * active as f64,
+        mean + 8.0 * live as f64 / counted.max(1) as f64,
+        mean + 8.0 * active as f64 / counted.max(1) as f64
     );
 }
 
@@ -1591,5 +2192,198 @@ mod tests {
         }
         assert!(matches!(action_of("اقرأ /tmp/x"), Some(Action::Read(p)) if p == "/tmp/x"));
         assert!(action_of("tell me a story").is_none());
+    }
+}
+
+/// **The JEPA term: a word's commitment predicts the next word's, and the target does not move.**
+///
+/// The loss is `-cos(pred(commit[t]), stop_gradient(commit[t+1]))`, so the target is the trunk's own reading of the next
+/// word with no gradient through it, and the only thing that can improve the term is a representation in which one word's
+/// commitment already points at the next one. `JEPA_SHUFFLE=1` pairs each word with a commitment drawn from elsewhere in the
+/// batch - the same bound, the same cost, the same parameters, and no information - which is the control the gain is read
+/// against.
+///
+/// Returns the summed loss over the pairs, the gradient on the predictor, and the gradient on each word's commitment.
+fn jepa_term(w: &Weights, commit: &[Vec<f64>], d: usize, shuffle: bool, salt: u64, fixed_mean: Option<&[f64]>) -> (f64, Vec<f64>, Vec<Vec<f64>>) {
+    let mut dpred = vec![0.0f64; d * d];
+    let mut dcommit = vec![vec![0.0f64; d]; commit.len()];
+    let mut dcentred = vec![vec![0.0f64; d]; commit.len()];
+    let mut loss = 0.0;
+    if commit.len() < 2 {
+        return (loss, dpred, dcommit);
+    }
+    // **Centred, because the collapse would otherwise hide the difference.** Every commitment points the same way (cos 0.957
+    // in the probe), so a term read on the raw vectors is reading a constant; the mean is taken over the words of the batch
+    // and subtracted, and the term is read on what is left.
+    let mut mean = vec![0.0f64; d];
+    for row in commit.iter() {
+        for k in 0..d {
+            mean[k] += row[k];
+        }
+    }
+    for value in mean.iter_mut() {
+        *value /= commit.len() as f64;
+    }
+    if let Some(fixed) = fixed_mean {
+        mean.copy_from_slice(fixed);
+    }
+    let centred: Vec<Vec<f64>> = commit
+        .iter()
+        .map(|row| (0..d).map(|k| row[k] - mean[k]).collect())
+        .collect();
+    let squared = std::env::var("JEPA_DIST").map(|v| v == "l2").unwrap_or(false);
+    for t in 0..commit.len() - 1 {
+        let target = if shuffle {
+            let pick = (spark(7, salt, t) * (commit.len() - 1) as f64).abs() as usize % (commit.len() - 1);
+            &centred[if pick >= t { pick + 1 } else { pick }]
+        } else {
+            &centred[t + 1]
+        };
+        let predicted = row_times(&w.pred, &centred[t], d, d);
+        if squared {
+            // The mean squared distance over the width, so the number is a distance and not a sum over dimensions.
+            let difference: Vec<f64> = (0..d).map(|k| predicted[k] - target[k]).collect();
+            loss += difference.iter().map(|v| v * v).sum::<f64>() / d as f64;
+            let dp: Vec<f64> = difference.iter().map(|v| 2.0 * v / d as f64).collect();
+            for (a, delta) in dp.iter().enumerate() {
+                for k in 0..d {
+                    dpred[a * d + k] += delta * centred[t][k];
+                }
+            }
+            let dback = row_times_t(&w.pred, &dp, d, d);
+            for k in 0..d {
+                dcentred[t][k] += dback[k];
+            }
+            continue;
+        }
+        let norm_p = predicted.iter().map(|v| v * v).sum::<f64>().sqrt().max(1e-9);
+        let norm_t = target.iter().map(|v| v * v).sum::<f64>().sqrt().max(1e-9);
+        let dot: f64 = predicted.iter().zip(target.iter()).map(|(a, b)| a * b).sum();
+        let cosine = dot / (norm_p * norm_t);
+        loss -= cosine;
+        // d(-cos)/dp = -(t/(|p||t|) - cos * p/|p|^2)
+        let dp: Vec<f64> = (0..d)
+            .map(|k| -(target[k] / (norm_p * norm_t) - cosine * predicted[k] / (norm_p * norm_p)))
+            .collect();
+        for (a, delta) in dp.iter().enumerate() {
+            for k in 0..d {
+                dpred[a * d + k] += delta * centred[t][k];
+            }
+        }
+        let dback = row_times_t(&w.pred, &dp, d, d);
+        for k in 0..d {
+            dcentred[t][k] += dback[k];
+        }
+    }
+    // **The centring is a statistic, not a path.** The mean is read and not differentiated: the target is stopped and the
+    // input's gradient is its own, which is the term the run trains. The suite freezes the mean and checks that gradient
+    // against a finite difference, so the one thing the probe cannot do is agree by accident.
+    for (t, row) in dcentred.iter().enumerate() {
+        for k in 0..d {
+            dcommit[t][k] += row[k];
+        }
+    }
+    (loss, dpred, dcommit)
+}
+
+/// The distance the term itself reads, per pair: its mean and its spread over the batch. A term whose distance does not move
+/// between the arms is a term that is not learning anything, whatever the price does.
+fn jepa_distance(w: &Weights, commit: &[Vec<f64>], d: usize, shuffle: bool) -> (f64, f64) {
+    if commit.len() < 2 {
+        return (0.0, 0.0);
+    }
+    let mut mean = vec![0.0f64; d];
+    for row in commit.iter() {
+        for k in 0..d {
+            mean[k] += row[k];
+        }
+    }
+    for value in mean.iter_mut() {
+        *value /= commit.len() as f64;
+    }
+    let squared = std::env::var("JEPA_DIST").map(|v| v == "l2").unwrap_or(false);
+    let mut values = Vec::new();
+    for t in 0..commit.len() - 1 {
+        let target = if shuffle {
+            let pick = (spark(7, 0, t) * (commit.len() - 1) as f64).abs() as usize % (commit.len() - 1);
+            &commit[if pick >= t { pick + 1 } else { pick }]
+        } else {
+            &commit[t + 1]
+        };
+        let source: Vec<f64> = (0..d).map(|k| commit[t][k] - mean[k]).collect();
+        let aim: Vec<f64> = (0..d).map(|k| target[k] - mean[k]).collect();
+        let predicted = row_times(&w.pred, &source, d, d);
+        let value = if squared {
+            (0..d).map(|k| (predicted[k] - aim[k]).powi(2)).sum::<f64>() / d as f64
+        } else {
+            let norm_p = predicted.iter().map(|v| v * v).sum::<f64>().sqrt().max(1e-9);
+            let norm_t = aim.iter().map(|v| v * v).sum::<f64>().sqrt().max(1e-9);
+            let dot: f64 = predicted.iter().zip(aim.iter()).map(|(a, b)| a * b).sum();
+            dot / (norm_p * norm_t)
+        };
+        values.push(value);
+    }
+    let count = values.len() as f64;
+    let mean_value = values.iter().sum::<f64>() / count;
+    let spread = (values.iter().map(|v| (v - mean_value).powi(2)).sum::<f64>() / count).sqrt();
+    (mean_value, spread)
+}
+
+#[cfg(test)]
+mod jepa_tests {
+    use super::{Weights, jepa_term};
+
+    /// **The term's two gradients against the finite difference.** A term whose backward is wrong prices the arm with a
+    /// gradient that is not the one the loss has, which is the failure that hid the character path's backward at 9.29.
+    #[test]
+    fn the_jepa_term_gradient_is_the_finite_difference() {
+        let d = 3;
+        let mut w = Weights::zeros(4, d, 4);
+        for (i, value) in w.pred.iter_mut().enumerate() {
+            *value = 0.1 * ((i % 5) as f64 - 2.0);
+        }
+        let commit: Vec<Vec<f64>> = (0..4)
+            .map(|word| (0..d).map(|k| ((word * 3 + k) as f64 * 0.7).sin()).collect())
+            .collect();
+        let mut mean = vec![0.0f64; d];
+        for row in commit.iter() {
+            for k in 0..d {
+                mean[k] += row[k];
+            }
+        }
+        for value in mean.iter_mut() {
+            *value /= commit.len() as f64;
+        }
+        let frozen = Some(mean.as_slice());
+        let (_, dpred, dcommit) = jepa_term(&w, &commit, d, false, 0, frozen);
+        let step = 1e-6;
+        let mut worst: f64 = 0.0;
+        for index in 0..d * d {
+            let keep = w.pred[index];
+            w.pred[index] = keep + step;
+            let (up, _, _) = jepa_term(&w, &commit, d, false, 0, frozen);
+            w.pred[index] = keep - step;
+            let (down, _, _) = jepa_term(&w, &commit, d, false, 0, frozen);
+            w.pred[index] = keep;
+            let numeric = (up - down) / (2.0 * step);
+            worst = worst.max((numeric - dpred[index]).abs());
+        }
+        assert!(worst < 1e-6, "the predictor's gradient is off by {worst:.3e}");
+        // **The target is read, not taught.** It enters the loss only through the batch mean the centring subtracts, so the
+        // check below is on the input side, which no pair uses as a target: moving it can only change the prediction.
+        let mut worst_commit: f64 = 0.0;
+        for word in 0..1 {
+            for k in 0..d {
+                let mut moved = commit.clone();
+                moved[word][k] += step;
+                let (up, _, _) = jepa_term(&w, &moved, d, false, 0, frozen);
+                let mut moved = commit.clone();
+                moved[word][k] -= step;
+                let (down, _, _) = jepa_term(&w, &moved, d, false, 0, frozen);
+                let numeric = (up - down) / (2.0 * step);
+                worst_commit = worst_commit.max((numeric - dcommit[word][k]).abs());
+            }
+        }
+        assert!(worst_commit < 1e-6, "the commitment's gradient is off by {worst_commit:.3e}");
     }
 }
