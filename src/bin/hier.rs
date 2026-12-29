@@ -3805,8 +3805,13 @@ fn main() {
     let dormant = if jepa_mode() > 0 { 0 } else { w.pred.len() }
         + if real("LAMBDA") > 0.0 { 0 } else { w.chan.len() };
     let active = live - dormant;
+    // **The cell the price was read through.** A number read from a byte and a number read from eight bytes are two
+    // different claims about the same bits, so the line says which one it is: the fields that carry a byte form, and the
+    // width they are read at.
+    let (packed_fields, _, _) = w.packed_size();
+    let cells = if packed_fields > 0 { "8 bits" } else { "8 bytes" };
     println!(
-        "HIERPRICE|bits per symbol {:.4}|spread {spread:.4}|points {counted}|positions {counted}|seconds {:.3}|the price after the walk|measured",
+        "HIERPRICE|bits per symbol {:.4}|spread {spread:.4}|points {counted}|positions {counted}|cells {cells} in {packed_fields} fields|seconds {:.3}|the price after the walk|measured",
         mean,
         began.elapsed().as_secs_f64()
     );
