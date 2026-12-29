@@ -85,6 +85,7 @@ fn value_of(key: &str) -> Option<&'static str> {
         "EVAL_CHARS" => "64",
         "FF" => "8",
         "INPUT" => "1",
+        "FOLD" => "0",
         "LAMBDA" => "0.9",
         "LYAP" => "1",
         "MAXLEN" => "8",

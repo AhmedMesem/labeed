@@ -44,7 +44,7 @@ macro_rules! knobs {
 
 knobs! {
     "CHARMASK" => "0", "CORPUS" => "", "CUT" => "", "D" => "16", "EVAL" => "", "EVAL_AT" => "",
-    "EVAL_CHARS" => "20000", "EVAL_OUT" => "", "FF" => "128", "GRADCHECK" => "", "GROUND_D" => "20", "INPUT" => "", "LAMBDA" => "0.0", "LOAD" => "",
+    "FOLD" => "0", "EVAL_CHARS" => "20000", "EVAL_OUT" => "", "FF" => "128", "GRADCHECK" => "", "GROUND_D" => "20", "INPUT" => "", "LAMBDA" => "0.0", "LOAD" => "",
     "MAXLEN" => "36", "UNKNOWN" => "1", "JEPA" => "0", "JEPA_DIST" => "", "JEPA_SHUFFLE" => "0", "LYAP" => "", "RESUME" => "", "VOLUME" => "", "JEPA_RATIO" => "0.10", "WR" => "0", "DESTINY_T" => "0.01", "PAIRS" => "", "PERTURB" => "", "PERTURB_IN" => "", "PROBE" => "", "QUANT" => "8", "QUANT_GRAN" => "",
     "QUANT_SCOPE" => "", "RATE" => "3e-4", "SAVE" => "", "SAY" => "", "SEED" => "11", "SOLVE" => "",
     "ALLOCS" => "", "HALLUC" => "", "ACT" => "", "FFTOPK" => "0", "BLOCK" => "16", "ZEROONE" => "", "LOWRANK" => "", "PRUNE" => "", "CONF" => "", "ZEROS" => "", "BOOTS" => "0", "CALIB_CHARS" => "4000", "SOLVE_TARGET" => "", "SOLVE_WORDS" => "20000", "SPAN" => "12", "STEPS" => "0", "TIE" => "0", "TIEAVG" => "",
@@ -2993,6 +2993,45 @@ fn main() {
         match load_weights(&path, &mut w, alphabet, d, max_len) {
             Ok(()) => {
                 println!("LOAD|{path}|the weights read back|measured");
+                // **The score reads the pair only through its product.** `score(t,j) = (row_t wq1) . (row_j wk1) =
+                // row_t M row_j` with `M = wq1 wk1^T`, so the two 20x20 matrices are one 20x20 matrix and 400 cells
+                // come off with the forward untouched. `FOLD=2` keeps only `M`'s symmetric part, which is what a form
+                // on one vector would read; the score here is between two different rows, so that is a change to the
+                // model and its price is the measurement. `CONV` puts a convolution between the projection and the
+                // score, so the fold is only exact with `CONV=0`.
+                let fold = number("FOLD");
+                if fold > 0 && number("CONV") == 0 {
+                    let mut m = vec![0.0f64; d * d];
+                    // `row_times` is the matrix times the row, so `q = wq1 row` and `k = wk1 row`, and the score is
+                    // `row_t (wq1^T wk1) row_j`: the product is `wk1^T wq1` in this layout.
+                    for i in 0..d {
+                        for k in 0..d {
+                            let mut sum = 0.0f64;
+                            for j in 0..d {
+                                sum += w.wk1[j * d + i] * w.wq1[j * d + k];
+                            }
+                            m[i * d + k] = sum;
+                        }
+                    }
+                    if fold > 1 {
+                        for i in 0..d {
+                            for k in 0..d {
+                                let mean = 0.5 * (m[i * d + k] + m[k * d + i]);
+                                m[i * d + k] = mean;
+                            }
+                        }
+                    }
+                    w.wq1.copy_from_slice(&m);
+                    for i in 0..d {
+                        for k in 0..d {
+                            w.wk1[i * d + k] = if i == k { 1.0 } else { 0.0 };
+                        }
+                    }
+                    println!(
+                        "FOLD|{}|wq1 x wk1 into one matrix|d {d}|cells 800 -> 400|measured",
+                        if fold > 1 { "symmetric" } else { "exact" }
+                    );
+                }
                 if std::env::var("TIEAVG").is_ok() {
                     let head = w.head.clone();
                     for (e, h) in w.embed.iter_mut().zip(head.iter()) {
