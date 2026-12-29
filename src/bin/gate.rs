@@ -97,15 +97,18 @@ impl Floors {
 /// the first is known before the arm is run, so the bar on `ΔH` is `−2σ − (8·ΔV + c·ΔT·n)/n`. A change whose `ΔH` is not
 /// under its bar is a measurement to make, not a decision to take.
 fn bar(change: &Change, n: f64, c: f64, rho: f64, sigma: f64) -> f64 {
-    -2.0 * sigma - (cell(c, rho, n) * change.dv + c * change.dt * n) / n
+    let bits = given("BITS").unwrap_or(8.0);
+    -2.0 * sigma - (cell(bits, c, rho, n) * change.dv + c * change.dt * n) / n
 }
 
 /// **What one cell costs over the run.** Eight bits of storage plus the read: `4` bytes in memory, `ρ` MACs a byte, `c`
 /// bits a MAC, `N` positions. 55.4 bits at `N = 1,192,559` against the 8 the older form priced, and the term that turned
 /// the ranking of every structural idea over.
-fn cell(c: f64, rho: f64, n: f64) -> f64 {
-    8.0 + 4.0 * rho * c * n
-
+fn cell(bits: f64, c: f64, rho: f64, n: f64) -> f64 {
+    // **What is read is what is stored.** The bytes on the wire are `bits/8` and dequantizing them is register work after
+    // the read, so the read costs `(bits/8)*rho` multiply-adds and not four bytes whatever the width. A cell is then
+    // `bits + (bits/8)*rho*c*n` bits in `J`: at 8 bits, 19.9 against the 55.4 the four-byte form priced.
+    bits + (bits / 8.0) * rho * c * n
 }
 
 /// **The three laws a verdict is read through, before the arithmetic.** A verdict that ignores the shape of the arm is a
@@ -237,9 +240,10 @@ struct Answer {
 }
 
 fn answer(change: &Change, n: f64, c: f64, rho: f64, floor: f64) -> Answer {
+    let bits = given("BITS").unwrap_or(8.0);
     let sigma = change.sigma.max(floor);
     let price = n * change.dh;
-    let weights = cell(c, rho, n) * change.dv;
+    let weights = cell(bits, c, rho, n) * change.dv;
 
     let work = c * change.dt * n;
     let point = price + weights + work;
