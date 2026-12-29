@@ -1,0 +1,434 @@
+//! **The compute layer.** Every matrix product, every softmax and every layer norm in this crate is one of the functions
+//! below, and nothing under `src/bin` keeps a second copy of one: a model that writes its own loop is a model that can drift
+//! from the one beside it, and two prices that differ because two loops round differently are two measurements.
+//!
+//! The functions are here in the order the five operations are used: `matvec` (a matrix on a row of positions), `matvec_t`
+//! (the transpose on a row of gradients), `outer_add` (the outer product accumulated into a weight), `softmax` and the two
+//! halves of the layer norm. `dot` and `axpy` are the two primitives the rest are built from and are public because the
+//! attention reads them directly.
+//!
+//! **The forward pass keeps its bits.** The price is read through these functions, so the order every sum is taken in is the
+//! order the scalar loop took it in: `matvec` accumulates `k` in increasing order in each output, `softmax` sums the row in
+//! order, and the norm's mean and spread are summed in order. `matvec_t` and `outer_add` accumulate `i` and `p` in order too,
+//! so a gradient is the same number it was.
+//!
+//! **Where the speed comes from.** Two places and neither of them reorders a forward sum:
+//!
+//! * Four output rows of `matvec` are accumulated in the same loop, so four dependent chains run side by side. One chain
+//!   waits four cycles for every add; four of them cost what one costs, and the sum inside each output is still taken in `k`
+//!   order, so every bit is where it was.
+//! * `matvec_t` and `outer_add` add four contiguous columns at a time with AVX2 when the machine has it, and each column
+//!   still receives its contributions in the order the scalar loop gave them.
+//! * Whole positions and whole rows are split across threads when the work is large enough to pay for the handoff. No sum is
+//!   split, so a thread count changes the time and not a single number.
+//!
+//! **The weight is a representation and not an array.** `Repr` is what a matrix of weights has to answer - the dot of one row
+//! against a vector, and one row added into a vector - and `Floats` is the 64-bit arm of it. A ternary matrix (two bits a
+//! weight, three values) answers the same two questions by adding and subtracting, and every function here is written once
+//! against the trait, so the engine has one matrix product and not one per representation.
+//!
+//! **The threads are scoped and nothing here is `unsafe` to share.** `std::thread::scope` ends every thread before it
+//! returns, so a piece of a buffer is lent to a thread and not erased to `'static`; `chunks_mut` cuts the buffer once, before
+//! any thread starts, so each thread owns its own range by the borrow checker's own rule and no two threads can reach one
+//! address.
+
+use std::sync::OnceLock;
+
+/// **How many threads the layer is allowed to use.** `RUTRIX_THREADS` says it, and otherwise it is the machine's own count.
+/// One is a legitimate answer and means the work runs on the calling thread with no handoff at all.
+pub fn threads() -> usize {
+    static COUNT: OnceLock<usize> = OnceLock::new();
+    *COUNT.get_or_init(|| {
+        if let Ok(text) = std::env::var("RUTRIX_THREADS")
+            && let Ok(count) = text.parse::<usize>()
+        {
+            return count.max(1);
+        }
+        std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).max(1)
+    })
+}
+
+/// Whether the AVX2 arm of the column loops is in use: the machine's own answer, or `RUTRIX_SIMD=0` to measure beside it.
+pub fn avx2() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        if std::env::var("RUTRIX_SIMD").as_deref() == Ok("0") {
+            return false;
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            std::arch::is_x86_feature_detected!("avx2")
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            false
+        }
+    })
+}
+
+/// How many whole items one piece of a job of `items` gets when it is cut into `pieces`: the same width for every piece but
+/// the last, so a piece is a whole number of items and no item is in two of them.
+fn per_piece(items: usize, pieces: usize) -> usize {
+    items.div_ceil(pieces.max(1)).max(1)
+}
+
+/// **The smallest work worth a handoff.** A handoff costs a thread and a join; a piece of work that costs less than this many
+/// products is done on the calling thread.
+const HANDOFF: usize = 24_000;
+
+/// The pieces a job of `work` products is worth: one per thread while the work is large, one when it is small.
+fn pieces_for(work: usize) -> usize {
+    let threads = threads();
+    if threads == 1 || work < HANDOFF {
+        return 1;
+    }
+    threads
+}
+
+/// **The work cut into pieces.** `per_piece` items at a time, in order, with the index of the first item of each piece: the
+/// ranges are contiguous and they cover `0..total` once, which is the whole property the threads rest on.
+pub fn pieces_of(total: usize, per_piece: usize) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let per_piece = per_piece.max(1);
+    let mut at = 0usize;
+    while at < total {
+        let to = (at + per_piece).min(total);
+        out.push((at, to));
+        at = to;
+    }
+    out
+}
+
+/// **One piece per thread, and every piece is a `&mut` the borrow checker gave out.** `chunks_mut` cuts the buffer once and
+/// hands each piece its own range; `thread::scope` ends every thread before it returns, so nothing is borrowed past the call
+/// and nothing is erased to `'static`. The piece on the calling thread runs first and the rest are joined.
+fn parallel<T: Send>(data: &mut [T], per_piece: usize, work: impl Fn(usize, &mut [T]) + Sync) {
+    let per_piece = per_piece.max(1);
+    let mut chunks: Vec<(usize, &mut [T])> = Vec::new();
+    let mut at = 0usize;
+    for chunk in data.chunks_mut(per_piece) {
+        let len = chunk.len();
+        chunks.push((at, chunk));
+        at += len;
+    }
+    if chunks.len() <= 1 {
+        for (first, chunk) in chunks {
+            work(first, chunk);
+        }
+        return;
+    }
+    std::thread::scope(|scope| {
+        let mut rest = chunks.into_iter();
+        let (first_at, first_chunk) = rest.next().expect("a piece was made");
+        let mut handles = Vec::new();
+        for (at, chunk) in rest {
+            let work = &work;
+            handles.push(scope.spawn(move || work(at, chunk)));
+        }
+        work(first_at, first_chunk);
+        for handle in handles {
+            let _ = handle.join();
+        }
+    });
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The two primitives.
+// ---------------------------------------------------------------------------------------------------------------
+
+/// `sum_k a[k] * b[k]`, accumulated in `k` order.
+pub fn dot(a: &[f64], b: &[f64]) -> f64 {
+    let mut total = 0.0f64;
+    for (x, y) in a.iter().zip(b.iter()) {
+        total += x * y;
+    }
+    total
+}
+
+/// `y[k] += a * x[k]`.
+pub fn axpy(y: &mut [f64], a: f64, x: &[f64]) {
+    let n = y.len().min(x.len());
+    column_axpy(&mut y[..n], a, &x[..n]);
+}
+
+/// The columns of `y` each raised by `a` times the matching column of `x`, four at a time where the machine has AVX2 and
+/// one at a time where it does not. The order inside a column is a single add and so cannot be reordered.
+fn column_axpy(y: &mut [f64], a: f64, x: &[f64]) {
+    #[cfg(target_arch = "x86_64")]
+    if avx2() {
+        // SAFETY: `avx2()` answered that the running machine has the instruction set this function uses.
+        unsafe {
+            avx2_axpy(y, a, x);
+        }
+        return;
+    }
+    for (slot, value) in y.iter_mut().zip(x.iter()) {
+        *slot += a * value;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn avx2_axpy(y: &mut [f64], a: f64, x: &[f64]) {
+    use std::arch::x86_64::*;
+    let n = y.len();
+    let lanes = 4;
+    let wide = n - n % lanes;
+    // SAFETY: every load and store below stays inside `y` and `x`, whose lengths are `n`.
+    unsafe {
+        let broadcast = _mm256_set1_pd(a);
+        let mut k = 0;
+        while k < wide {
+            let xv = _mm256_loadu_pd(x.as_ptr().add(k));
+            let yv = _mm256_loadu_pd(y.as_ptr().add(k));
+            let raised = _mm256_add_pd(yv, _mm256_mul_pd(broadcast, xv));
+            _mm256_storeu_pd(y.as_mut_ptr().add(k), raised);
+            k += lanes;
+        }
+        while k < n {
+            *y.get_unchecked_mut(k) += a * x.get_unchecked(k);
+            k += 1;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The weight as a representation.
+// ---------------------------------------------------------------------------------------------------------------
+
+/// **What a matrix of weights has to answer.** Two questions, both about one row: its product with a vector, and the row
+/// added into a vector at a scale. Four rows are asked for at once because that is how `matvec` breaks the dependency
+/// chain, and a representation that cannot answer four at once answers them one after another.
+pub trait Repr: Sync {
+    /// `out[j] = sum_k w[rows[j] * inn + k] * x[k]` for each of the four rows, accumulated in `k` order.
+    fn dots4(&self, rows: [usize; 4], inn: usize, x: &[f64], out: &mut [f64; 4]) {
+        for (j, row) in rows.iter().enumerate() {
+            out[j] = self.dot(*row, inn, x);
+        }
+    }
+
+    /// `out = sum_k w[row * inn + k] * x[k]`, accumulated in `k` order.
+    fn dot(&self, row: usize, inn: usize, x: &[f64]) -> f64;
+
+    /// `y[k] += a * w[row * inn + k]` for every column of the row.
+    fn axpy(&self, row: usize, inn: usize, a: f64, y: &mut [f64]);
+}
+
+/// The 64-bit arm: the weights are the array they always were.
+pub struct Floats<'a>(pub &'a [f64]);
+
+impl Repr for Floats<'_> {
+    fn dots4(&self, rows: [usize; 4], inn: usize, x: &[f64], out: &mut [f64; 4]) {
+        let w = self.0;
+        let base = [rows[0] * inn, rows[1] * inn, rows[2] * inn, rows[3] * inn];
+        let r0 = &w[base[0]..base[0] + inn];
+        let r1 = &w[base[1]..base[1] + inn];
+        let r2 = &w[base[2]..base[2] + inn];
+        let r3 = &w[base[3]..base[3] + inn];
+        let mut a = 0.0f64;
+        let mut b = 0.0f64;
+        let mut c = 0.0f64;
+        let mut d = 0.0f64;
+        // The four rows are walked as four iterators zipped with the vector, so the compiler has no index to check and
+        // no bound to re-derive: the four chains are the whole loop.
+        for ((((w0, w1), w2), w3), xk) in r0
+            .iter()
+            .zip(r1.iter())
+            .zip(r2.iter())
+            .zip(r3.iter())
+            .zip(x.iter())
+        {
+            let xk = *xk;
+            a += *w0 * xk;
+            b += *w1 * xk;
+            c += *w2 * xk;
+            d += *w3 * xk;
+        }
+        *out = [a, b, c, d];
+    }
+
+    fn dot(&self, row: usize, inn: usize, x: &[f64]) -> f64 {
+        let w = &self.0[row * inn..row * inn + inn];
+        let mut total = 0.0f64;
+        for (a, b) in w.iter().zip(x.iter()) {
+            total += a * b;
+        }
+        total
+    }
+
+    fn axpy(&self, row: usize, inn: usize, a: f64, y: &mut [f64]) {
+        let w = &self.0[row * inn..row * inn + inn];
+        column_axpy(y, a, w);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The five operations.
+// ---------------------------------------------------------------------------------------------------------------
+
+/// **A matrix on a row of positions.** `y[p * out + i] = sum_k w[i * inn + k] * x[p * inn + k] + bias[i]`, with the sum
+/// taken in `k` order and the bias added after it, so the number is the one the scalar loop produced.
+///
+/// Four output rows are accumulated in one pass over `k`: four chains of adds side by side cost what one chain costs,
+/// and each of the four still receives `k` in increasing order. The positions are split across threads, which is a split
+/// between outputs and never inside one.
+pub fn matvec<R: Repr + ?Sized>(
+    w: &R,
+    x: &[f64],
+    rows: usize,
+    inn: usize,
+    out: usize,
+    y: &mut [f64],
+    bias: Option<&[f64]>,
+) {
+    let work = rows.saturating_mul(inn).saturating_mul(out);
+    let per_piece = per_piece(rows, pieces_for(work));
+    parallel(y, per_piece * out, |first, piece| {
+        for (j, row) in piece.chunks_mut(out).enumerate() {
+            let p = first / out + j;
+            let source = &x[p * inn..p * inn + inn];
+            let mut i = 0;
+            while i + 4 <= out {
+                let mut four = [0.0f64; 4];
+                w.dots4([i, i + 1, i + 2, i + 3], inn, source, &mut four);
+                row[i..i + 4].copy_from_slice(&four);
+                i += 4;
+            }
+            while i < out {
+                row[i] = w.dot(i, inn, source);
+                i += 1;
+            }
+            if let Some(bias) = bias {
+                for (slot, b) in row.iter_mut().zip(bias.iter()) {
+                    *slot += b;
+                }
+            }
+        }
+    });
+}
+
+/// **The transpose on a row of gradients.** `dx[p * inn + k] = sum_i w[i * inn + k] * dy[p * out + i]`.
+///
+/// This one is a column loop and not a reduction: for one `i` the whole row of the weight is added into `dx` at a scale,
+/// which is `axpy`, four columns at a time. Every column receives its `i`s in increasing order, so the gradient is the
+/// same number the scalar loop gave, and the positions are split across threads.
+pub fn matvec_t<R: Repr + ?Sized>(
+    w: &R,
+    dy: &[f64],
+    rows: usize,
+    inn: usize,
+    out: usize,
+    dx: &mut [f64],
+) {
+    let work = rows.saturating_mul(inn).saturating_mul(out);
+    let per_piece = per_piece(rows, pieces_for(work));
+    parallel(dx, per_piece * inn, |first, piece| {
+        for (j, row) in piece.chunks_mut(inn).enumerate() {
+            let p = first / inn + j;
+            let source = &dy[p * out..p * out + out];
+            for (i, a) in source.iter().enumerate() {
+                w.axpy(i, inn, *a, row);
+            }
+        }
+    });
+}
+
+/// **The outer product, accumulated.** `dw[i * inn + k] += sum_p dy[p * out + i] * x[p * inn + k]`.
+///
+/// The sum over `p` is taken in `p` order, so the gradient of a weight is the number the loop gave. The rows `i` are
+/// split across threads because each row is a buffer of its own and two threads never write the same column.
+pub fn outer_add(dw: &mut [f64], dy: &[f64], x: &[f64], rows: usize, inn: usize, out: usize) {
+    let work = rows.saturating_mul(inn).saturating_mul(out);
+    let per_piece = per_piece(out, pieces_for(work));
+    parallel(dw, per_piece * inn, |first, piece| {
+        for (j, row) in piece.chunks_mut(inn).enumerate() {
+            let i = first / inn + j;
+            for p in 0..rows {
+                let a = dy[p * out + i];
+                column_axpy(row, a, &x[p * inn..p * inn + inn]);
+            }
+        }
+    });
+}
+
+/// **A row read as a probability.** The maximum is taken out of the row, every entry is exponentiated, the total is summed
+/// in order, and every entry is divided by it. Returns the maximum and the total, which the price's gradient reads.
+pub fn softmax(row: &mut [f64]) -> (f64, f64) {
+    let mut top = f64::NEG_INFINITY;
+    for value in row.iter() {
+        if *value > top {
+            top = *value;
+        }
+    }
+    let mut total = 0.0f64;
+    for value in row.iter_mut() {
+        *value = (*value - top).exp();
+        total += *value;
+    }
+    for value in row.iter_mut() {
+        *value /= total;
+    }
+    (top, total)
+}
+
+/// The layer norm, forward: the row's mean and spread taken out, a gain and a shift put back. The mean and the spread are
+/// summed in order, and the row that comes back is the one the scalar loop produced.
+pub struct Norm {
+    pub out: Vec<f64>,
+    pub mean: f64,
+    pub inv: f64,
+}
+
+pub fn norm_forward(x: &[f64], gain: &[f64], shift: &[f64], eps: f64) -> Norm {
+    let n = x.len() as f64;
+    let mut sum = 0.0f64;
+    for value in x.iter() {
+        sum += *value;
+    }
+    let mean = sum / n;
+    let mut spread = 0.0f64;
+    for value in x.iter() {
+        spread += (*value - mean) * (*value - mean);
+    }
+    let var = spread / n;
+    let inv = 1.0 / (var + eps).sqrt();
+    let out: Vec<f64> = x
+        .iter()
+        .zip(gain.iter().zip(shift.iter()))
+        .map(|(v, (g, b))| (v - mean) * inv * g + b)
+        .collect();
+    Norm { out, mean, inv }
+}
+
+/// The same step backwards: into the row, the gain and the shift. `dgain` and `dshift` are accumulated into, because a
+/// model's gain is one row shared by every position.
+#[allow(clippy::too_many_arguments)]
+pub fn norm_backward(
+    dy: &[f64],
+    x: &[f64],
+    gain: &[f64],
+    mean: f64,
+    inv: f64,
+    dx: &mut [f64],
+    dgain: &mut [f64],
+    dshift: &mut [f64],
+) {
+    let n = dy.len() as f64;
+    let mut dnorm = vec![0.0f64; dy.len()];
+    for i in 0..dy.len() {
+        dnorm[i] = dy[i] * gain[i];
+        dgain[i] += dy[i] * (x[i] - mean) * inv;
+        dshift[i] += dy[i];
+    }
+    let mut sum = 0.0f64;
+    for value in dnorm.iter() {
+        sum += *value;
+    }
+    let mut weighted = 0.0f64;
+    for (d, v) in dnorm.iter().zip(x.iter()) {
+        weighted += d * (v - mean);
+    }
+    for i in 0..dy.len() {
+        dx[i] += inv / n * (n * dnorm[i] - sum - (x[i] - mean) * inv * inv * weighted);
+    }
+}
