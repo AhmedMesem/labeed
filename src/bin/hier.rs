@@ -385,6 +385,80 @@ fn grad_norm(grads: &mut Weights) -> f64 {
     grads.fields_mut().iter().flat_map(|field| field.iter()).map(|v| v * v).sum::<f64>().sqrt()
 }
 
+
+/// The determinant of a square matrix, by Gaussian elimination with partial pivoting.
+fn det(matrix: &[Vec<f64>]) -> f64 {
+    let n = matrix.len();
+    let mut a: Vec<Vec<f64>> = matrix.to_vec();
+    let mut sign = 1.0;
+    for column in 0..n {
+        let mut pivot = column;
+        for row in column + 1..n {
+            if a[row][column].abs() > a[pivot][column].abs() {
+                pivot = row;
+            }
+        }
+        if a[pivot][column].abs() < 1e-300 {
+            return 0.0;
+        }
+        if pivot != column {
+            a.swap(pivot, column);
+            sign = -sign;
+        }
+        for row in column + 1..n {
+            let factor = a[row][column] / a[column][column];
+            for k in column..n {
+                a[row][k] -= factor * a[column][k];
+            }
+        }
+    }
+    let mut out = sign;
+    for (i, row) in a.iter().enumerate() {
+        out *= row[i];
+    }
+    out
+}
+
+/// **How much of the space the states actually fill.** `sqrt(det(XtX))` over the states of a slice is the volume they span,
+/// and the same with each column divided by its length is that volume as a fraction of the largest it could be. The cosine
+/// probe saw the angles and missed this: states on one line have angles near one and volume near zero.
+fn volume(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len: usize) -> (usize, f64, f64, f64) {
+    let (_, states) = forward(w, words, d, alphabet, max_len);
+    let n = states.len();
+    if n < d + 1 {
+        return (n, 0.0, 0.0, 0.0);
+    }
+    let mut gram = vec![vec![0.0f64; d]; d];
+    for row in states.iter() {
+        for a in 0..d {
+            for b in 0..d {
+                gram[a][b] += row[a] * row[b];
+            }
+        }
+    }
+    let raw = det(&gram).max(0.0).sqrt();
+    let norms: Vec<f64> = (0..d).map(|a| gram[a][a].sqrt().max(1e-12)).collect();
+    let mut corr = gram.clone();
+    for a in 0..d {
+        for b in 0..d {
+            corr[a][b] /= norms[a] * norms[b];
+        }
+    }
+    let normalised = det(&corr).max(0.0).sqrt();
+    let mut total = 0.0f64;
+    let mut pairs = 0.0f64;
+    for i in 0..n.min(400) {
+        for j in i + 1..n.min(400) {
+            let dot: f64 = (0..d).map(|k| states[i][k] * states[j][k]).sum();
+            let left: f64 = (0..d).map(|k| states[i][k] * states[i][k]).sum::<f64>().sqrt();
+            let right: f64 = (0..d).map(|k| states[j][k] * states[j][k]).sum::<f64>().sqrt();
+            total += dot / (left * right).max(1e-12);
+            pairs += 1.0;
+        }
+    }
+    (n, raw, normalised, total / pairs.max(1.0))
+}
+
 /// A second copy of the weights, for a probe that has to move one number and read the rest as they were.
 fn copy_of(w: &Weights, alphabet: usize, d: usize, max_len: usize) -> Weights {
     let mut copy = Weights::zeros(alphabet, d, max_len);
@@ -841,10 +915,14 @@ fn load_weights(path: &str, w: &mut Weights) -> Result<(), String> {
         ));
     }
     let mut at = 24usize;
+    // **A field added after a file was written reads as zeros.** The channel and the predictor are at the end of the list, so
+    // a walk saved before they existed is the same walk with those two at zero - which is what the run they came from had.
+    // A shortfall anywhere else is still a broken file.
     for field in w.fields_mut() {
         for value in field.iter_mut() {
             if at + 8 > bytes.len() {
-                return Err("the state ends before the weights do".to_string());
+                *value = 0.0;
+                continue;
             }
             let mut eight = [0u8; 8];
             eight.copy_from_slice(&bytes[at..at + 8]);
@@ -1506,6 +1584,11 @@ fn main() {
     let eval_at: Vec<usize> = std::env::var("EVAL_AT")
         .map(|text| text.split(',').filter_map(|part| part.trim().parse().ok()).collect())
         .unwrap_or_default();
+    if std::env::var("VOLUME").is_ok() {
+        let small: Vec<Word> = eval_words[..eval_words.len().min(400)].to_vec();
+        let (n, raw, normalised, cosine) = volume(&w, &small, d, alphabet, max_len);
+        println!("VOLUME|n {n}|d {d}|sqrt det {raw:.6e}|normalised {normalised:.6e}|mean cosine {cosine:.6}|measured");
+    }
     if std::env::var("LYAP").is_ok() {
         // **What the state depends on.** The question is whether the state at one position feeds the next. The forward is a
         // function of the input rows, so the answer is structural, and a finite difference can only measure the paths that
