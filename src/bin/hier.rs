@@ -49,6 +49,7 @@ knobs! {
     "QUANT_SCOPE" => "", "RATE" => "3e-4", "SAVE" => "", "SAY" => "", "SEED" => "11", "SOLVE" => "",
     "HALLUC" => "", "CONF" => "", "ZEROS" => "", "BOOTS" => "0", "CALIB_CHARS" => "4000", "SOLVE_TARGET" => "", "SOLVE_WORDS" => "20000", "SPAN" => "12", "STEPS" => "0", "TIE" => "", "TIEAVG" => "",
     "TOPN" => "0", "TRAIN_CHARS" => "4000000", "TRAIN_OUT" => "", "WINDOW" => "8", "TEMPERATURE" => "1.2",
+    "SHARE" => "0", "CONV" => "0", "GATE" => "0", "FFONCE" => "0", "BLOCKS" => "0",
 }
 
 /// **A count from the environment, or the value its declaration names.**
@@ -146,6 +147,14 @@ struct Weights {
     /// **The cumulative channel.** `d` by `d`, and the state carries `α` times its reading of every row so far: the first
     /// path in this model from one position's state to the next, which the probe measured at exactly zero before it.
     chan: Vec<f64>,
+    /// **The depthwise convolution's taps, one row per channel of the query, the key and the value.** `CONV` taps each, so
+    /// `d * CONV` numbers a matrix and three matrices; zero cells when the arm is off, and the count the run carries is the
+    /// count it pays for.
+    convq: Vec<f64>,
+    convk: Vec<f64>,
+    convv: Vec<f64>,
+    /// **The gate on the attention's output.** `d` by `d`, zero cells when the arm is off.
+    gate: Vec<f64>,
 }
 
 /// **Whether the feed-forward's output is being counted.** A static read once, so the hot loop pays a branch and not an
@@ -197,6 +206,7 @@ fn weight_count(w: &Weights) -> usize {
     w.embed.len() + w.lift.len() + w.pos.len() + w.wq1.len() + w.wk1.len() + w.wv1.len()
         + w.wo1.len() + w.wc.len() + w.w1.len() + w.c1.len() + w.w2.len() + w.c2.len()
         + w.wq2.len() + w.wk2.len() + w.wv2.len() + w.wo2.len() + w.head.len()
+        + w.convq.len() + w.convk.len() + w.convv.len() + w.gate.len()
 }
 
 /// **The head is the table.** `TIE=1` reads the head as the embedding itself, so the two are one matrix and the model
@@ -207,9 +217,92 @@ fn tied() -> bool {
     *TIED.get_or_init(|| std::env::var("TIE").is_ok())
 }
 
+/// **Whether the two levels read one set of attention matrices.** `SHARE=1` is one `Wq`, one `Wk`, one `Wv` and one `Wo`
+/// used by the characters inside a word and by the words between each other: four matrices instead of eight, and the
+/// gradient that arrives from both levels adds into the same four. The four the second level would own are zero cells, so
+/// the count the run carries falls by `4 * d * d` and nothing is saved by hiding them.
+fn share() -> bool {
+    static SHARED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SHARED.get_or_init(|| number("SHARE") > 0)
+}
+
+/// The four matrices the word level reads, shared or its own.
+fn q2(w: &Weights) -> &[f64] {
+    if share() { &w.wq1 } else { &w.wq2 }
+}
+fn k2(w: &Weights) -> &[f64] {
+    if share() { &w.wk1 } else { &w.wk2 }
+}
+fn v2(w: &Weights) -> &[f64] {
+    if share() { &w.wv1 } else { &w.wv2 }
+}
+fn o2(w: &Weights) -> &[f64] {
+    if share() { &w.wo1 } else { &w.wo2 }
+}
+
+fn sigmoid(v: f64) -> f64 {
+    1.0 / (1.0 + (-v).exp())
+}
+
+/// **The gate on the attention's output**: `sigmoid(Wg x)` multiplies the projection channel by channel, so a position can
+/// shut a channel off instead of only adding to it.
+fn gate_of(g: &[f64], row: &[f64], projected: &[f64], d: usize) -> Vec<f64> {
+    (0..d)
+        .map(|k| {
+            let z: f64 = (0..d).map(|j| g[k * d + j] * row[j]).sum();
+            sigmoid(z) * projected[k]
+        })
+        .collect()
+}
+
+/// **One word's sequence through a depthwise convolution.** `y_t = sum_j g[c][j] * x_{t-(taps-1)+j}`, causal and padded
+/// with zeros on the left: the last tap is the position itself, so a word's first character reads itself and nothing before
+/// the word, and the taps never cross a boundary.
+fn convolve(xs: &mut [Vec<f64>], taps: &[f64], d: usize, width: usize) {
+    let before: Vec<Vec<f64>> = xs.to_vec();
+    for (t, row) in xs.iter_mut().enumerate() {
+        for c in 0..d {
+            let mut sum = 0.0;
+            for j in 0..width {
+                let at = t as isize - (width as isize - 1) + j as isize;
+                if at < 0 {
+                    continue;
+                }
+                sum += taps[c * width + j] * before[at as usize][c];
+            }
+            row[c] = sum;
+        }
+    }
+}
+
+/// **The convolution walked backwards.** `dg[c][j] += dy_t[c] * x_{t-(taps-1)+j}[c]` and
+/// `dx_s[c] += dy_t[c] * g[c][j]`, over the same word and the same padding, and the sequence the taps read is the one they
+/// were given (`before`, the projections before the convolution).
+fn conv_back(dys: &mut [Vec<f64>], taps: &[f64], grad: &mut [f64], before: &[Vec<f64>], d: usize, width: usize) {
+    let mut dx = vec![vec![0.0f64; d]; dys.len()];
+    for (t, row) in dys.iter().enumerate() {
+        for (c, dy) in row.iter().enumerate() {
+            for j in 0..width {
+                let at = t as isize - (width as isize - 1) + j as isize;
+                if at < 0 {
+                    continue;
+                }
+                grad[c * width + j] += dy * before[at as usize][c];
+                dx[at as usize][c] += dy * taps[c * width + j];
+            }
+        }
+    }
+    for (slot, row) in dys.iter_mut().zip(dx) {
+        *slot = row;
+    }
+}
+
 impl Weights {
     fn zeros(alphabet: usize, d: usize, max_len: usize) -> Weights {
         let ff = number("FF").max(1);
+        let taps = number("CONV");
+        let gated = number("GATE") > 0;
+        let shared = share();
         Weights {
             embed: vec![0.0; alphabet * d],
             lift: vec![0.0; d * 4],
@@ -227,13 +320,17 @@ impl Weights {
             c1: vec![0.0; ff],
             w2: vec![0.0; d * ff],
             c2: vec![0.0; d],
-            wq2: vec![0.0; d * d],
-            wk2: vec![0.0; d * d],
-            wv2: vec![0.0; d * d],
-            wo2: vec![0.0; d * d],
+            wq2: vec![0.0; if shared { 0 } else { d * d }],
+            wk2: vec![0.0; if shared { 0 } else { d * d }],
+            wv2: vec![0.0; if shared { 0 } else { d * d }],
+            wo2: vec![0.0; if shared { 0 } else { d * d }],
             head: vec![0.0; alphabet * d],
             pred: vec![0.0; d * d],
             chan: vec![0.0; d * d],
+            convq: vec![0.0; d * taps],
+            convk: vec![0.0; d * taps],
+            convv: vec![0.0; d * taps],
+            gate: vec![0.0; if gated { d * d } else { 0 }],
         }
     }
 
@@ -241,7 +338,8 @@ impl Weights {
         vec![
             &self.embed, &self.lift, &self.pos, &self.wq1, &self.wk1, &self.wv1, &self.wo1, &self.wc,
             &self.w1, &self.c1, &self.w2, &self.c2,
-            &self.wq2, &self.wk2, &self.wv2, &self.wo2, &self.head, &self.pred, &self.chan,
+            &self.wq2, &self.wk2, &self.wv2, &self.wo2, &self.head, &self.pred, &self.chan, &self.convq,
+            &self.convk, &self.convv, &self.gate,
         ]
     }
 
@@ -250,6 +348,7 @@ impl Weights {
             &mut self.embed, &mut self.lift, &mut self.pos, &mut self.wq1, &mut self.wk1, &mut self.wv1, &mut self.wo1, &mut self.wc,
             &mut self.w1, &mut self.c1, &mut self.w2, &mut self.c2,
             &mut self.wq2, &mut self.wk2, &mut self.wv2, &mut self.wo2, &mut self.head, &mut self.pred, &mut self.chan,
+            &mut self.convq, &mut self.convk, &mut self.convv, &mut self.gate,
         ]
     }
 
@@ -421,6 +520,9 @@ fn forward(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len: usiz
     let mut out: Vec<Vec<f64>> = Vec::new();
     let mut commit: Vec<Vec<f64>> = Vec::new();
     let mut rows_flat: Vec<Vec<f64>> = Vec::new();
+    let taps = number("CONV");
+    let gated = number("GATE") > 0;
+    let once = number("FFONCE") > 0;
     for word in words {
         let rows: Vec<Vec<f64>> = word
             .symbols
@@ -429,12 +531,18 @@ fn forward(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len: usiz
             .map(|(t, symbol)| row_of(w, *symbol, t, d, max_len, w.bound))
             .collect();
         rows_flat.extend(rows.iter().cloned());
-        let keys: Vec<Vec<f64>> = rows.iter().map(|row| row_times(&w.wk1, row, d, d)).collect();
-        let values: Vec<Vec<f64>> = rows.iter().map(|row| row_times(&w.wv1, row, d, d)).collect();
+        let mut queries: Vec<Vec<f64>> = rows.iter().map(|row| row_times(&w.wq1, row, d, d)).collect();
+        let mut keys: Vec<Vec<f64>> = rows.iter().map(|row| row_times(&w.wk1, row, d, d)).collect();
+        let mut values: Vec<Vec<f64>> = rows.iter().map(|row| row_times(&w.wv1, row, d, d)).collect();
+        if taps > 0 {
+            convolve(&mut queries, &w.convq, d, taps);
+            convolve(&mut keys, &w.convk, d, taps);
+            convolve(&mut values, &w.convv, d, taps);
+        }
         let mut local: Vec<Vec<f64>> = Vec::with_capacity(rows.len());
         let window = number("CHARMASK");
         for (t, row) in rows.iter().enumerate() {
-            let query = row_times(&w.wq1, row, d, d);
+            let query = &queries[t];
             let from = if window > 0 { t.saturating_sub(window - 1) } else { 0 };
             let mut scores = Vec::with_capacity(t + 1 - from);
             for key in keys[from..=t].iter() {
@@ -449,10 +557,17 @@ fn forward(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len: usiz
                 }
             }
             let projected = row_times(&w.wo1, &mixed, d, d);
+            let projected = if gated { gate_of(&w.gate, row, &projected, d) } else { projected };
             local.push((0..d).map(|k| row[k] + projected[k]).collect::<Vec<f64>>());
         }
-        // The feed-forward, on the word's own characters: `y = out + w2 * gelu(w1 * out + c1) + c2`.
-        for row in local.iter_mut() {
+        // The feed-forward, on the word's own characters: `y = out + w2 * gelu(w1 * out + c1) + c2`. `FFONCE` runs it at the
+        // word's last character alone, so a word pays one feed-forward instead of one for each of its characters and the
+        // rest of its positions pass through the residual untouched.
+        let last_place = local.len();
+        for (t, row) in local.iter_mut().enumerate() {
+            if once && t + 1 != last_place {
+                continue;
+            }
             let pre: Vec<f64> = row_times(&w.w1, row, d, w.w1.len() / d)
                 .iter()
                 .zip(w.c1.iter())
@@ -489,23 +604,23 @@ fn forward(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len: usiz
     }
     let mut context = vec![vec![0.0f64; d]; words.len()];
     for wi in 1..words.len() {
-        let query = row_times(&w.wq2, &commit[wi], d, d);
+        let query = row_times(q2(w), &commit[wi], d, d);
         let from = wi.saturating_sub(span());
         let mut scores = Vec::with_capacity(wi - from);
         for previous in commit[from..wi].iter() {
-            let key = row_times(&w.wk2, previous, d, d);
+            let key = row_times(k2(w), previous, d, d);
             scores.push(query.iter().zip(key.iter()).map(|(a, b)| a * b).sum::<f64>() / (d as f64).sqrt());
         }
         let weights = softmax(&scores);
         attn_note(1, scores.iter().cloned().fold(f64::NEG_INFINITY, f64::max), &weights);
         let mut mixed = vec![0.0f64; d];
         for (offset, weight) in weights.iter().enumerate() {
-            let value = row_times(&w.wv2, &commit[from + offset], d, d);
+            let value = row_times(v2(w), &commit[from + offset], d, d);
             for k in 0..d {
                 mixed[k] += weight * value[k];
             }
         }
-        context[wi] = row_times(&w.wo2, &mixed, d, d);
+        context[wi] = row_times(o2(w), &mixed, d, d);
     }
     let mut word_of = Vec::with_capacity(out.len());
     for (wi, word) in words.iter().enumerate() {
@@ -654,13 +769,7 @@ fn copy_of(w: &Weights, alphabet: usize, d: usize, max_len: usize) -> Weights {
     copy.quad = w.quad;
     copy.both = w.both;
     copy.bound = w.bound;
-    let source: Vec<Vec<f64>> = [
-        &w.embed, &w.lift, &w.pos, &w.wq1, &w.wk1, &w.wv1, &w.wo1, &w.wc, &w.w1, &w.c1, &w.w2, &w.c2, &w.wq2, &w.wk2,
-        &w.wv2, &w.wo2, &w.head, &w.pred,
-    ]
-    .iter()
-    .map(|field| (*field).clone())
-    .collect();
+    let source: Vec<Vec<f64>> = w.fields().iter().map(|field| (*field).clone()).collect();
     for (to, from) in copy.fields_mut().iter_mut().zip(source.iter()) {
         to.copy_from_slice(from);
     }
@@ -685,15 +794,44 @@ fn price_and_grads(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_l
         .collect();
     let mut alpha = vec![Vec::new(); flat.len()];
     let mut out = vec![vec![0.0f64; d]; flat.len()];
+    let mut projected_all = vec![vec![0.0f64; d]; flat.len()];
+    // **The query, the key and the value of every position, built once per word.** The convolution runs over a word's own
+    // sequence, so the arrays are per word and the attention below reads them instead of projecting again at every pair.
+    let taps = number("CONV");
+    let gated = number("GATE") > 0;
+    let mut queries: Vec<Vec<f64>> = vec![Vec::new(); flat.len()];
+    let mut keys: Vec<Vec<f64>> = vec![Vec::new(); flat.len()];
+    let mut values: Vec<Vec<f64>> = vec![Vec::new(); flat.len()];
+    let mut queries_before: Vec<Vec<f64>> = vec![Vec::new(); flat.len()];
+    let mut keys_before: Vec<Vec<f64>> = vec![Vec::new(); flat.len()];
+    let mut values_before: Vec<Vec<f64>> = vec![Vec::new(); flat.len()];
+    for wi in 0..words.len() {
+        let begin = start[wi];
+        let end = begin + words[wi].symbols.len();
+        let mut q: Vec<Vec<f64>> = rows[begin..end].iter().map(|row| row_times(&w.wq1, row, d, d)).collect();
+        let mut k: Vec<Vec<f64>> = rows[begin..end].iter().map(|row| row_times(&w.wk1, row, d, d)).collect();
+        let mut v: Vec<Vec<f64>> = rows[begin..end].iter().map(|row| row_times(&w.wv1, row, d, d)).collect();
+        queries_before[begin..end].clone_from_slice(&q);
+        keys_before[begin..end].clone_from_slice(&k);
+        values_before[begin..end].clone_from_slice(&v);
+        if taps > 0 {
+            convolve(&mut q, &w.convq, d, taps);
+            convolve(&mut k, &w.convk, d, taps);
+            convolve(&mut v, &w.convv, d, taps);
+        }
+        queries[begin..end].clone_from_slice(&q);
+        keys[begin..end].clone_from_slice(&k);
+        values[begin..end].clone_from_slice(&v);
+    }
     for i in 0..flat.len() {
         let t = position[i];
         let wi = word_of[i];
-        let q = row_times(&w.wq1, &rows[i], d, d);
+        let q = &queries[i];
         let window = number("CHARMASK");
         let from = if window > 0 { t.saturating_sub(window - 1) } else { 0 };
         let mut scores = Vec::with_capacity(t + 1 - from);
         for j in from..=t {
-            let key = row_times(&w.wk1, &rows[start[wi] + j], d, d);
+            let key = &keys[start[wi] + j];
             scores.push(q.iter().zip(key.iter()).map(|(a, b)| a * b).sum::<f64>() / (d as f64).sqrt());
         }
         // **The training path prunes the same way the price does.** Without this the arm trains one function and
@@ -702,12 +840,15 @@ fn price_and_grads(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_l
         attn_note(0, scores.iter().cloned().fold(f64::NEG_INFINITY, f64::max), &a);
         let mut mixed = vec![0.0f64; d];
         for (offset, weight) in a.iter().enumerate() {
-            let value = row_times(&w.wv1, &rows[start[wi] + from + offset], d, d);
+            let value = &values[start[wi] + from + offset];
             for k in 0..d {
                 mixed[k] += weight * value[k];
             }
         }
         let projected = row_times(&w.wo1, &mixed, d, d);
+        // The gate's own backward reads the projection the gate multiplied, not the gated output, so it is kept here.
+        projected_all[i] = projected.clone();
+        let projected = if gated { gate_of(&w.gate, &rows[i], &projected, d) } else { projected };
         for k in 0..d {
             out[i][k] = rows[i][k] + projected[k];
         }
@@ -716,7 +857,11 @@ fn price_and_grads(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_l
     // The feed-forward, and the residual kept so the backward can pass the gradient through it.
     let residual: Vec<Vec<f64>> = out.clone();
     let ff = w.w1.len() / d;
-    for row in out.iter_mut() {
+    let once = number("FFONCE") > 0;
+    for (i, row) in out.iter_mut().enumerate() {
+        if once && position[i] + 1 != words[word_of[i]].symbols.len() {
+            continue;
+        }
         let pre: Vec<f64> = row_times(&w.w1, row, d, ff).iter().zip(w.c1.iter()).map(|(v, b)| v + b).collect();
         let hidden: Vec<f64> = pre.iter().map(|v| gelu(*v)).collect();
         let back = row_times(&w.w2, &hidden, ff, d);
@@ -735,11 +880,11 @@ fn price_and_grads(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_l
         if wi == 0 {
             continue;
         }
-        let q = row_times(&w.wq2, &commit[wi], d, d);
+        let q = row_times(q2(w), &commit[wi], d, d);
         let from = wi.saturating_sub(span());
         let mut scores = Vec::new();
         for previous in &commit[from..wi] {
-            let key = row_times(&w.wk2, previous, d, d);
+            let key = row_times(k2(w), previous, d, d);
             scores.push(q.iter().zip(key.iter()).map(|(a, b)| a * b).sum::<f64>() / (d as f64).sqrt());
         }
         let b = softmax(&scores);
@@ -747,12 +892,12 @@ fn price_and_grads(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_l
         let mut mixed = vec![0.0f64; d];
         for (offset, weight) in b.iter().enumerate() {
             let wj = from + offset;
-            let value = row_times(&w.wv2, &commit[wj], d, d);
+            let value = row_times(v2(w), &commit[wj], d, d);
             for k in 0..d {
                 mixed[k] += weight * value[k];
             }
         }
-        context[wi] = row_times(&w.wo2, &mixed, d, d);
+        context[wi] = row_times(o2(w), &mixed, d, d);
         beta[wi] = b;
     }
     // The channel, the same as the forward's: the carry is kept so the backward can walk it in reverse.
@@ -815,69 +960,77 @@ fn price_and_grads(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_l
             dcontext[wi][k] += dmixed[k];
         }
     }
-    // The word level.
+    // The word level. **A shared matrix takes both levels' gradient in one place**: the four the second level would own are
+    // zero cells under `SHARE`, so the sum lands on the first level's four instead of on a copy nothing trains.
     let mut dcommit = vec![vec![0.0f64; d]; words.len()];
-    for wi in 1..words.len() {
-        let from = wi.saturating_sub(span());
-        let mut mixed = vec![0.0f64; d];
-        for (offset, weight) in beta[wi].iter().enumerate() {
-            let wj = from + offset;
-            let value = row_times(&w.wv2, &commit[wj], d, d);
-            for k in 0..d {
-                mixed[k] += weight * value[k];
-            }
-        }
-        for (a, delta) in dcontext[wi].iter().enumerate() {
-            for k in 0..d {
-                grads.wo2[a * d + k] += delta * mixed[k];
-            }
-        }
-        let dmixed = row_times_t(&w.wo2, &dcontext[wi], d, d);
-        let q = row_times(&w.wq2, &commit[wi], d, d);
-        let mut dbeta = vec![0.0f64; beta[wi].len()];
-        for offset in 0..beta[wi].len() {
-            let wj = from + offset;
-            let value = row_times(&w.wv2, &commit[wj], d, d);
-            dbeta[offset] = dmixed.iter().zip(value.iter()).map(|(a, b)| a * b).sum();
-            let dv: Vec<f64> = (0..d).map(|k| beta[wi][offset] * dmixed[k]).collect();
-            for (a, delta) in dv.iter().enumerate() {
+    {
+        let (gq, gk, gv, go) = if share() {
+            (&mut grads.wq1, &mut grads.wk1, &mut grads.wv1, &mut grads.wo1)
+        } else {
+            (&mut grads.wq2, &mut grads.wk2, &mut grads.wv2, &mut grads.wo2)
+        };
+        for wi in 1..words.len() {
+            let from = wi.saturating_sub(span());
+            let mut mixed = vec![0.0f64; d];
+            for (offset, weight) in beta[wi].iter().enumerate() {
+                let wj = from + offset;
+                let value = row_times(v2(w), &commit[wj], d, d);
                 for k in 0..d {
-                    grads.wv2[a * d + k] += delta * commit[wj][k];
+                    mixed[k] += weight * value[k];
                 }
             }
-            let dv_commit = row_times_t(&w.wv2, &dv, d, d);
-            for k in 0..d {
-                dcommit[wj][k] += dv_commit[k];
-            }
-        }
-        let dot: f64 = beta[wi].iter().zip(dbeta.iter()).map(|(a, b)| a * b).sum();
-        let mut dq = vec![0.0f64; d];
-        for offset in 0..beta[wi].len() {
-            let wj = from + offset;
-            let ds = beta[wi][offset] * (dbeta[offset] - dot);
-            let key = row_times(&w.wk2, &commit[wj], d, d);
-            for k in 0..d {
-                dq[k] += ds * key[k] / (d as f64).sqrt();
-            }
-            let dk: Vec<f64> = (0..d).map(|k| ds * q[k] / (d as f64).sqrt()).collect();
-            for (a, delta) in dk.iter().enumerate() {
+            for (a, delta) in dcontext[wi].iter().enumerate() {
                 for k in 0..d {
-                    grads.wk2[a * d + k] += delta * commit[wj][k];
+                    go[a * d + k] += delta * mixed[k];
                 }
             }
-            let dk_commit = row_times_t(&w.wk2, &dk, d, d);
-            for k in 0..d {
-                dcommit[wj][k] += dk_commit[k];
+            let dmixed = row_times_t(o2(w), &dcontext[wi], d, d);
+            let q = row_times(q2(w), &commit[wi], d, d);
+            let mut dbeta = vec![0.0f64; beta[wi].len()];
+            for offset in 0..beta[wi].len() {
+                let wj = from + offset;
+                let value = row_times(v2(w), &commit[wj], d, d);
+                dbeta[offset] = dmixed.iter().zip(value.iter()).map(|(a, b)| a * b).sum();
+                let dv: Vec<f64> = (0..d).map(|k| beta[wi][offset] * dmixed[k]).collect();
+                for (a, delta) in dv.iter().enumerate() {
+                    for k in 0..d {
+                        gv[a * d + k] += delta * commit[wj][k];
+                    }
+                }
+                let dv_commit = row_times_t(v2(w), &dv, d, d);
+                for k in 0..d {
+                    dcommit[wj][k] += dv_commit[k];
+                }
             }
-        }
-        for (a, delta) in dq.iter().enumerate() {
-            for k in 0..d {
-                grads.wq2[a * d + k] += delta * commit[wi][k];
+            let dot: f64 = beta[wi].iter().zip(dbeta.iter()).map(|(a, b)| a * b).sum();
+            let mut dq = vec![0.0f64; d];
+            for offset in 0..beta[wi].len() {
+                let wj = from + offset;
+                let ds = beta[wi][offset] * (dbeta[offset] - dot);
+                let key = row_times(k2(w), &commit[wj], d, d);
+                for k in 0..d {
+                    dq[k] += ds * key[k] / (d as f64).sqrt();
+                }
+                let dk: Vec<f64> = (0..d).map(|k| ds * q[k] / (d as f64).sqrt()).collect();
+                for (a, delta) in dk.iter().enumerate() {
+                    for k in 0..d {
+                        gk[a * d + k] += delta * commit[wj][k];
+                    }
+                }
+                let dk_commit = row_times_t(k2(w), &dk, d, d);
+                for k in 0..d {
+                    dcommit[wj][k] += dk_commit[k];
+                }
             }
-        }
-        let dq_commit = row_times_t(&w.wq2, &dq, d, d);
-        for k in 0..d {
-            dcommit[wi][k] += dq_commit[k];
+            for (a, delta) in dq.iter().enumerate() {
+                for k in 0..d {
+                    gq[a * d + k] += delta * commit[wi][k];
+                }
+            }
+            let dq_commit = row_times_t(q2(w), &dq, d, d);
+            for k in 0..d {
+                dcommit[wi][k] += dq_commit[k];
+            }
         }
     }
     // **The JEPA term, before the commit goes back into the trunk.** Everything from the commitment down is linear in the
@@ -913,6 +1066,9 @@ fn price_and_grads(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_l
     // The feed-forward back into the attention's residual: `dy` feeds `w2`, `c2`, `c1`, `w1` and the residual.
     let mut dres = dout.clone();
     for i in 0..flat.len() {
+        if once && position[i] + 1 != words[word_of[i]].symbols.len() {
+            continue;
+        }
         let pre: Vec<f64> = row_times(&w.w1, &residual[i], d, ff)
             .iter()
             .zip(w.c1.iter())
@@ -938,42 +1094,65 @@ fn price_and_grads(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_l
             dres[i][k] += dres_row[k];
         }
     }
-    // Inside each word.
+    // Inside each word. **The gradient of a query, a key and a value is collected per position first**, because with the
+    // convolution on it has one more step to walk before it reaches the projection: `dq` is the gradient of the convolved
+    // sequence, and only the convolution's backward says what the projection's output should have been.
     let mut drow = vec![vec![0.0f64; d]; flat.len()];
+    let mut dq_all = vec![vec![0.0f64; d]; flat.len()];
+    let mut dk_all = vec![vec![0.0f64; d]; flat.len()];
+    let mut dv_all = vec![vec![0.0f64; d]; flat.len()];
     for i in 0..flat.len() {
         let t = position[i];
         let wi = word_of[i];
         let window = number("CHARMASK");
         let from = if window > 0 { t.saturating_sub(window - 1) } else { 0 };
+        // **The gate sits between the projection and the residual.** `y = sigmoid(Wg x) * (Wo m)`, so the gradient splits
+        // three ways: one into the gate's matrix through the sigmoid's own derivative, one into the row through `Wg`
+        // transposed, and the rest into `Wo`.
+        let mut dp = dres[i].clone();
+        if gated {
+            let mut sig = vec![1.0f64; d];
+            for k in 0..d {
+                let z: f64 = (0..d).map(|j| w.gate[k * d + j] * rows[i][j]).sum();
+                sig[k] = sigmoid(z);
+                dp[k] = dres[i][k] * sig[k];
+            }
+            let dz: Vec<f64> = (0..d)
+                .map(|k| dres[i][k] * projected_all[i][k] * sig[k] * (1.0 - sig[k]))
+                .collect();
+            for (a, delta) in dz.iter().enumerate() {
+                for j in 0..d {
+                    grads.gate[a * d + j] += delta * rows[i][j];
+                }
+            }
+            let drow_gate = row_times_t(&w.gate, &dz, d, d);
+            for k in 0..d {
+                drow[i][k] += drow_gate[k];
+            }
+        }
         let mut mixed = vec![0.0f64; d];
         for (offset, weight) in alpha[i].iter().enumerate() {
-            let value = row_times(&w.wv1, &rows[start[wi] + from + offset], d, d);
+            let value = &values[start[wi] + from + offset];
             for k in 0..d {
                 mixed[k] += weight * value[k];
             }
         }
-        for (a, delta) in dres[i].iter().enumerate() {
+        for (a, delta) in dp.iter().enumerate() {
             for k in 0..d {
                 grads.wo1[a * d + k] += delta * mixed[k];
             }
         }
-        let dmixed = row_times_t(&w.wo1, &dres[i], d, d);
-        let q = row_times(&w.wq1, &rows[i], d, d);
+        let dmixed = row_times_t(&w.wo1, &dp, d, d);
+        let q = &queries[i];
         let mut dalpha = vec![0.0f64; t + 1 - from];
         for (offset, slot) in dalpha.iter_mut().enumerate() {
             let j = from + offset;
             let j_index = start[wi] + j;
-            let value = row_times(&w.wv1, &rows[j_index], d, d);
+            let value = &values[j_index];
             *slot = dmixed.iter().zip(value.iter()).map(|(a, b)| a * b).sum();
             let dv: Vec<f64> = (0..d).map(|k| alpha[i][offset] * dmixed[k]).collect();
             for (a, delta) in dv.iter().enumerate() {
-                for k in 0..d {
-                    grads.wv1[a * d + k] += delta * rows[j_index][k];
-                }
-            }
-            let dv_row = row_times_t(&w.wv1, &dv, d, d);
-            for k in 0..d {
-                drow[j_index][k] += dv_row[k];
+                dv_all[j_index][a] += delta;
             }
         }
         let dot: f64 = alpha[i].iter().zip(dalpha.iter()).map(|(a, b)| a * b).sum();
@@ -982,29 +1161,51 @@ fn price_and_grads(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_l
             let j = from + offset;
             let j_index = start[wi] + j;
             let ds = alpha[i][offset] * (slot - dot);
-            let key = row_times(&w.wk1, &rows[j_index], d, d);
+            let key = &keys[j_index];
             for k in 0..d {
                 dq[k] += ds * key[k] / (d as f64).sqrt();
             }
             let dk: Vec<f64> = (0..d).map(|k| ds * q[k] / (d as f64).sqrt()).collect();
             for (a, delta) in dk.iter().enumerate() {
-                for k in 0..d {
-                    grads.wk1[a * d + k] += delta * rows[j_index][k];
-                }
-            }
-            let dk_row = row_times_t(&w.wk1, &dk, d, d);
-            for k in 0..d {
-                drow[j_index][k] += dk_row[k];
+                dk_all[j_index][a] += delta;
             }
         }
         for (a, delta) in dq.iter().enumerate() {
+            dq_all[i][a] += delta;
+        }
+    }
+    // **The convolution's backward, per word, then the three projections.** A tap never crosses a word's boundary, so the
+    // walk is one slice per word over the sequence the taps were given.
+    if taps > 0 {
+        for wi in 0..words.len() {
+            let begin = start[wi];
+            let end = begin + words[wi].symbols.len();
+            conv_back(&mut dq_all[begin..end], &w.convq, &mut grads.convq, &queries_before[begin..end], d, taps);
+            conv_back(&mut dk_all[begin..end], &w.convk, &mut grads.convk, &keys_before[begin..end], d, taps);
+            conv_back(&mut dv_all[begin..end], &w.convv, &mut grads.convv, &values_before[begin..end], d, taps);
+        }
+    }
+    for i in 0..flat.len() {
+        for (a, delta) in dq_all[i].iter().enumerate() {
             for k in 0..d {
                 grads.wq1[a * d + k] += delta * rows[i][k];
             }
         }
-        let dq_row = row_times_t(&w.wq1, &dq, d, d);
+        for (a, delta) in dk_all[i].iter().enumerate() {
+            for k in 0..d {
+                grads.wk1[a * d + k] += delta * rows[i][k];
+            }
+        }
+        for (a, delta) in dv_all[i].iter().enumerate() {
+            for k in 0..d {
+                grads.wv1[a * d + k] += delta * rows[i][k];
+            }
+        }
+        let dq_row = row_times_t(&w.wq1, &dq_all[i], d, d);
+        let dk_row = row_times_t(&w.wk1, &dk_all[i], d, d);
+        let dv_row = row_times_t(&w.wv1, &dv_all[i], d, d);
         for k in 0..d {
-            drow[i][k] += dq_row[k];
+            drow[i][k] += dq_row[k] + dk_row[k] + dv_row[k];
         }
     }
     // **The channel, walked backwards.** `c_i = lambda*c_{i-1} + (1-lambda)*g*row_i`: the carry's gradient arrives from
@@ -1092,6 +1293,40 @@ fn price(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len: usize)
 /// **The price with its spread.** A single number cannot say whether it came from one measurement or from many, so this
 /// carries the mean and the standard deviation over the positions it read and the count of them: a line that prints them
 /// cannot be mistaken for an average it is not.
+/// **The price cut into blocks.** The slice is walked once and the bits each block of equal length costs are read: the
+/// spread of those block means is the error the whole slice's mean carries, taken from the text's own order and from
+/// nothing resampled. Two arms whose difference is smaller than this spread have not been told apart by the ground.
+fn block_spread(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len: usize, blocks: usize) -> (Vec<f64>, f64, f64, f64) {
+    let (logits, _) = forward(w, words, d, alphabet, max_len);
+    let flat: Vec<usize> = words.iter().flat_map(|word| word.symbols.iter().cloned()).collect();
+    let n = logits.len().saturating_sub(1);
+    let mut per = vec![0.0f64; n];
+    for (i, slot) in per.iter_mut().enumerate() {
+        let target = flat[i + 1];
+        let row = &logits[i];
+        let high = row.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+        let total: f64 = row.iter().map(|v| (v - high).exp()).sum();
+        *slot = -(((row[target] - high).exp()) / total).log2();
+    }
+    let size = (n / blocks.max(1)).max(1);
+    let mut means: Vec<f64> = Vec::new();
+    let mut at = 0usize;
+    while at < n {
+        let end = (at + size).min(n);
+        if end == at {
+            break;
+        }
+        means.push(per[at..end].iter().sum::<f64>() / (end - at) as f64);
+        at = end;
+    }
+    let k = means.len().max(1) as f64;
+    let mean = means.iter().sum::<f64>() / k;
+    let var = means.iter().map(|m| (m - mean) * (m - mean)).sum::<f64>() / k;
+    let low = means.iter().cloned().fold(f64::INFINITY, f64::min);
+    let high = means.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+    (means, var.sqrt(), high - low, var.sqrt() / k.sqrt())
+}
+
 fn price_stats(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len: usize) -> (f64, usize, f64, f64) {
     let (logits, _) = forward(w, words, d, alphabet, max_len);
     let flat: Vec<usize> = words.iter().flat_map(|word| word.symbols.iter().cloned()).collect();
@@ -2357,8 +2592,25 @@ fn main() {
         weights = w_count,
         tied = tied()
     );
-    w.turned = std::env::var("INPUT").map(|v| v == "point").unwrap_or(false);
-    w.quad = std::env::var("INPUT").map(|v| v == "quad").unwrap_or(false);
+    // **What the arms cost, read off the shape this run built.** The count is the struct's own; the multiplications are what
+    // one symbol does at the character level; and the feed-forward's saving is the positions it no longer runs at, counted on
+    // the price's own text, because `FFONCE` skips every character that is not a word's last and how many that is, is the
+    // text's answer and not a shape's.
+    let taps = number("CONV");
+    let gated = number("GATE") > 0;
+    let once = number("FFONCE") > 0;
+    let ff_width = number("FF").max(1);
+    let skipped: usize = eval_words.iter().map(|word| word.symbols.len() - 1).sum();
+    let priced_positions: usize = eval_words.iter().map(|word| word.symbols.len()).sum();
+    let added = 3 * d * taps + if gated { d * d } else { 0 };
+    let removed = if once { 2.0 * (ff_width * d) as f64 * skipped as f64 / priced_positions.max(1) as f64 } else { 0.0 };
+    println!(
+        "ARM|share {shared}|conv taps {taps}|gate {gated}|ffonce {once}|V {w_count}|V added {added_v}|V removed {removed_v}|MACs added per position {added}|MACs removed per position {removed:.2}|skipped positions {skipped} of {priced_positions}|measured",
+        shared = share(),
+        added_v = 3 * d * taps + if gated { d * d } else { 0 },
+        removed_v = if share() { 4 * d * d } else { 0 },
+    );
+    w.turned = std::env::var("INPUT").map(|v| v == "point").unwrap_or(false);    w.quad = std::env::var("INPUT").map(|v| v == "quad").unwrap_or(false);
     w.both = std::env::var("INPUT").map(|v| v == "both").unwrap_or(false);
     w.bound = {
         let area = alphabet as f64 * 3f64.sqrt() / 2.0;
@@ -2414,8 +2666,14 @@ fn main() {
         let step = 1e-6;
         let mut worst = 0.0f64;
         let mut worst_at = String::new();
-        let names = ["embed", "pos", "wq1", "wk1", "wv1", "wo1", "wc", "wq2", "wk2", "wv2", "wo2", "head", "chan"];
+        let names = [
+            "embed", "lift", "pos", "wq1", "wk1", "wv1", "wo1", "wc", "w1", "c1", "w2", "c2", "wq2", "wk2", "wv2",
+            "wo2", "head", "pred", "chan", "convq", "convk", "convv", "gate",
+        ];
         for (field, name) in names.iter().enumerate() {
+            if field >= w.fields().len() {
+                break;
+            }
             let mut probe = Weights::zeros(alphabet, d, max_len);
             probe.turned = w.turned;
             probe.quad = w.quad;
@@ -2425,7 +2683,11 @@ fn main() {
                 to.copy_from_slice(from);
             }
             let analytic: Vec<f64> = grads.fields_mut()[field].clone();
-            for (index, expected) in analytic.iter().enumerate().take(6) {
+            // **A field the arms added is checked whole.** The six entries a weight is spot-checked on are enough to catch a
+            // wrong path in a table of thousands; the convolution's three hundred cells and the gate's four hundred are
+            // small enough that every one of them is read against its finite difference.
+            let take = if field >= 19 { analytic.len() } else { 6 };
+            for (index, expected) in analytic.iter().enumerate().take(take) {
                 let saved = probe.fields_mut()[field][index];
                 probe.fields_mut()[field][index] = saved + step;
                 let high = price(&probe, &small_words, d, alphabet, max_len).0;
@@ -2565,7 +2827,7 @@ fn main() {
         let scope = std::env::var("QUANT_SCOPE").unwrap_or_else(|_| "all".to_string());
         let steps = (1u32 << (bits.saturating_sub(1))) as f64 - 1.0;
         let hidden = number("FF").max(1);
-        let rows = [d, 0, d, d, d, d, d, d, hidden, 0, d, 0, d, d, d, d, d, d, d];
+        let rows = [d, 0, d, d, d, d, d, d, hidden, 0, d, 0, d, d, d, d, d, d, d, number("CONV"), number("CONV"), number("CONV"), d];
         for (index, field) in w.fields_mut().iter_mut().enumerate() {
             if index == 9 || index == 11 {
                 continue;
@@ -2746,6 +3008,19 @@ fn main() {
         mean,
         began.elapsed().as_secs_f64()
     );
+    // **The error the mean carries, from the text's own blocks.** Twenty blocks of equal length over the price's slice, each
+    // one's own bits per position, and the spread of those twenty numbers. It is not a bootstrap: nothing is resampled.
+    let blocks = number("BLOCKS");
+    if blocks > 0 {
+        let (means, spread_of_means, range, error) = block_spread(&w, &eval_words, d, alphabet, max_len, blocks);
+        println!(
+            "BLOCKS|n {}|spread of block means {spread_of_means:.4}|range {range:.4}|standard error {error:.5}|measured",
+            means.len()
+        );
+        // **The blocks themselves**, so a difference between two arms is read block by block and not only on the mean.
+        let listed: Vec<String> = means.iter().map(|m| format!("{m:.4}")).collect();
+        println!("BLOCKMEANS|{}|measured", listed.join(","));
+    }
     println!(
         "LOSS|H {mean:.4}|N {counted}|V {live}|V active {active}|8V {}|8V active {}|L {:.1} bits|L active {:.1} bits|L per position {:.4}|L active per position {:.4}|measured",
         8 * live,
