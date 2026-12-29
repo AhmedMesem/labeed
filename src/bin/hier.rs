@@ -67,7 +67,7 @@ knobs! {
     "QUANT_SCOPE" => "", "RATE" => "3e-4", "SAVE" => "", "SAY" => "", "SEED" => "11", "SOLVE" => "",
     "FFTOPK" => "0", "LOWRANK" => "", "PRUNE" => "", "BLOCK" => "16", "ALLOCS" => "", "HALLUC" => "", "CONF" => "", "ZEROS" => "", "BOOTS" => "0", "CALIB_CHARS" => "4000", "SOLVE_TARGET" => "", "SOLVE_WORDS" => "20000", "SPAN" => "12", "STEPS" => "0", "TIE" => "0", "TIEAVG" => "",
     "TOPN" => "0", "TRAIN_CHARS" => "4000000", "TRAIN_OUT" => "", "WINDOW" => "8", "TEMPERATURE" => "1.2", "BLOCKS" => "0",
-    "SHARE" => "0", "CONV" => "0", "GATE" => "0", "LEAK" => "0", "CALLS" => "0", "PLASTIC" => "0", "PLASTIC_EVERY" => "word", "PLASTIC_RATE" => "1.0",
+    "SHARE" => "0", "CONV" => "0", "GATE" => "0", "LEAK" => "0", "CALLS" => "0", "PLASTIC" => "0", "PLASTIC_EVERY" => "word", "PLASTIC_RATE" => "1.0", "PLASTIC_WARM" => "0",
 }
 
 /// **A count from the environment, or the value its declaration names.**
@@ -2002,6 +2002,7 @@ fn price_stats(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len: 
     let plastic = number("PLASTIC") > 0;
     let every_position = std::env::var("PLASTIC_EVERY").map(|v| v == "position").unwrap_or(false);
     let scale = real("PLASTIC_RATE");
+    let warm = number("PLASTIC_WARM");
     let mut adapter = Adapter::new(d, alphabet, 1.0);
     let mut turned = vec![0.0f64; d];
     let mut ends = vec![false; flat.len()];
@@ -2031,7 +2032,10 @@ fn price_stats(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len: 
         bits += at;
         squares += at * at;
         counted += 1;
-        if plastic && (every_position || ends[i]) {
+        // **The map stops learning after `PLASTIC_WARM` updates.** With a limit it is a map fitted on a prefix of the slice
+        // and then frozen for the rest, which says whether the gain is a static map or a map following the text it prices.
+        let spent = warm > 0 && adapter.updates >= warm;
+        if plastic && !spent && (every_position || ends[i]) {
             adapter.update(&states[i], target, &mut turned);
         }
     }

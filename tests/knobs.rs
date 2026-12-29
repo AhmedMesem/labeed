@@ -110,6 +110,7 @@ fn value_of(key: &str) -> Option<&'static str> {
         "PLASTIC" => "1",
         "PLASTIC_EVERY" => "position",
         "PLASTIC_RATE" => "1.0",
+        "PLASTIC_WARM" => "11925",
         "FFSTAT" => "1",
         "FFTOPK" => "2",
         "LOWRANK" => "2",
