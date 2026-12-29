@@ -12,7 +12,9 @@
 
 use std::collections::HashMap;
 
-use crate::compute::{Floats, axpy, dot, matvec, matvec_t, norm_backward, norm_forward, outer_add, softmax};
+use crate::compute::{
+    Floats, axpy, dot, matvec, matvec_t, norm_backward, norm_forward, outer_add, over, over_mut, softmax,
+};
 
 /// A random number in `[-1, 1]` from a seed, a salt and a place: the same three numbers always give the same value, so a
 /// run is repeatable and a weight that moves can be pointed at.
@@ -430,11 +432,13 @@ impl Model {
             let mut f1 = vec![0.0f64; seq * self.ff];
             let mut f2 = vec![0.0f64; seq * self.ff];
             matvec(&Floats(&l.w1), &bn, seq, d, self.ff, &mut f1, Some(&l.c1));
-            for p in 0..seq {
-                for j in 0..self.ff {
-                    f2[p * self.ff + j] = gelu(f1[p * self.ff + j]);
+            // **A row of the feed-forward at a time, one thread per range of positions.** `gelu` is one number in and one
+            // number out and no row reads another, so the split is exact.
+            over(&mut f2, self.ff, |p, row| {
+                for (j, value) in row.iter_mut().enumerate() {
+                    *value = gelu(f1[p * self.ff + j]);
                 }
-            }
+            });
             let mut f3 = vec![0.0f64; seq * d];
             matvec(&Floats(&l.w2), &f2, seq, self.ff, d, &mut f3, Some(&l.c2));
             let mut y = vec![0.0f64; seq * d];
@@ -655,11 +659,11 @@ fn loss_and_grads(model: &Model, codes: &[u32]) -> (f64, usize, Grads) {
             }
         }
         let mut df1 = vec![0.0f64; seq * model.ff];
-        for p in 0..seq {
-            for j in 0..model.ff {
-                df1[p * model.ff + j] = df2[p * model.ff + j] * gelu_back(c.f1[p * model.ff + j]);
+        over(&mut df1, model.ff, |p, row| {
+            for (j, value) in row.iter_mut().enumerate() {
+                *value = df2[p * model.ff + j] * gelu_back(c.f1[p * model.ff + j]);
             }
-        }
+        });
         outer_add(&mut lg.w1, &df1, &c.bn, seq, d, model.ff);
         for p in 0..seq {
             for j in 0..model.ff {
@@ -754,24 +758,59 @@ fn loss_and_grads(model: &Model, codes: &[u32]) -> (f64, usize, Grads) {
         }
         dx = dxin;
     }
+    // **The hidden rows and the points of the window, once each.** The lift's own gradient reads them for every output
+    // column, and the row is the same row: it was recomputed inside `for i in 0..d` with the same point every time.
+    let mut points = vec![[0.0f64; 4]; seq];
+    let mut hidden = vec![0.0f64; seq * 64];
     for (p, code) in codes[..seq].iter().enumerate() {
         let point = eisenstein(*code as usize, model.bound);
-        // **The hidden row once a position and not once a column.** It was recomputed inside `for i in 0..d` with the same
-        // point every time; the value is the same one and the run stops paying for it sixty-four times.
-        let hidden = model.lift_hidden(&point);
-        for i in 0..d {
-            let dvalue = dx[p * d + i];
-            for (k, h) in hidden.iter().enumerate() {
-                g.pw2[i * 64 + k] += dvalue * h;
+        points[p] = point;
+        hidden[p * 64..p * 64 + 64].copy_from_slice(&model.lift_hidden(&point));
+    }
+    // **The output column is the unit of the split.** `pw2`'s gradient sums over the window for one `(i, k)` and the sum is
+    // taken in the window's own order, so a thread that owns whole columns writes the same number a single thread writes.
+    over(&mut g.pw2, 64, |i, row| {
+        for (k, slot) in row.iter_mut().enumerate() {
+            let mut total = *slot;
+            for p in 0..seq {
+                total += dx[p * d + i] * hidden[p * 64 + k];
             }
-            g.pc2[i] += dvalue;
-            for (k, h) in hidden.iter().enumerate() {
-                let dh = dvalue * model.pw2[i * 64 + k] * (1.0 - h * h);
-                g.pc1[k] += dh;
-                for (m, value) in point.iter().enumerate() {
-                    g.pw1[k * 4 + m] += dh * value;
+            *slot = total;
+        }
+    });
+    for i in 0..d {
+        let mut total = g.pc2[i];
+        for p in 0..seq {
+            total += dx[p * d + i];
+        }
+        g.pc2[i] = total;
+    }
+    // The first lift's two gradients, one `k` a row: each `k` sums over the window and the columns of the width in the same
+    // order the scalar loop took them, and the five numbers of a `k` are gathered first so the split stays one row each.
+    let mut per_k = vec![0.0f64; 64 * 5];
+    over(&mut per_k, 5, |k, row| {
+        let mut total = row[0];
+        let mut four = [row[1], row[2], row[3], row[4]];
+        for p in 0..seq {
+            for i in 0..d {
+                let h = hidden[p * 64 + k];
+                let dh = dx[p * d + i] * model.pw2[i * 64 + k] * (1.0 - h * h);
+                total += dh;
+                for (m, value) in points[p].iter().enumerate() {
+                    four[m] += dh * value;
                 }
             }
+        }
+        row[0] = total;
+        row[1] = four[0];
+        row[2] = four[1];
+        row[3] = four[2];
+        row[4] = four[3];
+    });
+    for k in 0..64 {
+        g.pc1[k] += per_k[k * 5];
+        for m in 0..4 {
+            g.pw1[k * 4 + m] += per_k[k * 5 + 1 + m];
         }
     }
     (bits / counted.max(1) as f64, counted, g)
@@ -888,21 +927,37 @@ impl Adam {
             1.0
         };
         let rate = self.rate_at();
-        for (index, field) in model.fields_mut().into_iter().enumerate() {
-            let grad = grads.fields()[index];
-            let m = &mut self.first[index];
-            let v = &mut self.second[index];
-            for (i, weight) in field.iter_mut().enumerate() {
-                let g = grad[i] * scale;
-                m[i] = self.beta1 * m[i] + (1.0 - self.beta1) * g;
-                v[i] = self.beta2 * v[i] + (1.0 - self.beta2) * g * g;
-                let mh = m[i] / correction1;
-                let vh = v[i] / correction2;
-                *weight -= rate * (mh / (vh.sqrt() + self.eps) + self.decay * *weight);
-            }
+        // **One field a job.** No field reads another, and inside a field the walk is element by element, so the split
+        // across fields takes the same steps in the same order inside every one of them.
+        let mut jobs: Vec<Job> = Vec::new();
+        for (((field, grad), m), v) in model
+            .fields_mut()
+            .into_iter()
+            .zip(grads.fields())
+            .zip(self.first.iter_mut())
+            .zip(self.second.iter_mut())
+        {
+            jobs.push((field, grad, m, v));
         }
+        let (beta1, beta2, eps, decay) = (self.beta1, self.beta2, self.eps, self.decay);
+        over_mut(&mut jobs, 1, |chunk| {
+            for (field, grad, m, v) in chunk.iter_mut() {
+                for (i, weight) in field.iter_mut().enumerate() {
+                    let g = grad[i] * scale;
+                    m[i] = beta1 * m[i] + (1.0 - beta1) * g;
+                    v[i] = beta2 * v[i] + (1.0 - beta2) * g * g;
+                    let mh = m[i] / correction1;
+                    let vh = v[i] / correction2;
+                    *weight -= rate * (mh / (vh.sqrt() + eps) + decay * *weight);
+                }
+            }
+        });
     }
 }
+
+/// One field of AdamW's walk: the weight, its gradient, and the two moments. No field reads another, so the walk is split
+/// across these and not across the numbers inside one.
+type Job<'a> = (&'a mut Vec<f64>, &'a Vec<f64>, &'a mut Vec<f64>, &'a mut Vec<f64>);
 
 /// The sampler: the last position's logits over a temperature, then a draw from the distribution they make.
 fn generate(model: &Model, prompt: &[u32], count: usize, temperature: f64, seed: u64, symbols: &[char]) -> String {

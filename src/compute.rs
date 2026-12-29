@@ -432,3 +432,32 @@ pub fn norm_backward(
         dx[i] += inv / n * (n * dnorm[i] - sum - (x[i] - mean) * inv * inv * weighted);
     }
 }
+
+// ---------------------------------------------------------------------------------------------------------------
+// Rows handed out to threads, for the work that is not a matrix product.
+// ---------------------------------------------------------------------------------------------------------------
+
+/// **A buffer cut into rows and handed out a range of rows at a time.** The row is the unit because a row is what an
+/// elementwise step reads and writes: the layer's `gelu`, the softmax of one position, the two halves of the norm and one
+/// field of AdamW all touch one row and nothing else, so a thread that owns whole rows computes the same numbers on one
+/// thread as on four and only the clock moves.
+pub fn over(data: &mut [f64], row: usize, work: impl Fn(usize, &mut [f64]) + Sync) {
+    let row = row.max(1);
+    let rows = data.len().div_ceil(row);
+    if rows == 0 {
+        return;
+    }
+    // Eight products a number is the estimate of what a row of an elementwise step costs; below the handoff it stays here.
+    let per_piece = per_piece(rows, pieces_for(data.len().saturating_mul(8)));
+    parallel(data, per_piece * row, |first, piece| {
+        for (j, chunk) in piece.chunks_mut(row).enumerate() {
+            work(first / row + j, chunk);
+        }
+    });
+}
+
+/// The same over any slice whose elements are whole jobs of their own: `AdamW` walks one field at a time and no field reads
+/// another, so a thread that owns a range of fields takes the same steps in the same order inside each one.
+pub fn over_mut<T: Send>(data: &mut [T], per_piece: usize, work: impl Fn(&mut [T]) + Sync) {
+    parallel(data, per_piece.max(1), |_, chunk| work(chunk));
+}
