@@ -95,6 +95,61 @@ fn squeeze(text: &str, alphabet: Alphabet) -> String {
     out
 }
 
+/// **A shuffle the seed decides and nothing else does.** xorshift64*: the same seed has to give the same ground on every
+/// machine and in every run, because the point of the shuffle is that where a sentence sits in the file cannot choose its
+/// side of the cut. A clock or a system seed would make the ground a different ground on the next run and no number taken
+/// on it comparable to the one before.
+struct Draw(u64);
+
+impl Draw {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 >> 12;
+        self.0 ^= self.0 << 25;
+        self.0 ^= self.0 >> 27;
+        self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+
+    /// A number below `bound`. The modulo's small bias over a range this wide is far under the one line the cut moves by
+    /// when the seed changes, so it is not a bias the ground carries.
+    fn below(&mut self, bound: usize) -> usize {
+        (self.next() % bound as u64) as usize
+    }
+}
+
+/// **A ground: the sentences shuffled by a seed, the price cut off the front of the shuffled order, the rest kept for the
+/// walk.** Cutting the front of a shuffled list is a sample of sentences and not a sample of the file's order, which is
+/// the difference between a price that says how the walk generalises and one that says how well it read the last pages.
+fn split(lines: Vec<String>, seed: u64, eval_chars: usize) -> (String, String, usize, usize) {
+    let mut lines = lines;
+    let mut draw = Draw(seed | 1);
+    for at in (1..lines.len()).rev() {
+        let other = draw.below(at + 1);
+        lines.swap(at, other);
+    }
+    let mut train = String::new();
+    let mut eval = String::new();
+    let mut train_lines = 0;
+    let mut eval_lines = 0;
+    let mut taken = 0;
+    for line in lines {
+        if taken < eval_chars {
+            taken += line.chars().count();
+            eval_lines += 1;
+            if !eval.is_empty() {
+                eval.push(' ');
+            }
+            eval.push_str(&line);
+        } else {
+            train_lines += 1;
+            if !train.is_empty() {
+                train.push(' ');
+            }
+            train.push_str(&line);
+        }
+    }
+    (train, eval, train_lines, eval_lines)
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
@@ -130,6 +185,72 @@ fn main() {
                 "SQUEEZE|{out_path}|{} characters|sha {}|measured",
                 joined.chars().count(),
                 sha256(joined.as_bytes())
+            );
+        }
+        Some("ground") => {
+            let alphabet = Alphabet::named(&std::env::var("ALPHABET").unwrap_or_else(|_| "latin".to_string()));
+            let (Some(train_path), Some(eval_path)) = (args.get(1), args.get(2)) else {
+                eprintln!("ledger ground TRAIN_OUT EVAL_OUT SEED EVAL_CHARS INPUT...");
+                std::process::exit(2);
+            };
+            let seed: u64 = args.get(3).and_then(|v| v.parse().ok()).unwrap_or(11);
+            let eval_chars: usize = args.get(4).and_then(|v| v.parse().ok()).unwrap_or(1_192_560);
+            let mut lines: Vec<String> = Vec::new();
+            let mut seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+            let mut empty = 0;
+            let mut repeat = 0;
+            for path in &args[5..] {
+                let text = std::fs::read_to_string(path).unwrap_or_else(|e| {
+                    eprintln!("{path}: {e}");
+                    std::process::exit(2);
+                });
+                for line in text.lines() {
+                    let line = squeeze(line, alphabet);
+                    if line.is_empty() {
+                        empty += 1;
+                    } else if seen.insert(line.clone()) {
+                        lines.push(line);
+                    } else {
+                        repeat += 1;
+                    }
+                }
+            }
+            let (train, eval, train_lines, eval_lines) = split(lines, seed, eval_chars);
+            std::fs::write(train_path, &train).unwrap_or_else(|e| {
+                eprintln!("{train_path}: {e}");
+                std::process::exit(2);
+            });
+            std::fs::write(eval_path, &eval).unwrap_or_else(|e| {
+                eprintln!("{eval_path}: {e}");
+                std::process::exit(2);
+            });
+            let mut symbols: Vec<char> = Vec::new();
+            for character in train.chars().chain(eval.chars()) {
+                if !symbols.contains(&character) {
+                    symbols.push(character);
+                }
+            }
+            symbols.sort_unstable();
+            println!(
+                "GROUND|train|{train_path}|{train_lines} lines|{} characters|sha {}|seed {seed}|measured",
+                train.chars().count(),
+                sha256(train.as_bytes())
+            );
+            println!(
+                "GROUND|eval|{eval_path}|{eval_lines} lines|{} characters|sha {}|seed {seed}|measured",
+                eval.chars().count(),
+                sha256(eval.as_bytes())
+            );
+            println!("DROPPED|{empty} lines empty after the squeeze|{repeat} lines a repeat of one already taken");
+            println!(
+                "ALPHABET|{}|{} symbols|{}|measured",
+                match alphabet {
+                    Alphabet::Latin => "latin",
+                    Alphabet::Arabic => "arabic",
+                    Alphabet::Both => "both",
+                },
+                symbols.len(),
+                symbols.iter().map(|c| c.to_string()).collect::<Vec<_>>().join(" ")
             );
         }
         Some("table") => {
@@ -200,4 +321,31 @@ mod tests {
         assert_eq!(squeeze("abc", Alphabet::Arabic), "");
         assert_eq!(squeeze("الحمد abc", Alphabet::Both), "الحمد abc");
     }
+
+    /// **The seed decides the cut.** The same lines and the same seed have to give the same two sides on every run, or
+    /// two runs are two grounds and the numbers taken on them are not the same number twice.
+    #[test]
+    fn the_seed_decides_the_cut() {
+        let lines: Vec<String> = (0..500).map(|at| format!("سطر {at} من الارض")).collect();
+        let (train, eval, train_lines, eval_lines) = split(lines.clone(), 11, 1000);
+        let again = split(lines.clone(), 11, 1000);
+        assert_eq!((train.clone(), eval.clone()), (again.0, again.1));
+        assert_eq!((train_lines, eval_lines), (again.2, again.3));
+        let other = split(lines, 12, 1000);
+        assert_ne!(eval, other.1);
+    }
+
+    /// **The cut is not the end of the file.** A price taken on the last pages says how well the walk read those pages;
+    /// the shuffled cut says how it reads a sentence, so the eval side cannot be a suffix of the input. The lines carry
+    /// no space of their own, so the eval side splits back into the lines it was built from.
+    #[test]
+    fn the_cut_is_not_the_end_of_the_file() {
+        let lines: Vec<String> = (0..200).map(|at| format!("l{at:03}")).collect();
+        let (_, eval, _, _) = split(lines.clone(), 7, 200);
+        let got: Vec<&str> = eval.split(' ').collect();
+        assert_eq!(got.len(), 50, "{got:?}");
+        let tail: Vec<String> = lines[150..].to_vec();
+        assert_ne!(got.iter().map(|l| l.to_string()).collect::<Vec<_>>(), tail);
+    }
+
 }
