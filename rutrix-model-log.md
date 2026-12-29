@@ -4194,19 +4194,32 @@ in the run - `8` because the tree stores `f64` (`Weights` is `Vec<f64>`, `Floats
 not read is not moved there. So a cell read in a share `s` of the positions costs `8/N + s·w·rho·c` bits a position, and
 the every-position form is an **upper bound** and not the value.
 
-**On the walk this is measured on** (`N = 1,192,559`, `V = 10,308` cells): 5,040 cells are read at every position and
-5,268 - the feed-forward - in **37.322 per cent** of them after FFONCE.
+**On the walk this is measured on** (`N = 1,192,559`, `V = 10,308` cells). A cell is read at every position, in a share
+of them, or not at all: the character level's attention is read everywhere, the word level's matrices once a word and not
+once a position - `f = 1/L = 0.379` - and `lift` is not read at all when its three keys are off.
 
-| | bits a position |
-| --- | --- |
-| 5,040 cells at every position: `5,040 · (8/N + 8·rho·c)` | 0.4343 |
-| 5,268 cells at 37.322 per cent: `5,268 · (8/N + 0.37322·8·rho·c)` | 0.1916 |
-| **the weights term** | **0.6259** |
-| the every-position form, an upper bound | 0.8883 |
+| group | cells | read | bits a position |
+| --- | --- | --- | --- |
+| the symbol table | 560 | every position | 0.0483 |
+| the head | 560 | every position | 0.0483 |
+| `pos` | 240 | every position | 0.0207 |
+| `lift` | 80 | never | 0.0005 |
+| the character level's attention | 1,600 | every position | 0.1379 |
+| `wc` | 400 | once a word, `f = 0.379` | 0.0147 |
+| the feed-forward | 5,268 | `f = 0.3732` after FFONCE | 0.1916 |
+| the word level's attention | 1,600 | once a word, `f = 0.379` | 0.0589 |
+| **the weights term** | **10,308** | | **0.5208** |
 
-The difference, **0.2624 bits a position**, is what FFONCE's skipping is worth in traffic alone. The same reading on the
-compute term: `T = 7,145` MACs a position is the count before FFONCE; after it the feed-forward's 5,120 MACs are paid in
-37.322 per cent of the positions - 1,911 - and the rest, 2,025, at every one, so `T = 3,936`.
+Two upper bounds stand beside it and neither is the value. **0.6259** is what the word level costs if its matrices are
+charged at every position - the form this entry carried before the share of that level was corrected. **0.8883** is every
+cell at every position, which is what the law priced before any share was read at all.
+
+**The shape says which dimension is expensive.** Attention at both levels is `0.1379 + 0.0589 + 0.0147` = **0.2115** bits a
+position, more than the feed-forward's **0.1916** - and attention grows with `d²` while the feed-forward grows with
+`FF·d`. `d` is the most expensive dimension this shape has.
+
+The same reading on the compute term: `T = 7,145` MACs a position is the count before FFONCE; after it the feed-forward's
+5,120 MACs are paid in 37.322 per cent of the positions - 1,911 - and the rest, 2,025, at every one, so `T = 3,936`.
 
 **What this does not move.** A table's `V` is not read in full every position either: a k-gram table reads one row, `d`
 cells, so its read is `d·w·rho·c` a position - 1.2e-4 bits at `d = 3` - and every table decision in this log (the depth,
@@ -4214,9 +4227,9 @@ entry 82; the table's shape, entry 83; the packed form) stands as it was measure
 whose `V` is read at every position, which is the dense model's weights, and those are decided through `gate`.
 
 **The line a reader of the older entries needs.** Every `V` decision taken before this entry was priced at 8 bits a cell
-and nothing else. On this walk that was `8·10,308/1,192,559` = **0.0692** bits a position against **0.6259** now, a
-factor of **9.05**, and against the every-position upper bound of 0.8883 a factor of 12.8. So those decisions were priced
-at less than a ninth of what the cells cost now. Their storage half is unchanged and their measured numbers are
+and nothing else. On this walk that was `8·10,308/1,192,559` = **0.0692** bits a position against **0.5208** now, a factor of **7.53**,
+and against the every-position upper bound of 0.8883 a factor of 12.8. So those decisions were priced at less than an
+eighth of what the cells cost now. Their storage half is unchanged and their measured numbers are
 unchanged: what was missing is the read, and the share.
 
 **The width is a design variable, not a constant.** An `f32` read prices **55.6 bits a cell at this `N` only as a lower
@@ -4226,7 +4239,8 @@ is per value the price is worse still. `f32`'s own `rho` has not been measured o
 bytes that move and not the conversion instruction, and a narrower weight is a change to be measured rather than a
 discount to be taken. The number this record prices with is `f64`'s: **103.2** bits a cell, the one the code takes.
 
-This entry replaces the four-byte, every-position form it carried first. No measured number changes here; what changes is
+This entry replaces the four-byte, every-position form it carried first, and then its own correction of the read's
+share, which charged the word level at every position. No measured number changes here; what changes is
 the price those numbers are read through.
 
 ## 146 - SHARE is closed: the price went up and the gain sits inside its own sign
