@@ -66,7 +66,8 @@ fn value_of(key: &str) -> Option<&'static str> {
         // `SAVE`, `SOLVE`, `SOLVE_WORDS`, `SOLVE_TARGET`, `PROBE`, `PAIRS`, `TRAIN_OUT` and `EVAL_OUT` are read by the
         // commands that need one, and running them here would be a run of a different command than the one below.
         "CORPUS" | "EVAL" | "LOAD" | "SAVE" | "SOLVE" | "SOLVE_WORDS" | "SOLVE_TARGET" | "PROBE" | "PAIRS"
-        | "TRAIN_OUT" | "EVAL_OUT" | "RESUME" | "HALLUC" | "CONF" | "ZEROS" => return None,
+        | "TRAIN_OUT" | "EVAL_OUT" | "RESUME" | "HALLUC" | "CONF" | "ZEROS" | "PLACEOFF" | "CODEPLACE"
+        | "CODE5" => return None,
         "ATTN" | "CHARMASK" | "GRADCHECK" | "PERTURB" | "TIE" | "TIEAVG" | "TOPN" => "1",
         "PERTURB_IN" => "0.001",
         "BLOCKS" => "4",
@@ -86,6 +87,7 @@ fn value_of(key: &str) -> Option<&'static str> {
         "EVAL_CHARS" => "64",
         "FF" => "8",
         "INPUT" => "1",
+        "FOLD" => "0",
         "LAMBDA" => "0.9",
         "LYAP" => "1",
         "MAXLEN" => "8",
@@ -105,6 +107,10 @@ fn value_of(key: &str) -> Option<&'static str> {
         "GATE" => "1",
         "LEAK" => "1",
         "CALLS" => "1",
+        "FFTOPK" => "2",
+        "LOWRANK" => "2",
+        "PRUNE" => "0.25",
+        "BLOCK" => "4",
         "WINDOW" => "2",
         "WR" => "1",
         other => panic!("no value for the key {other}"),

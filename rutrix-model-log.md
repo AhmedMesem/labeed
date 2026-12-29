@@ -4174,7 +4174,7 @@ pricing.
 prices all 199,911. They are the same run and the same weights, and the two position counts are a sample and the whole
 slice, not two measurements that disagree.
 
-## 145 - Law 5 in its current shape: a cell costs its read, and every V decision before this entry was priced at less than a sixth
+## 145 - Law 5 in its current shape: a cell costs its read, in the share of positions it is read
 
 Law 5 was written as `J = H·N + 8·V`, and that is the form every entry before this one was decided under. The shape the
 run prices with now is the one `gate` carries (`src/bin/gate.rs`, `cell` and `bar`):
@@ -4186,34 +4186,92 @@ J = H·N + 8·V + c·(T + rho·B)
 `H` bits a symbol, `N` positions, `V` cells, `T` MACs a position, `B` bytes the forward actually reads a position, `c`
 the price of one MAC in bits, `rho` the price of one byte in MACs. The old form is the special case `c = 0`.
 
-**The constants, measured, not chosen.** `rho = 0.475 +- 0.024` MACs a byte on this machine (0.4775 on a 44 kB buffer,
-0.4730 on a 4.76 MB one: the ratio does not move with size), and `c = 2.1e-5` bits a MAC. `B` is what the forward reads a
-position, not what the model holds: 41,072 bytes at `V = 10,748`, because `embed`, `pos` and `head` are read a row at a
-time and `lift` is read only when its three keys are on.
+**The constants, measured, not chosen.** `rho = 0.473` MACs a byte on the 4.76 MB buffer (0.4775 on the 44 kB one, and
+the two are the same number within their spread), and `c = 2.1e-5` bits a MAC. `c·rho = 9.933e-6` bits a byte.
 
-**What a cell costs now.** A cell read once a position pays 8 bits of storage plus `4` bytes times `rho` times `c` times
-`N` bits of read. The read is `4·rho·c = 3.99e-5` bits a position a cell, so the cell against the 8 the old form priced
-is `1 + 0.5·rho·c·N`:
+**A cell is not read at every position.** The read is `w` bytes times `c·rho`, where `w` is the bytes the weight occupies
+in the run - `8` because the tree stores `f64` (`Weights` is `Vec<f64>`, `Floats` is `&[f64]`) - and a cell a position does
+not read is not moved there. So a cell read in a share `s` of the positions costs `8/N + s·w·rho·c` bits a position, and
+the every-position form is an **upper bound** and not the value.
 
-| N | storage | read | a cell | against 8 |
-| --- | --- | --- | --- | --- |
-| 1,192,559 | 8 bits | 47.58 bits | 55.58 bits | 6.95 times |
-| 4,000,000 | 8 bits | 159.60 bits | 167.60 bits | 20.95 times |
+**On the walk this is measured on** (`N = 1,192,559`, `V = 10,308` cells). A cell is read at every position, in a share
+of them, or not at all: the character level's attention is read everywhere, the word level's matrices once a word and not
+once a position - `f = 1/L = 0.379` - and `lift` is not read at all when its three keys are off.
 
-**On round 17's ground** (`N = 4,000,000`, `V = 14,944`, `main` 77ae064, entry 143's table): the weights term is
-`8·14,944/4,000,000` = **0.0299** bits a symbol under the old form and `8·14,944/4,000,000 + 4·rho·c·14,944` =
-**0.6262** under this one. The storage half does not move. The read is what the old form did not have, and it is
-independent of `N` per position while the storage half is not, which is why the ratio grows with the run.
+| group | cells | read | bits a position |
+| --- | --- | --- | --- |
+| the symbol table | 560 | every position | 0.0483 |
+| the head | 560 | every position | 0.0483 |
+| `pos` | 240 | every position | 0.0207 |
+| `lift` | 80 | never | 0.0005 |
+| the character level's attention | 1,600 | every position | 0.1379 |
+| `wc` | 400 | once a word, `f = 0.379` | 0.0147 |
+| the feed-forward | 5,268 | `f = 0.3732` after FFONCE | 0.1916 |
+| the word level's attention | 1,600 | once a word, `f = 0.379` | 0.0589 |
+| **the weights term** | **10,308** | | **0.5208** |
 
-**What this does not move.** A table's `V` is not read in full every position: a k-gram table reads one row, `d` cells,
-so its read term is `4·d·rho·c` = 1.20e-4 bits a position at `d = 3`, and every table decision in this log - the depth
-(entry 82), the table's shape (entry 83), the packed form - stands as it was measured. The decisions that move are the
-ones whose `V` is read in full every position, which is the dense model's weights, and those are decided through `gate`,
-which has priced the read since `cell` existed.
+Two upper bounds stand beside it and neither is the value. **0.6259** is what the word level costs if its matrices are
+charged at every position - the form this entry carried before the share of that level was corrected. **0.8883** is every
+cell at every position, which is what the law priced before any share was read at all.
 
-**The line a reader of the older entries needs.** Every `V` decision taken before this entry was priced at 8 bits a
-cell. The price now is `1 + 0.5·rho·c·N` times that: 6.95 times at `N = 1,192,559` and 20.95 times at `N = 4,000,000`.
-So those decisions were priced at less than a sixth, and on the longer run at less than a twenty-first, of what a cell
-costs now. Their storage half is unchanged, and their measured numbers are unchanged: what was missing is the read.
+**The shape says which dimension is expensive.** Attention at both levels is `0.1379 + 0.0589 + 0.0147` = **0.2115** bits a
+position, more than the feed-forward's **0.1916** - and attention grows with `d²` while the feed-forward grows with
+`FF·d`. `d` is the most expensive dimension this shape has.
 
-No measured number in this log changes here. What changes is the price those numbers are read through.
+The same reading on the compute term: `T = 7,145` MACs a position is the count before FFONCE; after it the feed-forward's
+5,120 MACs are paid in 37.322 per cent of the positions - 1,911 - and the rest, 2,025, at every one, so `T = 3,936`.
+
+**What this does not move.** A table's `V` is not read in full every position either: a k-gram table reads one row, `d`
+cells, so its read is `d·w·rho·c` a position - 1.2e-4 bits at `d = 3` - and every table decision in this log (the depth,
+entry 82; the table's shape, entry 83; the packed form) stands as it was measured. The decisions that move are the ones
+whose `V` is read at every position, which is the dense model's weights, and those are decided through `gate`.
+
+**The line a reader of the older entries needs.** Every `V` decision taken before this entry was priced at 8 bits a cell
+and nothing else. On this walk that was `8·10,308/1,192,559` = **0.0692** bits a position against **0.5208** now, a factor of **7.53**,
+and against the every-position upper bound of 0.8883 a factor of 12.8. So those decisions were priced at less than an
+eighth of what the cells cost now. Their storage half is unchanged and their measured numbers are
+unchanged: what was missing is the read, and the share.
+
+**The width is a design variable, not a constant.** An `f32` read prices **55.6 bits a cell at this `N` only as a lower
+bound**: it takes `f32`'s `rho` to be `f64`'s, and `f32` was measured **slower** on two machines (`DOTHALF` read 0.816 of
+the `f64` rate on one). If that 0.816 is per byte, `f32`'s `rho` is `0.473/0.816 = 0.580` and the cell is **66.1**; if it
+is per value the price is worse still. `f32`'s own `rho` has not been measured on its own, so the equation prices the
+bytes that move and not the conversion instruction, and a narrower weight is a change to be measured rather than a
+discount to be taken. The number this record prices with is `f64`'s: **103.2** bits a cell, the one the code takes.
+
+This entry replaces the four-byte, every-position form it carried first, and then its own correction of the read's
+share, which charged the word level at every position. No measured number changes here; what changes is
+the price those numbers are read through.
+
+## 146 - SHARE is closed: the price went up and the gain sits inside its own sign
+
+`SHARE` was the one decision the read term moved upward. It shares the attention matrices of the two levels: 1,600 cells,
+0.0107 bits a position at eight bits a cell and **0.1379** at the price the read now carries (1,600 · 8.617e-5 at
+`N = 1,192,559`).
+
+The gain it was waiting on is measured on two seeds: **+0.0064** on seed 11 and **-0.0263** on seed 12, mean **-0.0100**
+with a spread of **0.0231**, and the sign is not the same on the two. So the best case for the arm is 0.0100 against a
+price of 0.1379 - **14 times** the gain it can have, and more than three spreads from zero.
+
+A price that goes up closes a decision and does not queue it. `SHARE` is **rejected**, and it is closed here rather than
+left on a list of things still to measure.
+
+The rule this entry writes down: when a price rises the verdict moves toward refusal. A decision whose cost grew does not
+become more interesting, it becomes less affordable, and the gain it would need is larger than the one it was waiting on.
+
+No measured number changes here. The entry reads the two that exist against the price they are paid at now.
+
+## 147 - a checkpoint is read by the tree that wrote it, and nothing else
+
+**The rule.** A checkpoint is a file of numbers whose meaning is the code that wrote it. Loading it into a different tree does not fail loudly: the header carries the alphabet, `d` and `maxlen`, and those can match while the model underneath has moved. So a number read from a checkpoint is a number about *that tree*, and it enters no comparison with a number read from another one.
+
+**The example, measured.** The same checkpoint - 880,000 steps, seed 11, `TIE=0`, `QUANT=0` - read at 200,000 positions:
+
+- on the tree that wrote it: **2.6164**
+- on main after the feed-forward moved to the word's last character: **5.2897**
+
+Same file, same text, same block count, and the price nearly doubles. Nothing about the checkpoint changed; the forward that reads it did. The commit that moved it is the one that put the feed-forward at the word's last character: the checkpoint was written by a forward that ran the feed-forward at every character, and main now runs it at 37.322 per cent of them, so the same numbers are being read as a different function. A `FOLD` check on the second tree still returns the same number with the fold on and off (5.2897 both), which is what a tool is supposed to do, and it says nothing about the 2.6164 that the first tree read.
+
+**What follows for every number in this log.** An old number stays as history: it records what a tree read. It is not a reference another tree can be compared against. When an arm is judged, the arm and its baseline are read on one tree, and the tree is named with the number - the commit, or the merge base, not only the seed and the step count.
+
+**The guarantee we do have, and the one we do not.** We do have it inside one run: both sides of a comparison read the same tree by construction, and that is why `ΔH` is the number a verdict rests on. We do not have it across runs on different trees. Two numbers from two trees can differ by more than an arm is worth, and nothing in the file tells a reader which cause they are looking at. So a cross-tree difference is not evidence about an arm until both sides are re-read on one tree; before that it is two readings of two models that happen to share a seed.
