@@ -9,6 +9,7 @@
 /// **A row of a weight against a row of input, through the compute layer.** `row_times` was a matrix product written out
 /// in this file; `compute::matvec` is the same product with the same order of sums, split across rows.
 fn row_times(w: &[f64], x: &[f64], inn: usize, out: usize) -> Vec<f64> {
+    note_product(1, inn, out);
     let mut y = vec![0.0f64; out];
     matvec(&Floats(w), x, 1, inn, out, &mut y, None);
     y
@@ -16,6 +17,7 @@ fn row_times(w: &[f64], x: &[f64], inn: usize, out: usize) -> Vec<f64> {
 
 /// The same product transposed, through `compute::matvec_t`.
 fn row_times_t(w: &[f64], dy: &[f64], inn: usize, out: usize) -> Vec<f64> {
+    note_product(1, inn, out);
     let mut dx = vec![0.0f64; inn];
     matvec_t(&Floats(w), dy, 1, inn, out, &mut dx);
     dx
@@ -25,12 +27,14 @@ fn row_times_t(w: &[f64], dy: &[f64], inn: usize, out: usize) -> Vec<f64> {
 /// the products a position reads once and drops - the mix the attention writes into, the projection, the last row of a
 /// word, and the transposed gradient of each - write over one buffer instead.
 fn row_times_into(w: &[f64], x: &[f64], inn: usize, out: usize, y: &mut [f64]) {
+    note_product(1, inn, out);
     matvec(&Floats(w), x, 1, inn, out, y, None);
 }
 
 /// The same product transposed into a buffer the caller owns. `matvec_t` adds into the row it is given, so the buffer is
 /// cleared first: the `Vec` of zeros `row_times_t` used to hand it is the same zeros without the allocation.
 fn row_times_t_into(w: &[f64], dy: &[f64], inn: usize, out: usize, y: &mut [f64]) {
+    note_product(1, inn, out);
     y.fill(0.0);
     matvec_t(&Floats(w), dy, 1, inn, out, y);
 }
@@ -63,7 +67,7 @@ knobs! {
     "QUANT_SCOPE" => "", "RATE" => "3e-4", "SAVE" => "", "SAY" => "", "SEED" => "11", "SOLVE" => "",
     "FFTOPK" => "0", "LOWRANK" => "", "PRUNE" => "", "BLOCK" => "16", "ALLOCS" => "", "HALLUC" => "", "CONF" => "", "ZEROS" => "", "BOOTS" => "0", "CALIB_CHARS" => "4000", "SOLVE_TARGET" => "", "SOLVE_WORDS" => "20000", "SPAN" => "12", "STEPS" => "0", "TIE" => "0", "TIEAVG" => "",
     "TOPN" => "0", "TRAIN_CHARS" => "4000000", "TRAIN_OUT" => "", "WINDOW" => "8", "TEMPERATURE" => "1.2", "BLOCKS" => "0",
-    "SHARE" => "0", "CONV" => "0", "GATE" => "0", "LEAK" => "0",
+    "SHARE" => "0", "CONV" => "0", "GATE" => "0", "LEAK" => "0", "CALLS" => "0",
 }
 
 /// **A count from the environment, or the value its declaration names.**
@@ -85,6 +89,66 @@ use rutrix::model::{required, sha256};
 /// run and costs nothing when the key is unset but an atomic read.
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+/// **How often the compute layer is called, and how many rows each call is handed.** A position given to a product alone
+/// costs one call, one `Vec` and one pass over a twenty-long vector; the count says whether a change batched the positions
+/// or only moved the same calls somewhere else. `CALLS=1` zeroes the counters before the price and prints them after it.
+static PRODUCT_CALLS: AtomicUsize = AtomicUsize::new(0);
+static PRODUCT_ROWS: AtomicUsize = AtomicUsize::new(0);
+static KERNEL_CALLS: AtomicUsize = AtomicUsize::new(0);
+static WORK: AtomicUsize = AtomicUsize::new(0);
+
+/// **Whether the counters are being kept.** An `AtomicUsize` add in the middle of a twenty-long product is a cost the timed
+/// run would pay for a count it does not read, so the check is made once and the counters stay off until `CALLS=1`.
+fn calls_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("CALLS").map(|value| value == "1").unwrap_or(false))
+}
+
+/// One product: one call into `matvec` or `matvec_t`, `rows` rows, `inn * out` products a row.
+fn note_product(rows: usize, inn: usize, out: usize) {
+    if !calls_on() {
+        return;
+    }
+    PRODUCT_CALLS.fetch_add(1, Ordering::Relaxed);
+    PRODUCT_ROWS.fetch_add(rows, Ordering::Relaxed);
+    KERNEL_CALLS.fetch_add(1, Ordering::Relaxed);
+    WORK.fetch_add(rows.saturating_mul(inn).saturating_mul(out), Ordering::Relaxed);
+}
+
+/// One kernel that is not a product: a softmax over `len` numbers.
+fn note_kernel(len: usize) {
+    if !calls_on() {
+        return;
+    }
+    KERNEL_CALLS.fetch_add(1, Ordering::Relaxed);
+    WORK.fetch_add(len, Ordering::Relaxed);
+}
+
+/// The counters back to zero, so the line below reads one price and not the walk that came before it.
+fn reset_calls() {
+    PRODUCT_CALLS.store(0, Ordering::Relaxed);
+    PRODUCT_ROWS.store(0, Ordering::Relaxed);
+    KERNEL_CALLS.store(0, Ordering::Relaxed);
+    WORK.store(0, Ordering::Relaxed);
+}
+
+/// **What one position costs in calls.** The calls into the compute layer divided by the positions the price read, the rows
+/// each call was given, the products a position costs and the seconds it costs - the last one printed here and nowhere else.
+fn print_calls(positions: usize, seconds: f64) {
+    let at = positions.max(1) as f64;
+    let calls = PRODUCT_CALLS.load(Ordering::Relaxed);
+    let rows = PRODUCT_ROWS.load(Ordering::Relaxed);
+    let kernels = KERNEL_CALLS.load(Ordering::Relaxed);
+    let work = WORK.load(Ordering::Relaxed);
+    println!(
+        "CALLS|positions {positions}|products {calls}|rows per product {:.3}|kernel calls {kernels}|calls per position {:.3}|products per position {:.0}|seconds per position {:.9}|the per-position work before and after the blocks|measured",
+        rows as f64 / calls.max(1) as f64,
+        kernels as f64 / at,
+        work as f64 / at,
+        seconds / at
+    );
+}
 
 static ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
 static ALLOCATED_BYTES: AtomicUsize = AtomicUsize::new(0);
@@ -492,6 +556,7 @@ fn top_only(weights: &[f64], n: usize) -> Vec<f64> {
 }
 
 fn softmax(scores: &[f64]) -> Vec<f64> {
+    note_kernel(scores.len());
     let high = scores.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
     let exps: Vec<f64> = scores.iter().map(|s| (s - high).exp()).collect();
     let total: f64 = exps.iter().sum();
@@ -655,127 +720,259 @@ fn quantize(field: &mut [f64], steps: f64, width: usize) {
     }
 }
 
+/// **A product over a whole block of positions.** `row_times` was one position against one matrix; this is every position of
+/// a word in one call. `matvec` takes each row's sum in `k` order and the rows are independent, so every number is the one
+/// the single-row call gave and only the call count moves.
+fn row_times_block(w: &[f64], x: &[f64], rows: usize, inn: usize, out: usize, y: &mut [f64]) {
+    note_product(rows, inn, out);
+    matvec(&Floats(w), x, rows, inn, out, y, None);
+}
+
+/// **A whole word's rows in one block.** `row_of` read once per position, written into `[L][d]` in the same order and with
+/// the same two additions, so the block holds the rows the per-position call held.
+fn rows_of_block(w: &Weights, symbols: &[usize], d: usize, max_len: usize) -> Vec<f64> {
+    let mut block = vec![0.0f64; symbols.len() * d];
+    if w.both || w.quad || w.turned {
+        for (t, symbol) in symbols.iter().enumerate() {
+            block[t * d..t * d + d].copy_from_slice(&row_of(w, *symbol, t, d, max_len, w.bound));
+        }
+        return block;
+    }
+    for (t, symbol) in symbols.iter().enumerate() {
+        let at = symbol * d;
+        let place = t.min(max_len - 1) * d;
+        for c in 0..d {
+            block[t * d + c] = w.embed[at + c] + w.pos[place + c];
+        }
+    }
+    block
+}
+
+/// `sum_k a[k] * b[k]`, taken in `k` order: the sum the attention has always taken, which `compute::dot` does not give.
+fn dot_seq(a: &[f64], b: &[f64]) -> f64 {
+    a.iter().zip(b.iter()).map(|(x, y)| x * y).sum::<f64>()
+}
+
+/// **The softmax over a block of rows, in place.** The maximum out of the row, every entry exponentiated, the total summed
+/// in order and every entry divided by it: the order the row's own `softmax` takes, so a row of the block is that row. A row
+/// padded with `-inf` adds zeros to the total, and a zero added to a sum is the sum.
+fn softmax_block(rows: &mut [f64], width: usize) {
+    note_kernel(rows.len());
+    for row in rows.chunks_mut(width) {
+        let mut top = f64::NEG_INFINITY;
+        for value in row.iter() {
+            if *value > top {
+                top = *value;
+            }
+        }
+        for value in row.iter_mut() {
+            *value = (*value - top).exp();
+        }
+        let total: f64 = row.iter().sum();
+        for value in row.iter_mut() {
+            *value /= total;
+        }
+    }
+}
+
+/// **One word through the convolution in one block**: the same taps, the same padding and the same order as `convolve`, on
+/// `[L][d]` storage instead of a `Vec` a position.
+fn convolve_flat(xs: &mut [f64], taps: &[f64], d: usize, width: usize, len: usize) {
+    let before = xs.to_vec();
+    for t in 0..len {
+        for c in 0..d {
+            let mut sum = 0.0;
+            for j in 0..width {
+                let at = t as isize - (width as isize - 1) + j as isize;
+                if at < 0 {
+                    continue;
+                }
+                sum += taps[c * width + j] * before[at as usize * d + c];
+            }
+            xs[t * d + c] = sum;
+        }
+    }
+}
+
 fn forward(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len: usize) -> (Vec<Vec<f64>>, Vec<Vec<f64>>) {
-    // **Each word's keys and values are built once.** They were rebuilt for every position that attended to them, which
-    // made the price cubic in the word's length: at a cap of thirty-six the evaluation of one slice took minutes. Built
-    // once a word, the same numbers come out and the cost is the attention itself.
-    let mut out: Vec<Vec<f64>> = Vec::new();
-    let mut commit: Vec<Vec<f64>> = Vec::new();
-    let mut rows_flat: Vec<Vec<f64>> = Vec::new();
-    // **The rows a position reads once and drops**, cut once here instead of one `Vec` a position: the mix the attention
-    // writes into, the projection of it, and the last row of a word. Nothing a position keeps is in one of them.
-    let mut mix_row = vec![0.0f64; d];
-    let mut work_row = vec![0.0f64; d];
-    let mut last_row = vec![0.0f64; d];
     let taps = number("CONV");
     let gated = number("GATE") > 0;
+    let window = number("CHARMASK");
+    let topn = number("TOPN");
+    let root = (d as f64).sqrt();
+    let count = words.len();
+    let mut out: Vec<Vec<f64>> = Vec::new();
+    let mut rows_flat: Vec<Vec<f64>> = Vec::new();
+    let mut last_at: Vec<Option<usize>> = Vec::with_capacity(count);
+    // **A word's own characters as one block.** The rows, the query, the key, the value, the mix the attention writes and
+    // the projection of it are each `[L][d]`, and every product over them is one call with `L` rows instead of `L` calls
+    // with one row each. Nothing is reordered: `matvec` takes each row's sum in `k` order and the rows are independent, so
+    // every number is the one the single-row call gave.
     for word in words {
-        let rows: Vec<Vec<f64>> = word
-            .symbols
-            .iter()
-            .enumerate()
-            .map(|(t, symbol)| row_of(w, *symbol, t, d, max_len, w.bound))
-            .collect();
-        rows_flat.extend(rows.iter().cloned());
-        let mut queries: Vec<Vec<f64>> = rows.iter().map(|row| row_times(&w.wq1, row, d, d)).collect();
-        let mut keys: Vec<Vec<f64>> = rows.iter().map(|row| row_times(&w.wk1, row, d, d)).collect();
-        let mut values: Vec<Vec<f64>> = rows.iter().map(|row| row_times(&w.wv1, row, d, d)).collect();
-        if taps > 0 {
-            convolve(&mut queries, &w.convq, d, taps);
-            convolve(&mut keys, &w.convk, d, taps);
-            convolve(&mut values, &w.convv, d, taps);
+        let l = word.symbols.len();
+        if l == 0 {
+            last_at.push(None);
+            continue;
         }
-        let mut local: Vec<Vec<f64>> = Vec::with_capacity(rows.len());
-        let window = number("CHARMASK");
-        for (t, row) in rows.iter().enumerate() {
-            let query = &queries[t];
+        let block = rows_of_block(w, &word.symbols, d, max_len);
+        for t in 0..l {
+            rows_flat.push(block[t * d..t * d + d].to_vec());
+        }
+        let mut q = vec![0.0f64; l * d];
+        let mut k = vec![0.0f64; l * d];
+        let mut v = vec![0.0f64; l * d];
+        row_times_block(&w.wq1, &block, l, d, d, &mut q);
+        row_times_block(&w.wk1, &block, l, d, d, &mut k);
+        row_times_block(&w.wv1, &block, l, d, d, &mut v);
+        if taps > 0 {
+            convolve_flat(&mut q, &w.convq, d, taps, l);
+            convolve_flat(&mut k, &w.convk, d, taps, l);
+            convolve_flat(&mut v, &w.convv, d, taps, l);
+        }
+        // **The scores as one block with the mask written into it.** A position's row of scores is `[L]`, with the entries
+        // the mask cuts and the ones after it set to `-inf`: the maximum and the total are then the ones the short row gave,
+        // and the weights read below are that row's own weights.
+        let mut scores = vec![f64::NEG_INFINITY; l * l];
+        let mut tops = vec![0.0f64; l];
+        for t in 0..l {
             let from = if window > 0 { t.saturating_sub(window - 1) } else { 0 };
-            let mut scores = Vec::with_capacity(t + 1 - from);
-            for key in keys[from..=t].iter() {
-                scores.push(query.iter().zip(key.iter()).map(|(a, b)| a * b).sum::<f64>() / (d as f64).sqrt());
+            for j in from..=t {
+                scores[t * l + j] = dot_seq(&q[t * d..t * d + d], &k[j * d..j * d + d]) / root;
             }
-            let weights = top_only(&softmax(&scores), number("TOPN"));
-            attn_note(0, scores.iter().cloned().fold(f64::NEG_INFINITY, f64::max), &weights);
-            mix_row.fill(0.0);
-            for (offset, weight) in weights.iter().enumerate() {
-                for k in 0..d {
-                    mix_row[k] += weight * values[from + offset][k];
+            tops[t] = scores[t * l + from..t * l + t + 1]
+                .iter()
+                .cloned()
+                .fold(f64::NEG_INFINITY, f64::max);
+        }
+        softmax_block(&mut scores, l);
+        let mut mixed = vec![0.0f64; l * d];
+        for t in 0..l {
+            let from = if window > 0 { t.saturating_sub(window - 1) } else { 0 };
+            let a = top_only(&scores[t * l + from..t * l + t + 1], topn);
+            attn_note(0, tops[t], &a);
+            for (offset, weight) in a.iter().enumerate() {
+                let value = &v[(from + offset) * d..(from + offset) * d + d];
+                for c in 0..d {
+                    mixed[t * d + c] += weight * value[c];
                 }
             }
-            row_times_into(&w.wo1, &mix_row, d, d, &mut work_row);
+        }
+        let mut projected = vec![0.0f64; l * d];
+        row_times_block(&w.wo1, &mixed, l, d, d, &mut projected);
+        for t in 0..l {
+            let row = &block[t * d..t * d + d];
+            let work = &projected[t * d..t * d + d];
             // The gate is an arm, and a run with it off reads the projection where it is instead of copying it out.
             if gated {
-                let gated_row = gate_of(&w.gate, row, &work_row, d);
-                local.push((0..d).map(|k| row[k] + gated_row[k]).collect::<Vec<f64>>());
+                let gated_row = gate_of(&w.gate, row, work, d);
+                out.push((0..d).map(|c| row[c] + gated_row[c]).collect());
             } else {
-                local.push((0..d).map(|k| row[k] + work_row[k]).collect::<Vec<f64>>());
+                out.push((0..d).map(|c| row[c] + work[c]).collect());
             }
         }
-        // The feed-forward, at the word's last character alone: `y = out + w2 * gelu(w1 * out + c1) + c2`. A word pays one
-        // feed-forward instead of one for each of its characters, and the rest of its positions pass through the residual
-        // untouched. It was an arm once, measured, and it is the only path now.
-        let last_place = local.len();
-        for (t, row) in local.iter_mut().enumerate() {
-            if t + 1 != last_place {
-                continue;
-            }
-            let pre: Vec<f64> = row_times(&w.w1, row, d, w.w1.len() / d)
-                .iter()
-                .zip(w.c1.iter())
-                .map(|(v, b)| v + b)
-                .collect();
-            let mut hidden: Vec<f64> = pre.iter().map(|v| gelu(*v)).collect();
-            top_units(&mut hidden, number("FFTOPK"));
-            if counting_zeros() {
-                for value in &pre {
-                    if *value <= 0.0 {
-                        ZERO_PRE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    }
-                }
-                for value in &hidden {
-                    if *value == 0.0 {
-                        ZERO_EXACT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    }
-                    if value.abs() < 1e-6 {
-                        ZERO_TINY.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    }
-                    if value.abs() < 1e-2 {
-                        ZERO_SMALL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    }
-                    ZERO_ALL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                }
-            }
-            row_times_into(&w.w2, &hidden, hidden.len(), d, &mut work_row);
-            for k in 0..d {
-                row[k] += work_row[k] + w.c2[k];
-            }
-        }
-        match local.last() {
-            Some(row) => last_row.copy_from_slice(row),
-            None => last_row.fill(0.0),
-        }
-        commit.push(row_times(&w.wc, &last_row, d, d));
-        out.extend(local);
+        last_at.push(Some(out.len() - 1));
     }
-    let mut context = vec![vec![0.0f64; d]; words.len()];
-    for wi in 1..words.len() {
-        let query = row_times(q2(w), &commit[wi], d, d);
-        let from = wi.saturating_sub(span());
-        let mut scores = Vec::with_capacity(wi - from);
-        for previous in commit[from..wi].iter() {
-            let key = row_times(k2(w), previous, d, d);
-            scores.push(query.iter().zip(key.iter()).map(|(a, b)| a * b).sum::<f64>() / (d as f64).sqrt());
+    // **The feed-forward over every word's last character in one block.** `y = out + w2 * gelu(w1 * out + c1) + c2`, and
+    // the words are independent, so the set is one product of `[W][d]` against `w1`, one `gelu` over `[W][FF]` and one
+    // product back. The words are read into one block first and the result written back into the rows they came from. The
+    // call is still the library's: nothing here is an approximation of `gelu` and nothing is a table of exponentials.
+    let ff = w.w1.len() / d;
+    let mut last_rows = vec![0.0f64; count * d];
+    for (wi, at) in last_at.iter().enumerate() {
+        if let Some(at) = at {
+            last_rows[wi * d..wi * d + d].copy_from_slice(&out[*at]);
         }
-        let weights = softmax(&scores);
-        attn_note(1, scores.iter().cloned().fold(f64::NEG_INFINITY, f64::max), &weights);
-        let mut mixed = vec![0.0f64; d];
-        for (offset, weight) in weights.iter().enumerate() {
-            let value = row_times(v2(w), &commit[from + offset], d, d);
-            for k in 0..d {
-                mixed[k] += weight * value[k];
+    }
+    if count > 0 {
+        let mut pre = vec![0.0f64; count * ff];
+        row_times_block(&w.w1, &last_rows, count, d, ff, &mut pre);
+        for row in pre.chunks_mut(ff) {
+            for (value, b) in row.iter_mut().zip(w.c1.iter()) {
+                *value += b;
             }
         }
-        context[wi] = row_times(o2(w), &mixed, d, d);
+        let mut hidden: Vec<f64> = pre.iter().map(|value| gelu(*value)).collect();
+        // **The tool main carries, on the block's own rows.** `FFTOPK` keeps a row's `k` largest units by absolute value
+        // and zeroes the rest, and the rows here are one per word's last character, so the tool reads a row at a time.
+        let k = number("FFTOPK");
+        if k > 0 && k < ff {
+            for row in hidden.chunks_mut(ff) {
+                top_units(row, k);
+            }
+        }
+        if counting_zeros() {
+            for value in &pre {
+                if *value <= 0.0 {
+                    ZERO_PRE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+            for value in &hidden {
+                if *value == 0.0 {
+                    ZERO_EXACT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                if value.abs() < 1e-6 {
+                    ZERO_TINY.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                if value.abs() < 1e-2 {
+                    ZERO_SMALL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                ZERO_ALL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        let mut delta = vec![0.0f64; count * d];
+        row_times_block(&w.w2, &hidden, count, ff, d, &mut delta);
+        for wi in 0..count {
+            for c in 0..d {
+                last_rows[wi * d + c] += delta[wi * d + c] + w.c2[c];
+            }
+        }
+        for (wi, at) in last_at.iter().enumerate() {
+            if let Some(at) = at {
+                out[*at].copy_from_slice(&last_rows[wi * d..wi * d + d]);
+            }
+        }
+    }
+    // **The commit of every word in one product**: the last character of each word against `wc`, which is the word level's
+    // input and the only place a word's letters reach another word.
+    let mut commits = vec![0.0f64; count * d];
+    if count > 0 {
+        row_times_block(&w.wc, &last_rows, count, d, d, &mut commits);
+    }
+    let mut context = vec![vec![0.0f64; d]; count];
+    if count > 0 {
+        // The word level's query, key and value, one product each for the whole slice instead of one per pair.
+        let mut qc = vec![0.0f64; count * d];
+        let mut kc = vec![0.0f64; count * d];
+        let mut vc = vec![0.0f64; count * d];
+        row_times_block(q2(w), &commits, count, d, d, &mut qc);
+        row_times_block(k2(w), &commits, count, d, d, &mut kc);
+        row_times_block(v2(w), &commits, count, d, d, &mut vc);
+        // **The word level's scores one word at a time.** A block of every word against every word is the slice against
+        // itself: 75,610 words is five thousand million numbers, and the pass was killed for it. The window a word reads is
+        // at most `span`, so the block is one word's row and the row is the one a slice-wide block would hold.
+        let mut scores = vec![0.0f64; span() + 1];
+        let mut mixed = vec![0.0f64; count * d];
+        for wi in 1..count {
+            let from = wi.saturating_sub(span());
+            let len = wi - from;
+            for (offset, j) in (from..wi).enumerate() {
+                scores[offset] = dot_seq(&qc[wi * d..wi * d + d], &kc[j * d..j * d + d]) / root;
+            }
+            let top = scores[..len].iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+            let weights = softmax(&scores[..len]);
+            attn_note(1, top, &weights);
+            for (offset, weight) in weights.iter().enumerate() {
+                let value = &vc[(from + offset) * d..(from + offset) * d + d];
+                for c in 0..d {
+                    mixed[wi * d + c] += weight * value[c];
+                }
+            }
+        }
+        let mut carried = vec![0.0f64; count * d];
+        row_times_block(o2(w), &mixed, count, d, d, &mut carried);
+        for wi in 0..count {
+            context[wi].copy_from_slice(&carried[wi * d..wi * d + d]);
+        }
     }
     let mut word_of = Vec::with_capacity(out.len());
     for (wi, word) in words.iter().enumerate() {
@@ -783,25 +980,22 @@ fn forward(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len: usiz
             word_of.push(wi);
         }
     }
-    let states: Vec<Vec<f64>> = out
-        .iter()
-        .enumerate()
-        .map(|(i, row)| {
-            let wi = word_of[i];
-            (0..d).map(|k| row[k] + context[wi][k]).collect::<Vec<f64>>()
-        })
-        .collect();
+    let mut states = vec![0.0f64; out.len() * d];
+    for (i, row) in out.iter().enumerate() {
+        let wi = word_of[i];
+        for c in 0..d {
+            states[i * d + c] = row[c] + context[wi][c];
+        }
+    }
     // **The channel, on the way to the head.** `c_i = λ·c_{i-1} + (1-λ)·g·row_i`, and the state the head reads is the old
     // state plus the carry. The convex form is the correction: the cumulative one grew without bound and priced `inf` at
-    // α=0.1 and 34.6286 at α=0.001, while λ keeps the state bounded and still gives `dh'/dh = λ`.
+    // α=0.1 and 34.6286 at α=0.001, while λ keeps the state bounded and still gives `dh'/dh = λ`. The sum over `k` is taken
+    // in `k` order, one position at a time: it is the price's own sum and `matvec` would round it differently.
     let lambda = real("LAMBDA");
-    let states: Vec<Vec<f64>> = if lambda <= 0.0 {
-        states
-    } else {
+    if lambda > 0.0 {
         let gain = 1.0 - lambda;
         let mut carry = vec![0.0f64; d];
-        let mut carried = Vec::with_capacity(states.len());
-        for (i, state) in states.into_iter().enumerate() {
+        for i in 0..out.len() {
             for a in 0..d {
                 let mut moved = 0.0;
                 for k in 0..d {
@@ -809,14 +1003,17 @@ fn forward(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len: usiz
                 }
                 carry[a] = lambda * carry[a] + gain * moved;
             }
-            carried.push((0..d).map(|k| state[k] + carry[k]).collect::<Vec<f64>>());
+            for c in 0..d {
+                states[i * d + c] += carry[c];
+            }
         }
-        carried
-    };
-    let logits = states
-        .iter()
-        .map(|state| row_times(if tied() { &w.embed } else { &w.head }, state, d, alphabet))
-        .collect();
+    }
+    // **The head over the whole slice in one product.** Every position's state against the head, in one call with as many
+    // rows as there are positions: this is the widest block in the pass and the one the threads can be handed.
+    let mut logits = vec![0.0f64; out.len() * alphabet];
+    row_times_block(if tied() { &w.embed } else { &w.head }, &states, out.len(), d, alphabet, &mut logits);
+    let logits: Vec<Vec<f64>> = logits.chunks(alphabet.max(1)).map(|row| row.to_vec()).collect();
+    let states: Vec<Vec<f64>> = states.chunks(d.max(1)).map(|row| row.to_vec()).collect();
     (logits, states)
 }
 
@@ -3410,7 +3607,14 @@ fn main() {
             "JEPADIST|mean {distance:.6}|spread {spread:.6}|shuffled {shuffled}|the term's own distance at the end of the run|measured"
         );
     }
+    if number("CALLS") > 0 {
+        reset_calls();
+    }
+    let price_began = std::time::Instant::now();
     let (_bits, counted, mean, spread) = price_stats(&w, &eval_words, d, alphabet, max_len);
+    if number("CALLS") > 0 {
+        print_calls(counted, price_began.elapsed().as_secs_f64());
+    }
     let live: usize = w.fields().iter().map(|field| field.len()).sum();
     // The dormant fields - the predictor and the channel - are in the file but not in the forward, so L is printed both
     // ways: against every weight the walk carries, and against the ones the price actually reads.
