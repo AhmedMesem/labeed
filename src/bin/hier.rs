@@ -47,7 +47,7 @@ knobs! {
     "EVAL_CHARS" => "20000", "EVAL_OUT" => "", "FF" => "128", "GRADCHECK" => "", "GROUND_D" => "20", "INPUT" => "", "LAMBDA" => "0.0", "LOAD" => "",
     "MAXLEN" => "36", "UNKNOWN" => "1", "JEPA" => "0", "JEPA_DIST" => "", "JEPA_SHUFFLE" => "0", "LYAP" => "", "RESUME" => "", "VOLUME" => "", "JEPA_RATIO" => "0.10", "WR" => "0", "DESTINY_T" => "0.01", "PAIRS" => "", "PERTURB" => "", "PERTURB_IN" => "", "PROBE" => "", "QUANT" => "", "QUANT_GRAN" => "",
     "QUANT_SCOPE" => "", "RATE" => "3e-4", "SAVE" => "", "SAY" => "", "SEED" => "11", "SOLVE" => "",
-    "HALLUC" => "", "ACT" => "", "CONF" => "", "ZEROS" => "", "BOOTS" => "0", "CALIB_CHARS" => "4000", "SOLVE_TARGET" => "", "SOLVE_WORDS" => "20000", "SPAN" => "12", "STEPS" => "0", "TIE" => "", "TIEAVG" => "",
+    "HALLUC" => "", "ACT" => "", "ZEROONE" => "", "CONF" => "", "ZEROS" => "", "BOOTS" => "0", "CALIB_CHARS" => "4000", "SOLVE_TARGET" => "", "SOLVE_WORDS" => "20000", "SPAN" => "12", "STEPS" => "0", "TIE" => "", "TIEAVG" => "",
     "TOPN" => "0", "TRAIN_CHARS" => "4000000", "TRAIN_OUT" => "", "WINDOW" => "8", "TEMPERATURE" => "1.2",
 }
 
@@ -309,6 +309,19 @@ fn squared_rectifier() -> bool {
     *SQUARED.get_or_init(|| std::env::var("ACT").map(|v| v == "relu2").unwrap_or(false))
 }
 
+/// **Whether a zero after the activation is carried as one.** `0^0 = 1` is the rule being applied: the value is the
+/// value everywhere and one at exactly zero, so the feed-forward's dead units carry a constant instead of nothing. It is a
+/// step and not an approximation, so its derivative is zero at the point and the ordinary one everywhere else.
+static ZERO_ONE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+fn zero_one() -> bool {
+    *ZERO_ONE.get_or_init(|| std::env::var("ZEROONE").is_ok())
+}
+
+fn zero_as_one(v: f64) -> f64 {
+    if zero_one() && v == 0.0 { 1.0 } else { v }
+}
+
 fn act(v: f64) -> f64 {
     if squared_rectifier() {
         let rectified = v.max(0.0);
@@ -490,7 +503,7 @@ fn forward(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len: usiz
                 .zip(w.c1.iter())
                 .map(|(v, b)| v + b)
                 .collect();
-            let hidden: Vec<f64> = pre.iter().map(|v| act(*v)).collect();
+            let hidden: Vec<f64> = pre.iter().map(|v| zero_as_one(act(*v))).collect();
             if counting_zeros() {
                 for value in &pre {
                     if *value <= 0.0 {
@@ -767,7 +780,7 @@ fn price_and_grads(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_l
     let ff = w.w1.len() / d;
     for row in out.iter_mut() {
         let pre: Vec<f64> = row_times(&w.w1, row, d, ff).iter().zip(w.c1.iter()).map(|(v, b)| v + b).collect();
-        let hidden: Vec<f64> = pre.iter().map(|v| act(*v)).collect();
+        let hidden: Vec<f64> = pre.iter().map(|v| zero_as_one(act(*v))).collect();
         let back = row_times(&w.w2, &hidden, ff, d);
         for k in 0..d {
             row[k] += back[k] + w.c2[k];
@@ -967,7 +980,7 @@ fn price_and_grads(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_l
             .zip(w.c1.iter())
             .map(|(v, b)| v + b)
             .collect();
-        let hidden: Vec<f64> = pre.iter().map(|v| act(*v)).collect();
+        let hidden: Vec<f64> = pre.iter().map(|v| zero_as_one(act(*v))).collect();
         for (a, delta) in dout[i].iter().enumerate() {
             for k in 0..ff {
                 grads.w2[a * ff + k] += delta * hidden[k];
