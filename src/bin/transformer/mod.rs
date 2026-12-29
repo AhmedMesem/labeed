@@ -234,6 +234,7 @@ struct Model {
     seq: usize,
     alphabet: usize,
     bound: i64,
+    window: usize,
     pw1: Vec<f64>,
     pc1: Vec<f64>,
     pw2: Vec<f64>,
@@ -327,7 +328,10 @@ impl Model {
             // only then onto the width. A lift `4 -> h -> d` cannot be wider than `h`: measured on enpt at 116 symbols and
             // d 64, the rank of the symbol space is 17 at h 16, 32 at h 32, and 64 at h 64, which is the whole width. The
             // row is 64, and the lift costs 4*64 + 64 + 64*64 + 64 = 4,480 weights against the table's 7,424.
-            pw1: (0..64 * 4).map(|i| spark(seed, 8, i) * 0.5).collect(),
+            window: number("WINDOW", 4).clamp(1, 8),
+            pw1: (0..64 * 4 * number("WINDOW", 4).clamp(1, 8))
+                .map(|i| spark(seed, 8, i) * 0.5)
+                .collect(),
             pc1: vec![0.0; 64],
             pw2: (0..d * 64).map(|i| spark(seed, 9, i) * 0.5).collect(),
             pc2: vec![0.0; d],
@@ -392,12 +396,13 @@ impl Model {
     }
 
     /// The hidden row the point is lifted through, kept in one place so the backward pass reads the same numbers.
-    fn lift_hidden(&self, point: &[f64; 4]) -> Vec<f64> {
+    fn lift_hidden(&self, row: &[f64]) -> Vec<f64> {
+        let wide = 4 * self.window;
         (0..64)
             .map(|k| {
-                (self.pw1[k * 4..k * 4 + 4]
+                (self.pw1[k * wide..k * wide + wide]
                     .iter()
-                    .zip(point.iter())
+                    .zip(row.iter())
                     .map(|(w, v)| w * v)
                     .sum::<f64>()
                     + self.pc1[k])
@@ -406,9 +411,21 @@ impl Model {
             .collect()
     }
 
-    /// The four numbers of the point lifted onto the model's width through a hidden row and a squashing function.
-    fn lift(&self, point: &[f64; 4]) -> Vec<f64> {
-        let hidden = self.lift_hidden(point);
+    /// **The row is a window and not a symbol.** A symbol on its own carries no context, and the count's strength is that it
+    /// reads the symbols just before the position. The lift reads `window` points: the point of this symbol and the points of
+    /// the ones before it, left-padded with the first symbol of the sequence so the first positions have a window too.
+    fn window_row(&self, codes: &[u32], p: usize) -> Vec<f64> {
+        let mut row = Vec::with_capacity(4 * self.window);
+        for j in 0..self.window {
+            let at = (p + 1 + j).saturating_sub(self.window).min(p);
+            row.extend_from_slice(&eisenstein(codes[at] as usize, self.bound));
+        }
+        row
+    }
+
+    /// The window lifted onto the model's width through a hidden row and a squashing function.
+    fn lift(&self, row: &[f64]) -> Vec<f64> {
+        let hidden = self.lift_hidden(row);
         (0..self.pw2.len() / 64)
             .map(|i| {
                 self.pw2[i * 64..i * 64 + 64]
@@ -428,10 +445,11 @@ impl Model {
         let dh = d / self.heads;
         let root = (dh as f64).sqrt();
         let mut x: Vec<f64> = Vec::with_capacity(seq * d);
-        for (p, code) in codes.iter().enumerate() {
-            let point = eisenstein(*code as usize, self.bound);
+        for p in 0..seq {
+            let row = self.window_row(codes, p);
+            let lifted = self.lift(&row);
             for i in 0..d {
-                x.push(self.pos[p * d + i] + self.lift(&point)[i]);
+                x.push(self.pos[p * d + i] + lifted[i]);
             }
         }
         let mut caches = Vec::new();
@@ -813,10 +831,11 @@ fn loss_and_grads(model: &Model, codes: &[u32]) -> (f64, usize, Grads) {
         }
         dx = dxin;
     }
-    for (p, code) in codes[..seq].iter().enumerate() {
-        let point = eisenstein(*code as usize, model.bound);
+    for p in 0..seq {
+        let row = model.window_row(&codes[..seq], p);
+        let wide = 4 * model.window;
         for i in 0..d {
-            let hidden = model.lift_hidden(&point);
+            let hidden = model.lift_hidden(&row);
             let dvalue = dx[p * d + i];
             for (k, h) in hidden.iter().enumerate() {
                 g.pw2[i * 64 + k] += dvalue * h;
@@ -825,8 +844,8 @@ fn loss_and_grads(model: &Model, codes: &[u32]) -> (f64, usize, Grads) {
             for (k, h) in hidden.iter().enumerate() {
                 let dh = dvalue * model.pw2[i * 64 + k] * (1.0 - h * h);
                 g.pc1[k] += dh;
-                for (m, value) in point.iter().enumerate() {
-                    g.pw1[k * 4 + m] += dh * value;
+                for (m, value) in row.iter().enumerate() {
+                    g.pw1[k * wide + m] += dh * value;
                 }
             }
         }
@@ -996,6 +1015,7 @@ fn clone_model(model: &Model) -> Model {
         seq: model.seq,
         alphabet: model.alphabet,
         bound: model.bound,
+        window: model.window,
         pw1: model.pw1.clone(),
         pc1: model.pc1.clone(),
         pw2: model.pw2.clone(),
@@ -1310,7 +1330,13 @@ pub fn run() {
             .map(|index| {
                 let point = eisenstein(index, model.bound);
                 (0..d)
-                    .map(|i| model.lift(&point)[i])
+                    .map(|i| {
+                        let mut row = Vec::with_capacity(4 * model.window);
+                        for _ in 0..model.window {
+                            row.extend_from_slice(&point);
+                        }
+                        model.lift(&row)[i]
+                    })
                     .collect()
             })
             .collect();

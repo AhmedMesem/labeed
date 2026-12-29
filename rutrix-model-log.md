@@ -4050,3 +4050,25 @@ grows with every symbol the alphabet gains and the point does not: 132,480 weigh
 gap widens as the alphabet grows. `ARM=table` and `ARM=both` stay for the experiment. The measurement that exists is
 consistent with the table memorising - `both` 6.9492 against `point` 7.2469 at six thousand steps - but it is one seed on a
 text that every arm overfits, so it is not the reason the table is out.
+
+## 139 - the corrections to 138, and the ground each number of it stands on
+
+**Two grounds are in 138 and the entry does not say which is which.** The walk to twenty-one thousand steps starts at
+`INIT` 7.0840, and `log2(116)` is 6.8580, so that walk is on the 116-symbol text. The three arms at twelve thousand steps
+start at `INIT` 7.9877 and 8.2674 and 8.2675, and `log2(255)` is 7.9944, so those are on the 255-symbol ground. The two sets
+of numbers are not comparable and were not meant to be, but the entry puts them in one breath. **How a number's ground is
+known: its own `INIT`.** An `INIT` near 6.8580 is the 116-symbol text and an `INIT` near 7.9944 is the 255-symbol one, and a
+number without its `INIT` cannot be placed.
+
+**The point's win over the table at six thousand steps is 0.3721 bits and not 0.67.** The table reads 7.6190, the point
+7.2469 and the two together 6.9492 on the 255-symbol ground. `7.6190 - 7.2469 = 0.3721` is the point's win and
+`7.6190 - 6.9492 = 0.6698` is the two-together's win; 138 gave the second number to the first arm.
+
+**`3.3272` at twenty thousand steps is void.** It is the lowest reading of the run whose seeds were broken, and the run's
+other readings - 3.7376, 3.6461, 3.5301 - are declared void two paragraphs later. The valid walk on the fixed seeds is
+3.7626 at seven thousand, 3.5127 at fourteen and 3.3932 at twenty-one, on the 116-symbol text with `INIT` 7.0840, and it is
+the **table** arm: `ARM=point` arrives later in the same entry as a separate experiment.
+
+**What is still missing.** No run in this log holds one ground, one evaluation slice and one step count across three seeds,
+so the spread a seed is worth on the transformer is not measured, and a difference smaller than that spread is not a
+difference. That measurement is the next entry.
