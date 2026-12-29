@@ -21,22 +21,75 @@
 //! ```
 
 use rutrix::model::sha256;
+/// **Which letters the walk speaks.** `latin` is the alphabet every number in the log was measured on and it must stay
+/// byte for byte what it was; `arabic` adds the Arabic letters with the hamza forms folded onto alef and the diacritics
+/// dropped; `both` keeps either. Everything that is not a letter of the chosen alphabet becomes one space, so a digit,
+/// a punctuation mark and an Arabic-Indic digit all say the same thing: a boundary between words.
+#[derive(Clone, Copy, PartialEq)]
+enum Alphabet {
+    Latin,
+    Arabic,
+    Both,
+}
 
-/// The text as the walk reads it: lower case, and anything that is not a letter of the alphabet is one
-/// space between words.
-fn squeeze(text: &str) -> String {
+impl Alphabet {
+    fn named(name: &str) -> Alphabet {
+        match name {
+            "arabic" => Alphabet::Arabic,
+            "both" => Alphabet::Both,
+            _ => Alphabet::Latin,
+        }
+    }
+
+    fn says(self, character: char) -> bool {
+        if character.is_ascii_lowercase() {
+            return self != Alphabet::Arabic;
+        }
+        if self == Alphabet::Latin {
+            return false;
+        }
+        matches!(character as u32,
+            0x0621..=0x063A | 0x0641..=0x064A | 0x066E..=0x06D3)
+    }
+}
+
+/// **A mark joins its letter, it does not separate words.** A vowel mark above or below a letter is dropped from the
+/// alphabet, and dropping it as "not a letter" would put a space in the middle of a word; it is skipped before the gap
+/// rule sees it.
+fn is_mark(character: char) -> bool {
+    matches!(character as u32, 0x0640 | 0x064B..=0x065F | 0x0670 | 0x06D6..=0x06ED)
+}
+
+/// **One character, as the chosen alphabet writes it.** The three hamza forms are one letter for this purpose, and the
+/// vowel marks above and below the letters carry no contrast the walk can use at this alphabet, so they are dropped
+/// rather than becoming a space: a space there would cut a word in two.
+fn fold(character: char, alphabet: Alphabet) -> Option<char> {
+    let lower = character.to_lowercase().next().unwrap_or(character);
+    match lower {
+        '\u{0623}' | '\u{0625}' | '\u{0622}' => alphabet.says('\u{0627}').then_some('\u{0627}'),
+
+        other => alphabet.says(other).then_some(other),
+    }
+}
+
+/// The text as the walk reads it: lower case, and anything that is not a letter of the alphabet is one space between
+/// words.
+fn squeeze(text: &str, alphabet: Alphabet) -> String {
     let mut out = String::with_capacity(text.len());
     let mut gap = false;
     for character in text.chars() {
-        let lower = character.to_ascii_lowercase();
-        if lower.is_ascii_lowercase() {
-            if gap && !out.is_empty() {
-                out.push(' ');
+        if is_mark(character) {
+            continue;
+        }
+        match fold(character, alphabet) {
+            Some(letter) => {
+                if gap && !out.is_empty() {
+                    out.push(' ');
+                }
+                gap = false;
+                out.push(letter);
             }
-            gap = false;
-            out.push(lower);
-        } else {
-            gap = true;
+            None => gap = true,
         }
     }
     out
@@ -46,6 +99,7 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("squeeze") => {
+            let alphabet = Alphabet::named(&std::env::var("ALPHABET").unwrap_or_else(|_| "latin".to_string()));
             let Some(out_path) = args.get(1) else {
                 eprintln!("squeeze needs an output path and at least one input");
                 std::process::exit(2);
@@ -56,7 +110,7 @@ fn main() {
                     eprintln!("{path}: {e}");
                     std::process::exit(2);
                 });
-                let squeezed = squeeze(&text);
+                let squeezed = squeeze(&text, alphabet);
                 println!(
                     "BOOK|{path}|{} characters in|{} in the alphabet|sha {}|measured",
                     text.chars().count(),
@@ -110,5 +164,40 @@ fn main() {
             eprintln!("ledger table NAME dV dH N1 [N2 ...]");
             std::process::exit(2);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// **A mark joins its letter.** A vowel mark is dropped from the alphabet, and dropping it as "not a letter" would
+    /// put a space in the middle of a word, so the word would arrive at the walk cut in two. The same text with and
+    /// without its marks has to read the same.
+    #[test]
+    fn a_mark_does_not_separate() {
+        assert_eq!(squeeze("الْحَمْدُ", Alphabet::Arabic), squeeze("الحمد", Alphabet::Arabic));
+        assert_eq!(squeeze("الْحَمْدُ", Alphabet::Arabic), "الحمد");
+        assert_eq!(squeeze("الـحـمـد", Alphabet::Arabic), "الحمد");
+    }
+
+    /// **The three hamza forms are one letter.** Alef with hamza above, below and with madda are one symbol at this
+    /// alphabet, so a text that spells them three ways is one text and its count of symbols is one count.
+    #[test]
+    fn the_hamza_forms_are_one_letter() {
+        for form in ["أ", "إ", "آ"] {
+            assert_eq!(squeeze(form, Alphabet::Arabic), "ا", "{form}");
+        }
+    }
+
+    /// **`latin` is the alphabet every number in this lane was measured on.** It has to read exactly what the squeeze
+    /// read before `ALPHABET` existed: lower-case ASCII letters, one space between words, everything else a gap.
+    #[test]
+    fn latin_is_the_alphabet_the_numbers_were_measured_on() {
+        assert_eq!(squeeze("Hello, World! 42", Alphabet::Latin), "hello world");
+        assert_eq!(squeeze("الحمد", Alphabet::Latin), "");
+        assert_eq!(squeeze("الحمد abc", Alphabet::Latin), "abc");
+        assert_eq!(squeeze("abc", Alphabet::Arabic), "");
+        assert_eq!(squeeze("الحمد abc", Alphabet::Both), "الحمد abc");
     }
 }
