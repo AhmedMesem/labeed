@@ -1801,6 +1801,11 @@ fn halluc() {
     for repeat in [2usize, 4] {
         configs.push((format!("repeat{repeat}"), Draw { repeat, ..Draw::plain() }));
     }
+    // **The two rules that pull opposite ways, together.** Repeating the seed text raises how much the run listens to it
+    // and temperature 1.2 lowers how much of the learning text it copies; the pair is measured because the expectation
+    // that each keeps its own effect is a guess until the three numbers are printed side by side.
+    configs.push(("temp1.2repeat4".to_string(), Draw { temperature: 1.2, repeat: 4, ..Draw::plain() }));
+    configs.push(("temp1.2repeat4repen1.2".to_string(), Draw { temperature: 1.2, repeat: 4, repen: 1.2, ..Draw::plain() }));
 
     for (label, draw) in &configs {
         let runs: Vec<Vec<usize>> = prompts
