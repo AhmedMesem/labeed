@@ -105,6 +105,46 @@ fn products(inn: usize, out: usize, rounds: usize) -> f64 {
     (rounds as f64 * inn as f64 * out as f64) / seconds
 }
 
+/// **One position of the channel, and the same work with the carry taken out.** The channel is
+/// `carry[a] = lambda * carry[a] + gain * moved[a]` with `moved = W * row_i`, and the carry is what makes the walk
+/// sequential: position `i` cannot finish until `i - 1` has. The second arm does the same multiply-adds with no `carry`
+/// on the right-hand side, so the steps are independent; the two rates differ by the chain and by nothing else.
+fn chain(d: usize, steps: usize, serial: bool) -> f64 {
+    let weights: Vec<f64> = (0..d * d).map(|at| ((at % 17) as f64 - 8.0) / 8.0).collect();
+    let rows: Vec<f64> = (0..steps * d).map(|at| ((at % 5) as f64 - 2.0) / 4.0).collect();
+    let mut carry = vec![0.0f64; d];
+    let mut moved = vec![0.0f64; d];
+    let (lambda, gain) = (0.5f64, 0.5f64);
+    let began = Instant::now();
+    let mut sink = 0.0f64;
+    for i in 0..steps {
+        let row = &rows[i * d..i * d + d];
+        for a in 0..d {
+            let mut sum = 0.0f64;
+            for k in 0..d {
+                sum += weights[a * d + k] * row[k];
+            }
+            moved[a] = sum;
+        }
+        if serial {
+            for a in 0..d {
+                carry[a] = lambda * carry[a] + gain * moved[a];
+            }
+            sink += carry[0];
+        } else {
+            // The same multiply-adds with nothing carried between steps: the row is written and no step reads what the one
+            // before it wrote, so the steps are independent.
+            for a in 0..d {
+                carry[a] = gain * moved[a];
+            }
+            sink += carry[0];
+        }
+    }
+    let seconds = began.elapsed().as_secs_f64();
+    black_box(sink);
+    seconds * 1e9 / steps as f64
+}
+
 fn main() {
     let d: usize = std::env::var("D").ok().and_then(|v| v.parse().ok()).unwrap_or(20);
     let size: usize = std::env::var("BYTES").ok().and_then(|v| v.parse().ok()).unwrap_or(44_432);
@@ -157,6 +197,19 @@ fn main() {
     println!(
         "DOTHALF|d {d}|rows {rows}|rounds {rounds}|f64 best {wide_best:.0}|f32 best {half_best:.0}|f32/f64 {:.3}|mac per second|measured",
         half_best / wide_best
+    );
+    // **The chain, at the width the channel is walked at.** One arm keeps the carry and the other does not, and both do
+    // the same multiply-adds: the difference is the depth of the walk and not its work.
+    let steps: usize = std::env::var("CHAIN_STEPS").ok().and_then(|v| v.parse().ok()).unwrap_or(200_000);
+    let serial: Vec<f64> = (0..repeats).map(|_| chain(d, steps, true)).collect();
+    let parallel: Vec<f64> = (0..repeats).map(|_| chain(d, steps, false)).collect();
+    let (serial_best, parallel_best) = (
+        serial.iter().cloned().fold(f64::MAX, f64::min),
+        parallel.iter().cloned().fold(f64::MAX, f64::min),
+    );
+    println!(
+        "CHAIN|d {d}|steps {steps}|serial {serial_best:.1} ns a position|no carry {parallel_best:.1} ns a position|serial/no carry {:.2}|measured",
+        serial_best / parallel_best
     );
     let (mac, byte) = (mean(&mac_rates), mean(&byte_rates));
     println!(
