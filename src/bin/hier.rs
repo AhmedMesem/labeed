@@ -1784,9 +1784,17 @@ fn main() {
             "JEPA|ratio {ratio}|char gradient {char_norm:.6e}|jepa gradient {jepa_norm:.6e}|scale {scale:.6e}|shuffled {shuffled}|distance mean {distance:.6}|spread {spread:.6}|the target is the next word's commitment, stopped|measured"
         );
     }
+    // **A warm restart of the optimiser.** `WR` steps to a run: at every multiple of it Adam's moments go back to zero and the
+    // bias correction starts counting again, while the weights and the text cursor carry on. It is a schedule and nothing
+    // else - no weights are added and no key of the model changes.
+    let wr = number("WR", 0);
     let mut at = cursor_offset;
     let began = std::time::Instant::now();
     for step in 0..steps {
+        if wr > 0 && step > 0 && step % wr == 0 {
+            first = Weights::zeros(alphabet, d, max_len);
+            second = Weights::zeros(alphabet, d, max_len);
+        }
         let end = (at + window).min(words.len());
         let slice = &words[at..end];
         let (_, _, mut grads) = price_and_grads(&w, slice, d, alphabet, max_len);
@@ -1798,7 +1806,7 @@ fn main() {
                 let g = grad[i];
                 m[i] = 0.9 * m[i] + 0.1 * g;
                 v[i] = 0.999 * v[i] + 0.001 * g * g;
-                let seen = (step + step_offset) as i32 + 1;
+                let seen = if wr > 0 { (step % wr) as i32 + 1 } else { (step + step_offset) as i32 + 1 };
                 let mh = m[i] / (1.0 - 0.9f64.powi(seen));
                 let vh = v[i] / (1.0 - 0.999f64.powi(seen));
                 *value -= rate * (mh / (vh.sqrt() + 1e-8) + 0.01 * *value);
