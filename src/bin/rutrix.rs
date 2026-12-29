@@ -1720,7 +1720,6 @@ pub fn corpus() {
 
 /// The block: one tensor in three dimensions, the slices and the extension it carries, and the
 /// backoff mixture as a loss. `block` is its command and `src/bin/block.rs` its file.
-mod block;
 mod commits;
 mod coverage;
 mod transformer;
@@ -1730,7 +1729,6 @@ fn main() {
     match args.first().map(|s| s.as_str()) {
         Some("talk") => model::talk(),
         Some("agent") => model::agent(),
-        Some("block") => block::run(),
         Some("transformer") => transformer::run(),
         Some("coverage") => coverage::run(),
         Some("commits") => commits::run(),
