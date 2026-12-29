@@ -49,6 +49,29 @@ fn bytes(size: usize, rounds: usize) -> f64 {
 }
 
 
+/// **The same multiply-adds with the weights in four bytes instead of eight.** The vector is still `f64` and the sum is
+/// still taken in `f64`; only the storage is narrower, so the two rates below differ by the bytes read and by nothing else
+/// in the arithmetic. It is the read side measured and not a kernel: the vector arm of `compute` is not written for `f32`
+/// weights, and this is what would decide whether it is worth writing.
+fn macs_half(d: usize, rows: usize, rounds: usize) -> f64 {
+    let weights: Vec<f32> = (0..rows * d).map(|at| ((at % 17) as f32 - 8.0) / 8.0).collect();
+    let vector: Vec<f64> = (0..d).map(|at| ((at % 5) as f64 - 2.0) / 4.0).collect();
+    let began = Instant::now();
+    let mut carried = 0.0f64;
+    for _ in 0..rounds {
+        for row in 0..rows {
+            let mut sum = 0.0f64;
+            for k in 0..d {
+                sum += weights[row * d + k] as f64 * vector[k];
+            }
+            carried += sum;
+        }
+    }
+    let seconds = began.elapsed().as_secs_f64();
+    black_box(carried);
+    (rounds as f64 * rows as f64 * d as f64) / seconds
+}
+
 /// **The primitive every matrix here is read with**: one row of `d` weights against one vector, which is the call the
 /// attention makes and the one `dot` answers. The rate is in multiply-adds a second, the same unit as `macs`.
 fn dots(d: usize, rows: usize, rounds: usize) -> f64 {
@@ -122,6 +145,19 @@ fn main() {
             spread(&rates)
         );
     }
+    // **The same shape, twice: eight bytes a weight and four.** A matrix large enough that it is read from outside the
+    // cache, which is the case the bytes term is charged for.
+    let rows = 8192usize;
+    let wide: Vec<f64> = (0..repeats).map(|_| macs(d, rows, rounds)).collect();
+    let half: Vec<f64> = (0..repeats).map(|_| macs_half(d, rows, rounds)).collect();
+    let (wide_best, half_best) = (
+        wide.iter().cloned().fold(0.0f64, f64::max),
+        half.iter().cloned().fold(0.0f64, f64::max),
+    );
+    println!(
+        "DOTHALF|d {d}|rows {rows}|rounds {rounds}|f64 best {wide_best:.0}|f32 best {half_best:.0}|f32/f64 {:.3}|mac per second|measured",
+        half_best / wide_best
+    );
     let (mac, byte) = (mean(&mac_rates), mean(&byte_rates));
     println!(
         "RHO|mac per second {mac:.0} +- {:.0}|bytes per second {byte:.0} +- {:.0}|rho {:.4} +- {:.4}|buffer {size} bytes|measured",
