@@ -3278,6 +3278,12 @@ fn main() {
     let eval_codes: Vec<usize> = eval_text.chars().map(code).collect();
     let words = segment(&codes, space, max_len);
     let eval_words = segment(&eval_codes, space, max_len);
+    // **The codes are dead the moment the words hold them.** `segment` copies every symbol into the word that carries it, so
+    // the two flat vectors are 8 bytes a position that nothing reads again - 267,000,000 bytes on a 33,400,000-character
+    // corpus, and 1,067,000,000 on a corpus four times the size. They were alive to the end of the run, which is the largest
+    // single allocation a run makes and the first one to drop when the box is small.
+    drop(codes);
+    drop(eval_codes);
     println!("SHAPE|alphabet {alphabet}|train_chars {train_chars}|measured");
     let mut w = Weights::seeded(seed, alphabet, d, max_len);
     // **The size, counted and not remembered.** `V` is the sum of the field lengths in the struct the run is walking, and
