@@ -48,7 +48,7 @@ knobs! {
     "MAXLEN" => "36", "UNKNOWN" => "1", "JEPA" => "0", "JEPA_DIST" => "", "JEPA_SHUFFLE" => "0", "LYAP" => "", "RESUME" => "", "VOLUME" => "", "JEPA_RATIO" => "0.10", "WR" => "0", "DESTINY_T" => "0.01", "PAIRS" => "", "PERTURB" => "", "PERTURB_IN" => "", "PROBE" => "", "QUANT" => "", "QUANT_GRAN" => "",
     "QUANT_SCOPE" => "", "RATE" => "3e-4", "SAVE" => "", "SAY" => "", "SEED" => "11", "SOLVE" => "",
     "HALLUC" => "", "CALIB_CHARS" => "4000", "SOLVE_TARGET" => "", "SOLVE_WORDS" => "20000", "SPAN" => "12", "STEPS" => "0", "TIE" => "", "TIEAVG" => "",
-    "TOPN" => "0", "TRAIN_CHARS" => "4000000", "TRAIN_OUT" => "", "WINDOW" => "8",
+    "TOPN" => "0", "TRAIN_CHARS" => "4000000", "TRAIN_OUT" => "", "WINDOW" => "8", "TEMPERATURE" => "1.2",
 }
 
 /// **A count from the environment, or the value its declaration names.**
@@ -1390,13 +1390,18 @@ impl Voice<'_> {
     fn speak(&self, said: &str, count: usize) -> String {
         let alphabet = self.symbols.len();
         let mut said: String = said.to_string();
+        // **The temperature generation runs at.** Dividing the logits by it before the softmax is the only difference
+        // between this and the raw read: at 1.2 the tail is wider and the text repeats less. The number is the one the
+        // sweep chose - moving the 5-gram transfer from 0.7376 to 0.6362, 2.9 standard deviations over three seeds, with
+        // the agreement unmoved outside the noise - and calibration and bits were not measured and are not claimed.
+        let temperature = real("TEMPERATURE").max(1e-6);
         for step in 0..count {
             let codes: Vec<usize> = said.chars().map(|c| self.code(c)).collect();
             let words = segment(&codes, self.space, self.max_len);
             let (logits, _) = forward(self.w, &words, self.d, alphabet, self.max_len);
             let Some(row) = logits.last() else { break };
-            let high = row.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
-            let exps: Vec<f64> = row.iter().map(|v| (v - high).exp()).collect();
+            let high = row.iter().map(|v| v / temperature).fold(f64::NEG_INFINITY, f64::max);
+            let exps: Vec<f64> = row.iter().map(|v| (v / temperature - high).exp()).collect();
             let total: f64 = exps.iter().sum();
             let draw = (spark(self.seed, 9000 + step as u64, 0) + 1.0) / 2.0;
             let mut running = 0.0;
