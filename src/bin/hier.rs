@@ -98,6 +98,14 @@ impl Weights {
         }
     }
 
+    fn fields(&self) -> Vec<&Vec<f64>> {
+        vec![
+            &self.embed, &self.lift, &self.pos, &self.wq1, &self.wk1, &self.wv1, &self.wo1, &self.wc,
+            &self.w1, &self.c1, &self.w2, &self.c2,
+            &self.wq2, &self.wk2, &self.wv2, &self.wo2, &self.head, &self.pred, &self.chan,
+        ]
+    }
+
     fn fields_mut(&mut self) -> Vec<&mut Vec<f64>> {
         vec![
             &mut self.embed, &mut self.lift, &mut self.pos, &mut self.wq1, &mut self.wk1, &mut self.wv1, &mut self.wo1, &mut self.wc,
@@ -933,6 +941,50 @@ fn load_weights(path: &str, w: &mut Weights) -> Result<(), String> {
     Ok(())
 }
 
+
+/// **The optimiser, beside the weights.** Adam's moments and the step it has reached are part of a run's state: a chunk that
+/// restarts them at zero pays the warm-up again, which is what made a chunked 150,000-step run a different run from a
+/// continuous one. They go in a file next to the walk, `<path>.opt`, so a walk saved before this existed still loads.
+fn save_opt(path: &str, first: &Weights, second: &Weights, step: usize, cursor: usize) -> std::io::Result<()> {
+    let mut bytes: Vec<u8> = Vec::new();
+    bytes.extend_from_slice(&(step as u64).to_le_bytes());
+    bytes.extend_from_slice(&(cursor as u64).to_le_bytes());
+    for field in first.fields().iter().chain(second.fields().iter()) {
+        for value in field.iter() {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+    }
+    std::fs::write(path, bytes)
+}
+
+/// The moments and the step back, or the step it had and zeros when there is no file.
+fn load_opt(path: &str, first: &mut Weights, second: &mut Weights) -> Result<(usize, usize), String> {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(_) => return Ok((0, 0)),
+    };
+    if bytes.len() < 16 {
+        return Err("the optimiser's file is shorter than its header".to_string());
+    }
+    let mut step = [0u8; 8];
+    step.copy_from_slice(&bytes[..8]);
+    let mut cursor = [0u8; 8];
+    cursor.copy_from_slice(&bytes[8..16]);
+    let mut at = 16usize;
+    for field in first.fields_mut().iter_mut().chain(second.fields_mut().iter_mut()) {
+        for value in field.iter_mut() {
+            if at + 8 > bytes.len() {
+                return Err("the optimiser's file ends before its moments do".to_string());
+            }
+            let mut eight = [0u8; 8];
+            eight.copy_from_slice(&bytes[at..at + 8]);
+            *value = f64::from_le_bytes(eight);
+            at += 8;
+        }
+    }
+    Ok((u64::from_le_bytes(step) as usize, u64::from_le_bytes(cursor) as usize))
+}
+
 fn save_weights(path: &str, w: &mut Weights, alphabet: usize, d: usize, max_len: usize) -> std::io::Result<()> {
     let mut bytes: Vec<u8> = Vec::new();
     for value in [alphabet as u64, d as u64, max_len as u64] {
@@ -1522,11 +1574,27 @@ fn main() {
     // **A walk picked up where an earlier chunk left it.** `LOAD` prices a saved walk after the run; `RESUME` starts the run
     // from one, so a walk longer than a single session can be built in chunks. The optimiser's moments are not carried, so
     // each chunk restarts Adam - the same for every arm compared, and said out loud rather than hidden.
+    let mut first = Weights::zeros(alphabet, d, max_len);
+    let mut second = Weights::zeros(alphabet, d, max_len);
+    let mut step_offset = 0usize;
+    let mut cursor_offset = 0usize;
     if let Ok(path) = std::env::var("RESUME") {
         match load_weights(&path, &mut w) {
             Ok(()) => println!("RESUME|{path}|the walk read back|measured"),
             Err(reason) => {
                 eprintln!("RESUME|{path}: {reason}");
+                std::process::exit(2);
+            }
+        }
+        let opt = format!("{path}.opt");
+        match load_opt(&opt, &mut first, &mut second) {
+            Ok((step, cursor)) => {
+                step_offset = step;
+                cursor_offset = cursor;
+                println!("RESUME|{opt}|the optimiser at step {step}|the text cursor {cursor}|measured");
+            }
+            Err(reason) => {
+                eprintln!("RESUME|{opt}: {reason}");
                 std::process::exit(2);
             }
         }
@@ -1536,8 +1604,6 @@ fn main() {
         if w.both { "the table and the point at 1 + e" } else if w.quad { "the point at 1 + e" } else if w.turned { "the turned point" } else { "the learned table" },
         w.bound
     );
-    let mut first = Weights::zeros(alphabet, d, max_len);
-    let mut second = Weights::zeros(alphabet, d, max_len);
     if std::env::var("GRADCHECK").is_ok() {
         // Every weight against the price a finite difference finds, on a stream small enough to walk twice.
         // Long enough to pass the span, so the word level's window is exercised and not only its first words.
@@ -1650,7 +1716,7 @@ fn main() {
             "JEPA|ratio {ratio}|char gradient {char_norm:.6e}|jepa gradient {jepa_norm:.6e}|scale {scale:.6e}|shuffled {shuffled}|distance mean {distance:.6}|spread {spread:.6}|the target is the next word's commitment, stopped|measured"
         );
     }
-    let mut at = 0usize;
+    let mut at = cursor_offset;
     let began = std::time::Instant::now();
     for step in 0..steps {
         let end = (at + window).min(words.len());
@@ -1664,8 +1730,9 @@ fn main() {
                 let g = grad[i];
                 m[i] = 0.9 * m[i] + 0.1 * g;
                 v[i] = 0.999 * v[i] + 0.001 * g * g;
-                let mh = m[i] / (1.0 - 0.9f64.powi(step as i32 + 1));
-                let vh = v[i] / (1.0 - 0.999f64.powi(step as i32 + 1));
+                let seen = (step + step_offset) as i32 + 1;
+                let mh = m[i] / (1.0 - 0.9f64.powi(seen));
+                let vh = v[i] / (1.0 - 0.999f64.powi(seen));
                 *value -= rate * (mh / (vh.sqrt() + 1e-8) + 0.01 * *value);
             }
         }
@@ -1729,7 +1796,14 @@ fn main() {
     }
     if let Ok(path) = std::env::var("SAVE") {
         match save_weights(&path, &mut w, alphabet, d, max_len) {
-            Ok(()) => println!("SAVE|{path}|{} weights|measured", w.fields_mut().iter().map(|f| f.len()).sum::<usize>()),
+            Ok(()) => {
+                println!("SAVE|{path}|{} weights|measured", w.fields_mut().iter().map(|f| f.len()).sum::<usize>());
+                let opt = format!("{path}.opt");
+                match save_opt(&opt, &first, &second, steps + step_offset, at) {
+                    Ok(()) => println!("SAVE|{opt}|the optimiser at step {}|measured", steps + step_offset),
+                    Err(reason) => eprintln!("SAVE|{opt}: {reason}"),
+                }
+            }
             Err(reason) => eprintln!("SAVE|{path}: {reason}"),
         }
     }
