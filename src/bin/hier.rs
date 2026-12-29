@@ -151,6 +151,11 @@ fn print_calls(positions: usize, seconds: f64) {
 }
 
 static ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
+/// **The bytes asked of the allocator while the counter was on, which is traffic and not what is live.** Every `alloc` adds
+/// the size it was asked for, every `realloc` adds the size it was asked to become, and nothing is taken back: a block that
+/// grows three times contributes all four of its sizes, and a `realloc` that shrinks still adds the smaller one. An `alloc`
+/// that fails adds the size it asked for and never got. So this number is the total the allocator was asked for over one
+/// step, and the `ALLOC` line prints it as bytes without saying which kind - it is not the memory the step holds at the end.
 static ALLOCATED_BYTES: AtomicUsize = AtomicUsize::new(0);
 static COUNTING_ALLOCATIONS: AtomicBool = AtomicBool::new(false);
 
@@ -187,7 +192,12 @@ unsafe impl GlobalAlloc for Counted {
             ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
             ALLOCATED_BYTES.fetch_add(size, Ordering::Relaxed);
         }
-        // SAFETY: `ptr` came from `alloc` above with this `layout`, and `size` is the caller's new size for that block.
+        // SAFETY: `ptr` is a block this allocator handed out, and this allocator hands back the system's own pointer, so it
+        // is a block the system allocated. `layout` is the layout that block was allocated with and `size` is the new size
+        // being asked for, so the system is handed the old block, its old layout and the new size - the direction is what
+        // `size` against `layout.size()` says, and a grow and a shrink are the same call with the same pair. The pointer it
+        // returns, the same block or a new one, is passed back unchanged, and a null is left for the caller of
+        // `GlobalAlloc` to handle, which is what `alloc` does above.
         unsafe { System.realloc(ptr, layout, size) }
     }
 }
