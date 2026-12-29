@@ -45,7 +45,7 @@ macro_rules! knobs {
 knobs! {
     "CHARMASK" => "0", "CORPUS" => "", "CUT" => "", "D" => "16", "EVAL" => "", "EVAL_AT" => "",
     "EVAL_CHARS" => "20000", "EVAL_OUT" => "", "FF" => "128", "GRADCHECK" => "", "GROUND_D" => "20", "INPUT" => "", "LAMBDA" => "0.0", "LOAD" => "",
-    "MAXLEN" => "36", "UNKNOWN" => "1", "JEPA" => "0", "JEPA_DIST" => "", "JEPA_SHUFFLE" => "0", "LYAP" => "", "RESUME" => "", "VOLUME" => "", "JEPA_RATIO" => "0.10", "WR" => "0", "DESTINY_T" => "0.01", "PAIRS" => "", "PERTURB" => "", "PERTURB_IN" => "", "PROBE" => "", "QUANT" => "4", "QUANT_GRAN" => "",
+    "MAXLEN" => "36", "UNKNOWN" => "1", "JEPA" => "0", "JEPA_DIST" => "", "JEPA_SHUFFLE" => "0", "LYAP" => "", "RESUME" => "", "VOLUME" => "", "JEPA_RATIO" => "0.10", "WR" => "0", "DESTINY_T" => "0.01", "PAIRS" => "", "PERTURB" => "", "PERTURB_IN" => "", "PROBE" => "", "QUANT" => "8", "QUANT_GRAN" => "",
     "QUANT_SCOPE" => "", "RATE" => "3e-4", "SAVE" => "", "SAY" => "", "SEED" => "11", "SOLVE" => "",
     "HALLUC" => "", "CALIB_CHARS" => "4000", "SOLVE_TARGET" => "", "SOLVE_WORDS" => "20000", "SPAN" => "12", "STEPS" => "0", "TIE" => "", "TIEAVG" => "",
     "TOPN" => "0", "TRAIN_CHARS" => "4000000", "TRAIN_OUT" => "", "WINDOW" => "8", "TEMPERATURE" => "1.2",
@@ -2292,10 +2292,11 @@ fn main() {
     }
     // **A quantized walk.** The step is decided per row or per field, and the two biases keep their precision, because a
     // 4-bit weight is a weight with a step and the step is what the group's own largest number decides.
-    // **Four bits is the default.** A field costs 8 bits to store and 47.4 to read, so a weight read is 5.9 times its
-    // storage; the walk at four bits is 22,216 bytes lighter per symbol for a price that moved -0.0031 +- 0.0202, which is
-    // neither a loss nor a gain. A run that trains keeps full precision: the step is applied to the walk that is read out,
-    // not to the one that is still being written.
+    // **Eight bits is the default, and four is a key away.** Every byte removed returns `rho*c` = 9.93e-6 bits per position.
+    // From f32 to eight bits that is 33,324 bytes per symbol, so 0.331 bits per position saved for a price that moved
+    // +0.0001; from eight to four it is 5,554 bytes, 0.055 saved, for a price that moved +0.182. Eight is the one that pays
+    // and four is kept as a key for a ground where it does. A run that trains keeps full precision: the step is applied to
+    // the walk that is read out, not to the one that is still being written.
     if number("QUANT") > 0 && number("STEPS") == 0 {
         let bits: u32 = number("QUANT") as u32;
         let per_row = std::env::var("QUANT_GRAN").map(|v| v == "row").unwrap_or(true);
