@@ -49,7 +49,7 @@ knobs! {
     "QUANT_SCOPE" => "", "RATE" => "3e-4", "SAVE" => "", "SAY" => "", "SEED" => "11", "SOLVE" => "",
     "ALLOCS" => "", "HALLUC" => "", "CONF" => "", "ZEROS" => "", "BOOTS" => "0", "CALIB_CHARS" => "4000", "SOLVE_TARGET" => "", "SOLVE_WORDS" => "20000", "SPAN" => "12", "STEPS" => "0", "TIE" => "0", "TIEAVG" => "",
     "TOPN" => "0", "TRAIN_CHARS" => "4000000", "TRAIN_OUT" => "", "WINDOW" => "8", "TEMPERATURE" => "1.2", "BLOCKS" => "0",
-    "SHARE" => "0", "CONV" => "0", "GATE" => "0", "FFONCE" => "0", "LEAK" => "0",
+    "SHARE" => "0", "CONV" => "0", "GATE" => "0", "LEAK" => "0",
 }
 
 /// **A count from the environment, or the value its declaration names.**
@@ -568,7 +568,6 @@ fn forward(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len: usiz
     let mut rows_flat: Vec<Vec<f64>> = Vec::new();
     let taps = number("CONV");
     let gated = number("GATE") > 0;
-    let once = number("FFONCE") > 0;
     for word in words {
         let rows: Vec<Vec<f64>> = word
             .symbols
@@ -606,12 +605,12 @@ fn forward(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len: usiz
             let projected = if gated { gate_of(&w.gate, row, &projected, d) } else { projected };
             local.push((0..d).map(|k| row[k] + projected[k]).collect::<Vec<f64>>());
         }
-        // The feed-forward, on the word's own characters: `y = out + w2 * gelu(w1 * out + c1) + c2`. `FFONCE` runs it at the
-        // word's last character alone, so a word pays one feed-forward instead of one for each of its characters and the
-        // rest of its positions pass through the residual untouched.
+        // The feed-forward, at the word's last character alone: `y = out + w2 * gelu(w1 * out + c1) + c2`. A word pays one
+        // feed-forward instead of one for each of its characters, and the rest of its positions pass through the residual
+        // untouched. It was an arm once, measured, and it is the only path now.
         let last_place = local.len();
         for (t, row) in local.iter_mut().enumerate() {
-            if once && t + 1 != last_place {
+            if t + 1 != last_place {
                 continue;
             }
             let pre: Vec<f64> = row_times(&w.w1, row, d, w.w1.len() / d)
@@ -903,9 +902,9 @@ fn price_and_grads(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_l
     // The feed-forward, and the residual kept so the backward can pass the gradient through it.
     let residual: Vec<Vec<f64>> = out.clone();
     let ff = w.w1.len() / d;
-    let once = number("FFONCE") > 0;
+    // The feed-forward runs at a word's last character alone, so its backward runs there too.
     for (i, row) in out.iter_mut().enumerate() {
-        if once && position[i] + 1 != words[word_of[i]].symbols.len() {
+        if position[i] + 1 != words[word_of[i]].symbols.len() {
             continue;
         }
         let pre: Vec<f64> = row_times(&w.w1, row, d, ff).iter().zip(w.c1.iter()).map(|(v, b)| v + b).collect();
@@ -1112,7 +1111,7 @@ fn price_and_grads(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_l
     // The feed-forward back into the attention's residual: `dy` feeds `w2`, `c2`, `c1`, `w1` and the residual.
     let mut dres = dout.clone();
     for i in 0..flat.len() {
-        if once && position[i] + 1 != words[word_of[i]].symbols.len() {
+        if position[i] + 1 != words[word_of[i]].symbols.len() {
             continue;
         }
         let pre: Vec<f64> = row_times(&w.w1, &residual[i], d, ff)
@@ -2640,18 +2639,17 @@ fn main() {
     );
     // **What the arms cost, read off the shape this run built.** The count is the struct's own; the multiplications are what
     // one symbol does at the character level; and the feed-forward's saving is the positions it no longer runs at, counted on
-    // the price's own text, because `FFONCE` skips every character that is not a word's last and how many that is, is the
-    // text's answer and not a shape's.
+    // the price's own text, because the feed-forward runs at a word's last character and how many characters that skips is
+    // the text's answer and not a shape's.
     let taps = number("CONV");
     let gated = number("GATE") > 0;
-    let once = number("FFONCE") > 0;
     let ff_width = number("FF").max(1);
     let skipped: usize = eval_words.iter().map(|word| word.symbols.len() - 1).sum();
     let priced_positions: usize = eval_words.iter().map(|word| word.symbols.len()).sum();
     let added = 3 * d * taps + if gated { d * d } else { 0 };
-    let removed = if once { 2.0 * (ff_width * d) as f64 * skipped as f64 / priced_positions.max(1) as f64 } else { 0.0 };
+    let removed = 2.0 * (ff_width * d) as f64 * skipped as f64 / priced_positions.max(1) as f64;
     println!(
-        "ARM|share {shared}|conv taps {taps}|gate {gated}|ffonce {once}|V {w_count}|V added {added_v}|V removed {removed_v}|MACs added per position {added}|MACs removed per position {removed:.2}|skipped positions {skipped} of {priced_positions}|measured",
+        "ARM|share {shared}|conv taps {taps}|gate {gated}|ff at the word's last character|V {w_count}|V added {added_v}|V removed {removed_v}|MACs added per position {added}|MACs removed per position {removed:.2}|skipped positions {skipped} of {priced_positions}|measured",
         shared = share(),
         added_v = 3 * d * taps + if gated { d * d } else { 0 },
         removed_v = if share() { 4 * d * d } else { 0 },
