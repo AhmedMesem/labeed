@@ -156,16 +156,29 @@ static COUNTING_ALLOCATIONS: AtomicBool = AtomicBool::new(false);
 
 struct Counted;
 
+/// **The allocator, counted.** Every call here is the system allocator's own call with a counter in front of it, and the
+/// three functions add nothing to the contract: the pointer the system hands back is the pointer this returns, and the
+/// pointer it is handed is the pointer this was given.
+///
+/// # Safety
+///
+/// `alloc` and `realloc` return a pointer to a block of `layout.size()` bytes aligned to `layout.align()` or null, as
+/// `System` does, and the null is passed back unchanged because the caller of `GlobalAlloc` is the one that handles it.
+/// `dealloc` and `realloc` are called with a pointer that came from this allocator, which is the same allocator the system
+/// handed it, so the pointer is the one the system expects - a pointer from anywhere else is the caller's contract broken,
+/// and it was broken before the counter existed.
 unsafe impl GlobalAlloc for Counted {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         if COUNTING_ALLOCATIONS.load(Ordering::Relaxed) {
             ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
             ALLOCATED_BYTES.fetch_add(layout.size(), Ordering::Relaxed);
         }
+        // SAFETY: the same call the system allocator's contract describes, forwarded with the same `layout`.
         unsafe { System.alloc(layout) }
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        // SAFETY: `ptr` came from `alloc` above with this `layout`, because `alloc` returns the system's pointer unchanged.
         unsafe { System.dealloc(ptr, layout) }
     }
 
@@ -174,6 +187,7 @@ unsafe impl GlobalAlloc for Counted {
             ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
             ALLOCATED_BYTES.fetch_add(size, Ordering::Relaxed);
         }
+        // SAFETY: `ptr` came from `alloc` above with this `layout`, and `size` is the caller's new size for that block.
         unsafe { System.realloc(ptr, layout, size) }
     }
 }
