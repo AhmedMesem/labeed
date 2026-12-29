@@ -218,6 +218,9 @@ fn column_axpy(y: &mut [f64], a: f64, x: &[f64]) {
 /// same length before it calls here. Unaligned loads are the ones used, so no alignment is asked of either slice.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
+/// # Safety
+/// `x` holds at least as many numbers as `y`: every load is `x.as_ptr().add(k)` for `k < y.len()`, and `y` is written only
+/// where it has a slot. The debug build says the same thing as an assertion.
 unsafe fn avx2_axpy(y: &mut [f64], a: f64, x: &[f64]) {
     use std::arch::x86_64::*;
     let n = y.len();
@@ -288,6 +291,9 @@ pub trait Repr: Sync {
 /// independent partial sums and they are added together at the end, which is the whole of the reordering.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
+/// # Safety
+/// `base[j] + inn <= w.len()` for all four rows and `x.len() >= inn`: the row's loads run `k` from zero while `k + 4 <= inn`
+/// and the tail takes the rest, so the last number read is `base[j] + inn - 1`. The caller's check is the one that says so.
 unsafe fn avx2_dots4(w: &[f64], base: [usize; 4], inn: usize, x: &[f64], out: &mut [f64; 4]) {
     use std::arch::x86_64::*;
     // SAFETY: every load below is inside `w` and `x`: `base[j] + inn` is the row and `inn` is the vector's length.
@@ -323,6 +329,9 @@ unsafe fn avx2_dots4(w: &[f64], base: [usize; 4], inn: usize, x: &[f64], out: &m
 /// One row against one vector, four lanes, added at the end.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
+/// # Safety
+/// `x.len() >= w.len()`: the loads run `k` from zero while `k + 4 <= n` with `n = min(w.len(), x.len())`, so neither pointer
+/// leaves its slice. The caller is `Floats::dot`, which hands a row and a vector of the same width.
 unsafe fn avx2_dot(w: &[f64], x: &[f64]) -> f64 {
     use std::arch::x86_64::*;
     let n = w.len().min(x.len());
@@ -524,6 +533,9 @@ impl Repr for Bytes<'_> {
 /// order, with the widening in front.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
+/// # Safety
+/// `x.len() >= q.len()`: the loads run over `n = min(q.len(), x.len())` four at a time and then one at a time, so the last
+/// byte read is `n - 1` in both loops. `scale` is the row's own scale, built beside the bytes by `pack`.
 unsafe fn avx2_bytes_dot(q: &[i8], scale: f64, x: &[f64]) -> f64 {
     use std::arch::x86_64::*;
     let n = q.len().min(x.len());
@@ -556,6 +568,10 @@ unsafe fn avx2_bytes_dot(q: &[i8], scale: f64, x: &[f64]) -> f64 {
 /// Four rows of bytes against one vector at once, each row with its own scale, in the float kernel's order.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
+/// # Safety
+/// `rows[j] * inn + inn <= q.len()` for all four rows, `x.len() >= inn`, and `scale` holds an entry for every row in `rows`:
+/// the four-at-a-time loop reads `q[rows[j] * inn + k .. + 4]` while `k + 4 <= inn`, the tail reads one byte at a time up to
+/// `inn`, and `scale[rows[j]]` is read before either loop.
 unsafe fn avx2_bytes_dots4(
     q: &[i8],
     rows: [usize; 4],
@@ -681,8 +697,9 @@ struct Product<'a, R: ?Sized> {
 ///
 /// # Safety
 ///
-/// With `TRUSTED`, every row of `out * inn` numbers is inside the matrix and `x` holds `rows` rows of `inn` numbers. With
-/// `false` nothing is promised and the checked entry is the one the loop calls.
+/// With `TRUSTED`, `out * inn <= w.numbers()` and `x` holds `rows` rows of `inn` numbers, which is what `matvec` checked
+/// before it chose this arm: the kernel then reads rows `i .. i + 4` for every `i < out`, so the last row ends at `out * inn`.
+/// With `false` nothing is promised and the checked entry is the one the loop calls.
 unsafe fn matvec_rows<R: Repr + ?Sized, const TRUSTED: bool>(job: Product<'_, R>) {
     let Product { w, x, inn, out, y, bias, per_piece } = job;
     parallel(y, per_piece * out, |first, piece| {
