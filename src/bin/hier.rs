@@ -1,0 +1,841 @@
+//! **Two levels: the characters inside a word, and the words between each other.** The symbols are read up to a space, the
+//! space is its own symbol, and the symbols after it up to the next space. Inside a word the attention is causal over that
+//! word's own characters and nothing else, so no other word can leak into it. At the space the state is committed as the
+//! word's representation, and the next word sees the committed representations of the words before it and not their letters.
+//! The output is still the next character, so generation stays letter by letter.
+//!
+//! The price is bits for each symbol, on the same held-out slice as the flat model, so the two sit on one line.
+
+fn row_times(w: &[f64], x: &[f64], inn: usize, out: usize) -> Vec<f64> {
+    let mut y = vec![0.0f64; out];
+    for (i, slot) in y.iter_mut().enumerate() {
+        *slot = w[i * inn..i * inn + inn].iter().zip(x.iter()).map(|(a, b)| a * b).sum();
+    }
+    y
+}
+
+
+
+
+fn row_times_t(w: &[f64], dy: &[f64], inn: usize, _out: usize) -> Vec<f64> {
+    let mut dx = vec![0.0f64; inn];
+    for (i, d) in dy.iter().enumerate() {
+        for (k, slot) in dx.iter_mut().enumerate() {
+            *slot += w[i * inn + k] * d;
+        }
+    }
+    dx
+}
+
+fn number(name: &str, fallback: usize) -> usize {
+    std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(fallback)
+}
+
+fn real(name: &str, fallback: f64) -> f64 {
+    std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(fallback)
+}
+
+fn spark(seed: u64, salt: u64, index: usize) -> f64 {
+    let mut z = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(salt.wrapping_mul(0xD1B5_4A32_D192_ED03));
+    z = z.wrapping_add(index as u64);
+    z ^= z >> 33;
+    z = z.wrapping_mul(0xFF51_AFD7_ED55_8CCD);
+    z ^= z >> 33;
+    z = z.wrapping_mul(0xC4CE_B9FE_1A85_EC53);
+    z ^= z >> 33;
+    (z as f64 / u64::MAX as f64) * 2.0 - 1.0
+}
+
+/// The weights of both levels. Every matrix is row-major, `rows * cols`.
+struct Weights {
+    embed: Vec<f64>,   // alphabet * d, the lift of a symbol's index onto the width
+    lift: Vec<f64>,    // d * 4, the projection of a turned point onto the width, used when the point is the input
+    turned: bool,      // the input is the point of the symbol turned by its place in the word
+    quad: bool,        // the input is the point at `1 + e`, the place times the first coordinate as the fourth number
+    bound: i64,        // the lattice the alphabet sits on
+    pos: Vec<f64>,     // max_len * d, the position inside the word
+    wq1: Vec<f64>,
+    wk1: Vec<f64>,
+    wv1: Vec<f64>,
+    wo1: Vec<f64>,
+    wc: Vec<f64>,
+    wq2: Vec<f64>,
+    wk2: Vec<f64>,
+    wv2: Vec<f64>,
+    wo2: Vec<f64>,
+    head: Vec<f64>,
+}
+
+impl Weights {
+    fn zeros(alphabet: usize, d: usize, max_len: usize) -> Weights {
+        Weights {
+            embed: vec![0.0; alphabet * d],
+            lift: vec![0.0; d * 4],
+            turned: false,
+            quad: false,
+            bound: 0,
+            pos: vec![0.0; max_len * d],
+            wq1: vec![0.0; d * d],
+            wk1: vec![0.0; d * d],
+            wv1: vec![0.0; d * d],
+            wo1: vec![0.0; d * d],
+            wc: vec![0.0; d * d],
+            wq2: vec![0.0; d * d],
+            wk2: vec![0.0; d * d],
+            wv2: vec![0.0; d * d],
+            wo2: vec![0.0; d * d],
+            head: vec![0.0; alphabet * d],
+        }
+    }
+
+    fn fields_mut(&mut self) -> Vec<&mut Vec<f64>> {
+        vec![
+            &mut self.embed, &mut self.lift, &mut self.pos, &mut self.wq1, &mut self.wk1, &mut self.wv1, &mut self.wo1, &mut self.wc,
+            &mut self.wq2, &mut self.wk2, &mut self.wv2, &mut self.wo2, &mut self.head,
+        ]
+    }
+
+    fn seeded(seed: u64, alphabet: usize, d: usize, max_len: usize) -> Weights {
+        let mut w = Weights::zeros(alphabet, d, max_len);
+        let scale = 1.0 / (d as f64).sqrt();
+        for (index, field) in w.fields_mut().iter_mut().enumerate() {
+            for (i, value) in field.iter_mut().enumerate() {
+                *value = spark(seed, 10 + index as u64 * 8, i) * scale;
+            }
+        }
+        w
+    }
+}
+
+/// One word: its symbol indices and where it starts in the flat stream.
+struct Word {
+    symbols: Vec<usize>,
+}
+
+/// **The stream as words.** A run of non-space symbols is a word; a run of spaces is one space symbol, so a gap of any width
+/// is one boundary and the model reads the same shape whether the text was written with one space or four.
+fn segment(codes: &[usize], space: usize, max_len: usize) -> Vec<Word> {
+    let mut words = Vec::new();
+    let mut at = 0usize;
+    while at < codes.len() {
+        if codes[at] == space {
+            words.push(Word { symbols: vec![space] });
+            at += 1;
+            while at < codes.len() && codes[at] == space {
+                at += 1;
+            }
+            continue;
+        }
+        let begin = at;
+        while at < codes.len() && codes[at] != space && at - begin < max_len {
+            at += 1;
+        }
+        words.push(Word { symbols: codes[begin..at].to_vec() });
+    }
+    words
+}
+
+fn softmax(scores: &[f64]) -> Vec<f64> {
+    let high = scores.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+    let exps: Vec<f64> = scores.iter().map(|s| (s - high).exp()).collect();
+    let total: f64 = exps.iter().sum();
+    exps.iter().map(|e| e / total).collect()
+}
+
+/// The four numbers of a symbol's point, turned by the symbol's place in the word.
+fn turned_point(symbol: usize, place: usize, bound: i64) -> [f64; 4] {
+    let side = bound + 1;
+    let half = bound / 2;
+    let a0 = (symbol as i64 / side) - half;
+    let b0 = (symbol as i64 % side) - half;
+    // The turn `(a, b) -> (-b, a - b)`, applied `place` times.
+    let (mut a, mut b) = (a0, b0);
+    for _ in 0..place.min(40) {
+        let next = (-b, a - b);
+        a = next.0;
+        b = next.1;
+    }
+    let a = a as f64;
+    let b = b as f64;
+    let norm = a * a + a * b + b * b;
+    let angle = (b * 0.866_025_403_784_438_6).atan2(a - 0.5 * b);
+    [a, b, norm, angle]
+}
+
+/// The row the model reads at one place of a word: the learned table, or the turned point projected onto the width.
+fn row_of(w: &Weights, symbol: usize, place: usize, d: usize, max_len: usize, bound: i64) -> Vec<f64> {
+    if w.quad {
+        // The character at `1 + e` with `e*e = 0`: the fourth number is the place times the first coordinate, so the sum
+        // over a word's places is the word's own fourth number and no place sees a character after it.
+        let side = bound + 1;
+        let half = bound / 2;
+        let a = ((symbol as i64 / side) - half) as f64;
+        let b = ((symbol as i64 % side) - half) as f64;
+        let point = [a, b, a * a + a * b + b * b, place as f64 * a];
+        return (0..d).map(|k| (0..4).map(|m| w.lift[k * 4 + m] * point[m]).sum::<f64>()).collect();
+    }
+    if w.turned {
+        let point = turned_point(symbol, place, bound);
+        (0..d)
+            .map(|k| (0..4).map(|m| w.lift[k * 4 + m] * point[m]).sum::<f64>())
+            .collect()
+    } else {
+        (0..d).map(|k| w.embed[symbol * d + k] + w.pos[place.min(max_len - 1) * d + k]).collect()
+    }
+}
+
+/// How many words back the word level reads: twelve, the window the run trains on. Without a span the level read every
+/// word before it, which is quadratic in the length of the slice.
+const SPAN: usize = 12;
+
+fn forward(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len: usize) -> Vec<Vec<f64>> {
+    // **Each word's keys and values are built once.** They were rebuilt for every position that attended to them, which
+    // made the price cubic in the word's length: at a cap of thirty-six the evaluation of one slice took minutes. Built
+    // once a word, the same numbers come out and the cost is the attention itself.
+    let mut out: Vec<Vec<f64>> = Vec::new();
+    let mut commit: Vec<Vec<f64>> = Vec::new();
+    for word in words {
+        let rows: Vec<Vec<f64>> = word
+            .symbols
+            .iter()
+            .enumerate()
+            .map(|(t, symbol)| row_of(w, *symbol, t, d, max_len, w.bound))
+            .collect();
+        let keys: Vec<Vec<f64>> = rows.iter().map(|row| row_times(&w.wk1, row, d, d)).collect();
+        let values: Vec<Vec<f64>> = rows.iter().map(|row| row_times(&w.wv1, row, d, d)).collect();
+        let mut local = Vec::with_capacity(rows.len());
+        for (t, row) in rows.iter().enumerate() {
+            let query = row_times(&w.wq1, row, d, d);
+            let mut scores = Vec::with_capacity(t + 1);
+            for key in keys.iter().take(t + 1) {
+                scores.push(query.iter().zip(key.iter()).map(|(a, b)| a * b).sum::<f64>() / (d as f64).sqrt());
+            }
+            let weights = softmax(&scores);
+            let mut mixed = vec![0.0f64; d];
+            for (j, weight) in weights.iter().enumerate() {
+                for k in 0..d {
+                    mixed[k] += weight * values[j][k];
+                }
+            }
+            let projected = row_times(&w.wo1, &mixed, d, d);
+            local.push((0..d).map(|k| row[k] + projected[k]).collect::<Vec<f64>>());
+        }
+        let last = local.last().cloned().unwrap_or_else(|| vec![0.0; d]);
+        commit.push(row_times(&w.wc, &last, d, d));
+        out.extend(local);
+    }
+    let mut context = vec![vec![0.0f64; d]; words.len()];
+    for wi in 1..words.len() {
+        let query = row_times(&w.wq2, &commit[wi], d, d);
+        let from = wi.saturating_sub(SPAN);
+        let mut scores = Vec::with_capacity(wi - from);
+        for previous in commit[from..wi].iter() {
+            let key = row_times(&w.wk2, previous, d, d);
+            scores.push(query.iter().zip(key.iter()).map(|(a, b)| a * b).sum::<f64>() / (d as f64).sqrt());
+        }
+        let weights = softmax(&scores);
+        let mut mixed = vec![0.0f64; d];
+        for (offset, weight) in weights.iter().enumerate() {
+            let value = row_times(&w.wv2, &commit[from + offset], d, d);
+            for k in 0..d {
+                mixed[k] += weight * value[k];
+            }
+        }
+        context[wi] = row_times(&w.wo2, &mixed, d, d);
+    }
+    let mut word_of = Vec::with_capacity(out.len());
+    for (wi, word) in words.iter().enumerate() {
+        for _ in 0..word.symbols.len() {
+            word_of.push(wi);
+        }
+    }
+    out.iter()
+        .enumerate()
+        .map(|(i, row)| {
+            let wi = word_of[i];
+            let mixed: Vec<f64> = (0..d).map(|k| row[k] + context[wi][k]).collect();
+            row_times(&w.head, &mixed, d, alphabet)
+        })
+        .collect()
+}
+
+/// The gradients of the price with respect to every weight, through both levels. The value path is the one a hand-written
+/// backward forgets: `v_j = Wv1 row_j` means the row that fed a value also takes a gradient back through `Wv1`, beside the
+/// gradient it takes through the key and the query.
+fn price_and_grads(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len: usize) -> (f64, usize, Weights) {
+    let flat: Vec<usize> = words.iter().flat_map(|word| word.symbols.iter().cloned()).collect();
+    let mut word_of = Vec::new();
+    let mut position = Vec::new();
+    for (wi, word) in words.iter().enumerate() {
+        for t in 0..word.symbols.len() {
+            word_of.push(wi);
+            position.push(t);
+        }
+    }
+    let start: Vec<usize> = (0..words.len()).map(|wi| words[..wi].iter().map(|x| x.symbols.len()).sum()).collect();
+    let rows: Vec<Vec<f64>> = flat
+        .iter()
+        .enumerate()
+        .map(|(i, symbol)| row_of(w, *symbol, position[i], d, max_len, w.bound))
+        .collect();
+    let mut alpha = vec![Vec::new(); flat.len()];
+    let mut out = vec![vec![0.0f64; d]; flat.len()];
+    for i in 0..flat.len() {
+        let t = position[i];
+        let wi = word_of[i];
+        let q = row_times(&w.wq1, &rows[i], d, d);
+        let mut scores = Vec::with_capacity(t + 1);
+        for j in 0..=t {
+            let key = row_times(&w.wk1, &rows[start[wi] + j], d, d);
+            scores.push(q.iter().zip(key.iter()).map(|(a, b)| a * b).sum::<f64>() / (d as f64).sqrt());
+        }
+        let a = softmax(&scores);
+        let mut mixed = vec![0.0f64; d];
+        for j in 0..=t {
+            let value = row_times(&w.wv1, &rows[start[wi] + j], d, d);
+            for k in 0..d {
+                mixed[k] += a[j] * value[k];
+            }
+        }
+        let projected = row_times(&w.wo1, &mixed, d, d);
+        for k in 0..d {
+            out[i][k] = rows[i][k] + projected[k];
+        }
+        alpha[i] = a;
+    }
+    let mut commit = vec![vec![0.0f64; d]; words.len()];
+    for wi in 0..words.len() {
+        let last = start[wi] + words[wi].symbols.len() - 1;
+        commit[wi] = row_times(&w.wc, &out[last], d, d);
+    }
+    let mut beta: Vec<Vec<f64>> = vec![Vec::new(); words.len()];
+    let mut context = vec![vec![0.0f64; d]; words.len()];
+    for wi in 0..words.len() {
+        if wi == 0 {
+            continue;
+        }
+        let q = row_times(&w.wq2, &commit[wi], d, d);
+        let from = wi.saturating_sub(SPAN);
+        let mut scores = Vec::new();
+        for previous in &commit[from..wi] {
+            let key = row_times(&w.wk2, previous, d, d);
+            scores.push(q.iter().zip(key.iter()).map(|(a, b)| a * b).sum::<f64>() / (d as f64).sqrt());
+        }
+        let b = softmax(&scores);
+        let mut mixed = vec![0.0f64; d];
+        for (offset, weight) in b.iter().enumerate() {
+            let wj = from + offset;
+            let value = row_times(&w.wv2, &commit[wj], d, d);
+            for k in 0..d {
+                mixed[k] += weight * value[k];
+            }
+        }
+        context[wi] = row_times(&w.wo2, &mixed, d, d);
+        beta[wi] = b;
+    }
+    let logits: Vec<Vec<f64>> = (0..flat.len())
+        .map(|i| {
+            let wi = word_of[i];
+            let mixed: Vec<f64> = (0..d).map(|k| out[i][k] + context[wi][k]).collect();
+            row_times(&w.head, &mixed, d, alphabet)
+        })
+        .collect();
+    let mut grads = Weights::zeros(alphabet, d, max_len);
+    let mut bits = 0.0f64;
+    let mut counted = 0usize;
+    let mut dlogits = vec![vec![0.0f64; alphabet]; flat.len()];
+    for i in 0..flat.len().saturating_sub(1) {
+        let target = flat[i + 1];
+        let row = &logits[i];
+        let high = row.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+        let exps: Vec<f64> = row.iter().map(|v| (v - high).exp()).collect();
+        let total: f64 = exps.iter().sum();
+        bits -= (exps[target] / total).log2();
+        counted += 1;
+        for (a, e) in exps.iter().enumerate() {
+            dlogits[i][a] = (e / total - if a == target { 1.0 } else { 0.0 }) / std::f64::consts::LN_2;
+        }
+    }
+    let mut dout = vec![vec![0.0f64; d]; flat.len()];
+    let mut dcontext = vec![vec![0.0f64; d]; words.len()];
+    for i in 0..flat.len() {
+        let wi = word_of[i];
+        let mixed: Vec<f64> = (0..d).map(|k| out[i][k] + context[wi][k]).collect();
+        for (a, delta) in dlogits[i].iter().enumerate() {
+            for k in 0..d {
+                grads.head[a * d + k] += delta * mixed[k];
+            }
+        }
+        let dmixed = row_times_t(&w.head, &dlogits[i], d, alphabet);
+        for k in 0..d {
+            dout[i][k] += dmixed[k];
+            dcontext[wi][k] += dmixed[k];
+        }
+    }
+    // The word level.
+    let mut dcommit = vec![vec![0.0f64; d]; words.len()];
+    for wi in 1..words.len() {
+        let from = wi.saturating_sub(SPAN);
+        let mut mixed = vec![0.0f64; d];
+        for (offset, weight) in beta[wi].iter().enumerate() {
+            let wj = from + offset;
+            let value = row_times(&w.wv2, &commit[wj], d, d);
+            for k in 0..d {
+                mixed[k] += weight * value[k];
+            }
+        }
+        for (a, delta) in dcontext[wi].iter().enumerate() {
+            for k in 0..d {
+                grads.wo2[a * d + k] += delta * mixed[k];
+            }
+        }
+        let dmixed = row_times_t(&w.wo2, &dcontext[wi], d, d);
+        let q = row_times(&w.wq2, &commit[wi], d, d);
+        let mut dbeta = vec![0.0f64; beta[wi].len()];
+        for offset in 0..beta[wi].len() {
+            let wj = from + offset;
+            let value = row_times(&w.wv2, &commit[wj], d, d);
+            dbeta[offset] = dmixed.iter().zip(value.iter()).map(|(a, b)| a * b).sum();
+            let dv: Vec<f64> = (0..d).map(|k| beta[wi][offset] * dmixed[k]).collect();
+            for (a, delta) in dv.iter().enumerate() {
+                for k in 0..d {
+                    grads.wv2[a * d + k] += delta * commit[wj][k];
+                }
+            }
+            let dv_commit = row_times_t(&w.wv2, &dv, d, d);
+            for k in 0..d {
+                dcommit[wj][k] += dv_commit[k];
+            }
+        }
+        let dot: f64 = beta[wi].iter().zip(dbeta.iter()).map(|(a, b)| a * b).sum();
+        let mut dq = vec![0.0f64; d];
+        for offset in 0..beta[wi].len() {
+            let wj = from + offset;
+            let ds = beta[wi][offset] * (dbeta[offset] - dot);
+            let key = row_times(&w.wk2, &commit[wj], d, d);
+            for k in 0..d {
+                dq[k] += ds * key[k] / (d as f64).sqrt();
+            }
+            let dk: Vec<f64> = (0..d).map(|k| ds * q[k] / (d as f64).sqrt()).collect();
+            for (a, delta) in dk.iter().enumerate() {
+                for k in 0..d {
+                    grads.wk2[a * d + k] += delta * commit[wj][k];
+                }
+            }
+            let dk_commit = row_times_t(&w.wk2, &dk, d, d);
+            for k in 0..d {
+                dcommit[wj][k] += dk_commit[k];
+            }
+        }
+        for (a, delta) in dq.iter().enumerate() {
+            for k in 0..d {
+                grads.wq2[a * d + k] += delta * commit[wi][k];
+            }
+        }
+        let dq_commit = row_times_t(&w.wq2, &dq, d, d);
+        for k in 0..d {
+            dcommit[wi][k] += dq_commit[k];
+        }
+    }
+    // The commit, into the last character of each word.
+    for wi in 0..words.len() {
+        let last = start[wi] + words[wi].symbols.len() - 1;
+        for (a, delta) in dcommit[wi].iter().enumerate() {
+            for k in 0..d {
+                grads.wc[a * d + k] += delta * out[last][k];
+            }
+        }
+        let dlast = row_times_t(&w.wc, &dcommit[wi], d, d);
+        for k in 0..d {
+            dout[last][k] += dlast[k];
+        }
+    }
+    // Inside each word.
+    let mut drow = vec![vec![0.0f64; d]; flat.len()];
+    for i in 0..flat.len() {
+        let t = position[i];
+        let wi = word_of[i];
+        let mut mixed = vec![0.0f64; d];
+        for j in 0..=t {
+            let value = row_times(&w.wv1, &rows[start[wi] + j], d, d);
+            for k in 0..d {
+                mixed[k] += alpha[i][j] * value[k];
+            }
+        }
+        for (a, delta) in dout[i].iter().enumerate() {
+            for k in 0..d {
+                grads.wo1[a * d + k] += delta * mixed[k];
+            }
+        }
+        let dmixed = row_times_t(&w.wo1, &dout[i], d, d);
+        let q = row_times(&w.wq1, &rows[i], d, d);
+        let mut dalpha = vec![0.0f64; t + 1];
+        for j in 0..=t {
+            let j_index = start[wi] + j;
+            let value = row_times(&w.wv1, &rows[j_index], d, d);
+            dalpha[j] = dmixed.iter().zip(value.iter()).map(|(a, b)| a * b).sum();
+            let dv: Vec<f64> = (0..d).map(|k| alpha[i][j] * dmixed[k]).collect();
+            for (a, delta) in dv.iter().enumerate() {
+                for k in 0..d {
+                    grads.wv1[a * d + k] += delta * rows[j_index][k];
+                }
+            }
+            let dv_row = row_times_t(&w.wv1, &dv, d, d);
+            for k in 0..d {
+                drow[j_index][k] += dv_row[k];
+            }
+        }
+        let dot: f64 = alpha[i].iter().zip(dalpha.iter()).map(|(a, b)| a * b).sum();
+        let mut dq = vec![0.0f64; d];
+        for j in 0..=t {
+            let j_index = start[wi] + j;
+            let ds = alpha[i][j] * (dalpha[j] - dot);
+            let key = row_times(&w.wk1, &rows[j_index], d, d);
+            for k in 0..d {
+                dq[k] += ds * key[k] / (d as f64).sqrt();
+            }
+            let dk: Vec<f64> = (0..d).map(|k| ds * q[k] / (d as f64).sqrt()).collect();
+            for (a, delta) in dk.iter().enumerate() {
+                for k in 0..d {
+                    grads.wk1[a * d + k] += delta * rows[j_index][k];
+                }
+            }
+            let dk_row = row_times_t(&w.wk1, &dk, d, d);
+            for k in 0..d {
+                drow[j_index][k] += dk_row[k];
+            }
+        }
+        for (a, delta) in dq.iter().enumerate() {
+            for k in 0..d {
+                grads.wq1[a * d + k] += delta * rows[i][k];
+            }
+        }
+        let dq_row = row_times_t(&w.wq1, &dq, d, d);
+        for k in 0..d {
+            drow[i][k] += dq_row[k];
+        }
+    }
+    for i in 0..flat.len() {
+        if w.turned || w.quad {
+            // The input row is the projection of the point, so the gradient lands on the projection and not on a table the
+            // input does not read.
+            let point = if w.quad {
+                let side = w.bound + 1;
+                let half = w.bound / 2;
+                let a = ((flat[i] as i64 / side) - half) as f64;
+                let b = ((flat[i] as i64 % side) - half) as f64;
+                [a, b, a * a + a * b + b * b, position[i] as f64 * a]
+            } else {
+                turned_point(flat[i], position[i], w.bound)
+            };
+            for k in 0..d {
+                let total = drow[i][k] + dout[i][k];
+                for m in 0..4 {
+                    grads.lift[k * 4 + m] += total * point[m];
+                }
+            }
+        } else {
+            for k in 0..d {
+                grads.embed[flat[i] * d + k] += drow[i][k] + dout[i][k];
+                grads.pos[position[i].min(max_len - 1) * d + k] += drow[i][k] + dout[i][k];
+            }
+        }
+    }
+    (bits, counted, grads)
+}
+/// The price of the stream at the weights as they stand: the bits the model spends on each next symbol. The backward pass
+/// is the next step and is not written here yet, so this file prices a forward pass and nothing else - a run of it says the
+/// shape of the two levels and the price they read before any training.
+fn price(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len: usize) -> (f64, usize) {
+    let logits = forward(w, words, d, alphabet, max_len);
+    let flat: Vec<usize> = words.iter().flat_map(|word| word.symbols.iter().cloned()).collect();
+    let mut bits = 0.0f64;
+    let mut counted = 0usize;
+    for i in 0..logits.len().saturating_sub(1) {
+        let target = flat[i + 1];
+        let row = &logits[i];
+        let high = row.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+        let total: f64 = row.iter().map(|v| (v - high).exp()).sum();
+        bits -= (((row[target] - high).exp()) / total).log2();
+        counted += 1;
+    }
+    (bits, counted)
+}
+
+
+/// The weights as little-endian `f64` behind a header of the three numbers that say the shape, so a probe can read a walk
+/// back without repeating it.
+fn save_weights(path: &str, w: &mut Weights, alphabet: usize, d: usize, max_len: usize) -> std::io::Result<()> {
+    let mut bytes: Vec<u8> = Vec::new();
+    for value in [alphabet as u64, d as u64, max_len as u64] {
+        bytes.extend_from_slice(&value.to_le_bytes());
+    }
+    for field in w.fields_mut() {
+        for value in field.iter() {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+    }
+    std::fs::write(path, bytes)
+}
+
+
+/// **Does the committed word carry meaning?** The same fixed pair list the flat model was probed with: the representation of
+/// a word is the state the model commits at its end, the next-symbol distribution is read at its last character, and the
+/// number that decides is the area under the curve of `kl - cos`.
+fn probe(w: &Weights, symbols: &[char], d: usize, alphabet: usize, max_len: usize, path: &str) {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(reason) => {
+            eprintln!("PROBE|{path}: {reason}");
+            return;
+        }
+    };
+    let space = symbols.iter().position(|c| *c == ' ').unwrap_or(0);
+    let read = |word: &str| -> Option<(Vec<f64>, Vec<f64>)> {
+        let codes: Vec<usize> = word.chars().map(|c| symbols.iter().position(|s| *s == c)).collect::<Option<Vec<usize>>>()?;
+        if codes.is_empty() || codes.len() > max_len {
+            return None;
+        }
+        let words = vec![Word { symbols: codes }];
+        let logits = forward(w, &words, d, alphabet, max_len);
+        let last = logits.len() - 1;
+        let row = &logits[last];
+        let high = row.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+        let weights: Vec<f64> = row.iter().map(|v| (v - high).exp()).collect();
+        let total: f64 = weights.iter().sum();
+        let distribution: Vec<f64> = weights.iter().map(|v| v / total).collect();
+        // The commit: the last character's state through the commit projection.
+        let mut state = vec![0.0f64; d];
+        {
+            let rows: Vec<Vec<f64>> = words[0]
+                .symbols
+                .iter()
+                .enumerate()
+                .map(|(t, symbol)| (0..d).map(|k| w.embed[symbol * d + k] + w.pos[t.min(max_len - 1) * d + k]).collect())
+                .collect();
+            let keys: Vec<Vec<f64>> = rows.iter().map(|row| row_times(&w.wk1, row, d, d)).collect();
+            let values: Vec<Vec<f64>> = rows.iter().map(|row| row_times(&w.wv1, row, d, d)).collect();
+            let mut local = Vec::new();
+            for (t, row) in rows.iter().enumerate() {
+                let query = row_times(&w.wq1, row, d, d);
+                let mut scores = Vec::new();
+                for key in keys.iter().take(t + 1) {
+                    scores.push(query.iter().zip(key.iter()).map(|(a, b)| a * b).sum::<f64>() / (d as f64).sqrt());
+                }
+                let attention = softmax(&scores);
+                let mut mixed = vec![0.0f64; d];
+                for (j, weight) in attention.iter().enumerate() {
+                    for k in 0..d {
+                        mixed[k] += weight * values[j][k];
+                    }
+                }
+                let projected = row_times(&w.wo1, &mixed, d, d);
+                local.push((0..d).map(|k| row[k] + projected[k]).collect::<Vec<f64>>());
+            }
+            state = row_times(&w.wc, local.last().unwrap_or(&vec![0.0; d]), d, d);
+        }
+        let _ = space;
+        Some((state, distribution))
+    };
+    let mut synonym = Vec::new();
+    let mut antonym = Vec::new();
+    let mut shared = [0usize; 2];
+    for line in text.lines() {
+        if line.starts_with('#') || line.starts_with("first\t") || line.trim().is_empty() {
+            continue;
+        }
+        let fields: Vec<&str> = line.split('\t').collect();
+        if fields.len() < 4 {
+            continue;
+        }
+        let (Some((a, pa)), Some((b, pb))) = (read(fields[0]), read(fields[1])) else {
+            continue;
+        };
+        let dot: f64 = a.iter().zip(b.iter()).map(|(x, y)| x * y).sum();
+        let na: f64 = a.iter().map(|x| x * x).sum::<f64>().sqrt();
+        let nb: f64 = b.iter().map(|x| x * x).sum::<f64>().sqrt();
+        let cos = dot / (na * nb).max(1e-12);
+        let kl: f64 = pa.iter().zip(pb.iter()).map(|(x, y)| if *x > 0.0 { x * (x / y.max(1e-12)).ln() } else { 0.0 }).sum();
+        if fields[2] == "synonym" {
+            synonym.push((cos, kl));
+            shared[0] += usize::from(fields[3] == "1");
+        } else {
+            antonym.push((cos, kl));
+            shared[1] += usize::from(fields[3] == "1");
+        }
+    }
+    if synonym.is_empty() || antonym.is_empty() {
+        println!("PROBE|no pairs read|measured");
+        return;
+    }
+    let mean = |pairs: &Vec<(f64, f64)>, which: usize| -> f64 {
+        pairs.iter().map(|p| if which == 0 { p.0 } else { p.1 }).sum::<f64>() / pairs.len() as f64
+    };
+    let score = |pair: &(f64, f64)| pair.1 - pair.0;
+    let mut wins = 0.0;
+    for a in &antonym {
+        for b in &synonym {
+            let (x, y) = (score(a), score(b));
+            wins += if x > y { 1.0 } else if (x - y).abs() < 1e-12 { 0.5 } else { 0.0 };
+        }
+    }
+    let auc = wins / (antonym.len() * synonym.len()) as f64;
+    println!(
+        "PROBE|{} synonyms|{} antonyms|mean cos {:.4} against {:.4}|mean kl {:.4} against {:.4}|AUC of kl-cos {auc:.4}|shared first letter {} of {} and {} of {}|measured",
+        synonym.len(),
+        antonym.len(),
+        mean(&synonym, 0),
+        mean(&antonym, 0),
+        mean(&synonym, 1),
+        mean(&antonym, 1),
+        shared[0],
+        synonym.len(),
+        shared[1],
+        antonym.len()
+    );
+}
+
+fn main() {
+    let d = number("D", 16);
+    let max_len = number("MAXLEN", 36);
+    let steps = number("STEPS", 0);
+    let rate = real("RATE", 3e-4);
+    let seed = number("SEED", 11) as u64;
+    let window = number("WINDOW", 8).max(2);
+    let corpus_path = std::env::var("CORPUS").unwrap_or_else(|_| "corpus/train.txt".to_string());
+    let eval_path = std::env::var("EVAL").unwrap_or_else(|_| "corpus/eval.txt".to_string());
+    let train_chars = number("TRAIN_CHARS", 0);
+    let eval_chars = number("EVAL_CHARS", 20000);
+    let train_text: String = std::fs::read_to_string(&corpus_path).unwrap_or_else(|e| {
+        eprintln!("{corpus_path}: {e}");
+        std::process::exit(2);
+    });
+    let train_text: String = if train_chars > 0 { train_text.chars().take(train_chars).collect() } else { train_text };
+    let eval_text: String = std::fs::read_to_string(&eval_path).unwrap_or_else(|e| {
+        eprintln!("{eval_path}: {e}");
+        std::process::exit(2);
+    });
+    let eval_text: String = eval_text.chars().take(eval_chars).collect();
+    let mut symbols: Vec<char> = Vec::new();
+    for character in train_text.chars() {
+        if !symbols.contains(&character) {
+            symbols.push(character);
+        }
+    }
+    let unknown = symbols.len();
+    symbols.push('\u{fffd}');
+    let alphabet = symbols.len();
+    let space = symbols.iter().position(|c| *c == ' ').unwrap_or(0);
+    let code = |c: char| symbols.iter().position(|s| *s == c).unwrap_or(unknown);
+    let codes: Vec<usize> = train_text.chars().map(code).collect();
+    let eval_codes: Vec<usize> = eval_text.chars().map(code).collect();
+    let words = segment(&codes, space, max_len);
+    let eval_words = segment(&eval_codes, space, max_len);
+    println!(
+        "HIER|alphabet {alphabet}|d {d}|max word {max_len}|words {}|eval words {}|window {window}|steps {steps}|rate {rate}|seed {seed}|measured",
+        words.len(),
+        eval_words.len()
+    );
+    let mut w = Weights::seeded(seed, alphabet, d, max_len);
+    w.turned = std::env::var("INPUT").map(|v| v == "point").unwrap_or(false);
+    w.quad = std::env::var("INPUT").map(|v| v == "quad").unwrap_or(false);
+    w.bound = {
+        let area = alphabet as f64 * 3f64.sqrt() / 2.0;
+        let radius = (area / std::f64::consts::PI).sqrt();
+        let extent = (2.0 * radius).ceil() as i64;
+        if extent % 2 == 0 { extent.max(2) } else { (extent + 1).max(2) }
+    };
+    println!(
+        "INPUT|{}|bound {}|measured",
+        if w.quad { "the point at 1 + e" } else if w.turned { "the turned point" } else { "the learned table" },
+        w.bound
+    );
+    let mut first = Weights::zeros(alphabet, d, max_len);
+    let mut second = Weights::zeros(alphabet, d, max_len);
+    if std::env::var("GRADCHECK").is_ok() {
+        // Every weight against the price a finite difference finds, on a stream small enough to walk twice.
+        // Long enough to pass the span, so the word level's window is exercised and not only its first words.
+        let mut small: Vec<usize> = Vec::new();
+        for i in 0..40 {
+            small.push(1 + (i * 3) % 4);
+            if i % 3 == 2 {
+                small.push(space);
+            }
+        }
+        let small_words = segment(&small, space, max_len);
+        let (_, _, mut grads) = price_and_grads(&w, &small_words, d, alphabet, max_len);
+        let step = 1e-6;
+        let mut worst = 0.0f64;
+        let mut worst_at = String::new();
+        let names = ["embed", "pos", "wq1", "wk1", "wv1", "wo1", "wc", "wq2", "wk2", "wv2", "wo2", "head"];
+        for (field, name) in names.iter().enumerate() {
+            let mut probe = Weights::zeros(alphabet, d, max_len);
+            probe.turned = w.turned;
+            probe.quad = w.quad;
+            probe.bound = w.bound;
+            for (to, from) in probe.fields_mut().iter_mut().zip(w.fields_mut().iter_mut()) {
+                to.copy_from_slice(from);
+            }
+            let analytic: Vec<f64> = grads.fields_mut()[field].clone();
+            for (index, expected) in analytic.iter().enumerate().take(6) {
+                let saved = probe.fields_mut()[field][index];
+                probe.fields_mut()[field][index] = saved + step;
+                let high = price(&probe, &small_words, d, alphabet, max_len).0;
+                probe.fields_mut()[field][index] = saved - step;
+                let low = price(&probe, &small_words, d, alphabet, max_len).0;
+                probe.fields_mut()[field][index] = saved;
+                let numeric = (high - low) / (2.0 * step);
+                let error = (numeric - expected).abs();
+                if error > worst {
+                    worst = error;
+                    worst_at = format!("{name}[{index}] numeric {numeric:.6e} analytic {expected:.6e}");
+                }
+            }
+        }
+        println!("GRADCHECK|worst error {worst:.6e}|at {worst_at}|measured");
+    }
+    let mut at = 0usize;
+    let began = std::time::Instant::now();
+    for step in 0..steps {
+        let end = (at + window).min(words.len());
+        let slice = &words[at..end];
+        let (_, _, mut grads) = price_and_grads(&w, slice, d, alphabet, max_len);
+        at = if end + window >= words.len() { 0 } else { end };
+        for (index, (field, grad)) in w.fields_mut().iter_mut().zip(grads.fields_mut().iter()).enumerate() {
+            let m = &mut first.fields_mut()[index];
+            let v = &mut second.fields_mut()[index];
+            for (i, value) in field.iter_mut().enumerate() {
+                let g = grad[i];
+                m[i] = 0.9 * m[i] + 0.1 * g;
+                v[i] = 0.999 * v[i] + 0.001 * g * g;
+                let mh = m[i] / (1.0 - 0.9f64.powi(step as i32 + 1));
+                let vh = v[i] / (1.0 - 0.999f64.powi(step as i32 + 1));
+                *value -= rate * (mh / (vh.sqrt() + 1e-8) + 0.01 * *value);
+            }
+        }
+        if step % 1000 == 0 && step > 0 {
+            let (bits, counted) = price(&w, &eval_words[..eval_words.len().min(400)], d, alphabet, max_len);
+            println!(
+                "AT|step {step}|bits per symbol {:.4}|positions {counted}|seconds {:.3}|measured",
+                bits / counted.max(1) as f64,
+                began.elapsed().as_secs_f64()
+            );
+        }
+    }
+    if let Ok(path) = std::env::var("SAVE") {
+        match save_weights(&path, &mut w, alphabet, d, max_len) {
+            Ok(()) => println!("SAVE|{path}|{} weights|measured", w.fields_mut().iter().map(|f| f.len()).sum::<usize>()),
+            Err(reason) => eprintln!("SAVE|{path}: {reason}"),
+        }
+    }
+    if let Ok(path) = std::env::var("PROBE") {
+        probe(&w, &symbols, d, alphabet, max_len, &path);
+        return;
+    }
+    let (bits, counted) = price(&w, &eval_words, d, alphabet, max_len);
+    println!(
+        "HIERPRICE|bits per symbol {:.4}|positions {counted}|seconds {:.3}|the price after the walk|measured",
+        bits / counted.max(1) as f64,
+        began.elapsed().as_secs_f64()
+    );
+}
