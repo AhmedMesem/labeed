@@ -103,7 +103,6 @@ fn value_of(key: &str) -> Option<&'static str> {
         "SHARE" => "1",
         "CONV" => "3",
         "GATE" => "1",
-        "FFONCE" => "1",
         "LEAK" => "1",
         "WINDOW" => "2",
         "WR" => "1",
