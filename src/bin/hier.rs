@@ -883,28 +883,6 @@ fn dot_seq(a: &[f64], b: &[f64]) -> f64 {
     a.iter().zip(b.iter()).map(|(x, y)| x * y).sum::<f64>()
 }
 
-/// **The softmax over a block of rows, in place.** The maximum out of the row, every entry exponentiated, the total summed
-/// in order and every entry divided by it: the order the row's own `softmax` takes, so a row of the block is that row. A row
-/// padded with `-inf` adds zeros to the total, and a zero added to a sum is the sum.
-fn softmax_block(rows: &mut [f64], width: usize) {
-    note_kernel(rows.len());
-    for row in rows.chunks_mut(width) {
-        let mut top = f64::NEG_INFINITY;
-        for value in row.iter() {
-            if *value > top {
-                top = *value;
-            }
-        }
-        for value in row.iter_mut() {
-            *value = (*value - top).exp();
-        }
-        let total: f64 = row.iter().sum();
-        for value in row.iter_mut() {
-            *value /= total;
-        }
-    }
-}
-
 /// **One word through the convolution in one block**: the same taps, the same padding and the same order as `convolve`, on
 /// `[L][d]` storage instead of a `Vec` a position.
 fn convolve_flat(xs: &mut [f64], taps: &[f64], d: usize, width: usize, len: usize) {
@@ -996,7 +974,7 @@ fn forward(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len: usiz
             let g = begin_global + t;
             let from = window_begin(g, t, begin_global, window, across);
             let first = from - ext_begin;
-            let mut scores: Vec<f64> = (first..=first + (g - from))
+            let scores: Vec<f64> = (first..=first + (g - from))
                 .map(|e| dot_seq(&q[t * d..t * d + d], &ext_keys[e]) / root)
                 .collect();
             tops[t] = scores.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
@@ -1369,8 +1347,7 @@ fn price_and_grads(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_l
         let g = start[wi] + t;
         let from = window_begin(g, t, start[wi], window, number("CHARACROSS"));
         let mut scores = Vec::with_capacity(g + 1 - from);
-        for j in from..=g {
-            let key = &keys[j];
+        for key in &keys[from..=g] {
             scores.push(q.iter().zip(key.iter()).map(|(a, b)| a * b).sum::<f64>() / (d as f64).sqrt());
         }
         // **The training path prunes the same way the price does.** Without this the arm trains one function and
