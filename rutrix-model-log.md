@@ -4121,3 +4121,27 @@ apart: the local walk never beats the joint one at any of the six points.
 
 **What it says for the next shape.** The blocks have to be given a target that carries what the head wants, not a target
 that only asks them to reconstruct themselves; a reconstruction target is satisfied by a block that keeps its input.
+
+
+## 143 - the alphabet from the learning slice: measured here, and the declared pair does not hold
+
+**The change.** `encode` built the alphabet from the whole corpus file, so 31 of the model's 150 outputs had no example in
+the slice the walk read. The alphabet is built from the learning slice now, and the unknown symbol stands for everything
+the slice never shows.
+
+**Measured here, both arms run on this machine.** `big_enpt.txt` sha `b65590f6…` (9,401,839 bytes) and
+`big_enpt_eval.txt` sha `9356d561…` (203,737 bytes), `SEQ=64 D=20 LAYERS=1 HEADS=4 FF=224 RATE=3e-4 WARM=200 STEPS=100000
+CLIP=100 EVAL_CHARS=200000 TRAIN_CHARS=4000000`, 199,936 positions of evaluation, one core:
+
+| arm | alphabet | weights | bits a symbol | mean abs w |
+| --- | --- | --- | --- | --- |
+| `main` 6f9ff73, alphabet from the whole file | 150 | 15,544 | 3.1685 | 0.382485 |
+| `main` 77ae064, alphabet from the learning slice | 120 | 14,944 | 2.9760 | 0.382390 |
+
+**The pair in the commit message of 77ae064, 3.4839 to 3.0853, is not verified.** It is the executor's run: neither end of
+it is what this ground gives, and the size of the move is not either - 0.1925 bits here against the 0.3986 declared. The
+direction holds: the slice's alphabet lowers the price.
+
+**Why the alphabet reads 120 here and 119 in the declared run.** The first 4,000,000 characters of `big_enpt.txt` hold 119
+distinct symbols, and the fix appends the unknown placeholder to them, so the model's alphabet is 120. The declared 119
+counts the slice without the placeholder. Both runs read the same slice.
