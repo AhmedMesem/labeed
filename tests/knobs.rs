@@ -93,7 +93,6 @@ fn value_of(key: &str) -> Option<&'static str> {
         "SEED" => "7",
         "SPAN" => "2",
         "STEPS" => "2",
-        "ALLOCS" => "1",
         "BLOCK" => "16",
         "FFTOPK" => "0",
         "BOOTS" => "0",
