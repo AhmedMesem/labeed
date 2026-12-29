@@ -1,34 +1,16 @@
-//! **The runs that used to stop with a panic and now say why.** Three commands took an input smaller than what they read
-//! and indexed past the end of it: a transformer with a text shorter than its window, `learn` with a text shorter than its
-//! context, and `QUANT=0` shifting a `u64` by sixty-four. A panic is not a refusal - it prints a backtrace and an exit code
-//! that says nothing about the input - so each of these is run here and asked for the refusal it should give.
+//! **The runs that used to stop with a panic and now say why.** A run that takes an input it cannot use has to refuse it in
+//! words and a code, not with a backtrace: a panic prints a stack and an exit code that says nothing about the input. Two of
+//! those refusals are still on the tree - a corpus path that is not there, and a `talk` with no saved walk to speak from -
+//! and each is run here and asked for the refusal it should give.
+//!
+//! The four refusals this file used to hold - the transformer's window, `learn`'s context, a width that does not divide into
+//! heads, and a rank that does not fit the key - went with the code they guarded, which is gone from the tree.
 
-use std::io::Write;
 use std::process::Command;
 
-/// A corpus of `symbols` characters and an eval of the same, in a directory of their own.
-fn ground(name: &str, symbols: usize) -> (String, String) {
-    let dir = std::env::temp_dir().join(format!("rutrix-panics-{name}"));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("a directory for the text");
-    let text: String = (0..symbols).map(|i| (b'a' + (i % 4) as u8) as char).collect();
-    let corpus = dir.join("train.txt");
-    let eval = dir.join("eval.txt");
-    std::fs::File::create(&corpus)
-        .and_then(|mut f| f.write_all(text.as_bytes()))
-        .expect("the learning text");
-    std::fs::File::create(&eval)
-        .and_then(|mut f| f.write_all(text.as_bytes()))
-        .expect("the eval text");
-    (
-        corpus.to_string_lossy().to_string(),
-        eval.to_string_lossy().to_string(),
-    )
-}
-
-/// The binary, run with these variables, and its status and error stream.
+/// The two-level binary, run with these variables, and its status and error stream.
 fn run(arguments: &[&str], environment: &[(&str, &str)]) -> (i32, String) {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_rutrix"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_hier"));
     command.args(arguments);
     for (key, value) in environment {
         command.env(key, value);
@@ -38,63 +20,25 @@ fn run(arguments: &[&str], environment: &[(&str, &str)]) -> (i32, String) {
     (out.status.code().unwrap_or(-1), errors)
 }
 
-/// **A window longer than the text.** `transformer::run` reset its cursor to zero and took the slice anyway, which stopped
-/// the run with `range end index 17 out of range for slice of length 5`.
+/// **A corpus that is not there.** The path is named in the refusal, so a run that read the wrong variable says which.
 #[test]
-fn a_text_shorter_than_the_transformer_window_is_refused() {
-    let (corpus, eval) = ground("transformer", 5);
-    let (code, errors) = run(
-        &["transformer"],
-        &[("CORPUS", &corpus), ("EVAL", &eval), ("SEQ", "16"), ("STEPS", "1")],
-    );
+fn a_corpus_that_is_not_there_is_refused() {
+    let (code, errors) = run(&[], &[("CORPUS", "/nonexistent/rutrix/train.txt"), ("STEPS", "1")]);
     assert_ne!(code, 101, "the run panicked: {errors}");
     assert_eq!(code, 2, "the run neither ran nor refused: {errors}");
-    assert!(errors.contains("window"), "the refusal does not say what: {errors}");
+    assert!(errors.contains("/nonexistent/rutrix/train.txt"), "the refusal does not say what: {errors}");
 }
 
-/// **A context longer than the text.** `learn` printed `train.len() - depth`, which is a subtraction overflow on a text of
-/// five symbols with a context of sixteen.
+/// **A `talk` with no walk.** Speaking needs a file `SAVE` wrote; without one the command says which variable is missing
+/// instead of speaking from zeros, which would be words with nothing behind them.
 #[test]
-fn a_text_shorter_than_the_context_is_refused() {
-    let (corpus, eval) = ground("learn", 5);
-    let (code, errors) = run(&[], &[("CORPUS", &corpus), ("EVAL", &eval), ("DEPTH", "16")]);
+fn a_talk_with_no_walk_is_refused() {
+    let dir = std::env::temp_dir().join("rutrix-panics-talk");
+    let _ = std::fs::create_dir_all(&dir);
+    let corpus = dir.join("train.txt");
+    std::fs::write(&corpus, "abcdabcdabcdabcd").expect("a text");
+    let (code, errors) = run(&["talk"], &[("CORPUS", &corpus.to_string_lossy())]);
     assert_ne!(code, 101, "the run panicked: {errors}");
     assert_eq!(code, 2, "the run neither ran nor refused: {errors}");
-    assert!(errors.contains("context"), "the refusal does not say what: {errors}");
-}
-
-/// **A head has to be a whole number of columns.** `D=10 HEADS=4` dropped two columns of every head without a word, and
-/// `D=2 HEADS=4` gave a head of no columns at all: attention of zeros, gradients of zeros, and a price that looks like a
-/// run that trained.
-#[test]
-fn a_width_that_does_not_divide_into_heads_is_refused() {
-    let (corpus, eval) = ground("heads", 400);
-    for (d, heads) in [("10", "4"), ("2", "4")] {
-        let (code, errors) = run(
-            &["transformer"],
-            &[
-                ("CORPUS", &corpus),
-                ("EVAL", &eval),
-                ("D", d),
-                ("HEADS", heads),
-                ("SEQ", "4"),
-                ("STEPS", "1"),
-            ],
-        );
-        assert_eq!(code, 2, "D={d} HEADS={heads}: the run neither ran nor refused: {errors}");
-        assert!(errors.contains("heads"), "the refusal does not say what: {errors}");
-    }
-}
-
-/// **A context that does not fit in the key.** `BACKOFF=9 BYTES=1` packs nine ranks over `257` symbols into a `u64`, which
-/// wrapped in release and gave two contexts one key. The run refuses the order instead.
-#[test]
-fn a_rank_that_does_not_fit_the_key_is_refused() {
-    let (corpus, eval) = ground("packing", 400);
-    let (code, errors) = run(
-        &[],
-        &[("CORPUS", &corpus), ("EVAL", &eval), ("BACKOFF", "9"), ("BYTES", "1")],
-    );
-    assert_eq!(code, 2, "the run neither ran nor refused: {errors}");
-    assert!(errors.contains("key"), "the refusal does not say what: {errors}");
+    assert!(errors.contains("LOAD"), "the refusal does not say what: {errors}");
 }
