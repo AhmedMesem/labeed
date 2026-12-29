@@ -171,22 +171,6 @@ fn row_of(w: &Weights, symbol: usize, place: usize, d: usize, max_len: usize, bo
             })
             .collect();
     }
-    if w.both {
-        // The learned table and the geometric point together: the row is the table's row plus the projection of the point
-        // at `1 + e`, so the geometry can only add to what the table already carries.
-        let side = bound + 1;
-        let half = bound / 2;
-        let a = ((symbol as i64 / side) - half) as f64;
-        let b = ((symbol as i64 % side) - half) as f64;
-        let point = [a, b, a * a + a * b + b * b, place as f64 * a];
-        return (0..d)
-            .map(|k| {
-                w.embed[symbol * d + k]
-                    + w.pos[place.min(max_len - 1) * d + k]
-                    + (0..4).map(|m| w.lift[k * 4 + m] * point[m]).sum::<f64>()
-            })
-            .collect();
-    }
     if w.quad {
         // The character at `1 + e` with `e*e = 0`: the fourth number is the place times the first coordinate, so the sum
         // over a word's places is the word's own fourth number and no place sees a character after it.
@@ -827,6 +811,9 @@ fn main() {
         }
         println!("GRADCHECK|worst error {worst:.6e}|at {worst_at}|measured");
     }
+    let eval_at: Vec<usize> = std::env::var("EVAL_AT")
+        .map(|text| text.split(',').filter_map(|part| part.trim().parse().ok()).collect())
+        .unwrap_or_default();
     let mut at = 0usize;
     let began = std::time::Instant::now();
     for step in 0..steps {
@@ -846,6 +833,20 @@ fn main() {
                 *value -= rate * (mh / (vh.sqrt() + 1e-8) + 0.01 * *value);
             }
         }
+        if eval_at.contains(&(step + 1)) {
+            let (bits, counted) = price(&w, &eval_words, d, alphabet, max_len);
+            // A fingerprint of the weights on the same line: two prices that agree while the weights move are two different
+            // states, and a price that cannot tell them apart is a price that is not reading them.
+            let total: f64 = w.fields_mut().iter().flat_map(|field| field.iter()).map(|v| v.abs()).sum::<f64>();
+            let count = w.fields_mut().iter().map(|field| field.len()).sum::<usize>();
+            println!(
+                "CURVE|step {}|bits per symbol {:.4}|positions {counted}|mean absolute weight {:.9}|seconds {:.3}|measured",
+                step + 1,
+                bits / counted.max(1) as f64,
+                total / count as f64,
+                began.elapsed().as_secs_f64()
+            );
+        }
         if step % 1000 == 0 && step > 0 {
             let (bits, counted) = price(&w, &eval_words[..eval_words.len().min(400)], d, alphabet, max_len);
             println!(
@@ -854,6 +855,23 @@ fn main() {
                 began.elapsed().as_secs_f64()
             );
         }
+    }
+    if let Ok(text) = std::env::var("PERTURB") {
+        // A state is read by the price or it is not. Every weight is shifted by the same amount and the slice is priced
+        // again: a price that does not move is a price that is not reading the weights.
+        let shift: f64 = text.parse().unwrap_or(0.0);
+        let (before, counted) = price(&w, &eval_words, d, alphabet, max_len);
+        for (index, field) in w.fields_mut().iter_mut().enumerate() {
+            for (i, value) in field.iter_mut().enumerate() {
+                *value += shift * spark(seed, 77 + index as u64 * 4, i);
+            }
+        }
+        let (after, _) = price(&w, &eval_words, d, alphabet, max_len);
+        println!(
+            "PERTURB|shift {shift}|before {:.6}|after {:.6}|positions {counted}|measured",
+            before / counted.max(1) as f64,
+            after / counted.max(1) as f64
+        );
     }
     if let Ok(path) = std::env::var("SAVE") {
         match save_weights(&path, &mut w, alphabet, d, max_len) {
