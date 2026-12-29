@@ -1,13 +1,21 @@
 //! The crate root. The model is one binary, `src/bin/rutrix.rs`: the encoder, the heart and the decoder, and the
 //! measurements whose numbers the log carries. Nothing else lives here.
 
-/// **The forward is one file, and both the binary and the library read it.** `src/bin/transformer/mod.rs` is compiled into
-/// the library here as well as into the binary, from the same source and with no copy: a second copy would be a second
-/// place for a number to change. The only thing it needs from its crate is the sha, which is below.
-#[path = "bin/transformer/mod.rs"]
-pub mod transformer;
-
 pub mod model {
+    /// **A path the run needs, and no default.** A default under `/tmp` is a file that is gone the next day, so a run that
+    /// names nothing is told which variable is missing and leaves instead of reading a corpus the tree does not carry.
+    pub fn required(key: &str) -> String {
+        match std::env::var(key) {
+            Ok(value) if !value.is_empty() => value,
+            _ => {
+                eprintln!(
+                    "{key} is not set: this binary carries no default path, because a file under /tmp is not a corpus the tree can reproduce. Set {key}=/path/to/text and run again."
+                );
+                std::process::exit(2);
+            }
+        }
+    }
+
     pub fn sha256(bytes: &[u8]) -> String {
         const K: [u32; 64] = [
             0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
