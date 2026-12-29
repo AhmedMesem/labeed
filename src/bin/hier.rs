@@ -22,7 +22,46 @@ fn row_times_t(w: &[f64], dy: &[f64], inn: usize, out: usize) -> Vec<f64> {
 }
 
 use rutrix::compute::{Floats, matvec, matvec_t};
-use rutrix::knobs::{number, real};
+/// **The keys this run reads, written once.** A key is declared with the value it falls back to, and that declaration is
+/// the registration: the table is built from the same line that names the default, so a key cannot be added to the run and
+/// left out of the list, and `number` or `real` meeting an undeclared key stops instead of reading a fallback nobody wrote
+/// down. The test reads this block and compares it with the keys the file actually asks for, in both directions.
+macro_rules! knobs {
+    ($($key:literal => $default:literal),* $(,)?) => {
+        /// Every key the two-level run reads, with the value it falls back to.
+        pub const KNOBS: &[(&str, &str)] = &[$(($key, $default)),*];
+
+        /// **The fallback a key was declared with.** A key with no line here is a count that is a claim, so it stops.
+        fn declared_default(name: &str) -> &'static str {
+            KNOBS
+                .iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| *value)
+                .unwrap_or_else(|| panic!("the key {name} is read and is not declared in the knobs! table"))
+        }
+    };
+}
+
+knobs! {
+    "ATTN" => "", "CHARMASK" => "0", "CORPUS" => "", "CUT" => "", "D" => "16", "EVAL" => "", "EVAL_AT" => "",
+    "EVAL_CHARS" => "20000", "EVAL_OUT" => "", "FF" => "128", "GRADCHECK" => "", "GROUND_D" => "20", "INPUT" => "", "LOAD" => "",
+    "MAXLEN" => "36", "PAIRS" => "", "PERTURB" => "", "PERTURB_IN" => "", "PROBE" => "", "QUANT" => "", "QUANT_GRAN" => "",
+    "QUANT_SCOPE" => "", "RATE" => "3e-4", "SAVE" => "", "SAY" => "", "SEED" => "11", "SOLVE" => "",
+    "SOLVE_TARGET" => "", "SOLVE_WORDS" => "20000", "SPAN" => "12", "STEPS" => "0", "TIE" => "", "TIEAVG" => "",
+    "TOPN" => "0", "TRAIN_CHARS" => "4000000", "TRAIN_OUT" => "", "WINDOW" => "8",
+}
+
+/// **A count from the environment, or the value its declaration names.**
+fn number(name: &str) -> usize {
+    let fallback = declared_default(name);
+    rutrix::knobs::number(name, fallback.parse().expect("a count's declared fallback is a count"))
+}
+
+/// **A real from the environment, or the value its declaration names**, on the same rule as `number`.
+fn real(name: &str) -> f64 {
+    let fallback = declared_default(name);
+    rutrix::knobs::real(name, fallback.parse().expect("a real's declared fallback is a real"))
+}
 use rutrix::model::{required, sha256};
 
 fn spark(seed: u64, salt: u64, index: usize) -> f64 {
@@ -80,7 +119,7 @@ fn tied() -> bool {
 
 impl Weights {
     fn zeros(alphabet: usize, d: usize, max_len: usize) -> Weights {
-        let ff = number("FF", 128).max(1);
+        let ff = number("FF").max(1);
         Weights {
             embed: vec![0.0; alphabet * d],
             lift: vec![0.0; d * 4],
@@ -254,7 +293,7 @@ fn row_of(w: &Weights, symbol: usize, place: usize, d: usize, max_len: usize, bo
 /// How many words back the word level reads: twelve, the window the run trains on. Without a span the level read every
 /// word before it, which is quadratic in the length of the slice.
 fn span() -> usize {
-    number("SPAN", 12).max(1)
+    number("SPAN").max(1)
 }
 
 // **How sharp the attention is.** A saturated softmax is the mechanism QK-norm claims to fix, so the score it would
@@ -300,6 +339,23 @@ fn attn_take() -> (f64, f64, usize, f64, f64, usize) {
     })
 }
 
+/// **A weight with a step.** Every number is snapped to the nearest multiple of `high / steps`, where `high` is the
+/// largest magnitude in the group: the whole field when `width` is zero, one row of `width` numbers otherwise. A group
+/// that is all zeros is left alone, because its step would be zero and dividing by it is not a quantization.
+fn quantize(field: &mut [f64], steps: f64, width: usize) {
+    let width = if width == 0 { field.len().max(1) } else { width };
+    for chunk in field.chunks_mut(width) {
+        let high = chunk.iter().fold(0.0f64, |most, value| most.max(value.abs()));
+        if high <= 0.0 || steps <= 0.0 {
+            continue;
+        }
+        let step = high / steps;
+        for value in chunk.iter_mut() {
+            *value = (*value / step).round().clamp(-steps, steps) * step;
+        }
+    }
+}
+
 fn forward(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len: usize) -> (Vec<Vec<f64>>, Vec<Vec<f64>>) {
     // **Each word's keys and values are built once.** They were rebuilt for every position that attended to them, which
     // made the price cubic in the word's length: at a cap of thirty-six the evaluation of one slice took minutes. Built
@@ -316,7 +372,7 @@ fn forward(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len: usiz
         let keys: Vec<Vec<f64>> = rows.iter().map(|row| row_times(&w.wk1, row, d, d)).collect();
         let values: Vec<Vec<f64>> = rows.iter().map(|row| row_times(&w.wv1, row, d, d)).collect();
         let mut local = Vec::with_capacity(rows.len());
-        let window = number("CHARMASK", 0);
+        let window = number("CHARMASK");
         for (t, row) in rows.iter().enumerate() {
             let query = row_times(&w.wq1, row, d, d);
             let from = if window > 0 { t.saturating_sub(window - 1) } else { 0 };
@@ -324,7 +380,7 @@ fn forward(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len: usiz
             for key in keys[from..=t].iter() {
                 scores.push(query.iter().zip(key.iter()).map(|(a, b)| a * b).sum::<f64>() / (d as f64).sqrt());
             }
-            let weights = top_only(&softmax(&scores), number("TOPN", 0));
+            let weights = top_only(&softmax(&scores), number("TOPN"));
             note_attn(&scores, &weights, 0);
             let mut mixed = vec![0.0f64; d];
             for (offset, weight) in weights.iter().enumerate() {
@@ -415,7 +471,7 @@ fn price_and_grads(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_l
         let t = position[i];
         let wi = word_of[i];
         let q = row_times(&w.wq1, &rows[i], d, d);
-        let window = number("CHARMASK", 0);
+        let window = number("CHARMASK");
         let from = if window > 0 { t.saturating_sub(window - 1) } else { 0 };
         let mut scores = Vec::with_capacity(t + 1 - from);
         for j in from..=t {
@@ -424,7 +480,7 @@ fn price_and_grads(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_l
         }
         // **The training path prunes the same way the price does.** Without this the arm trains one function and
         // prints another whenever `TOPN` is above zero.
-        let a = top_only(&softmax(&scores), number("TOPN", 0));
+        let a = top_only(&softmax(&scores), number("TOPN"));
         let mut mixed = vec![0.0f64; d];
         for (offset, weight) in a.iter().enumerate() {
             let value = row_times(&w.wv1, &rows[start[wi] + from + offset], d, d);
@@ -629,7 +685,7 @@ fn price_and_grads(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_l
     for i in 0..flat.len() {
         let t = position[i];
         let wi = word_of[i];
-        let window = number("CHARMASK", 0);
+        let window = number("CHARMASK");
         let from = if window > 0 { t.saturating_sub(window - 1) } else { 0 };
         let mut mixed = vec![0.0f64; d];
         for (offset, weight) in alpha[i].iter().enumerate() {
@@ -1078,9 +1134,9 @@ fn learning_slice(path: &str, take: usize) -> (String, Vec<char>) {
 fn ground() -> (Weights, Vec<char>, usize) {
     let corpus_path = std::env::var("CORPUS").unwrap_or_else(|_| "corpus/train.txt".to_string());
     let state_path = std::env::var("LOAD").unwrap_or_default();
-    let d = number("D", 20);
-    let max_len = number("MAXLEN", 36);
-    let take = number("TRAIN_CHARS", 4000000);
+    let d = number("GROUND_D");
+    let max_len = number("MAXLEN");
+    let take = number("TRAIN_CHARS");
     let (_text, symbols) = learning_slice(&corpus_path, take);
     let space = symbols.iter().position(|c| *c == ' ').unwrap_or(0);
     let mut w = Weights::zeros(symbols.len(), d, max_len);
@@ -1109,9 +1165,9 @@ fn ground() -> (Weights, Vec<char>, usize) {
 /// exactly what it was given before it speaks, so a sentence can be traced to the prompt and the seed that made it.
 fn talk() {
     let say: usize = std::env::var("SAY").ok().and_then(|v| v.parse().ok()).unwrap_or(120);
-    let seed = number("SEED", 11) as u64;
-    let d = number("D", 20);
-    let max_len = number("MAXLEN", 36);
+    let seed = number("SEED") as u64;
+    let d = number("D");
+    let max_len = number("MAXLEN");
     let (w, symbols, space) = ground();
     let mut prompt = String::new();
     if std::io::Read::read_to_string(&mut std::io::stdin(), &mut prompt).is_err() {
@@ -1180,9 +1236,9 @@ const KEPT_CONTEXT: usize = 400;
 
 fn agent() {
     let say: usize = std::env::var("SAY").ok().and_then(|v| v.parse().ok()).unwrap_or(200);
-    let seed = number("SEED", 11) as u64;
-    let d = number("D", 20);
-    let max_len = number("MAXLEN", 36);
+    let seed = number("SEED") as u64;
+    let d = number("D");
+    let max_len = number("MAXLEN");
     let mut request = String::new();
     if std::io::Read::read_to_string(&mut std::io::stdin(), &mut request).is_err() {
         return;
@@ -1329,16 +1385,16 @@ fn main() {
         "corpus" => return corpus(),
         _ => {}
     }
-    let d = number("D", 16);
-    let max_len = number("MAXLEN", 36);
-    let steps = number("STEPS", 0);
-    let rate = real("RATE", 3e-4);
-    let seed = number("SEED", 11) as u64;
-    let window = number("WINDOW", 8).max(2);
+    let d = number("D");
+    let max_len = number("MAXLEN");
+    let steps = number("STEPS");
+    let rate = real("RATE");
+    let seed = number("SEED") as u64;
+    let window = number("WINDOW").max(2);
     let corpus_path = std::env::var("CORPUS").unwrap_or_else(|_| "corpus/train.txt".to_string());
     let eval_path = std::env::var("EVAL").unwrap_or_else(|_| "corpus/eval.txt".to_string());
-    let train_chars = number("TRAIN_CHARS", 4000000);
-    let eval_chars = number("EVAL_CHARS", 20000);
+    let train_chars = number("TRAIN_CHARS");
+    let eval_chars = number("EVAL_CHARS");
     let (train_text, symbols) = learning_slice(&corpus_path, train_chars);
     let eval_text: String = std::fs::read_to_string(&eval_path).unwrap_or_else(|e| {
         eprintln!("{eval_path}: {e}");
@@ -1463,6 +1519,37 @@ fn main() {
             }
         }
     }
+    // **A quantized walk.** The step is decided per row or per field, and the two biases keep their precision, because a
+    // 4-bit weight is a weight with a step and the step is what the group's own largest number decides.
+    if let Ok(text) = std::env::var("QUANT") {
+        let bits: u32 = text.parse().unwrap_or(4);
+        let per_row = std::env::var("QUANT_GRAN").map(|v| v == "row").unwrap_or(true);
+        let scope = std::env::var("QUANT_SCOPE").unwrap_or_else(|_| "all".to_string());
+        let steps = (1u32 << (bits.saturating_sub(1))) as f64 - 1.0;
+        let hidden = number("FF").max(1);
+        let rows = [d, 0, d, d, d, d, d, d, hidden, 0, d, 0, d, d, d, d, d];
+        for (index, field) in w.fields_mut().iter_mut().enumerate() {
+            if index == 9 || index == 11 {
+                continue;
+            }
+            if scope == "ff" && index != 8 && index != 10 {
+                continue;
+            }
+            // The symbol's own table and the head that reads it out are the one path the owner has not decided on, so
+            // `nosym` prices a quantized walk with that path left at full precision.
+            if scope == "nosym" && (index == 0 || index == 16) {
+                continue;
+            }
+            let width = if per_row { rows[index] } else { 0 };
+            quantize(field, steps, width);
+        }
+        let (quantized, counted) = price(&w, &eval_words, d, alphabet, max_len);
+        println!(
+            "QUANT|bits {bits}|gran {}|scope {scope}|bits per symbol {:.4}|positions {counted}|measured",
+            if per_row { "row" } else { "field" },
+            quantized / counted.max(1) as f64
+        );
+    }
     let mut at = 0usize;
     let began = std::time::Instant::now();
     for step in 0..steps {
@@ -1519,7 +1606,7 @@ fn main() {
     if let Ok(text) = std::env::var("SOLVE") {
         // The head is solved on a slice of the training words and the price is read on the held-out slice.
         let ridge: f64 = text.parse().unwrap_or(0.0);
-        let take = number("SOLVE_WORDS", 20000).min(words.len());
+        let take = number("SOLVE_WORDS").min(words.len());
         let (count, seconds) = solve_head(&mut w, &words[..take], d, alphabet, max_len, ridge);
         println!(
             "SOLVE|ridge {ridge}|{count} states from {take} words of the training text|seconds {seconds:.3}|measured"
