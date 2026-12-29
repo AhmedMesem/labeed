@@ -47,7 +47,7 @@ knobs! {
     "EVAL_CHARS" => "20000", "EVAL_OUT" => "", "FF" => "128", "GRADCHECK" => "", "GROUND_D" => "20", "INPUT" => "", "LAMBDA" => "0.0", "LOAD" => "",
     "MAXLEN" => "36", "UNKNOWN" => "1", "JEPA" => "0", "JEPA_DIST" => "", "JEPA_SHUFFLE" => "0", "LYAP" => "", "RESUME" => "", "VOLUME" => "", "JEPA_RATIO" => "0.10", "WR" => "0", "DESTINY_T" => "0.01", "PAIRS" => "", "PERTURB" => "", "PERTURB_IN" => "", "PROBE" => "", "QUANT" => "8", "QUANT_GRAN" => "",
     "QUANT_SCOPE" => "", "RATE" => "3e-4", "SAVE" => "", "SAY" => "", "SEED" => "11", "SOLVE" => "",
-    "HALLUC" => "", "ACT" => "", "BLOCK" => "16", "ZEROONE" => "", "LOWRANK" => "", "PRUNE" => "", "CONF" => "", "ZEROS" => "", "BOOTS" => "0", "CALIB_CHARS" => "4000", "SOLVE_TARGET" => "", "SOLVE_WORDS" => "20000", "SPAN" => "12", "STEPS" => "0", "TIE" => "1", "TIEAVG" => "",
+    "HALLUC" => "", "ACT" => "", "FFTOPK" => "0", "BLOCK" => "16", "ZEROONE" => "", "LOWRANK" => "", "PRUNE" => "", "CONF" => "", "ZEROS" => "", "BOOTS" => "0", "CALIB_CHARS" => "4000", "SOLVE_TARGET" => "", "SOLVE_WORDS" => "20000", "SPAN" => "12", "STEPS" => "0", "TIE" => "1", "TIEAVG" => "",
     "TOPN" => "0", "TRAIN_CHARS" => "4000000", "TRAIN_OUT" => "", "WINDOW" => "8", "TEMPERATURE" => "1.2",
 }
 
@@ -322,6 +322,20 @@ fn zero_one() -> bool {
     *ZERO_ONE.get_or_init(|| std::env::var("ZEROONE").is_ok())
 }
 
+/// **The feed-forward keeps its `k` largest units and drops the rest.** The choice is made per position on the value after
+/// the activation: the shape of the model does not change and what disappears is the multiplies of the dropped units, which
+/// is the saving the arm claims. `0` keeps everything.
+fn top_units(hidden: &mut [f64], k: usize) {
+    if k == 0 || k >= hidden.len() {
+        return;
+    }
+    let mut order: Vec<usize> = (0..hidden.len()).collect();
+    order.sort_by(|a, b| hidden[*b].abs().partial_cmp(&hidden[*a].abs()).expect("no NaN in an activation"));
+    for &at in &order[k..] {
+        hidden[at] = 0.0;
+    }
+}
+
 fn zero_as_one(v: f64) -> f64 {
     if zero_one() && v == 0.0 { 1.0 } else { v }
 }
@@ -579,7 +593,8 @@ fn forward(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len: usiz
                 .zip(w.c1.iter())
                 .map(|(v, b)| v + b)
                 .collect();
-            let hidden: Vec<f64> = pre.iter().map(|v| zero_as_one(act(*v))).collect();
+            let mut hidden: Vec<f64> = pre.iter().map(|v| zero_as_one(act(*v))).collect();
+            top_units(&mut hidden, number("FFTOPK"));
             if counting_zeros() {
                 for value in &pre {
                     if *value <= 0.0 {
