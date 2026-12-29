@@ -104,6 +104,12 @@ pub fn pieces_of(total: usize, per_piece: usize) -> Vec<(usize, usize)> {
 /// and nothing is erased to `'static`. The piece on the calling thread runs first and the rest are joined.
 fn parallel<T: Send>(data: &mut [T], per_piece: usize, work: impl Fn(usize, &mut [T]) + Sync) {
     let per_piece = per_piece.max(1);
+    // **One piece is the calling thread and nothing else.** The pieces are not listed, cut or collected before the test:
+    // a step calls this twenty times, and a `Vec` a call is a cost the single-threaded run pays for threads it is not using.
+    if per_piece >= data.len() {
+        work(0, data);
+        return;
+    }
     let mut chunks: Vec<(usize, &mut [T])> = Vec::new();
     let mut at = 0usize;
     for chunk in data.chunks_mut(per_piece) {
@@ -442,4 +448,60 @@ pub fn norm_backward(step: NormStep<'_>, grads: NormGrads<'_>) {
     for i in 0..dy.len() {
         dx[i] += inv / n * (n * dnorm[i] - sum - (x[i] - mean) * inv * inv * weighted);
     }
+}
+
+/// **The layer norm over a batch of rows, in place.** `norm_forward` allocates the row it returns, and a step calls it once a
+/// position; here the row is written over the row it was read from and the mean and the inverse spread of every row go into
+/// the two slices the caller already owns. One row a piece, and no row reads another, so the split is exact.
+pub fn norm_rows(x: &mut [f64], row: usize, gain: &[f64], shift: &[f64], eps: f64, mean: &mut [f64], inv: &mut [f64]) {
+    let row = row.max(1);
+    let rows = x.len().div_ceil(row);
+    if rows == 0 {
+        return;
+    }
+    // The three slices cut in lockstep, one row each, so a piece owns a row of the input and the two numbers of that row.
+    let per_piece = per_piece(rows, pieces_for(x.len().saturating_mul(16)));
+    let mut jobs: Vec<(&mut [f64], &mut [f64], &mut [f64])> = Vec::with_capacity(rows);
+    let mut xs = x.chunks_mut(row);
+    let mut ms = mean.chunks_mut(1);
+    let mut is = inv.chunks_mut(1);
+    while let (Some(one), Some(two), Some(three)) = (xs.next(), ms.next(), is.next()) {
+        jobs.push((one, two, three));
+    }
+    parallel(&mut jobs, per_piece, |_, piece| {
+        for (chunk, average, deviation) in piece.iter_mut() {
+            let n = chunk.len() as f64;
+            let mut sum = 0.0f64;
+            for value in chunk.iter() {
+                sum += *value;
+            }
+            let mean_value = sum / n;
+            average[0] = mean_value;
+            let mut spread = 0.0f64;
+            for value in chunk.iter() {
+                spread += (*value - mean_value) * (*value - mean_value);
+            }
+            let inv_value = 1.0 / (spread / n + eps).sqrt();
+            deviation[0] = inv_value;
+            for (value, (g, b)) in chunk.iter_mut().zip(gain.iter().zip(shift.iter())) {
+                *value = (*value - mean_value) * inv_value * g + b;
+            }
+        }
+    });
+}
+
+/// **The softmax over a batch of rows, in place.** The same order `softmax` takes - the maximum, the exponentials, the total
+/// summed in order, the division - with the rows handed out whole so a thread count cannot reach inside one.
+pub fn softmax_rows(x: &mut [f64], row: usize) {
+    let row = row.max(1);
+    let rows = x.len().div_ceil(row);
+    if rows == 0 {
+        return;
+    }
+    let per_piece = per_piece(rows, pieces_for(x.len().saturating_mul(8)));
+    parallel(x, per_piece * row, |_, piece| {
+        for chunk in piece.chunks_mut(row) {
+            softmax(chunk);
+        }
+    });
 }
