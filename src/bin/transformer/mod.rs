@@ -12,7 +12,9 @@
 
 use std::collections::HashMap;
 
-use crate::compute::{Floats, axpy, dot, matvec, matvec_t, norm_backward, norm_forward, outer_add, softmax};
+use crate::compute::{
+    Floats, NormGrads, NormStep, axpy, dot, matvec, matvec_t, norm_backward, norm_forward, outer_add, softmax,
+};
 
 /// A random number in `[-1, 1]` from a seed, a salt and a place: the same three numbers always give the same value, so a
 /// run is repeatable and a weight that moves can be pointed at.
@@ -629,14 +631,14 @@ fn loss_and_grads(model: &Model, codes: &[u32]) -> (f64, usize, Grads) {
     for p in 0..seq {
         let mut dzin = vec![0.0f64; d];
         norm_backward(
-            &dx[p * d..p * d + d],
-            &cache.xf[p * d..p * d + d],
-            &model.gf,
-            cache.mean_f[p],
-            cache.inv_f[p],
-            &mut dzin,
-            &mut g.gf,
-            &mut g.bf,
+            NormStep {
+                dy: &dx[p * d..p * d + d],
+                x: &cache.xf[p * d..p * d + d],
+                gain: &model.gf,
+                mean: cache.mean_f[p],
+                inv: cache.inv_f[p],
+            },
+            NormGrads { dx: &mut dzin, dgain: &mut g.gf, dshift: &mut g.bf },
         );
         dx[p * d..p * d + d].copy_from_slice(&dzin);
     }
@@ -672,14 +674,14 @@ fn loss_and_grads(model: &Model, codes: &[u32]) -> (f64, usize, Grads) {
         for p in 0..seq {
             let mut dhin = vec![0.0f64; d];
             norm_backward(
-                &dbn[p * d..p * d + d],
-                &c.h[p * d..p * d + d],
-                &l.g2,
-                c.mean2[p],
-                c.inv2[p],
-                &mut dhin,
-                &mut lg.g2,
-                &mut lg.b2,
+                NormStep {
+                    dy: &dbn[p * d..p * d + d],
+                    x: &c.h[p * d..p * d + d],
+                    gain: &l.g2,
+                    mean: c.mean2[p],
+                    inv: c.inv2[p],
+                },
+                NormGrads { dx: &mut dhin, dgain: &mut lg.g2, dshift: &mut lg.b2 },
             );
             for i in 0..d {
                 dres[p * d + i] += dhin[i];
@@ -739,14 +741,14 @@ fn loss_and_grads(model: &Model, codes: &[u32]) -> (f64, usize, Grads) {
         for p in 0..seq {
             let mut drow = vec![0.0f64; d];
             norm_backward(
-                &da[p * d..p * d + d],
-                &c.x[p * d..p * d + d],
-                &l.g1,
-                c.mean1[p],
-                c.inv1[p],
-                &mut drow,
-                &mut lg.g1,
-                &mut lg.b1,
+                NormStep {
+                    dy: &da[p * d..p * d + d],
+                    x: &c.x[p * d..p * d + d],
+                    gain: &l.g1,
+                    mean: c.mean1[p],
+                    inv: c.inv1[p],
+                },
+                NormGrads { dx: &mut drow, dgain: &mut lg.g1, dshift: &mut lg.b1 },
             );
             for i in 0..d {
                 dxin[p * d + i] = dres[p * d + i] + drow[i];

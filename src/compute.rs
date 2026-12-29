@@ -400,19 +400,30 @@ pub fn norm_forward(x: &[f64], gain: &[f64], shift: &[f64], eps: f64) -> Norm {
     Norm { out, mean, inv }
 }
 
-/// The same step backwards: into the row, the gain and the shift. `dgain` and `dshift` are accumulated into, because a
-/// model's gain is one row shared by every position.
-#[allow(clippy::too_many_arguments)]
-pub fn norm_backward(
-    dy: &[f64],
-    x: &[f64],
-    gain: &[f64],
-    mean: f64,
-    inv: f64,
-    dx: &mut [f64],
-    dgain: &mut [f64],
-    dshift: &mut [f64],
-) {
+/// **The step backwards, as the job it is.** The row it reads, the gain it reads, and the mean and spread that row was
+/// normalised with are one thing and travel together; so do the three buffers it writes, because a model's gain is one
+/// row shared by every position and its gradient is added to, not set.
+pub struct NormStep<'a> {
+    pub dy: &'a [f64],
+    pub x: &'a [f64],
+    pub gain: &'a [f64],
+    pub mean: f64,
+    pub inv: f64,
+}
+
+/// Where `norm_backward` writes: the gradient into the row, and the gain's and the shift's, which it accumulates into.
+pub struct NormGrads<'a> {
+    pub dx: &'a mut [f64],
+    pub dgain: &'a mut [f64],
+    pub dshift: &'a mut [f64],
+}
+
+/// The same step backwards: into the row, the gain and the shift. The eight arguments were one job written out in
+/// order, and `too_many_arguments` said so; they are the step's inputs and its three gradients here, and the body is
+/// the loop it was.
+pub fn norm_backward(step: NormStep<'_>, grads: NormGrads<'_>) {
+    let NormStep { dy, x, gain, mean, inv } = step;
+    let NormGrads { dx, dgain, dshift } = grads;
     let n = dy.len() as f64;
     let mut dnorm = vec![0.0f64; dy.len()];
     for i in 0..dy.len() {
