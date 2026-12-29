@@ -61,7 +61,7 @@ knobs! {
     "FOLD" => "0", "PLACEOFF" => "0", "CODEPLACE" => "0", "CODE5" => "0", "EVAL_CHARS" => "20000", "EVAL_OUT" => "", "FF" => "128", "GRADCHECK" => "", "GROUND_D" => "20", "INPUT" => "", "LAMBDA" => "0.0", "LOAD" => "",
     "MAXLEN" => "36", "UNKNOWN" => "1", "JEPA" => "0", "JEPA_DIST" => "", "JEPA_SHUFFLE" => "0", "LYAP" => "", "RESUME" => "", "VOLUME" => "", "JEPA_RATIO" => "0.10", "WR" => "0", "DESTINY_T" => "0.01", "PAIRS" => "", "PERTURB" => "", "PERTURB_IN" => "", "PROBE" => "", "QUANT" => "8", "QUANT_GRAN" => "",
     "QUANT_SCOPE" => "", "RATE" => "3e-4", "SAVE" => "", "SAY" => "", "SEED" => "11", "SOLVE" => "",
-    "ALLOCS" => "", "HALLUC" => "", "CONF" => "", "ZEROS" => "", "BOOTS" => "0", "CALIB_CHARS" => "4000", "SOLVE_TARGET" => "", "SOLVE_WORDS" => "20000", "SPAN" => "12", "STEPS" => "0", "TIE" => "0", "TIEAVG" => "",
+    "FFTOPK" => "0", "LOWRANK" => "", "PRUNE" => "", "BLOCK" => "16", "ALLOCS" => "", "HALLUC" => "", "CONF" => "", "ZEROS" => "", "BOOTS" => "0", "CALIB_CHARS" => "4000", "SOLVE_TARGET" => "", "SOLVE_WORDS" => "20000", "SPAN" => "12", "STEPS" => "0", "TIE" => "0", "TIEAVG" => "",
     "TOPN" => "0", "TRAIN_CHARS" => "4000000", "TRAIN_OUT" => "", "WINDOW" => "8", "TEMPERATURE" => "1.2", "BLOCKS" => "0",
     "SHARE" => "0", "CONV" => "0", "GATE" => "0", "LEAK" => "0",
 }
@@ -724,7 +724,8 @@ fn forward(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len: usiz
                 .zip(w.c1.iter())
                 .map(|(v, b)| v + b)
                 .collect();
-            let hidden: Vec<f64> = pre.iter().map(|v| gelu(*v)).collect();
+            let mut hidden: Vec<f64> = pre.iter().map(|v| gelu(*v)).collect();
+            top_units(&mut hidden, number("FFTOPK"));
             if counting_zeros() {
                 for value in &pre {
                     if *value <= 0.0 {
@@ -1499,6 +1500,82 @@ fn block_spread(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len:
     let low = means.iter().cloned().fold(f64::INFINITY, f64::min);
     let high = means.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
     (means, var.sqrt(), high - low, var.sqrt() / k.sqrt())
+}
+
+fn top_units(hidden: &mut [f64], k: usize) {
+    if k == 0 || k >= hidden.len() {
+        return;
+    }
+    let mut order: Vec<usize> = (0..hidden.len()).collect();
+    order.sort_by(|a, b| hidden[*b].abs().partial_cmp(&hidden[*a].abs()).expect("no NaN in an activation"));
+    for &at in &order[k..] {
+        hidden[at] = 0.0;
+    }
+}
+
+fn truncated(matrix: &[f64], rows: usize, cols: usize, r: usize) -> Vec<f64> {
+    let mut rest = matrix.to_vec();
+    let mut approx = vec![0.0f64; rows * cols];
+    for _ in 0..r.min(rows).min(cols) {
+        let mut u = vec![1.0 / (rows as f64).sqrt(); rows];
+        let mut v = vec![0.0f64; cols];
+        for _ in 0..40 {
+            for j in 0..cols {
+                v[j] = (0..rows).map(|i| rest[i * cols + j] * u[i]).sum();
+            }
+            let norm = v.iter().map(|x| x * x).sum::<f64>().sqrt();
+            if norm <= 0.0 {
+                return approx;
+            }
+            for x in v.iter_mut() {
+                *x /= norm;
+            }
+            for i in 0..rows {
+                u[i] = (0..cols).map(|j| rest[i * cols + j] * v[j]).sum();
+            }
+            let norm = u.iter().map(|x| x * x).sum::<f64>().sqrt();
+            if norm <= 0.0 {
+                return approx;
+            }
+            for x in u.iter_mut() {
+                *x /= norm;
+            }
+        }
+        let mut sigma = 0.0f64;
+        for i in 0..rows {
+            sigma += u[i] * (0..cols).map(|j| rest[i * cols + j] * v[j]).sum::<f64>();
+        }
+        for i in 0..rows {
+            for j in 0..cols {
+                let piece = sigma * u[i] * v[j];
+                approx[i * cols + j] += piece;
+                rest[i * cols + j] -= piece;
+            }
+        }
+    }
+    approx
+}
+
+fn prune_blocks(field: &mut [f64], block: usize, share: f64) -> usize {
+    let block = block.max(1);
+    let count = field.len().div_ceil(block);
+    let mut order: Vec<(f64, usize)> = (0..count)
+        .map(|at| {
+            let from = at * block;
+            let to = (from + block).min(field.len());
+            (field[from..to].iter().map(|v| v * v).sum::<f64>().sqrt(), at)
+        })
+        .collect();
+    order.sort_by(|a, b| a.0.partial_cmp(&b.0).expect("no NaN in a norm"));
+    let drop = ((count as f64) * share).round() as usize;
+    for (_, at) in order.iter().take(drop) {
+        let from = at * block;
+        let to = (from + block).min(field.len());
+        for value in field[from..to].iter_mut() {
+            *value = 0.0;
+        }
+    }
+    drop
 }
 
 fn price_stats(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len: usize) -> (f64, usize, f64, f64) {
@@ -3104,6 +3181,44 @@ fn main() {
     // +0.0001; from eight to four it is 5,554 bytes, 0.055 saved, for a price that moved +0.182. Eight is the one that pays
     // and four is kept as a key for a ground where it does. A run that trains keeps full precision: the step is applied to
     // the walk that is read out, not to the one that is still being written.
+    // **The feed-forward with the smallest blocks of its two matrices dropped.** No training: the blocks are chosen by
+    // their own length on a checkpoint and the price is read after they are gone, which is the curve a sparsity pattern
+    // has to beat.
+    if let Ok(text) = std::env::var("PRUNE")
+        && let Ok(share) = text.parse::<f64>()
+    {
+        let block: usize = std::env::var("BLOCK").ok().and_then(|v| v.parse().ok()).unwrap_or(16);
+        let first = prune_blocks(&mut w.w1, block, share);
+        let second = prune_blocks(&mut w.w2, block, share);
+        let (cut, counted) = price(&w, &eval_words, d, alphabet, max_len);
+        println!(
+            "PRUNE|block {block}|share {share:.2}|{} blocks dropped|bits per symbol {:.4}|positions {counted}|measured",
+            first + second,
+            cut / counted.max(1) as f64
+        );
+    }
+    // **A quantized walk.** The step is decided per row or per field, and the two biases keep their precision, because a
+    // 4-bit weight is a weight with a step and the step is what the group's own largest number decides.
+    // **The feed-forward read at a lower rank.** The checkpoint is truncated, not retrained: `w1` is `d` by `ff` and
+    // `w2` is `ff` by `d`, and keeping the `r` strongest directions of each is the best a factorization of that rank can
+    // do without a single training step.
+    if let Ok(text) = std::env::var("LOWRANK")
+        && let Ok(r) = text.parse::<usize>()
+        && r > 0
+    {
+        let ff = number("FF").max(1);
+        let first = truncated(&w.w1, ff, d, r);
+        let second = truncated(&w.w2, d, ff, r);
+        w.w1.copy_from_slice(&first);
+        w.w2.copy_from_slice(&second);
+        let (cut, counted) = price(&w, &eval_words, d, alphabet, max_len);
+        println!(
+            "LOWRANK|r {r}|{} cells in the two factors against {}|bits per symbol {:.4}|positions {counted}|measured",
+            2 * (d * r + r * ff),
+            2 * d * ff,
+            cut / counted.max(1) as f64
+        );
+    }
     if number("QUANT") > 0 && number("STEPS") == 0 {
         let bits: u32 = number("QUANT") as u32;
         let per_row = std::env::var("QUANT_GRAN").map(|v| v == "row").unwrap_or(true);
