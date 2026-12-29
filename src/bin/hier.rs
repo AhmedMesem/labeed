@@ -2630,13 +2630,6 @@ fn main() {
     );
     // **V as the run carries it.** A tied run carries one table, so its V is the count less `alphabet * d`.
     let w_count = weight_count(&w) - if tied() { alphabet * d } else { 0 };
-    println!(
-        "HIER|alphabet {alphabet}|d {d}|max word {max_len}|words {}|eval words {}|window {window}|steps {steps}|rate {rate}|seed {seed}|weights {weights}|tied {tied}|measured",
-        words.len(),
-        eval_words.len(),
-        weights = w_count,
-        tied = tied()
-    );
     // **What the arms cost, read off the shape this run built.** The count is the struct's own; the multiplications are what
     // one symbol does at the character level; and the feed-forward's saving is the positions it no longer runs at, counted on
     // the price's own text, because the feed-forward runs at a word's last character and how many characters that skips is
@@ -2669,7 +2662,16 @@ fn main() {
     let mut second = Weights::zeros(alphabet, d, max_len);
     let mut step_offset = 0usize;
     let mut cursor_offset = 0usize;
-    if let Ok(path) = std::env::var("RESUME") {
+    if let Ok(mut path) = std::env::var("RESUME") {
+        // **A path that names the optimiser's own file.** `SAVE` writes the walk and, beside it, the optimiser as
+        // `<walk>.opt`; `RESUME` takes the walk's path and reads the second from it. A path that ends in `.opt` is
+        // therefore the same request one file along, and it is read as one instead of being answered with a header that
+        // does not match: the optimiser's file opens with the step and the text cursor, and read as a walk's header those
+        // two numbers are an alphabet and a width that no run has.
+        if let Some(walk) = path.strip_suffix(".opt").map(str::to_string) {
+            println!("RESUME|{path}|the optimiser's file, and the walk it belongs to is {walk}|measured");
+            path = walk;
+        }
         match load_weights(&path, &mut w, alphabet, d, max_len) {
             Ok(()) => println!("RESUME|{path}|the walk read back|measured"),
             Err(reason) => {
@@ -2690,6 +2692,19 @@ fn main() {
             }
         }
     }
+    // **The steps on this line are the ones the walk has taken, not the ones this shard takes.** A walk built in chunks
+    // resumes from a saved one and trains `STEPS` more, so the count a reader compares is the sum; the shard's own count is
+    // beside it, because two runs of one total can be cut into different shards and the cut is a fact about the run. Every
+    // other field is where it was, and the line is printed here rather than before the resume because the sum is not known
+    // until the saved walk has said what step it stopped at.
+    println!(
+        "HIER|alphabet {alphabet}|d {d}|max word {max_len}|words {}|eval words {}|window {window}|steps {}|rate {rate}|seed {seed}|weights {weights}|tied {tied}|this shard {steps}|measured",
+        words.len(),
+        eval_words.len(),
+        steps + step_offset,
+        weights = w_count,
+        tied = tied()
+    );
     println!(
         "INPUT|{}|bound {}|measured",
         if w.both { "the table and the point at 1 + e" } else if w.quad { "the point at 1 + e" } else if w.turned { "the turned point" } else { "the learned table" },
