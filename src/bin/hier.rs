@@ -58,7 +58,7 @@ macro_rules! knobs {
 
 knobs! {
     "CHARMASK" => "0", "CORPUS" => "", "CUT" => "", "D" => "16", "EVAL" => "", "EVAL_AT" => "",
-    "FOLD" => "0", "EVAL_CHARS" => "20000", "EVAL_OUT" => "", "FF" => "128", "GRADCHECK" => "", "GROUND_D" => "20", "INPUT" => "", "LAMBDA" => "0.0", "LOAD" => "",
+    "FOLD" => "0", "PLACEOFF" => "0", "CODEPLACE" => "0", "CODE5" => "0", "EVAL_CHARS" => "20000", "EVAL_OUT" => "", "FF" => "128", "GRADCHECK" => "", "GROUND_D" => "20", "INPUT" => "", "LAMBDA" => "0.0", "LOAD" => "",
     "MAXLEN" => "36", "UNKNOWN" => "1", "JEPA" => "0", "JEPA_DIST" => "", "JEPA_SHUFFLE" => "0", "LYAP" => "", "RESUME" => "", "VOLUME" => "", "JEPA_RATIO" => "0.10", "WR" => "0", "DESTINY_T" => "0.01", "PAIRS" => "", "PERTURB" => "", "PERTURB_IN" => "", "PROBE" => "", "QUANT" => "8", "QUANT_GRAN" => "",
     "QUANT_SCOPE" => "", "RATE" => "3e-4", "SAVE" => "", "SAY" => "", "SEED" => "11", "SOLVE" => "",
     "ALLOCS" => "", "HALLUC" => "", "CONF" => "", "ZEROS" => "", "BOOTS" => "0", "CALIB_CHARS" => "4000", "SOLVE_TARGET" => "", "SOLVE_WORDS" => "20000", "SPAN" => "12", "STEPS" => "0", "TIE" => "0", "TIEAVG" => "",
