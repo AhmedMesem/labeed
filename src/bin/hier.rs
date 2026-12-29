@@ -3112,6 +3112,19 @@ fn main() {
     let d = number("D");
     let max_len = number("MAXLEN");
     let steps = number("STEPS");
+    // **A probe does not train.** `TOPN` cuts an attention row to its `n` largest weights, and which `n` those are is a
+    // choice and not a function of the weights: the price of a run that sets it measures how many positions the model
+    // reads, which is what the knob is for. A walk that descended on it would descend on a function whose kept set moves
+    // under the gradient, so the run is refused rather than priced, and a probe's number can never be filed as a trained
+    // one. Refused and not labelled, because a word in a line of output is not a wall.
+    if number("TOPN") > 0 && steps > 0 {
+        eprintln!(
+            "TOPN {} with STEPS {}: the top-n cut is a probe and a probe does not train, so the run is refused",
+            number("TOPN"),
+            steps
+        );
+        std::process::exit(2);
+    }
     let rate = real("RATE");
     let seed = number("SEED") as u64;
     let window = number("WINDOW").max(2);
