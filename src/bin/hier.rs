@@ -148,6 +148,26 @@ fn gelu_back(v: f64) -> f64 {
     0.5 * (1.0 + t) + 0.5 * v * (1.0 - t * t) * d_inner
 }
 
+/// **The highest `n` positions and nothing else.** The attention is cut to its `n` largest weights and what is left is
+/// divided to one, so the price says what the model would pay if it could see only those. The `n` at which the price stops
+/// falling by more than a fortieth of a bit is the `n` the model actually uses.
+fn top_only(weights: &[f64], n: usize) -> Vec<f64> {
+    if n == 0 || n >= weights.len() {
+        return weights.to_vec();
+    }
+    let mut ranked: Vec<usize> = (0..weights.len()).collect();
+    ranked.sort_by(|a, b| weights[*b].partial_cmp(&weights[*a]).unwrap_or(std::cmp::Ordering::Equal));
+    let mut kept = vec![0.0f64; weights.len()];
+    for index in ranked.into_iter().take(n) {
+        kept[index] = weights[index];
+    }
+    let total: f64 = kept.iter().sum();
+    if total <= 0.0 {
+        return weights.to_vec();
+    }
+    kept.iter().map(|v| v / total).collect()
+}
+
 fn softmax(scores: &[f64]) -> Vec<f64> {
     let high = scores.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
     let exps: Vec<f64> = scores.iter().map(|s| (s - high).exp()).collect();
@@ -215,7 +235,9 @@ fn row_of(w: &Weights, symbol: usize, place: usize, d: usize, max_len: usize, bo
 
 /// How many words back the word level reads: twelve, the window the run trains on. Without a span the level read every
 /// word before it, which is quadratic in the length of the slice.
-const SPAN: usize = 12;
+fn span() -> usize {
+    number("SPAN", 12).max(1)
+}
 
 fn forward(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len: usize) -> Vec<Vec<f64>> {
     // **Each word's keys and values are built once.** They were rebuilt for every position that attended to them, which
@@ -233,17 +255,19 @@ fn forward(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len: usiz
         let keys: Vec<Vec<f64>> = rows.iter().map(|row| row_times(&w.wk1, row, d, d)).collect();
         let values: Vec<Vec<f64>> = rows.iter().map(|row| row_times(&w.wv1, row, d, d)).collect();
         let mut local = Vec::with_capacity(rows.len());
+        let window = number("CHARMASK", 0);
         for (t, row) in rows.iter().enumerate() {
             let query = row_times(&w.wq1, row, d, d);
-            let mut scores = Vec::with_capacity(t + 1);
-            for key in keys.iter().take(t + 1) {
+            let from = if window > 0 { t.saturating_sub(window - 1) } else { 0 };
+            let mut scores = Vec::with_capacity(t + 1 - from);
+            for key in keys[from..=t].iter() {
                 scores.push(query.iter().zip(key.iter()).map(|(a, b)| a * b).sum::<f64>() / (d as f64).sqrt());
             }
-            let weights = softmax(&scores);
+            let weights = top_only(&softmax(&scores), number("TOPN", 0));
             let mut mixed = vec![0.0f64; d];
-            for (j, weight) in weights.iter().enumerate() {
+            for (offset, weight) in weights.iter().enumerate() {
                 for k in 0..d {
-                    mixed[k] += weight * values[j][k];
+                    mixed[k] += weight * values[from + offset][k];
                 }
             }
             let projected = row_times(&w.wo1, &mixed, d, d);
@@ -269,7 +293,7 @@ fn forward(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len: usiz
     let mut context = vec![vec![0.0f64; d]; words.len()];
     for wi in 1..words.len() {
         let query = row_times(&w.wq2, &commit[wi], d, d);
-        let from = wi.saturating_sub(SPAN);
+        let from = wi.saturating_sub(span());
         let mut scores = Vec::with_capacity(wi - from);
         for previous in commit[from..wi].iter() {
             let key = row_times(&w.wk2, previous, d, d);
@@ -326,17 +350,19 @@ fn price_and_grads(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_l
         let t = position[i];
         let wi = word_of[i];
         let q = row_times(&w.wq1, &rows[i], d, d);
-        let mut scores = Vec::with_capacity(t + 1);
-        for j in 0..=t {
+        let window = number("CHARMASK", 0);
+        let from = if window > 0 { t.saturating_sub(window - 1) } else { 0 };
+        let mut scores = Vec::with_capacity(t + 1 - from);
+        for j in from..=t {
             let key = row_times(&w.wk1, &rows[start[wi] + j], d, d);
             scores.push(q.iter().zip(key.iter()).map(|(a, b)| a * b).sum::<f64>() / (d as f64).sqrt());
         }
         let a = softmax(&scores);
         let mut mixed = vec![0.0f64; d];
-        for j in 0..=t {
-            let value = row_times(&w.wv1, &rows[start[wi] + j], d, d);
+        for (offset, weight) in a.iter().enumerate() {
+            let value = row_times(&w.wv1, &rows[start[wi] + from + offset], d, d);
             for k in 0..d {
-                mixed[k] += a[j] * value[k];
+                mixed[k] += weight * value[k];
             }
         }
         let projected = row_times(&w.wo1, &mixed, d, d);
@@ -368,7 +394,7 @@ fn price_and_grads(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_l
             continue;
         }
         let q = row_times(&w.wq2, &commit[wi], d, d);
-        let from = wi.saturating_sub(SPAN);
+        let from = wi.saturating_sub(span());
         let mut scores = Vec::new();
         for previous in &commit[from..wi] {
             let key = row_times(&w.wk2, previous, d, d);
@@ -428,7 +454,7 @@ fn price_and_grads(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_l
     // The word level.
     let mut dcommit = vec![vec![0.0f64; d]; words.len()];
     for wi in 1..words.len() {
-        let from = wi.saturating_sub(SPAN);
+        let from = wi.saturating_sub(span());
         let mut mixed = vec![0.0f64; d];
         for (offset, weight) in beta[wi].iter().enumerate() {
             let wj = from + offset;
@@ -536,11 +562,13 @@ fn price_and_grads(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_l
     for i in 0..flat.len() {
         let t = position[i];
         let wi = word_of[i];
+        let window = number("CHARMASK", 0);
+        let from = if window > 0 { t.saturating_sub(window - 1) } else { 0 };
         let mut mixed = vec![0.0f64; d];
-        for j in 0..=t {
-            let value = row_times(&w.wv1, &rows[start[wi] + j], d, d);
+        for (offset, weight) in alpha[i].iter().enumerate() {
+            let value = row_times(&w.wv1, &rows[start[wi] + from + offset], d, d);
             for k in 0..d {
-                mixed[k] += alpha[i][j] * value[k];
+                mixed[k] += weight * value[k];
             }
         }
         for (a, delta) in dres[i].iter().enumerate() {
@@ -550,12 +578,13 @@ fn price_and_grads(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_l
         }
         let dmixed = row_times_t(&w.wo1, &dres[i], d, d);
         let q = row_times(&w.wq1, &rows[i], d, d);
-        let mut dalpha = vec![0.0f64; t + 1];
-        for j in 0..=t {
+        let mut dalpha = vec![0.0f64; t + 1 - from];
+        for (offset, slot) in dalpha.iter_mut().enumerate() {
+            let j = from + offset;
             let j_index = start[wi] + j;
             let value = row_times(&w.wv1, &rows[j_index], d, d);
-            dalpha[j] = dmixed.iter().zip(value.iter()).map(|(a, b)| a * b).sum();
-            let dv: Vec<f64> = (0..d).map(|k| alpha[i][j] * dmixed[k]).collect();
+            *slot = dmixed.iter().zip(value.iter()).map(|(a, b)| a * b).sum();
+            let dv: Vec<f64> = (0..d).map(|k| alpha[i][offset] * dmixed[k]).collect();
             for (a, delta) in dv.iter().enumerate() {
                 for k in 0..d {
                     grads.wv1[a * d + k] += delta * rows[j_index][k];
@@ -568,9 +597,10 @@ fn price_and_grads(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_l
         }
         let dot: f64 = alpha[i].iter().zip(dalpha.iter()).map(|(a, b)| a * b).sum();
         let mut dq = vec![0.0f64; d];
-        for j in 0..=t {
+        for (offset, slot) in dalpha.iter().enumerate() {
+            let j = from + offset;
             let j_index = start[wi] + j;
-            let ds = alpha[i][j] * (dalpha[j] - dot);
+            let ds = alpha[i][offset] * (slot - dot);
             let key = row_times(&w.wk1, &rows[j_index], d, d);
             for k in 0..d {
                 dq[k] += ds * key[k] / (d as f64).sqrt();
@@ -654,6 +684,27 @@ fn price(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len: usize)
 
 /// The weights as little-endian `f64` behind a header of the three numbers that say the shape, so a probe can read a walk
 /// back without repeating it.
+/// Read a walk back from the file `save_weights` wrote, so a price can be read again without repeating the walk.
+fn load_weights(path: &str, w: &mut Weights) -> Result<(), String> {
+    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    if bytes.len() < 24 {
+        return Err("the file is shorter than its header".to_string());
+    }
+    let mut at = 24usize;
+    for field in w.fields_mut() {
+        for value in field.iter_mut() {
+            if at + 8 > bytes.len() {
+                return Err("the state ends before the weights do".to_string());
+            }
+            let mut eight = [0u8; 8];
+            eight.copy_from_slice(&bytes[at..at + 8]);
+            *value = f64::from_le_bytes(eight);
+            at += 8;
+        }
+    }
+    Ok(())
+}
+
 fn save_weights(path: &str, w: &mut Weights, alphabet: usize, d: usize, max_len: usize) -> std::io::Result<()> {
     let mut bytes: Vec<u8> = Vec::new();
     for value in [alphabet as u64, d as u64, max_len as u64] {
@@ -928,6 +979,15 @@ fn main() {
                 bits / counted.max(1) as f64,
                 began.elapsed().as_secs_f64()
             );
+        }
+    }
+    if let Ok(path) = std::env::var("LOAD") {
+        match load_weights(&path, &mut w) {
+            Ok(()) => println!("LOAD|{path}|the weights read back|measured"),
+            Err(reason) => {
+                eprintln!("LOAD|{path}: {reason}");
+                std::process::exit(2);
+            }
         }
     }
     if let Ok(text) = std::env::var("PERTURB") {
