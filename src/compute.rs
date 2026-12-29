@@ -142,13 +142,50 @@ fn parallel<T: Send>(data: &mut [T], per_piece: usize, work: impl Fn(usize, &mut
 // The two primitives.
 // ---------------------------------------------------------------------------------------------------------------
 
-/// `sum_k a[k] * b[k]`, accumulated in `k` order.
-pub fn dot(a: &[f64], b: &[f64]) -> f64 {
-    let mut total = 0.0f64;
-    for (x, y) in a.iter().zip(b.iter()) {
-        total += x * y;
+
+/// **A sum taken in four partial sums.** The processor adds on four units and a dependent chain waits for every add; four
+/// chains over `k` in steps of four cost a quarter of the depth and the two adds that put them back together. The value is
+/// no longer the bit one chain gave - the owner traded that for the speed - and what moves is the last bits of the rounding.
+#[inline]
+fn sum4(values: &[f64]) -> f64 {
+    let mut p = [0.0f64; 4];
+    let mut i = 0;
+    while i + 4 <= values.len() {
+        p[0] += values[i];
+        p[1] += values[i + 1];
+        p[2] += values[i + 2];
+        p[3] += values[i + 3];
+        i += 4;
     }
-    total
+    while i < values.len() {
+        p[0] += values[i];
+        i += 1;
+    }
+    (p[0] + p[1]) + (p[2] + p[3])
+}
+
+/// `sum_k a[k] * b[k]`, in four partial sums added at the end.
+pub fn dot(a: &[f64], b: &[f64]) -> f64 {
+    #[cfg(target_arch = "x86_64")]
+    if avx2() {
+        // SAFETY: `avx2()` answered that this machine has the instruction set.
+        return unsafe { avx2_dot(a, b) };
+    }
+    let n = a.len().min(b.len());
+    let mut p = [0.0f64; 4];
+    let mut i = 0;
+    while i + 4 <= n {
+        p[0] += a[i] * b[i];
+        p[1] += a[i + 1] * b[i + 1];
+        p[2] += a[i + 2] * b[i + 2];
+        p[3] += a[i + 3] * b[i + 3];
+        i += 4;
+    }
+    while i < n {
+        p[0] += a[i] * b[i];
+        i += 1;
+    }
+    (p[0] + p[1]) + (p[2] + p[3])
 }
 
 /// `y[k] += a * x[k]`.
@@ -220,46 +257,101 @@ pub trait Repr: Sync {
     fn axpy(&self, row: usize, inn: usize, a: f64, y: &mut [f64]);
 }
 
+
+/// **Four rows against one vector, four lanes a row.** The multiply and the add are the vector's own; the lanes are four
+/// independent partial sums and they are added together at the end, which is the whole of the reordering.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn avx2_dots4(w: &[f64], base: [usize; 4], inn: usize, x: &[f64], out: &mut [f64; 4]) {
+    use std::arch::x86_64::*;
+    // SAFETY: every load below is inside `w` and `x`: `base[j] + inn` is the row and `inn` is the vector's length.
+    unsafe {
+        let mut acc = [_mm256_setzero_pd(), _mm256_setzero_pd(), _mm256_setzero_pd(), _mm256_setzero_pd()];
+        let mut k = 0;
+        while k + 4 <= inn {
+            let xv = _mm256_loadu_pd(x.as_ptr().add(k));
+            let mut j = 0;
+            while j < 4 {
+                let wv = _mm256_loadu_pd(w.as_ptr().add(base[j] + k));
+                acc[j] = _mm256_add_pd(acc[j], _mm256_mul_pd(wv, xv));
+                j += 1;
+            }
+            k += 4;
+        }
+        let mut j = 0;
+        while j < 4 {
+            let mut lanes = [0.0f64; 4];
+            _mm256_storeu_pd(lanes.as_mut_ptr(), acc[j]);
+            let mut total = (lanes[0] + lanes[1]) + (lanes[2] + lanes[3]);
+            let mut tail = k;
+            while tail < inn {
+                total += w[base[j] + tail] * x[tail];
+                tail += 1;
+            }
+            out[j] = total;
+            j += 1;
+        }
+    }
+}
+
+/// One row against one vector, four lanes, added at the end.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn avx2_dot(w: &[f64], x: &[f64]) -> f64 {
+    use std::arch::x86_64::*;
+    let n = w.len().min(x.len());
+    let mut acc = _mm256_setzero_pd();
+    let mut k = 0;
+    // SAFETY: the loads stay inside `w` and `x` for `k + 4 <= n`.
+    unsafe {
+        while k + 4 <= n {
+            let wv = _mm256_loadu_pd(w.as_ptr().add(k));
+            let xv = _mm256_loadu_pd(x.as_ptr().add(k));
+            acc = _mm256_add_pd(acc, _mm256_mul_pd(wv, xv));
+            k += 4;
+        }
+    }
+    let mut lanes = [0.0f64; 4];
+    // SAFETY: `lanes` is four numbers and the register holds four.
+    unsafe {
+        _mm256_storeu_pd(lanes.as_mut_ptr(), acc);
+    }
+    let mut total = (lanes[0] + lanes[1]) + (lanes[2] + lanes[3]);
+    while k < n {
+        total += w[k] * x[k];
+        k += 1;
+    }
+    total
+}
+
 /// The 64-bit arm: the weights are the array they always were.
 pub struct Floats<'a>(pub &'a [f64]);
 
 impl Repr for Floats<'_> {
     fn dots4(&self, rows: [usize; 4], inn: usize, x: &[f64], out: &mut [f64; 4]) {
-        let w = self.0;
-        let base = [rows[0] * inn, rows[1] * inn, rows[2] * inn, rows[3] * inn];
-        let r0 = &w[base[0]..base[0] + inn];
-        let r1 = &w[base[1]..base[1] + inn];
-        let r2 = &w[base[2]..base[2] + inn];
-        let r3 = &w[base[3]..base[3] + inn];
-        let mut a = 0.0f64;
-        let mut b = 0.0f64;
-        let mut c = 0.0f64;
-        let mut d = 0.0f64;
-        // The four rows are walked as four iterators zipped with the vector, so the compiler has no index to check and
-        // no bound to re-derive: the four chains are the whole loop.
-        for ((((w0, w1), w2), w3), xk) in r0
-            .iter()
-            .zip(r1.iter())
-            .zip(r2.iter())
-            .zip(r3.iter())
-            .zip(x.iter())
-        {
-            let xk = *xk;
-            a += *w0 * xk;
-            b += *w1 * xk;
-            c += *w2 * xk;
-            d += *w3 * xk;
+        // Four rows in one pass, each accumulated four numbers at a time: the four lanes are the four partial sums, and the
+        // order inside a row is the row's own order cut in four and put back, which the owner traded for the speed.
+        #[cfg(target_arch = "x86_64")]
+        if avx2() {
+            // SAFETY: `avx2()` answered that this machine has the instruction set.
+            unsafe {
+                avx2_dots4(self.0, [rows[0] * inn, rows[1] * inn, rows[2] * inn, rows[3] * inn], inn, x, out);
+            }
+            return;
         }
-        *out = [a, b, c, d];
+        for (j, row) in rows.iter().enumerate() {
+            out[j] = dot(&self.0[row * inn..row * inn + inn], x);
+        }
     }
 
     fn dot(&self, row: usize, inn: usize, x: &[f64]) -> f64 {
         let w = &self.0[row * inn..row * inn + inn];
-        let mut total = 0.0f64;
-        for (a, b) in w.iter().zip(x.iter()) {
-            total += a * b;
+        #[cfg(target_arch = "x86_64")]
+        if avx2() {
+            // SAFETY: `avx2()` answered that this machine has the instruction set.
+            return unsafe { avx2_dot(w, x) };
         }
-        total
+        dot(w, x)
     }
 
     fn axpy(&self, row: usize, inn: usize, a: f64, y: &mut [f64]) {
@@ -366,11 +458,12 @@ pub fn softmax(row: &mut [f64]) -> (f64, f64) {
             top = *value;
         }
     }
-    let mut total = 0.0f64;
-    for value in row.iter_mut() {
+    let mut p = [0.0f64; 4];
+    for (i, value) in row.iter_mut().enumerate() {
         *value = (*value - top).exp();
-        total += *value;
+        p[i % 4] += *value;
     }
+    let total = (p[0] + p[1]) + (p[2] + p[3]);
     for value in row.iter_mut() {
         *value /= total;
     }
@@ -387,16 +480,20 @@ pub struct Norm {
 
 pub fn norm_forward(x: &[f64], gain: &[f64], shift: &[f64], eps: f64) -> Norm {
     let n = x.len() as f64;
-    let mut sum = 0.0f64;
-    for value in x.iter() {
-        sum += *value;
+    let mean = sum4(x) / n;
+    let mut p = [0.0f64; 4];
+    let mut i = 0;
+    while i + 4 <= x.len() {
+        for (j, at) in (i..i + 4).enumerate() {
+            p[j] += (x[at] - mean) * (x[at] - mean);
+        }
+        i += 4;
     }
-    let mean = sum / n;
-    let mut spread = 0.0f64;
-    for value in x.iter() {
-        spread += (*value - mean) * (*value - mean);
+    while i < x.len() {
+        p[0] += (x[i] - mean) * (x[i] - mean);
+        i += 1;
     }
-    let var = spread / n;
+    let var = ((p[0] + p[1]) + (p[2] + p[3])) / n;
     let inv = 1.0 / (var + eps).sqrt();
     let out: Vec<f64> = x
         .iter()
