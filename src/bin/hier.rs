@@ -52,6 +52,7 @@ struct Weights {
     lift: Vec<f64>,    // d * 4, the projection of a turned point onto the width, used when the point is the input
     turned: bool,      // the input is the point of the symbol turned by its place in the word
     quad: bool,        // the input is the point at `1 + e`, the place times the first coordinate as the fourth number
+    both: bool,        // the table and the point at `1 + e` together
     bound: i64,        // the lattice the alphabet sits on
     pos: Vec<f64>,     // max_len * d, the position inside the word
     wq1: Vec<f64>,
@@ -73,6 +74,7 @@ impl Weights {
             lift: vec![0.0; d * 4],
             turned: false,
             quad: false,
+            both: false,
             bound: 0,
             pos: vec![0.0; max_len * d],
             wq1: vec![0.0; d * d],
@@ -164,6 +166,38 @@ fn turned_point(symbol: usize, place: usize, bound: i64) -> [f64; 4] {
 
 /// The row the model reads at one place of a word: the learned table, or the turned point projected onto the width.
 fn row_of(w: &Weights, symbol: usize, place: usize, d: usize, max_len: usize, bound: i64) -> Vec<f64> {
+    if w.both {
+        // The learned table and the geometric point together: the row is the table's row plus the projection of the point
+        // at `1 + e`, so the geometry can only add to what the table already carries.
+        let side = bound + 1;
+        let half = bound / 2;
+        let a = ((symbol as i64 / side) - half) as f64;
+        let b = ((symbol as i64 % side) - half) as f64;
+        let point = [a, b, a * a + a * b + b * b, place as f64 * a];
+        return (0..d)
+            .map(|k| {
+                w.embed[symbol * d + k]
+                    + w.pos[place.min(max_len - 1) * d + k]
+                    + (0..4).map(|m| w.lift[k * 4 + m] * point[m]).sum::<f64>()
+            })
+            .collect();
+    }
+    if w.both {
+        // The learned table and the geometric point together: the row is the table's row plus the projection of the point
+        // at `1 + e`, so the geometry can only add to what the table already carries.
+        let side = bound + 1;
+        let half = bound / 2;
+        let a = ((symbol as i64 / side) - half) as f64;
+        let b = ((symbol as i64 % side) - half) as f64;
+        let point = [a, b, a * a + a * b + b * b, place as f64 * a];
+        return (0..d)
+            .map(|k| {
+                w.embed[symbol * d + k]
+                    + w.pos[place.min(max_len - 1) * d + k]
+                    + (0..4).map(|m| w.lift[k * 4 + m] * point[m]).sum::<f64>()
+            })
+            .collect();
+    }
     if w.quad {
         // The character at `1 + e` with `e*e = 0`: the fourth number is the place times the first coordinate, so the sum
         // over a word's places is the word's own fourth number and no place sees a character after it.
@@ -516,10 +550,10 @@ fn price_and_grads(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_l
         }
     }
     for i in 0..flat.len() {
-        if w.turned || w.quad {
+        if w.turned || w.quad || w.both {
             // The input row is the projection of the point, so the gradient lands on the projection and not on a table the
             // input does not read.
-            let point = if w.quad {
+            let point = if w.quad || w.both {
                 let side = w.bound + 1;
                 let half = w.bound / 2;
                 let a = ((flat[i] as i64 / side) - half) as f64;
@@ -535,6 +569,14 @@ fn price_and_grads(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_l
                 }
             }
         } else {
+            for k in 0..d {
+                grads.embed[flat[i] * d + k] += drow[i][k] + dout[i][k];
+                grads.pos[position[i].min(max_len - 1) * d + k] += drow[i][k] + dout[i][k];
+            }
+        }
+        if w.both {
+            // The table's path is graded above only when the table is the input; with both, the same total feeds the table
+            // and the projection.
             for k in 0..d {
                 grads.embed[flat[i] * d + k] += drow[i][k] + dout[i][k];
                 grads.pos[position[i].min(max_len - 1) * d + k] += drow[i][k] + dout[i][k];
@@ -739,6 +781,7 @@ fn main() {
     let mut w = Weights::seeded(seed, alphabet, d, max_len);
     w.turned = std::env::var("INPUT").map(|v| v == "point").unwrap_or(false);
     w.quad = std::env::var("INPUT").map(|v| v == "quad").unwrap_or(false);
+    w.both = std::env::var("INPUT").map(|v| v == "both").unwrap_or(false);
     w.bound = {
         let area = alphabet as f64 * 3f64.sqrt() / 2.0;
         let radius = (area / std::f64::consts::PI).sqrt();
@@ -747,7 +790,7 @@ fn main() {
     };
     println!(
         "INPUT|{}|bound {}|measured",
-        if w.quad { "the point at 1 + e" } else if w.turned { "the turned point" } else { "the learned table" },
+        if w.both { "the table and the point at 1 + e" } else if w.quad { "the point at 1 + e" } else if w.turned { "the turned point" } else { "the learned table" },
         w.bound
     );
     let mut first = Weights::zeros(alphabet, d, max_len);
@@ -772,6 +815,7 @@ fn main() {
             let mut probe = Weights::zeros(alphabet, d, max_len);
             probe.turned = w.turned;
             probe.quad = w.quad;
+            probe.both = w.both;
             probe.bound = w.bound;
             for (to, from) in probe.fields_mut().iter_mut().zip(w.fields_mut().iter_mut()) {
                 to.copy_from_slice(from);
