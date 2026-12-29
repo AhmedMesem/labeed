@@ -4228,3 +4228,21 @@ discount to be taken. The number this record prices with is `f64`'s: **103.2** b
 
 This entry replaces the four-byte, every-position form it carried first. No measured number changes here; what changes is
 the price those numbers are read through.
+
+## 146 - SHARE is closed: the price went up and the gain sits inside its own sign
+
+`SHARE` was the one decision the read term moved upward. It shares the attention matrices of the two levels: 1,600 cells,
+0.0107 bits a position at eight bits a cell and **0.1379** at the price the read now carries (1,600 · 8.617e-5 at
+`N = 1,192,559`).
+
+The gain it was waiting on is measured on two seeds: **+0.0064** on seed 11 and **-0.0263** on seed 12, mean **-0.0100**
+with a spread of **0.0231**, and the sign is not the same on the two. So the best case for the arm is 0.0100 against a
+price of 0.1379 - **14 times** the gain it can have, and more than three spreads from zero.
+
+A price that goes up closes a decision and does not queue it. `SHARE` is **rejected**, and it is closed here rather than
+left on a list of things still to measure.
+
+The rule this entry writes down: when a price rises the verdict moves toward refusal. A decision whose cost grew does not
+become more interesting, it becomes less affordable, and the gain it would need is larger than the one it was waiting on.
+
+No measured number changes here. The entry reads the two that exist against the price they are paid at now.
