@@ -388,11 +388,20 @@ pub fn backoff_price(
     // **The ground at the window this arm reads.** `CLEAN=1` prices only the positions whose `order`-symbol context is
     // absent from the learning text: a context the counts have already read is a position the counts cannot be wrong
     // about for a reason that is the counts' own, and the block's ground is already cleaned the same way.
+    // **The window the clean set is counted at is its own.** `CLEAN` used the order being priced, so a unigram was priced
+    // on the positions whose one-symbol context was new and a seven-rank mixture on the positions whose seven-symbol
+    // context was new: two different sets, and a unigram compared with the transformer on them is a comparison of two
+    // grounds. `CLEAN_ORDER` is the window of the set, seven unless it is said otherwise, and the order being priced is
+    // free to be anything.
+    let clean_order: usize = std::env::var("CLEAN_ORDER")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(order);
     let clean: Option<std::collections::HashSet<u64>> = if std::env::var("CLEAN").is_ok() {
         let mut seen = std::collections::HashSet::new();
-        if train.len() >= order {
-            for start in 0..=train.len() - order {
-                seen.insert(key(&train[start..start + order]));
+        if train.len() >= clean_order {
+            for start in 0..=train.len() - clean_order {
+                seen.insert(key(&train[start..start + clean_order]));
             }
         }
         Some(seen)
@@ -405,7 +414,11 @@ pub fn backoff_price(
             // **The context, and not the answer.** The slice ended at `at` and so carried the symbol being priced into
             // the test of whether its context was seen: a context seen two hundred times in the training text counted as
             // unseen the moment the symbol after it changed, and `CLEAN=1` priced the very positions it exists to skip.
-            Some(seen) => match held[at - order..at]
+            // **A position without a whole window is not priced.** The loop starts at the order being priced, which can be
+            // smaller than the window the clean set is counted at: `at - clean_order` underflowed and the run panicked on
+            // the first position. A position with no clean window behind it is not a position the filter can pass.
+            Some(_) if at < clean_order => false,
+            Some(seen) => match held[at - clean_order..at]
                 .iter()
                 .copied()
                 .collect::<Option<Vec<u32>>>()
@@ -990,7 +1003,10 @@ pub fn learn() {
     // the counts are the corpus's own, the only variables are the `n` weights, and `BYTES=1` counts the files' bytes instead
     // of their characters so the price is on the same unit as a byte-level reference.
     if let Ok(order_text) = std::env::var("BACKOFF") {
-        let order: usize = order_text.parse().unwrap_or(5).max(2);
+        // **The first order is the unigram.** `max(2)` refused `BACKOFF=1`, so the floor of the ladder could not be
+        // priced on the same positions as the rest of it, and a model compared with a bigram has to be compared with the
+        // unigram behind it too. One rank is a whole distribution: the unigram with its own smoothing.
+        let order: usize = order_text.parse().unwrap_or(5).max(1);
         let as_bytes = std::env::var("BYTES").is_ok();
         // **The key has to fit.** Nine ranks over a byte alphabet is `257^9`, past a `u64`: the packing wrapped in release and
         // two different contexts shared a key. The run refuses the order instead.
