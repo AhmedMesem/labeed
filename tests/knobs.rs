@@ -108,6 +108,7 @@ fn value_of(key: &str) -> Option<&'static str> {
         "LEAK" => "1",
         "CALLS" => "1",
         "AGREE" => "1",
+        "CHARACROSS" => "4",
         "FFSTAT" => "1",
         "FFTOPK" => "2",
         "LOWRANK" => "2",
