@@ -4085,3 +4085,14 @@ is a start and not a floor. **The ground is the alphabet the run prints and its 
 **The evaluation slice is not the alphabet.** `EVAL_CHARS=8000` on the 116-symbol text holds 61 of its 116 symbols, with 1
 to 1379 positions a symbol; on the 255-symbol ground it holds 73 of 255. A price on such a slice is a price on a skewed
 part of the alphabet, and two runs with different slices are two grounds however equal their alphabets are.
+
+## 141 - the window of four points loses, and it is still in the code with the default that lost
+
+**Measured, one text and one slice:** the lift reading four points instead of one costs **0.58 bits** - 4.12 at `WINDOW=1`
+and 4.70 at `WINDOW=4`, same seed, same 3584 positions, same 1500 steps - and the rank of the symbol space reads 63 at four
+against 64 at one. **Why:** the attention already reads every position before this one, so a window on the input row adds
+weights and not information.
+
+**The state of the code is worse than the number.** `WINDOW` defaults to four in `src/bin/transformer/mod.rs`, which is the
+value that lost: every run on `main` is running the arm this measurement closed. The removal was written, measured against
+and then never pushed, so it comes out in a commit of its own and not by a default moved back to one.
