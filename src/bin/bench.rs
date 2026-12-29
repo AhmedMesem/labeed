@@ -10,6 +10,8 @@
 use std::hint::black_box;
 use std::time::Instant;
 
+use rutrix::compute::{Floats, dot, matvec};
+
 /// **Multiply-adds per second**, over the same shape the model's matrices have: rows of `d` and a matrix of `rows` of them.
 fn macs(d: usize, rows: usize, rounds: usize) -> f64 {
     let weights: Vec<f64> = (0..rows * d).map(|at| ((at % 17) as f64 - 8.0) / 8.0).collect();
@@ -46,6 +48,40 @@ fn bytes(size: usize, rounds: usize) -> f64 {
     (rounds as f64 * size as f64) / seconds
 }
 
+
+/// **The primitive every matrix here is read with**: one row of `d` weights against one vector, which is the call the
+/// attention makes and the one `dot` answers. The rate is in multiply-adds a second, the same unit as `macs`.
+fn dots(d: usize, rows: usize, rounds: usize) -> f64 {
+    let weights: Vec<f64> = (0..rows * d).map(|at| ((at % 17) as f64 - 8.0) / 8.0).collect();
+    let vector: Vec<f64> = (0..d).map(|at| ((at % 5) as f64 - 2.0) / 4.0).collect();
+    let began = Instant::now();
+    let mut carried = 0.0f64;
+    for _ in 0..rounds {
+        for row in 0..rows {
+            carried += dot(&weights[row * d..row * d + d], &vector);
+        }
+    }
+    let seconds = began.elapsed().as_secs_f64();
+    black_box(carried);
+    (rounds as f64 * rows as f64 * d as f64) / seconds
+}
+
+/// **The product the step calls**: one position, `out` rows of `inn` weights and a bias, which is the shape the two-level
+/// model reads a symbol through. Every row of the matrix is read once, as the model reads it.
+fn products(inn: usize, out: usize, rounds: usize) -> f64 {
+    let weights: Vec<f64> = (0..out * inn).map(|at| ((at % 17) as f64 - 8.0) / 8.0).collect();
+    let vector: Vec<f64> = (0..inn).map(|at| ((at % 5) as f64 - 2.0) / 4.0).collect();
+    let bias: Vec<f64> = (0..out).map(|at| ((at % 3) as f64 - 1.0) / 4.0).collect();
+    let mut y = vec![0.0f64; out];
+    let began = Instant::now();
+    for _ in 0..rounds {
+        matvec(&Floats(&weights), &vector, 1, inn, out, &mut y, Some(&bias));
+    }
+    let seconds = began.elapsed().as_secs_f64();
+    black_box(&y);
+    (rounds as f64 * inn as f64 * out as f64) / seconds
+}
+
 fn main() {
     let d: usize = std::env::var("D").ok().and_then(|v| v.parse().ok()).unwrap_or(20);
     let size: usize = std::env::var("BYTES").ok().and_then(|v| v.parse().ok()).unwrap_or(44_432);
@@ -65,6 +101,27 @@ fn main() {
         let m = mean(values);
         (values.iter().map(|v| (v - m) * (v - m)).sum::<f64>() / (values.len() as f64 - 1.0)).sqrt()
     };
+    // The two calls the model's own work is made of, in the same units: multiply-adds a second. `DOT` is one row against a
+    // vector and `PRODUCT` is one position through a matrix, which is what a step does a few hundred times.
+    let shapes: [(usize, usize); 2] = [(d, 4096), (d, 16384)];
+    for (inn, rows) in shapes {
+        let rates: Vec<f64> = (0..repeats).map(|_| dots(inn, rows, rounds)).collect();
+        let best = rates.iter().cloned().fold(0.0f64, f64::max);
+        println!(
+            "DOT|d {inn}|rows {rows}|rounds {rounds}|best {best:.0}|mean {:.0} +- {:.0}|mac per second|measured",
+            mean(&rates),
+            spread(&rates)
+        );
+    }
+    for (inn, out) in [(d, 120usize), (d, 224)] {
+        let rates: Vec<f64> = (0..repeats).map(|_| products(inn, out, rounds)).collect();
+        let best = rates.iter().cloned().fold(0.0f64, f64::max);
+        println!(
+            "PRODUCT|inn {inn}|out {out}|rounds {rounds}|best {best:.0}|mean {:.0} +- {:.0}|mac per second|measured",
+            mean(&rates),
+            spread(&rates)
+        );
+    }
     let (mac, byte) = (mean(&mac_rates), mean(&byte_rates));
     println!(
         "RHO|mac per second {mac:.0} +- {:.0}|bytes per second {byte:.0} +- {:.0}|rho {:.4} +- {:.4}|buffer {size} bytes|measured",
