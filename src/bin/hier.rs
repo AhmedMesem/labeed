@@ -3249,8 +3249,9 @@ fn main() {
         if extent % 2 == 0 { extent.max(2) } else { (extent + 1).max(2) }
     };
     // **A walk picked up where an earlier chunk left it.** `LOAD` prices a saved walk after the run; `RESUME` starts the run
-    // from one, so a walk longer than a single session can be built in chunks. The optimiser's moments are not carried, so
-    // each chunk restarts Adam - the same for every arm compared, and said out loud rather than hidden.
+    // from one, so a walk longer than a single session can be built in chunks. The optimiser's moments, its step and the
+    // text cursor are carried beside the walk as `<path>.opt`, so a chunk that resumes continues the same Adam and not a
+    // fresh one: a walk cut in two is the same walk, and `tests/resume.rs` holds the two files against each other.
     let mut first = Weights::zeros(alphabet, d, max_len);
     let mut second = Weights::zeros(alphabet, d, max_len);
     let mut step_offset = 0usize;
