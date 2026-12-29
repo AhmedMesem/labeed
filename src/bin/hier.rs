@@ -1309,16 +1309,25 @@ fn main() {
     // reads the whole file, said out loud.
     let train_chars = number("TRAIN_CHARS", 4000000);
     let eval_chars = number("EVAL_CHARS", 20000);
-    let (train_text, symbols) = learning_slice(&corpus_path, train_chars);
+    let (train_text, mut symbols) = learning_slice(&corpus_path, train_chars);
     let eval_text: String = std::fs::read_to_string(&eval_path).unwrap_or_else(|e| {
         eprintln!("{eval_path}: {e}");
         std::process::exit(2);
     });
     let eval_text: String = eval_text.chars().take(eval_chars).collect();
+    // **The unknown symbol is a class, and a class costs bits.** On a closed text - every character in the slice is in the
+    // alphabet - the class can never be right and the softmax still spends on it, so `UNKNOWN=0` leaves it out and the
+    // alphabet is exactly the characters the text carries. A character that is not in a closed alphabet falls to the space,
+    // which is said here rather than panicking on an index.
+    let closed = number("UNKNOWN", 1) == 0;
+    if !closed {
+        symbols.push('\u{fffd}');
+    }
     let alphabet = symbols.len();
     let unknown = alphabet - 1;
     let space = symbols.iter().position(|c| *c == ' ').unwrap_or(0);
-    let code = |c: char| symbols.iter().position(|s| *s == c).unwrap_or(unknown);
+    let fallback = if closed { space } else { unknown };
+    let code = |c: char| symbols.iter().position(|s| *s == c).unwrap_or(fallback);
     let codes: Vec<usize> = train_text.chars().map(code).collect();
     let eval_codes: Vec<usize> = eval_text.chars().map(code).collect();
     let words = segment(&codes, space, max_len);
