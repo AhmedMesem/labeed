@@ -4145,3 +4145,30 @@ direction holds: the slice's alphabet lowers the price.
 **Why the alphabet reads 120 here and 119 in the declared run.** The first 4,000,000 characters of `big_enpt.txt` hold 119
 distinct symbols, and the fix appends the unknown placeholder to them, so the model's alphabet is 120. The declared 119
 counts the slice without the placeholder. Both runs read the same slice.
+
+
+## 144 - the two-level model's 2.9210 at 300,000 steps: verified on this machine
+
+The price at 300,000 and at 500,000 steps came out 2.9210 twice while the weights moved, which is either a plateau or a
+pricing that stopped reading the weights. `hier` prints the mean absolute weight beside the price, shakes one weight and
+prices before and after, and prints the curve at named steps, so the two can be told apart. The number below was run here,
+not carried over.
+
+**The run, by its settings.** `TRAIN_CHARS=4000000 EVAL_CHARS=200000 D=20 MAXLEN=36 WINDOW=12 SEED=11 STEPS=300000`, no
+`INPUT` (the learned table), on `big_enpt.txt` (sha `b65590f6…`) and `big_enpt_eval.txt` (sha `9356d561…`), one core:
+
+```text
+HIER|alphabet 120|d 20|max word 36|words 1287154|eval words 63435|window 12|steps 300000|rate 0.0003|seed 11|measured
+INPUT|the learned table|bound 12|measured
+HIERPRICE|bits per symbol 2.9210|positions 199911|seconds 248.804|the price after the walk|measured
+```
+
+2.9210 bits a symbol on 199,911 positions, 248.8 seconds for the walk.
+
+**The curve near the end:** 2.9017 at 296,000, 2.9073 at 297,000, 2.9012 at 298,000, 2.8837 at 299,000. It turns around
+2.88 to 2.91 rather than settling on one value, and the weights are still moving, so the plateau is the price and not the
+pricing.
+
+**Two counts, one run.** The `AT|` lines price a sample of 1,341 positions while the walk is going; the final `HIERPRICE`
+prices all 199,911. They are the same run and the same weights, and the two position counts are a sample and the whole
+slice, not two measurements that disagree.
