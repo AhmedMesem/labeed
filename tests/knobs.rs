@@ -14,10 +14,10 @@ const SOURCE: &str = "src/bin/transformer/mod.rs";
 /// out of here fails the first test below. It lives beside the test and not in the binary because a list nothing in the
 /// run reads is a list the run would carry for the compiler to warn about; the check is the same either way, and the
 /// first test is what keeps the two in step.
-const KNOBS: [&str; 25] = [
-    "ALPHABET", "BATCH", "CLEAN", "CLEAN_ORDER", "CORPUS", "D", "EVAL", "EVAL_CHARS", "EVAL_EVERY", "FF", "GEN",
-    "GRADCHECK", "HEADS", "LAYERS", "LOAD", "PRICE", "PROMPT", "SAMPLE", "SAVE", "SCHEDULE_STEPS", "SEED", "SEQ",
-    "STEPS", "TRAIN_CHARS", "WARM",
+const KNOBS: [&str; 33] = [
+    "ALPHABET", "BATCH", "CALIB", "CLEAN", "CLEAN_ORDER", "CORPUS", "D", "DIAG", "EMA_N", "EVAL", "EVAL_CHARS",
+    "EVAL_EVERY", "FF", "GEN", "GRADCHECK", "HEADS", "LAYERS", "LOAD", "MASK", "NOISE", "PRICE", "PROBE", "PROMPT",
+    "RARE", "SAMPLE", "SAVE", "SCHEDULE_STEPS", "SEED", "SEQ", "STEPS", "TRAIN_CHARS", "TRAIN_NOISE", "WARM",
 ];
 
 /// The list above, as a set.
@@ -58,7 +58,13 @@ fn value_of(key: &str) -> Option<&'static str> {
         "CORPUS" | "EVAL" => return None,
         "ALPHABET" => "8",
         "BATCH" => "2",
-        "CLEAN" | "GRADCHECK" | "PRICE" | "PROMPT" => "1",
+        "CALIB" | "DIAG" | "GRADCHECK" | "PRICE" | "PROMPT" => "1",
+        "CLEAN" => "1",
+        "EMA_N" => "2",
+        "MASK" => "2",
+        "NOISE" | "TRAIN_NOISE" => "0.01",
+        "PROBE" => "data/probe-pairs.tsv",
+        "RARE" => "2",
         "CLEAN_ORDER" => "2",
         "D" => "8",
         "EVAL_CHARS" => "256",
