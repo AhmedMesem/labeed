@@ -68,6 +68,7 @@ knobs! {
     "FFTOPK" => "0", "LOWRANK" => "", "PRUNE" => "", "BLOCK" => "16", "ALLOCS" => "", "HALLUC" => "", "CONF" => "", "ZEROS" => "", "BOOTS" => "0", "CALIB_CHARS" => "4000", "SOLVE_TARGET" => "", "SOLVE_WORDS" => "20000", "SPAN" => "12", "STEPS" => "0", "TIE" => "0", "TIEAVG" => "",
     "TOPN" => "0", "TRAIN_CHARS" => "4000000", "TRAIN_OUT" => "", "WINDOW" => "8", "TEMPERATURE" => "1.2", "BLOCKS" => "0",
     "SHARE" => "0", "CONV" => "0", "GATE" => "0", "LEAK" => "0", "CALLS" => "0",
+    "SHA_TRAIN" => "", "SHA_EVAL" => "",
 }
 
 /// **A count from the environment, or the value its declaration names.**
@@ -3973,7 +3974,7 @@ fn unk() {
             }
         }
     }
-    counts.sort_by(|a, b| b.1.cmp(&a.1));
+    counts.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
     let share = out as f64 / positions.max(1) as f64;
     println!(
         "SLICE|train {corpus_path}|train_chars {train_chars}|eval {eval_path}|eval_chars {eval_chars}|maxlen {max_len}|unknown {unknown}|alphabet {alphabet}|real symbols {real}|priced positions {positions}|measured",
