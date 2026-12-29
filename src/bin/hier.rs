@@ -61,6 +61,23 @@ struct Weights {
     head: Vec<f64>,
 }
 
+/// **How many numbers the model carries.** Printed with every arm, so a price and its V are read off the same
+/// run and never taken from another ground.
+fn weight_count(w: &Weights) -> usize {
+    let _ = w;
+    w.embed.len() + w.lift.len() + w.pos.len() + w.wq1.len() + w.wk1.len() + w.wv1.len()
+        + w.wo1.len() + w.wc.len() + w.w1.len() + w.c1.len() + w.w2.len() + w.c2.len()
+        + w.wq2.len() + w.wk2.len() + w.wv2.len() + w.wo2.len() + w.head.len()
+}
+
+/// **The head is the table.** `TIE=1` reads the head as the embedding itself, so the two are one matrix and the model
+/// carries one table instead of two. The saving is `alphabet * d` numbers; the cost is that the row a symbol enters by
+/// and the row it is read out by can no longer differ.
+fn tied() -> bool {
+    static TIED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *TIED.get_or_init(|| std::env::var("TIE").is_ok())
+}
+
 impl Weights {
     fn zeros(alphabet: usize, d: usize, max_len: usize) -> Weights {
         let ff = number("FF", 128).max(1);
@@ -240,6 +257,49 @@ fn span() -> usize {
     number("SPAN", 12).max(1)
 }
 
+// **How sharp the attention is.** A saturated softmax is the mechanism QK-norm claims to fix, so the score it would
+// clamp and the entropy it would keep are read here rather than assumed. Two levels: 0 is the character attention
+// inside a word, 1 is the word attention across the span.
+thread_local! {
+    static ATTN_STATS: std::cell::RefCell<(f64, f64, usize, f64, f64, usize)> =
+        const { std::cell::RefCell::new((f64::NEG_INFINITY, 0.0, 0, f64::NEG_INFINITY, 0.0, 0)) };
+}
+
+fn attn_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("ATTN").is_ok())
+}
+
+fn note_attn(scores: &[f64], weights: &[f64], level: usize) {
+    if !attn_on() || scores.is_empty() {
+        return;
+    }
+    let high = scores.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+    let entropy: f64 = -weights.iter().filter(|p| **p > 0.0).map(|p| p * p.log2()).sum::<f64>();
+    ATTN_STATS.with(|cell| {
+        let mut stats = cell.borrow_mut();
+        if level == 0 {
+            stats.0 = stats.0.max(high);
+            stats.1 += entropy;
+            stats.2 += 1;
+        } else {
+            stats.3 = stats.3.max(high);
+            stats.4 += entropy;
+            stats.5 += 1;
+        }
+    });
+}
+
+/// The collected attention numbers, and the counter is cleared so each report covers one price.
+fn attn_take() -> (f64, f64, usize, f64, f64, usize) {
+    ATTN_STATS.with(|cell| {
+        let mut stats = cell.borrow_mut();
+        let out = *stats;
+        *stats = (f64::NEG_INFINITY, 0.0, 0, f64::NEG_INFINITY, 0.0, 0);
+        out
+    })
+}
+
 fn forward(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len: usize) -> (Vec<Vec<f64>>, Vec<Vec<f64>>) {
     // **Each word's keys and values are built once.** They were rebuilt for every position that attended to them, which
     // made the price cubic in the word's length: at a cap of thirty-six the evaluation of one slice took minutes. Built
@@ -265,6 +325,7 @@ fn forward(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len: usiz
                 scores.push(query.iter().zip(key.iter()).map(|(a, b)| a * b).sum::<f64>() / (d as f64).sqrt());
             }
             let weights = top_only(&softmax(&scores), number("TOPN", 0));
+            note_attn(&scores, &weights, 0);
             let mut mixed = vec![0.0f64; d];
             for (offset, weight) in weights.iter().enumerate() {
                 for k in 0..d {
@@ -301,6 +362,7 @@ fn forward(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len: usiz
             scores.push(query.iter().zip(key.iter()).map(|(a, b)| a * b).sum::<f64>() / (d as f64).sqrt());
         }
         let weights = softmax(&scores);
+        note_attn(&scores, &weights, 1);
         let mut mixed = vec![0.0f64; d];
         for (offset, weight) in weights.iter().enumerate() {
             let value = row_times(&w.wv2, &commit[from + offset], d, d);
@@ -324,7 +386,7 @@ fn forward(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len: usiz
             (0..d).map(|k| row[k] + context[wi][k]).collect::<Vec<f64>>()
         })
         .collect();
-    let logits = states.iter().map(|state| row_times(&w.head, state, d, alphabet)).collect();
+    let logits = states.iter().map(|state| row_times(if tied() { &w.embed } else { &w.head }, state, d, alphabet)).collect();
     (logits, states)
 }
 
@@ -360,7 +422,8 @@ fn price_and_grads(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_l
             let key = row_times(&w.wk1, &rows[start[wi] + j], d, d);
             scores.push(q.iter().zip(key.iter()).map(|(a, b)| a * b).sum::<f64>() / (d as f64).sqrt());
         }
-        // The same cut the forward makes: with `TOPN` set, a price trained on the full softmax is not the price printed.
+        // **The training path prunes the same way the price does.** Without this the arm trains one function and
+        // prints another whenever `TOPN` is above zero.
         let a = top_only(&softmax(&scores), number("TOPN", 0));
         let mut mixed = vec![0.0f64; d];
         for (offset, weight) in a.iter().enumerate() {
@@ -420,7 +483,7 @@ fn price_and_grads(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_l
         .map(|i| {
             let wi = word_of[i];
             let mixed: Vec<f64> = (0..d).map(|k| out[i][k] + context[wi][k]).collect();
-            row_times(&w.head, &mixed, d, alphabet)
+            row_times(if tied() { &w.embed } else { &w.head }, &mixed, d, alphabet)
         })
         .collect();
     let mut grads = Weights::zeros(alphabet, d, max_len);
@@ -449,7 +512,7 @@ fn price_and_grads(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_l
                 grads.head[a * d + k] += delta * mixed[k];
             }
         }
-        let dmixed = row_times_t(&w.head, &dlogits[i], d, alphabet);
+        let dmixed = row_times_t(if tied() { &w.embed } else { &w.head }, &dlogits[i], d, alphabet);
         for k in 0..d {
             dout[i][k] += dmixed[k];
             dcontext[wi][k] += dmixed[k];
@@ -689,19 +752,32 @@ fn price(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len: usize)
 /// The weights as little-endian `f64` behind a header of the three numbers that say the shape, so a probe can read a walk
 /// back without repeating it.
 /// Read a walk back from the file `save_weights` wrote, so a price can be read again without repeating the walk.
-fn load_weights(path: &str, w: &mut Weights) -> Result<(), String> {
+fn load_weights(path: &str, w: &mut Weights, alphabet: usize, d: usize, max_len: usize) -> Result<(), String> {
     let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
     if bytes.len() < 24 {
         return Err("the file is shorter than its header".to_string());
     }
-    // **The file's length is the shape.** The header carries the alphabet, the width and the longest word, and not the
-    // hidden layer - but every one of them changes the number of weights, so `24 + 8V` is the shape written as a number.
-    // A walk saved at another shape is another length; filling fields from a stream of the wrong size prices something
-    // that is not the file, and it does it silently.
-    let expected = 24 + 8 * w.fields_mut().iter().map(|field| field.len()).sum::<usize>();
-    if bytes.len() != expected {
+    // **The header is read, not skipped.** A file saved at one shape and read at another puts every number in the wrong
+    // place and says nothing, so the three numbers the writer wrote are checked against the shape being built.
+    let mut header = [0u64; 3];
+    for (i, slot) in header.iter_mut().enumerate() {
+        let mut eight = [0u8; 8];
+        eight.copy_from_slice(&bytes[i * 8..i * 8 + 8]);
+        *slot = u64::from_le_bytes(eight);
+    }
+    let expected = [alphabet as u64, d as u64, max_len as u64];
+    if header != expected {
         return Err(format!(
-            "the file is {} bytes and this run's fields are {expected}: the walk was saved at another shape (alphabet, width, hidden layer or longest word) and a walk read across shapes is a different walk",
+            "the file was saved as alphabet {} d {} max word {}, and this run is alphabet {} d {} max word {}",
+            header[0], header[1], header[2], expected[0], expected[1], expected[2]
+        ));
+    }
+    // **The length is checked too**, because the three header numbers do not name every shape: two runs with the same
+    // alphabet and width but a different hidden size have the same header and different lengths.
+    let expected_len = 24 + 8 * weight_count(w);
+    if bytes.len() != expected_len {
+        return Err(format!(
+            "the file holds {} bytes and this shape needs {expected_len}",
             bytes.len()
         ));
     }
@@ -1015,7 +1091,7 @@ fn ground() -> (Weights, Vec<char>, usize) {
         if extent % 2 == 0 { extent.max(2) } else { (extent + 1).max(2) }
     };
     if !state_path.is_empty() {
-        match load_weights(&state_path, &mut w) {
+        match load_weights(&state_path, &mut w, symbols.len(), d, max_len) {
             Ok(()) => println!("LOAD|{state_path}|the walk read back|measured"),
             Err(reason) => {
                 eprintln!("LOAD|{state_path}: {reason}");
@@ -1278,12 +1354,16 @@ fn main() {
     let words = segment(&codes, space, max_len);
     let eval_words = segment(&eval_codes, space, max_len);
     println!("SHAPE|alphabet {alphabet}|train_chars {train_chars}|measured");
-    println!(
-        "HIER|alphabet {alphabet}|d {d}|max word {max_len}|words {}|eval words {}|window {window}|steps {steps}|rate {rate}|seed {seed}|measured",
-        words.len(),
-        eval_words.len()
-    );
     let mut w = Weights::seeded(seed, alphabet, d, max_len);
+    // **V as the run carries it.** A tied run carries one table, so its V is the count less `alphabet * d`.
+    let w_count = weight_count(&w) - if tied() { alphabet * d } else { 0 };
+    println!(
+        "HIER|alphabet {alphabet}|d {d}|max word {max_len}|words {}|eval words {}|window {window}|steps {steps}|rate {rate}|seed {seed}|weights {weights}|tied {tied}|measured",
+        words.len(),
+        eval_words.len(),
+        weights = w_count,
+        tied = tied()
+    );
     w.turned = std::env::var("INPUT").map(|v| v == "point").unwrap_or(false);
     w.quad = std::env::var("INPUT").map(|v| v == "quad").unwrap_or(false);
     w.both = std::env::var("INPUT").map(|v| v == "both").unwrap_or(false);
@@ -1346,12 +1426,60 @@ fn main() {
     let eval_at: Vec<usize> = std::env::var("EVAL_AT")
         .map(|text| text.split(',').filter_map(|part| part.trim().parse().ok()).collect())
         .unwrap_or_default();
+    // **A nudge is applied before the walk**, so two walks from one checkpoint can be started a hair apart and the
+    // price they end at says how much the path amplifies a difference it was given.
+    if let Ok(text) = std::env::var("PERTURB_IN") {
+        let shift: f64 = text.parse().unwrap_or(0.0);
+        for (index, field) in w.fields_mut().iter_mut().enumerate() {
+            for (i, value) in field.iter_mut().enumerate() {
+                *value += shift * spark(seed, 77 + index as u64 * 4, i);
+            }
+        }
+        let (before, counted) = price(&w, &eval_words, d, alphabet, max_len);
+        println!(
+            "PERTURB_IN|shift {shift}|bits per symbol {:.4}|positions {counted}|measured",
+            before / counted.max(1) as f64
+        );
+    }
+    // **A checkpoint is read before the walk, not after it.** With the read in front of the loop the same `LOAD`
+    // continues a run instead of overwriting its end, which is what a two-arm comparison from one starting state needs.
+    if let Ok(path) = std::env::var("LOAD") {
+        match load_weights(&path, &mut w, alphabet, d, max_len) {
+            Ok(()) => {
+                println!("LOAD|{path}|the weights read back|measured");
+                if std::env::var("TIEAVG").is_ok() {
+                    let head = w.head.clone();
+                    for (e, h) in w.embed.iter_mut().zip(head.iter()) {
+                        let mean = 0.5 * (*e + *h);
+                        *e = mean;
+                    }
+                    w.head.copy_from_slice(&w.embed);
+                    println!("TIEAVG|the two tables averaged in place|measured");
+                }
+            }
+            Err(reason) => {
+                eprintln!("LOAD|{path}: {reason}");
+                std::process::exit(2);
+            }
+        }
+    }
     let mut at = 0usize;
     let began = std::time::Instant::now();
     for step in 0..steps {
         let end = (at + window).min(words.len());
         let slice = &words[at..end];
         let (_, _, mut grads) = price_and_grads(&w, slice, d, alphabet, max_len);
+        // **One table means one gradient.** When the head is the table, its gradient is the table's, so it is added in
+        // before the step and the head's own slot moves nothing.
+        if tied() {
+            let head = grads.head.clone();
+            for (e, h) in grads.embed.iter_mut().zip(head.iter()) {
+                *e += *h;
+            }
+            for h in grads.head.iter_mut() {
+                *h = 0.0;
+            }
+        }
         at = if end + window >= words.len() { 0 } else { end };
         for (index, (field, grad)) in w.fields_mut().iter_mut().zip(grads.fields_mut().iter()).enumerate() {
             let m = &mut first.fields_mut()[index];
@@ -1386,15 +1514,6 @@ fn main() {
                 bits / counted.max(1) as f64,
                 began.elapsed().as_secs_f64()
             );
-        }
-    }
-    if let Ok(path) = std::env::var("LOAD") {
-        match load_weights(&path, &mut w) {
-            Ok(()) => println!("LOAD|{path}|the weights read back|measured"),
-            Err(reason) => {
-                eprintln!("LOAD|{path}: {reason}");
-                std::process::exit(2);
-            }
         }
     }
     if let Ok(text) = std::env::var("SOLVE") {
@@ -1434,6 +1553,14 @@ fn main() {
         return;
     }
     let (bits, counted) = price(&w, &eval_words, d, alphabet, max_len);
+    if attn_on() {
+        let (cmax, csum, ccount, wmax, wsum, wcount) = attn_take();
+        println!(
+            "ATTN|char max score {cmax:.4}|char mean entropy {:.4}|char positions {ccount}|word max score {wmax:.4}|word mean entropy {:.4}|word positions {wcount}|measured",
+            if ccount > 0 { csum / ccount as f64 } else { 0.0 },
+            if wcount > 0 { wsum / wcount as f64 } else { 0.0 }
+        );
+    }
     println!(
         "HIERPRICE|bits per symbol {:.4}|positions {counted}|seconds {:.3}|the price after the walk|measured",
         bits / counted.max(1) as f64,
