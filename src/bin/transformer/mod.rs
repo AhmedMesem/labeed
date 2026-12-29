@@ -5,6 +5,7 @@
 //! The price this path reports is the same price the rest of the binary reports: the cross-entropy of the next symbol in
 //! bits, on a text the weights were not fitted on, before any training and after it. `INIT` is the price at the start.
 
+
 use std::collections::HashMap;
 
 /// A random number in `[-1, 1]` from a seed, a salt and a place: the same three numbers always give the same value, so a
