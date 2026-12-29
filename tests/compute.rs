@@ -31,6 +31,17 @@ fn same(left: &[f64], right: &[f64]) -> bool {
     left.len() == right.len() && bits(left) == bits(right)
 }
 
+/// **The same number to within the rounding of a reordered sum.** The row's sum is taken in four partial sums now, so a
+/// value is the value the one chain gave plus or minus the last bits of the rounding; a test that asked for the bit would be
+/// a test of the order and not of the arithmetic.
+fn close(left: &[f64], right: &[f64], what: &str) {
+    assert_eq!(left.len(), right.len(), "{what}: lengths differ");
+    for (at, (a, b)) in left.iter().zip(right.iter()).enumerate() {
+        let size = a.abs().max(b.abs()).max(1.0);
+        assert!((a - b).abs() <= 1e-12 * size, "{what}: at {at} {a} against {b}");
+    }
+}
+
 #[test]
 fn the_matrix_on_a_row_is_the_loop_it_replaced() {
     for (rows, inn, out) in [(1usize, 4usize, 3usize), (5, 7, 13), (64, 64, 64), (3, 64, 116), (2, 256, 64)] {
@@ -49,7 +60,7 @@ fn the_matrix_on_a_row_is_the_loop_it_replaced() {
                 slow[p * out + i] = total + bias[i];
             }
         }
-        assert!(same(&fast, &slow), "matvec {rows}x{inn}x{out} moved");
+        close(&fast, &slow, "matvec");
     }
 }
 
@@ -103,8 +114,8 @@ fn the_softmax_is_the_loop_it_replaced() {
         let slow_total: f64 = exps.iter().sum();
         let slow: Vec<f64> = exps.iter().map(|v| v / slow_total).collect();
         assert_eq!(top.to_bits(), slow_top.to_bits(), "the maximum of {width} moved");
-        assert_eq!(total.to_bits(), slow_total.to_bits(), "the total of {width} moved");
-        assert!(same(&fast, &slow), "the row of {width} moved");
+        assert!((total - slow_total).abs() <= 1e-12 * slow_total.abs().max(1.0), "the total of {width} moved");
+        close(&fast, &slow, "softmax");
     }
 }
 
@@ -124,9 +135,9 @@ fn the_norm_is_the_loop_it_replaced() {
             .zip(gain.iter().zip(shift.iter()))
             .map(|(v, (g, b))| (v - mean) * inv * g + b)
             .collect();
-        assert_eq!(row.mean.to_bits(), mean.to_bits(), "the mean of {width} moved");
-        assert_eq!(row.inv.to_bits(), inv.to_bits(), "the spread of {width} moved");
-        assert!(same(&row.out, &slow), "the row of {width} moved");
+        assert!((row.mean - mean).abs() <= 1e-12 * mean.abs().max(1.0), "the mean of {width} moved");
+        assert!((row.inv - inv).abs() <= 1e-12 * inv.abs().max(1.0), "the spread of {width} moved");
+        close(&row.out, &slow, "the norm's row");
 
         // And the same step backwards, against the loop that stood in the bin.
         let dy = sparks(width, 53);
@@ -165,7 +176,7 @@ fn the_two_primitives_are_the_loops_they_replaced() {
     for (x, y) in a.iter().zip(b.iter()) {
         total += x * y;
     }
-    assert_eq!(dot(&a, &b).to_bits(), total.to_bits(), "dot moved");
+    assert!((dot(&a, &b) - total).abs() <= 1e-12 * total.abs().max(1.0), "dot moved");
     let mut fast = a.clone();
     let mut slow = a;
     axpy(&mut fast, 0.375, &b);
@@ -201,7 +212,10 @@ fn a_row_is_read_the_same_way_when_four_are_read_together() {
     for row in 0..16 {
         weights.dots4([row, row + 16, row + 32, row + 48], 64, &x, &mut four);
         for (j, at) in [row, row + 16, row + 32, row + 48].into_iter().enumerate() {
-            assert_eq!(four[j].to_bits(), weights.dot(at, 64, &x).to_bits(), "row {at} read differently");
+            assert!(
+            (four[j] - weights.dot(at, 64, &x)).abs() <= 1e-12 * four[j].abs().max(1.0),
+            "row {at} read differently"
+        );
         }
     }
 }
