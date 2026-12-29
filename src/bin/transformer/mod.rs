@@ -234,7 +234,6 @@ struct Model {
     seq: usize,
     alphabet: usize,
     bound: i64,
-    window: usize,
     pw1: Vec<f64>,
     pc1: Vec<f64>,
     pw2: Vec<f64>,
@@ -328,10 +327,7 @@ impl Model {
             // only then onto the width. A lift `4 -> h -> d` cannot be wider than `h`: measured on enpt at 116 symbols and
             // d 64, the rank of the symbol space is 17 at h 16, 32 at h 32, and 64 at h 64, which is the whole width. The
             // row is 64, and the lift costs 4*64 + 64 + 64*64 + 64 = 4,480 weights against the table's 7,424.
-            window: number("WINDOW", 4).clamp(1, 8),
-            pw1: (0..64 * 4 * number("WINDOW", 4).clamp(1, 8))
-                .map(|i| spark(seed, 8, i) * 0.5)
-                .collect(),
+            pw1: (0..64 * 4).map(|i| spark(seed, 8, i) * 0.5).collect(),
             pc1: vec![0.0; 64],
             pw2: (0..d * 64).map(|i| spark(seed, 9, i) * 0.5).collect(),
             pc2: vec![0.0; d],
@@ -396,13 +392,12 @@ impl Model {
     }
 
     /// The hidden row the point is lifted through, kept in one place so the backward pass reads the same numbers.
-    fn lift_hidden(&self, row: &[f64]) -> Vec<f64> {
-        let wide = 4 * self.window;
+    fn lift_hidden(&self, point: &[f64; 4]) -> Vec<f64> {
         (0..64)
             .map(|k| {
-                (self.pw1[k * wide..k * wide + wide]
+                (self.pw1[k * 4..k * 4 + 4]
                     .iter()
-                    .zip(row.iter())
+                    .zip(point.iter())
                     .map(|(w, v)| w * v)
                     .sum::<f64>()
                     + self.pc1[k])
@@ -411,21 +406,9 @@ impl Model {
             .collect()
     }
 
-    /// **The row is a window and not a symbol.** A symbol on its own carries no context, and the count's strength is that it
-    /// reads the symbols just before the position. The lift reads `window` points: the point of this symbol and the points of
-    /// the ones before it, left-padded with the first symbol of the sequence so the first positions have a window too.
-    fn window_row(&self, codes: &[u32], p: usize) -> Vec<f64> {
-        let mut row = Vec::with_capacity(4 * self.window);
-        for j in 0..self.window {
-            let at = (p + 1 + j).saturating_sub(self.window).min(p);
-            row.extend_from_slice(&eisenstein(codes[at] as usize, self.bound));
-        }
-        row
-    }
-
-    /// The window lifted onto the model's width through a hidden row and a squashing function.
-    fn lift(&self, row: &[f64]) -> Vec<f64> {
-        let hidden = self.lift_hidden(row);
+    /// The four numbers of the point lifted onto the model's width through a hidden row and a squashing function.
+    fn lift(&self, point: &[f64; 4]) -> Vec<f64> {
+        let hidden = self.lift_hidden(point);
         (0..self.pw2.len() / 64)
             .map(|i| {
                 self.pw2[i * 64..i * 64 + 64]
@@ -445,11 +428,10 @@ impl Model {
         let dh = d / self.heads;
         let root = (dh as f64).sqrt();
         let mut x: Vec<f64> = Vec::with_capacity(seq * d);
-        for p in 0..seq {
-            let row = self.window_row(codes, p);
-            let lifted = self.lift(&row);
+        for (p, code) in codes.iter().enumerate() {
+            let point = eisenstein(*code as usize, self.bound);
             for i in 0..d {
-                x.push(self.pos[p * d + i] + lifted[i]);
+                x.push(self.pos[p * d + i] + self.lift(&point)[i]);
             }
         }
         let mut caches = Vec::new();
@@ -831,11 +813,10 @@ fn loss_and_grads(model: &Model, codes: &[u32]) -> (f64, usize, Grads) {
         }
         dx = dxin;
     }
-    for p in 0..seq {
-        let row = model.window_row(&codes[..seq], p);
-        let wide = 4 * model.window;
+    for (p, code) in codes[..seq].iter().enumerate() {
+        let point = eisenstein(*code as usize, model.bound);
         for i in 0..d {
-            let hidden = model.lift_hidden(&row);
+            let hidden = model.lift_hidden(&point);
             let dvalue = dx[p * d + i];
             for (k, h) in hidden.iter().enumerate() {
                 g.pw2[i * 64 + k] += dvalue * h;
@@ -844,8 +825,8 @@ fn loss_and_grads(model: &Model, codes: &[u32]) -> (f64, usize, Grads) {
             for (k, h) in hidden.iter().enumerate() {
                 let dh = dvalue * model.pw2[i * 64 + k] * (1.0 - h * h);
                 g.pc1[k] += dh;
-                for (m, value) in row.iter().enumerate() {
-                    g.pw1[k * wide + m] += dh * value;
+                for (m, value) in point.iter().enumerate() {
+                    g.pw1[k * 4 + m] += dh * value;
                 }
             }
         }
@@ -878,7 +859,7 @@ fn clean_at(codes: &[Option<u32>], at: usize) -> bool {
     !seen.contains(&packed)
 }
 
-fn price(model: &Model, codes: &[Option<u32>], sample: usize) -> (f64, usize, f64) {
+fn price(model: &Model, codes: &[Option<u32>], sample: usize, clean: bool) -> (f64, usize, f64) {
     let began = std::time::Instant::now();
     let seq = model.seq;
     let mut bits = 0.0f64;
@@ -890,7 +871,7 @@ fn price(model: &Model, codes: &[Option<u32>], sample: usize) -> (f64, usize, f6
             let flat: Vec<u32> = window.iter().map(|c| c.unwrap_or(0)).collect();
             let cache = model.forward(&flat[..seq]);
             for p in 0..seq {
-                if !clean_at(codes, start + p) {
+                if clean && !clean_at(codes, start + p) {
                     continue;
                 }
                 let target = flat[p + 1] as usize;
@@ -1042,7 +1023,6 @@ fn clone_model(model: &Model) -> Model {
         seq: model.seq,
         alphabet: model.alphabet,
         bound: model.bound,
-        window: model.window,
         pw1: model.pw1.clone(),
         pc1: model.pc1.clone(),
         pw2: model.pw2.clone(),
@@ -1357,13 +1337,7 @@ pub fn run() {
             .map(|index| {
                 let point = eisenstein(index, model.bound);
                 (0..d)
-                    .map(|i| {
-                        let mut row = Vec::with_capacity(4 * model.window);
-                        for _ in 0..model.window {
-                            row.extend_from_slice(&point);
-                        }
-                        model.lift(&row)[i]
-                    })
+                    .map(|i| model.lift(&point)[i])
                     .collect()
             })
             .collect();
@@ -1438,8 +1412,24 @@ pub fn run() {
     // the run was paying for it twice: a price over two hundred thousand positions is seventy-three seconds, so the second
     // one is the difference between a run that finishes and one that is killed. The start line is printed only when a walk
     // follows it.
+    // **The price on the text the walk reads, beside the price on the text it does not.** A model that learns the language
+    // moves both; a model that memorises moves the first and leaves the second. `TRAIN_CHARS` is the slice of the learning
+    // text that first price is read on, the same slice at every checkpoint of every seed, and the two are printed on one
+    // line with the gap between them so a reader sees both states before believing either. The training slice is priced
+    // without the clean filter: every context in it is one the learning text showed, so a cleaned price of it is no
+    // positions at all.
+    let train_chars = number("TRAIN_CHARS", 0);
+    let seen_price = if train_chars > 0 && train_codes.len() > seq {
+        let slice: Vec<Option<u32>> = train_codes[..train_codes.len().min(train_chars)]
+            .iter()
+            .map(|code| Some(*code))
+            .collect();
+        Some(price(&model, &slice, sample, false))
+    } else {
+        None
+    };
     let (init_bits, init_positions, init_seconds) = if pricing && steps > 0 {
-        price(&model, &eval_codes[..slice], sample)
+        price(&model, &eval_codes[..slice], sample, true)
     } else {
         (0.0, 0, 0.0)
     };
@@ -1487,8 +1477,8 @@ pub fn run() {
         step += 1;
         start += seq;
         if eval_every > 0 && step.is_multiple_of(eval_every) {
-            let (bits, positions, _) = price(&model, &eval_codes[..slice], sample);
-            let (seen_bits, seen_positions, _) = price(&model, &seen, sample);
+            let (bits, positions, _) = price(&model, &eval_codes[..slice], sample, true);
+            let (seen_bits, seen_positions, _) = price(&model, &seen, sample, true);
             println!(
                 "AT|step {step}|bits per symbol {:.4}|train bits per symbol {:.4}|positions {positions} and {seen_positions}|gradient norm {:.6e}|measured",
                 per_position(bits, positions),
@@ -1499,7 +1489,7 @@ pub fn run() {
     }
     let trained = began.elapsed().as_secs_f64();
     let (bits, positions, seconds) = if pricing {
-        price(&model, &eval_codes[..slice], sample)
+        price(&model, &eval_codes[..slice], sample, true)
     } else {
         (0.0, 0, 0.0)
     };
@@ -1515,6 +1505,14 @@ pub fn run() {
         model.weights(),
         steps * seq
     );
+    if let (Some((seen_bits, seen_positions, _)), true) = (seen_price, pricing && positions > 0) {
+        let seen = seen_bits / seen_positions.max(1) as f64;
+        let eval = bits / positions.max(1) as f64;
+        println!(
+            "PRICES|training {seen:.4} on {seen_positions} positions|evaluation {eval:.4} on {positions} positions|the gap {:.4} bits|measured",
+            seen - eval
+        );
+    }
     if let Ok(path) = std::env::var("SAVE") {
         match save_state(&path, &model, &adam) {
             Ok(bytes) => println!("SAVE|{bytes} bytes on disk|step {}|measured", adam.step),
