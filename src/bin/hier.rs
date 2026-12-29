@@ -115,6 +115,7 @@ impl Weights {
 }
 
 /// One word: its symbol indices and where it starts in the flat stream.
+#[derive(Clone)]
 struct Word {
     symbols: Vec<usize>,
 }
@@ -354,6 +355,26 @@ fn set_jepa(mode: u8, scale: f64) {
 /// The length of a gradient over every field, which is what the ratio between the two terms is set on.
 fn grad_norm(grads: &mut Weights) -> f64 {
     grads.fields_mut().iter().flat_map(|field| field.iter()).map(|v| v * v).sum::<f64>().sqrt()
+}
+
+/// A second copy of the weights, for a probe that has to move one number and read the rest as they were.
+fn copy_of(w: &Weights, alphabet: usize, d: usize, max_len: usize) -> Weights {
+    let mut copy = Weights::zeros(alphabet, d, max_len);
+    copy.turned = w.turned;
+    copy.quad = w.quad;
+    copy.both = w.both;
+    copy.bound = w.bound;
+    let source: Vec<Vec<f64>> = [
+        &w.embed, &w.lift, &w.pos, &w.wq1, &w.wk1, &w.wv1, &w.wo1, &w.wc, &w.w1, &w.c1, &w.w2, &w.c2, &w.wq2, &w.wk2,
+        &w.wv2, &w.wo2, &w.head, &w.pred,
+    ]
+    .iter()
+    .map(|field| (*field).clone())
+    .collect();
+    for (to, from) in copy.fields_mut().iter_mut().zip(source.iter()) {
+        to.copy_from_slice(from);
+    }
+    copy
 }
 
 fn price_and_grads(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len: usize) -> (f64, usize, Weights) {
@@ -1413,6 +1434,46 @@ fn main() {
     let eval_at: Vec<usize> = std::env::var("EVAL_AT")
         .map(|text| text.split(',').filter_map(|part| part.trim().parse().ok()).collect())
         .unwrap_or_default();
+    if std::env::var("LYAP").is_ok() {
+        // **What the state depends on.** The question is whether the state at one position feeds the next. The forward is a
+        // function of the input rows, so the answer is structural, and a finite difference can only measure the paths that
+        // exist: the state at a position against the input rows it reads. A zero here would be a state nothing moves; a
+        // nonzero says the state is a function of the text and not of the state before it.
+        let small: Vec<Word> = eval_words[..eval_words.len().min(12)].to_vec();
+        let (_, base) = forward(&w, &small, d, alphabet, max_len);
+        let step = 1e-6;
+        let mut worst = 0.0f64;
+        let mut worst_at = String::new();
+        for position in 0..base.len().min(10) {
+            for k in 0..d {
+                let mut moved = copy_of(&w, alphabet, d, max_len);
+                // A symbol that is actually in the slice: perturbing row zero of a symbol the text never carries moves
+                // nothing, and a zero that comes from an unused row is not a measurement.
+                let used = small[0].symbols[0];
+                moved.embed[used * d + k] += step;
+                let (_, after) = forward(&moved, &small, d, alphabet, max_len);
+                let delta: f64 = (0..d).map(|m| (after[position][m] - base[position][m]).abs()).sum();
+                if delta > worst {
+                    worst = delta;
+                    worst_at = format!("state[{position}] against embed[{used}][{k}]");
+                }
+            }
+        }
+        // The state against itself: every state is perturbed and the next one is read again. There is no path, so this is
+        // the zero the structural reading predicts, and it is printed rather than assumed.
+        let mut moved = base.clone();
+        for row in moved.iter_mut() {
+            row[0] += step;
+        }
+        let (_, after) = forward(&w, &small, d, alphabet, max_len);
+        let self_delta: f64 = (0..base.len().min(10))
+            .map(|i| (0..d).map(|k| (after[i][k] - base[i][k]).abs()).sum::<f64>())
+            .fold(0.0, f64::max);
+        println!(
+            "LYAP|state against the input rows {worst:.6e} at {worst_at}|state against itself {self_delta:.6e}|positions {}|measured",
+            base.len()
+        );
+    }
     let jepa = number("JEPA", 0);
     let ratio = real("JEPA_RATIO", 0.10);
     if jepa > 0 {
