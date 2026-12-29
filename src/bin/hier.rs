@@ -1457,6 +1457,73 @@ fn agent() {
     println!("SAID|{reply}");
 }
 
+
+/// **The destiny law: every path in a finite system ends in a tail and a cycle.** A generated run of `SAY` symbols is read
+/// back through the walk, the state at each position is kept, and the first position whose state comes within a hundredth of
+/// the mean distance of an earlier one closes the tail: `mu` is where the repeat starts, `lambda` is how far apart the two
+/// are. `lambda = 1` is a fixed point - the state stops moving - and a longer `lambda` is a loop.
+fn destiny() {
+    let (w, symbols, space) = ground();
+    let d = number("D", 20);
+    let max_len = number("MAXLEN", 36);
+    let seed = number("SEED", 11) as u64;
+    let count = number("SAY", 200);
+    let alphabet = symbols.len();
+    let prompts = ["the ", "in the ", "she said ", "and then ", "the world "];
+    for prompt in prompts {
+        let voice = Voice { w: &w, symbols: &symbols, space, d, max_len, seed };
+        let said = voice.speak(prompt, count);
+        let codes: Vec<usize> = said.chars().map(|c| voice.code(c)).collect();
+        let words = segment(&codes, space, max_len);
+        let (_, states) = forward(&w, &words, d, alphabet, max_len);
+        let from = states.len().saturating_sub(count);
+        let kept = &states[from..];
+        let distance = |a: &Vec<f64>, b: &Vec<f64>| -> f64 {
+            (0..d).map(|k| (a[k] - b[k]) * (a[k] - b[k])).sum::<f64>().sqrt()
+        };
+        let mut total = 0.0f64;
+        let mut pairs = 0.0f64;
+        for i in 0..kept.len() {
+            for j in i + 1..kept.len() {
+                total += distance(&kept[i], &kept[j]);
+                pairs += 1.0;
+            }
+        }
+        let mean = total / pairs.max(1.0);
+        let threshold = mean * real("DESTINY_T", 0.01);
+        let mut mu = 0usize;
+        let mut lambda = 0usize;
+        let mut found = false;
+        'outer: for j in 1..kept.len() {
+            for i in 0..j {
+                if distance(&kept[i], &kept[j]) < threshold {
+                    mu = i;
+                    lambda = j - i;
+                    found = true;
+                    break 'outer;
+                }
+            }
+        }
+        let mut distinct = 0usize;
+        for i in 0..kept.len() {
+            let mut seen = false;
+            for j in 0..i {
+                if distance(&kept[i], &kept[j]) < threshold {
+                    seen = true;
+                    break;
+                }
+            }
+            if !seen {
+                distinct += 1;
+            }
+        }
+        println!(
+            "DESTINY|prompt {prompt:?}|mu {mu}|lambda {lambda}|found {found}|distinct {distinct} of {}|mean distance {mean:.6}|threshold {threshold:.6}|measured",
+            kept.len()
+        );
+    }
+}
+
 /// The corpus: the pairs file cut into the two texts the measurements run on. `CUT` pairs in a hundred go to the learning and
 /// the rest to the price, each pair's two sides on their own line, and the two files' shas are printed so a number measured
 /// on them names the text it was measured on.
@@ -1516,6 +1583,7 @@ fn main() {
         "talk" => return talk(),
         "agent" => return agent(),
         "corpus" => return corpus(),
+        "destiny" => return destiny(),
         _ => {}
     }
     let d = number("D", 16);
