@@ -112,6 +112,7 @@ fn value_of(key: &str) -> Option<&'static str> {
         "LOWRANK" => "2",
         "PRUNE" => "0.25",
         "BLOCK" => "4",
+        "PACK" => "1",
         "WINDOW" => "2",
         "WR" => "1",
         other => panic!("no value for the key {other}"),
