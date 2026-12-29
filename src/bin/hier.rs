@@ -1153,15 +1153,15 @@ fn block_spread(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len:
         let total: f64 = row.iter().map(|v| (v - high).exp()).sum();
         *slot = -(((row[target] - high).exp()) / total).log2();
     }
+    // **Every block the same length.** A tail shorter than a block is left out rather than averaged in: an unweighted
+    // mean over blocks of different lengths is pulled by the short one, and at 1,192,559 positions the 41st block held 39
+    // and moved the mean of the means from 2.6297 to 2.6460.
     let size = (n / blocks.max(1)).max(1);
     let mut means: Vec<f64> = Vec::new();
     let mut at = 0usize;
-    while at < n {
-        let end = (at + size).min(n);
-        if end == at {
-            break;
-        }
-        means.push(per[at..end].iter().sum::<f64>() / (end - at) as f64);
+    while at + size <= n {
+        let end = at + size;
+        means.push(per[at..end].iter().sum::<f64>() / size as f64);
         at = end;
     }
     let k = means.len().max(1) as f64;
@@ -2854,6 +2854,23 @@ fn main() {
         // **The blocks themselves**, so a difference between two arms is read block by block and not only on the mean.
         let listed: Vec<String> = means.iter().map(|m| format!("{m:.4}")).collect();
         println!("BLOCKMEANS|{}|measured", listed.join(","));
+        // **The reading's own resolution.** `se` is the spread of the block means over the root of their count, and
+        // `resolve` is one sigma of a difference between two readings of this size: root two times one mean's error.
+        // Equal blocks, or the error is not a property of the text: with a short tail block averaged in, the same text
+        // read 0.26579 at 8 blocks and 0.01200 at 100, which said the blocks were nearly one number. They are not.
+        // Equal blocks over 200,000 positions give 0.02436 at 8, 0.01861 at 20, 0.01524 at 40 and 0.01207 at 100,
+        // against 0.04268, 0.02699, 0.01908 and 0.01207 if the blocks were independent at the 100-block spread of 0.1207:
+        // the text's stretches are correlated, so the error falls slower than one over the root of the count, and at a
+        // fixed count it falls with the positions - 0.01524 at 200,000 against 0.00656 at 1,192,559 over 40 blocks, where
+        // the root of the lengths asks for 2.44 and the text gives 2.32. A difference between two arms is read on
+        // BLOCKMEANS, block by block, where the text's own difficulty is on both sides and cancels; the seed's spread is
+        // read on its own, and at 400,000 steps it is larger than this error.
+        println!(
+            "EVAL|chars {counted}|blocks {}|mean {:.4}|se {error:.5}|resolve {:.5}|measured",
+            means.len(),
+            means.iter().sum::<f64>() / means.len().max(1) as f64,
+            error * std::f64::consts::SQRT_2
+        );
     }
     println!(
         "LOSS|H {mean:.4}|N {counted}|V {live}|V active {active}|8V {}|8V active {}|L {:.1} bits|L active {:.1} bits|L per position {:.4}|L active per position {:.4}|measured",
