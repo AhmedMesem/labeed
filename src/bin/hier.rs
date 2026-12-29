@@ -58,7 +58,7 @@ macro_rules! knobs {
 
 knobs! {
     "CHARMASK" => "0", "CORPUS" => "", "CUT" => "", "D" => "16", "EVAL" => "", "EVAL_AT" => "",
-    "EVAL_CHARS" => "20000", "EVAL_OUT" => "", "FF" => "128", "GRADCHECK" => "", "GROUND_D" => "20", "INPUT" => "", "LAMBDA" => "0.0", "LOAD" => "",
+    "EVAL_CHARS" => "20000", "EVAL_OUT" => "", "FF" => "128", "FFSTAT" => "0", "GRADCHECK" => "", "GROUND_D" => "20", "INPUT" => "", "LAMBDA" => "0.0", "LOAD" => "",
     "MAXLEN" => "36", "UNKNOWN" => "1", "JEPA" => "0", "JEPA_DIST" => "", "JEPA_SHUFFLE" => "0", "LYAP" => "", "RESUME" => "", "VOLUME" => "", "JEPA_RATIO" => "0.10", "WR" => "0", "DESTINY_T" => "0.01", "PAIRS" => "", "PERTURB" => "", "PERTURB_IN" => "", "PROBE" => "", "QUANT" => "8", "QUANT_GRAN" => "",
     "QUANT_SCOPE" => "", "RATE" => "3e-4", "SAVE" => "", "SAY" => "", "SEED" => "11", "SOLVE" => "",
     "ALLOCS" => "", "HALLUC" => "", "CONF" => "", "ZEROS" => "", "BOOTS" => "0", "CALIB_CHARS" => "4000", "SOLVE_TARGET" => "", "SOLVE_WORDS" => "20000", "SPAN" => "12", "STEPS" => "0", "TIE" => "0", "TIEAVG" => "",
@@ -141,6 +141,10 @@ struct AttnStats {
 }
 
 static ATTN: std::sync::Mutex<Option<[AttnStats; 2]>> = std::sync::Mutex::new(None);
+
+/// The ratio the feed-forward adds to a row, over the row's own length, one entry per position it runs at. `None` means no
+/// pass is recording, so a run that does not ask pays nothing.
+static FF_RATIOS: std::sync::Mutex<Option<Vec<f64>>> = std::sync::Mutex::new(None);
 
 /// Record one position's attention: the largest score, the entropy of the weights, the ceiling that entropy could reach
 /// at this length, and the largest single weight.
@@ -663,6 +667,20 @@ fn forward(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len: usiz
                 }
             }
             row_times_into(&w.w2, &hidden, hidden.len(), d, &mut work_row);
+            if let Ok(mut guard) = FF_RATIOS.lock()
+                && let Some(ratios) = guard.as_mut()
+            {
+                let mut added = 0.0;
+                let mut own = 0.0;
+                for k in 0..d {
+                    let a = work_row[k] + w.c2[k];
+                    added += a * a;
+                    own += row[k] * row[k];
+                }
+                if own > 0.0 {
+                    ratios.push((added / own).sqrt());
+                }
+            }
             for k in 0..d {
                 row[k] += work_row[k] + w.c2[k];
             }
@@ -3170,6 +3188,39 @@ fn main() {
         println!(
             "JEPADIST|mean {distance:.6}|spread {spread:.6}|shuffled {shuffled}|the term's own distance at the end of the run|measured"
         );
+    }
+    if number("FFSTAT") > 0 {
+        if let Ok(mut guard) = FF_RATIOS.lock() {
+            *guard = Some(Vec::new());
+        }
+        let take = eval_words.len().min(4000);
+        let _ = price(&w, &eval_words[..take], d, alphabet, max_len);
+        let recorded = match FF_RATIOS.lock() {
+            Ok(guard) => guard.clone().unwrap_or_default(),
+            Err(poisoned) => poisoned.into_inner().clone().unwrap_or_default(),
+        };
+        if let Ok(mut guard) = FF_RATIOS.lock() {
+            *guard = None;
+        }
+        if !recorded.is_empty() {
+            let mut sorted = recorded.clone();
+            sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            let at = |q: f64| sorted[((sorted.len() - 1) as f64 * q) as usize];
+            let mean = sorted.iter().sum::<f64>() / sorted.len() as f64;
+            let under = |t: f64| sorted.iter().filter(|r| **r < t).count();
+            println!(
+                "FFSTAT|positions {}|mean {mean:.4}|p10 {:.4}|p25 {:.4}|p50 {:.4}|p75 {:.4}|p90 {:.4}|under 0.3 {}|under 0.5 {}|under 1.0 {}|the feed-forward's addition over the row's own length|measured",
+                sorted.len(),
+                at(0.10),
+                at(0.25),
+                at(0.50),
+                at(0.75),
+                at(0.90),
+                under(0.3),
+                under(0.5),
+                under(1.0)
+            );
+        }
     }
     let (_bits, counted, mean, spread) = price_stats(&w, &eval_words, d, alphabet, max_len);
     let live: usize = w.fields().iter().map(|field| field.len()).sum();
