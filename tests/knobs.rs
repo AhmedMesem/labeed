@@ -14,15 +14,26 @@ const SOURCE: &str = "src/bin/hier.rs";
 /// out of here fails the first test below. It lives beside the test and not in the binary because a list nothing in the
 /// run reads is a list the run would carry for the compiler to warn about; the check is the same either way, and the
 /// first test is what keeps the two in step.
-const KNOBS: [&str; 33] = [
-    "ATTN", "CHARMASK", "CORPUS", "CUT", "D", "EVAL", "EVAL_AT", "EVAL_CHARS", "EVAL_OUT", "FF", "GRADCHECK", "INPUT",
-    "LOAD", "MAXLEN", "PAIRS", "PERTURB", "PERTURB_IN", "PROBE", "RATE", "SAVE", "SAY", "SEED", "SOLVE", "SOLVE_TARGET",
-    "SOLVE_WORDS", "SPAN", "STEPS", "TIE", "TIEAVG", "TOPN", "TRAIN_CHARS", "TRAIN_OUT", "WINDOW",
-];
-
-/// The list above, as a set.
+/// **The table the macro builds, read out of the source.** The binary is the only place the declarations exist, so this
+/// reads them instead of keeping a second copy: every `"KEY" => "fallback"` inside the `knobs!` block is a key the run
+/// carries, and the first test below is what keeps that set and the keys the file asks for the same set.
 fn declared() -> BTreeSet<String> {
-    KNOBS.iter().map(|key| key.to_string()).collect()
+    let source = std::fs::read_to_string(SOURCE).expect("the two-level run's source");
+    let start = source.find("knobs! {").expect("the block the macro builds the table from");
+    let block = &source[start..];
+    let end = block.find("\n}").expect("the end of the block");
+    let mut names = BTreeSet::new();
+    let mut rest = &block[..end];
+    while let Some(at) = rest.find("\" => \"") {
+        if let Some(quote) = rest[..at].rfind('"') {
+            let key = &rest[quote + 1..at];
+            if !key.is_empty() && key.chars().all(|c| c.is_ascii_uppercase() || c == '_' || c.is_ascii_digit()) {
+                names.insert(key.to_string());
+            }
+        }
+        rest = &rest[at + 6..];
+    }
+    names
 }
 
 /// The keys the file actually reads: `number("X"`, `real("X"`, `env::var("X")` and `required("X")`, and nothing else.
@@ -62,6 +73,10 @@ fn value_of(key: &str) -> Option<&'static str> {
         | "TRAIN_OUT" | "EVAL_OUT" => return None,
         "ATTN" | "CHARMASK" | "GRADCHECK" | "PERTURB" | "TIE" | "TIEAVG" | "TOPN" => "1",
         "PERTURB_IN" => "0.001",
+        "QUANT" => "4",
+        "QUANT_GRAN" => "row",
+        "QUANT_SCOPE" => "all",
+        "GROUND_D" => "8",
         "CUT" => "90",
         "D" => "8",
         "EVAL_AT" => "2",
