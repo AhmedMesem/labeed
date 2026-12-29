@@ -64,7 +64,7 @@ knobs! {
     "CHARMASK" => "0", "CORPUS" => "", "CUT" => "", "D" => "16", "EVAL" => "", "EVAL_AT" => "",
     "FOLD" => "0", "PLACEOFF" => "0", "CODEPLACE" => "0", "CODE5" => "0", "EVAL_CHARS" => "20000", "EVAL_OUT" => "", "FF" => "128", "FFSTAT" => "0", "GRADCHECK" => "", "GROUND_D" => "20", "INPUT" => "", "LAMBDA" => "0.0", "LOAD" => "",
     "MAXLEN" => "36", "UNKNOWN" => "1", "JEPA" => "0", "JEPA_DIST" => "", "JEPA_SHUFFLE" => "0", "LYAP" => "", "RESUME" => "", "VOLUME" => "", "JEPA_RATIO" => "0.10", "WR" => "0", "DESTINY_T" => "0.01", "PAIRS" => "", "PERTURB" => "", "PERTURB_IN" => "", "PROBE" => "", "QUANT" => "8", "QUANT_GRAN" => "",
-    "QUANT_SCOPE" => "", "RATE" => "3e-4", "SAVE" => "", "SAY" => "", "SEED" => "11", "SOLVE" => "",
+    "ALPHABET" => "", "QUANT_SCOPE" => "", "RATE" => "3e-4", "SAVE" => "", "SAY" => "", "SEED" => "11", "SOLVE" => "",
     "LOWRANK" => "", "PRUNE" => "", "BLOCK" => "16", "ALLOCS" => "", "HALLUC" => "", "CONF" => "", "ZEROS" => "", "BOOTS" => "0", "CALIB_CHARS" => "4000", "SOLVE_TARGET" => "", "SOLVE_WORDS" => "20000", "SPAN" => "12", "STEPS" => "0", "TIE" => "0", "TIEAVG" => "",
     "TOPN" => "0", "TRAIN_CHARS" => "4000000", "TRAIN_OUT" => "", "WINDOW" => "8", "TEMPERATURE" => "1.2", "BLOCKS" => "0",
     "SHARE" => "0", "CONV" => "0", "GATE" => "0", "LEAK" => "0", "CALLS" => "0", "AGREE" => "0",
@@ -2341,19 +2341,77 @@ impl Voice<'_> {
 /// never shows is one the walk cannot learn: pricing on the whole file prices a ground no run trains on, so the measurement
 /// and the commands that speak take the same default slice and read the same characters. The unknown placeholder is the last
 /// symbol, and it is the code every character outside the slice falls to.
+/// Printed once however many slices a run reads, because the declaration is one fact about the run.
+static DECLARED: std::sync::Once = std::sync::Once::new();
+
 fn learning_slice(path: &str, take: usize) -> (String, Vec<char>) {
     let text: String = std::fs::read_to_string(path).unwrap_or_else(|e| {
         eprintln!("{path}: {e}");
         std::process::exit(2);
     });
     let text: String = if take > 0 { text.chars().take(take).collect() } else { text };
+    // **The alphabet, declared or inherited.** One language could take its alphabet from the text it read first; two
+    // cannot, because the set is then whatever the first `TRAIN_CHARS` characters happened to hold - an Arabic-first corpus
+    // gives an alphabet with no Latin in it, and a longer slice gives a bigger one, so two numbers taken on one model would
+    // be two numbers on two alphabets. `ALPHABET` names a file whose first line is the symbols, in the order the tables are
+    // built in, and the line below says which of the two a run used. With no file the set is the distinct characters of the
+    // slice, which is what every run before this did.
+    let declared = std::env::var("ALPHABET").unwrap_or_default();
     let mut symbols: Vec<char> = Vec::new();
-    for character in text.chars() {
-        if !symbols.contains(&character) {
-            symbols.push(character);
+    if declared.is_empty() {
+        for character in text.chars() {
+            if !symbols.contains(&character) {
+                symbols.push(character);
+            }
         }
+    } else {
+        let list = std::fs::read_to_string(&declared).unwrap_or_else(|e| {
+            eprintln!("{declared}: {e}");
+            std::process::exit(2);
+        });
+        // **One symbol a line, as a code point.** Half of these characters are invisible - the space, the newline, the
+        // bidi marks - so a declaration written as the characters themselves cannot be read, checked, or told apart from
+        // the line breaks that hold it. A line is `U+XXXX` and the rest of the line is a comment; a line that is neither a
+        // blank nor a `#` and does not parse is refused, because a set that silently loses a symbol is a set that is not
+        // the one declared.
+        for line in list.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let word = line.split_whitespace().next().unwrap_or("");
+            let hex = word.strip_prefix("U+").or_else(|| word.strip_prefix("u+")).unwrap_or(word);
+            let point = u32::from_str_radix(hex, 16).unwrap_or_else(|_| {
+                eprintln!("ALPHABET|{declared}|`{word}` is not a code point, and a declaration is one U+XXXX a line|refused");
+                std::process::exit(2);
+            });
+            let character = char::from_u32(point).unwrap_or_else(|| {
+                eprintln!("ALPHABET|{declared}|U+{point:04X} is not a character|refused");
+                std::process::exit(2);
+            });
+            if !symbols.contains(&character) {
+                symbols.push(character);
+            }
+        }
+        // **A set with no space is refused.** The walk segments words on the space and finds it by position; a set without
+        // one silently makes its first symbol the separator, and every word in the run is cut at the wrong character.
+        if !symbols.contains(&' ') {
+            eprintln!("ALPHABET|{declared}|the declared set has no space, and the walk cuts words on the space|refused");
+            std::process::exit(2);
+        }
+        DECLARED.call_once(|| {
+            println!(
+                "ALPHABET|{declared}|{} symbols declared, and the text is read against them|measured",
+                symbols.len()
+            )
+        });
     }
-    symbols.push('\u{fffd}');
+    // **The unknown class, once.** A declared set may already carry U+FFFD, and appending it again makes two rows for one
+    // character: every index after it moves, `V` pays `d` cells for a row nothing reads, and the fallback `alphabet - 1`
+    // lands on the copy that is never written.
+    if !symbols.contains(&'\u{fffd}') {
+        symbols.push('\u{fffd}');
+    }
     (text, symbols)
 }
 
