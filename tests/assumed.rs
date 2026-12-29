@@ -14,7 +14,15 @@ use std::path::Path;
 /// picked has nothing to measure, and a `const ASSUMED` that nothing reads is a list the compiler warns about; so the
 /// label is written here, once, with the file and the name. A constant added anywhere in the tree and named neither in
 /// its file's lists nor here fails the test below.
-const REGISTRY: [&str; 2] = ["src/bin/coverage/mod.rs::BASE", "src/bin/commits/mod.rs::LABELS"];
+const REGISTRY: [&str; 7] = [
+    "src/bin/coverage/mod.rs::BASE",
+    "src/bin/commits/mod.rs::LABELS",
+    "src/bin/eisen.rs::SLOTS",
+    "src/bin/eisen.rs::ROWS",
+    "src/bin/eisen.rs::SCALE",
+    "src/bin/eisen.rs::READ_SHIFT",
+    "src/lib.rs::HANDOFF",
+];
 
 /// The names in a `const NAME: [&str; N] = [ ... ];` array of strings, or the empty set when the file has none.
 fn names_in(source: &str, declaration: &str) -> BTreeSet<String> {
@@ -66,7 +74,12 @@ fn every_named_constant_is_measured_or_assumed() {
         let claims = names_in(&source, "const CLAIMS: [&str;");
         let assumed = names_in(&source, "const ASSUMED: [&str;");
         for line in source.lines() {
-            let Some(rest) = line.strip_prefix("const ") else { continue };
+            // `pub const` is a constant of the tree as much as a private one, and a rule that reads only `const ` would
+            // let every value in the library through unlabelled.
+            let rest = line
+                .strip_prefix("pub const ")
+                .or_else(|| line.strip_prefix("const "));
+            let Some(rest) = rest else { continue };
             let name: String = rest.chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
             if name.is_empty() || lists.contains(&name) {
                 continue;
