@@ -2630,13 +2630,6 @@ fn main() {
     );
     // **V as the run carries it.** A tied run carries one table, so its V is the count less `alphabet * d`.
     let w_count = weight_count(&w) - if tied() { alphabet * d } else { 0 };
-    println!(
-        "HIER|alphabet {alphabet}|d {d}|max word {max_len}|words {}|eval words {}|window {window}|steps {steps}|rate {rate}|seed {seed}|weights {weights}|tied {tied}|measured",
-        words.len(),
-        eval_words.len(),
-        weights = w_count,
-        tied = tied()
-    );
     // **What the arms cost, read off the shape this run built.** The count is the struct's own; the multiplications are what
     // one symbol does at the character level; and the feed-forward's saving is the positions it no longer runs at, counted on
     // the price's own text, because the feed-forward runs at a word's last character and how many characters that skips is
@@ -2699,6 +2692,19 @@ fn main() {
             }
         }
     }
+    // **The steps on this line are the ones the walk has taken, not the ones this shard takes.** A walk built in chunks
+    // resumes from a saved one and trains `STEPS` more, so the count a reader compares is the sum; the shard's own count is
+    // beside it, because two runs of one total can be cut into different shards and the cut is a fact about the run. Every
+    // other field is where it was, and the line is printed here rather than before the resume because the sum is not known
+    // until the saved walk has said what step it stopped at.
+    println!(
+        "HIER|alphabet {alphabet}|d {d}|max word {max_len}|words {}|eval words {}|window {window}|steps {}|rate {rate}|seed {seed}|weights {weights}|tied {tied}|this shard {steps}|measured",
+        words.len(),
+        eval_words.len(),
+        steps + step_offset,
+        weights = w_count,
+        tied = tied()
+    );
     println!(
         "INPUT|{}|bound {}|measured",
         if w.both { "the table and the point at 1 + e" } else if w.quad { "the point at 1 + e" } else if w.turned { "the turned point" } else { "the learned table" },
