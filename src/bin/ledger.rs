@@ -99,14 +99,21 @@ fn squeeze(text: &str, alphabet: Alphabet) -> String {
 /// machine and in every run, because the point of the shuffle is that where a sentence sits in the file cannot choose its
 /// side of the cut. A clock or a system seed would make the ground a different ground on the next run and no number taken
 /// on it comparable to the one before.
-struct Draw(u64);
+struct Draw(u64, bool);
 
 impl Draw {
+    /// **A draw from the state, in the xorshift64* form.** `DRAW=plain` is the same shifts without the final
+    /// multiply, which is the older xorshift64: the two are the same order and a different sequence, so a ground built
+    /// by another implementation can be told apart from one built by this one by its sha alone.
     fn next(&mut self) -> u64 {
         self.0 ^= self.0 >> 12;
         self.0 ^= self.0 << 25;
         self.0 ^= self.0 >> 27;
-        self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        if self.1 {
+            self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        } else {
+            self.0
+        }
     }
 
     /// A number below `bound`. The modulo's small bias over a range this wide is far under the one line the cut moves by
@@ -121,7 +128,7 @@ impl Draw {
 /// the difference between a price that says how the walk generalises and one that says how well it read the last pages.
 fn split(lines: Vec<String>, seed: u64, eval_chars: usize) -> (String, String, usize, usize) {
     let mut lines = lines;
-    let mut draw = Draw(seed | 1);
+    let mut draw = Draw(seed | 1, true);
     for at in (1..lines.len()).rev() {
         let other = draw.below(at + 1);
         lines.swap(at, other);
@@ -186,6 +193,59 @@ fn main() {
                 joined.chars().count(),
                 sha256(joined.as_bytes())
             );
+        }
+        Some("sources") => {
+            let (Some(out_dir), Some(seed), Some(cut)) = (args.get(1), args.get(2), args.get(3)) else {
+                eprintln!("ledger sources OUT_DIR SEED CUT INPUT...");
+                std::process::exit(2);
+            };
+            let seed: u64 = seed.parse().unwrap_or(11);
+            let cut: usize = cut.parse().unwrap_or(90);
+            let star = std::env::var("DRAW").map(|v| v != "plain").unwrap_or(true);
+            for path in &args[4..] {
+                let text = std::fs::read_to_string(path).unwrap_or_else(|e| {
+                    eprintln!("{path}: {e}");
+                    std::process::exit(2);
+                });
+                let mut docs: Vec<&str> = text.lines().filter(|line| !line.is_empty()).collect();
+                let mut draw = Draw(if seed == 0 { 1 } else { seed }, star);
+                for at in (1..docs.len()).rev() {
+                    let other = draw.below(at + 1);
+                    docs.swap(at, other);
+                }
+                let at = docs.len() * cut / 100;
+                let (train, eval) = docs.split_at(at);
+                let stem = std::path::Path::new(path)
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "source".to_string());
+                let written = |docs: &[&str]| {
+                    let mut out = String::new();
+                    for (at, doc) in docs.iter().enumerate() {
+                        if at > 0 {
+                            out.push('\n');
+                        }
+                        out.push_str(doc);
+                    }
+                    out
+                };
+                let train_text = written(train);
+                let eval_text = written(eval);
+                for (side, body, count, letters) in [
+                    ("train", &train_text, train.len(), train.iter().map(|doc| doc.chars().count()).sum::<usize>()),
+                    ("eval", &eval_text, eval.len(), eval.iter().map(|doc| doc.chars().count()).sum::<usize>()),
+                ] {
+                    let out_path = format!("{out_dir}/{stem}-{side}.txt");
+                    std::fs::write(&out_path, body).unwrap_or_else(|e| {
+                        eprintln!("{out_path}: {e}");
+                        std::process::exit(2);
+                    });
+                    println!(
+                        "SOURCE|{stem}|{side}|{count} documents|{letters} characters|sha {}|seed {seed}|cut {cut}|measured",
+                        sha256(body.as_bytes())
+                    );
+                }
+            }
         }
         Some("ground") => {
             let alphabet = Alphabet::named(&std::env::var("ALPHABET").unwrap_or_else(|_| "latin".to_string()));
