@@ -62,10 +62,10 @@ macro_rules! knobs {
 
 knobs! {
     "CHARMASK" => "0", "CORPUS" => "", "CUT" => "", "D" => "16", "EVAL" => "", "EVAL_AT" => "",
-    "EVAL_CHARS" => "20000", "EVAL_OUT" => "", "FF" => "128", "GRADCHECK" => "", "GROUND_D" => "20", "INPUT" => "", "LAMBDA" => "0.0", "LOAD" => "",
+    "FOLD" => "0", "PLACEOFF" => "0", "CODEPLACE" => "0", "CODE5" => "0", "EVAL_CHARS" => "20000", "EVAL_OUT" => "", "FF" => "128", "GRADCHECK" => "", "GROUND_D" => "20", "INPUT" => "", "LAMBDA" => "0.0", "LOAD" => "",
     "MAXLEN" => "36", "UNKNOWN" => "1", "JEPA" => "0", "JEPA_DIST" => "", "JEPA_SHUFFLE" => "0", "LYAP" => "", "RESUME" => "", "VOLUME" => "", "JEPA_RATIO" => "0.10", "WR" => "0", "DESTINY_T" => "0.01", "PAIRS" => "", "PERTURB" => "", "PERTURB_IN" => "", "PROBE" => "", "QUANT" => "8", "QUANT_GRAN" => "",
     "QUANT_SCOPE" => "", "RATE" => "3e-4", "SAVE" => "", "SAY" => "", "SEED" => "11", "SOLVE" => "",
-    "ALLOCS" => "", "HALLUC" => "", "CONF" => "", "ZEROS" => "", "BOOTS" => "0", "CALIB_CHARS" => "4000", "SOLVE_TARGET" => "", "SOLVE_WORDS" => "20000", "SPAN" => "12", "STEPS" => "0", "TIE" => "0", "TIEAVG" => "",
+    "FFTOPK" => "0", "LOWRANK" => "", "PRUNE" => "", "BLOCK" => "16", "ALLOCS" => "", "HALLUC" => "", "CONF" => "", "ZEROS" => "", "BOOTS" => "0", "CALIB_CHARS" => "4000", "SOLVE_TARGET" => "", "SOLVE_WORDS" => "20000", "SPAN" => "12", "STEPS" => "0", "TIE" => "0", "TIEAVG" => "",
     "TOPN" => "0", "TRAIN_CHARS" => "4000000", "TRAIN_OUT" => "", "WINDOW" => "8", "TEMPERATURE" => "1.2", "BLOCKS" => "0",
     "SHARE" => "0", "CONV" => "0", "GATE" => "0", "LEAK" => "0", "CALLS" => "0",
 }
@@ -239,7 +239,10 @@ struct Weights {
     lift: Vec<f64>,    // d * 4, the projection of a turned point onto the width, used when the point is the input
     turned: bool,      // the input is the point of the symbol turned by its place in the word
     quad: bool,        // the input is the point at `1 + e`, the place times the first coordinate as the fourth number
-    both: bool,        // the table and the point at `1 + e` together
+    both: bool,
+    place_off: bool,
+    code_place: bool,
+    code5: bool,        // the table and the point at `1 + e` together
     bound: i64,        // the lattice the alphabet sits on
     pos: Vec<f64>,     // max_len * d, the position inside the word
     wq1: Vec<f64>,
@@ -433,6 +436,9 @@ impl Weights {
             turned: false,
             quad: false,
             both: false,
+            place_off: false,
+            code_place: false,
+            code5: false,
             bound: 0,
             pos: vec![0.0; max_len * d],
             wq1: vec![0.0; d * d],
@@ -578,7 +584,83 @@ fn turned_point(symbol: usize, place: usize, bound: i64) -> [f64; 4] {
 }
 
 /// The row the model reads at one place of a word: the learned table, or the turned point projected onto the width.
+/// **The symbol as five bits, balanced.** All 32 codes less four - 3, 6, 24 and 29 - chosen so that every one of the five
+/// columns holds exactly two of them: 28 codes, each bit splitting the symbols 14 and 14, no constant bit and no unused
+/// code in use. Codes 0..27 in order would have split the third bit 12 and 16.
+fn code_of(symbol: usize) -> usize {
+    let mut at = 0usize;
+    for code in 0..32usize {
+        if matches!(code, 3 | 6 | 24 | 29) {
+            continue;
+        }
+        if at == symbol {
+            return code;
+        }
+        at += 1;
+    }
+    31
+}
+
 fn row_of(w: &Weights, symbol: usize, place: usize, d: usize, max_len: usize, bound: i64) -> Vec<f64> {
+    // **The two tables apart.** `PLACEOFF` keeps the character's row and drops the place's, and `CODEPLACE` takes the
+    // character from the rule and keeps the place's row, so what each of the two tables buys is read on its own.
+    if w.code_place {
+        let side = bound + 1;
+        let half = bound / 2;
+        let a = ((symbol as i64 / side) - half) as f64;
+        let b = ((symbol as i64 % side) - half) as f64;
+        let point = [a, b, a * a + a * b + b * b, place as f64 * a];
+        return (0..d)
+            .map(|k| {
+                (0..4).map(|m| w.lift[k * 4 + m] * point[m]).sum::<f64>()
+                    + w.pos[place.min(max_len - 1) * d + k]
+            })
+            .collect();
+    }
+    if w.place_off {
+        return (0..d).map(|k| w.embed[symbol * d + k]).collect();
+    }
+    // **The symbol as five bits, and a fixed projection of them.** The code is the symbol's own index in five bits, and
+    // the 5 x 20 lift is fixed - not learned, not saved in a way that trains - so the price reads the code's own
+    // richness and nothing else. Its rows are scaled so their norm matches the table's average row: without that the
+    // price would be reading a scale and not a code.
+    if w.code5 {
+        // **The best a five-bit code can carry from the trained table.** The lift is not trained with the model: each of
+        // its five rows is the difference between the mean of the table's rows whose bit is one and the mean of those
+        // whose bit is zero, which is the least squares coefficient of a balanced 0/1 regressor. So the price reads what
+        // the code's own five bits can say about the table, not a random projection of them.
+        let rows = (w.embed.len() / d).max(1);
+        let mut one = vec![vec![0.0f64; d]; 5];
+        let mut zero = vec![vec![0.0f64; d]; 5];
+        let mut ones = [0usize; 5];
+        for symbol in 0..rows {
+            let code = code_of(symbol);
+            for m in 0..5 {
+                if (code >> m) & 1 == 1 {
+                    ones[m] += 1;
+                    for k in 0..d {
+                        one[m][k] += w.embed[symbol * d + k];
+                    }
+                } else {
+                    for k in 0..d {
+                        zero[m][k] += w.embed[symbol * d + k];
+                    }
+                }
+            }
+        }
+        let code = code_of(symbol.min(rows - 1));
+        return (0..d)
+            .map(|k| {
+                (0..5)
+                    .map(|m| {
+                        let high = one[m][k] / ones[m].max(1) as f64;
+                        let low = zero[m][k] / (rows - ones[m]).max(1) as f64;
+                        (((code >> m) & 1) as f64) * (high - low)
+                    })
+                    .sum::<f64>()
+            })
+            .collect();
+    }
     if w.both {
         // The learned table and the geometric point together: the row is the table's row plus the projection of the point
         // at `1 + e`, so the geometry can only add to what the table already carries.
@@ -809,7 +891,15 @@ fn forward(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len: usiz
                 *value += b;
             }
         }
-        let hidden: Vec<f64> = pre.iter().map(|value| gelu(*value)).collect();
+        let mut hidden: Vec<f64> = pre.iter().map(|value| gelu(*value)).collect();
+        // **The tool main carries, on the block's own rows.** `FFTOPK` keeps a row's `k` largest units by absolute value
+        // and zeroes the rest, and the rows here are one per word's last character, so the tool reads a row at a time.
+        let k = number("FFTOPK");
+        if k > 0 && k < ff {
+            for row in hidden.chunks_mut(ff) {
+                top_units(row, k);
+            }
+        }
         if counting_zeros() {
             for value in &pre {
                 if *value <= 0.0 {
@@ -1607,6 +1697,82 @@ fn block_spread(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len:
     let low = means.iter().cloned().fold(f64::INFINITY, f64::min);
     let high = means.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
     (means, var.sqrt(), high - low, var.sqrt() / k.sqrt())
+}
+
+fn top_units(hidden: &mut [f64], k: usize) {
+    if k == 0 || k >= hidden.len() {
+        return;
+    }
+    let mut order: Vec<usize> = (0..hidden.len()).collect();
+    order.sort_by(|a, b| hidden[*b].abs().partial_cmp(&hidden[*a].abs()).expect("no NaN in an activation"));
+    for &at in &order[k..] {
+        hidden[at] = 0.0;
+    }
+}
+
+fn truncated(matrix: &[f64], rows: usize, cols: usize, r: usize) -> Vec<f64> {
+    let mut rest = matrix.to_vec();
+    let mut approx = vec![0.0f64; rows * cols];
+    for _ in 0..r.min(rows).min(cols) {
+        let mut u = vec![1.0 / (rows as f64).sqrt(); rows];
+        let mut v = vec![0.0f64; cols];
+        for _ in 0..40 {
+            for j in 0..cols {
+                v[j] = (0..rows).map(|i| rest[i * cols + j] * u[i]).sum();
+            }
+            let norm = v.iter().map(|x| x * x).sum::<f64>().sqrt();
+            if norm <= 0.0 {
+                return approx;
+            }
+            for x in v.iter_mut() {
+                *x /= norm;
+            }
+            for i in 0..rows {
+                u[i] = (0..cols).map(|j| rest[i * cols + j] * v[j]).sum();
+            }
+            let norm = u.iter().map(|x| x * x).sum::<f64>().sqrt();
+            if norm <= 0.0 {
+                return approx;
+            }
+            for x in u.iter_mut() {
+                *x /= norm;
+            }
+        }
+        let mut sigma = 0.0f64;
+        for i in 0..rows {
+            sigma += u[i] * (0..cols).map(|j| rest[i * cols + j] * v[j]).sum::<f64>();
+        }
+        for i in 0..rows {
+            for j in 0..cols {
+                let piece = sigma * u[i] * v[j];
+                approx[i * cols + j] += piece;
+                rest[i * cols + j] -= piece;
+            }
+        }
+    }
+    approx
+}
+
+fn prune_blocks(field: &mut [f64], block: usize, share: f64) -> usize {
+    let block = block.max(1);
+    let count = field.len().div_ceil(block);
+    let mut order: Vec<(f64, usize)> = (0..count)
+        .map(|at| {
+            let from = at * block;
+            let to = (from + block).min(field.len());
+            (field[from..to].iter().map(|v| v * v).sum::<f64>().sqrt(), at)
+        })
+        .collect();
+    order.sort_by(|a, b| a.0.partial_cmp(&b.0).expect("no NaN in a norm"));
+    let drop = ((count as f64) * share).round() as usize;
+    for (_, at) in order.iter().take(drop) {
+        let from = at * block;
+        let to = (from + block).min(field.len());
+        for value in field[from..to].iter_mut() {
+            *value = 0.0;
+        }
+    }
+    drop
 }
 
 fn price_stats(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len: usize) -> (f64, usize, f64, f64) {
@@ -2886,6 +3052,9 @@ fn main() {
     );
     w.turned = std::env::var("INPUT").map(|v| v == "point").unwrap_or(false);    w.quad = std::env::var("INPUT").map(|v| v == "quad").unwrap_or(false);
     w.both = std::env::var("INPUT").map(|v| v == "both").unwrap_or(false);
+    w.place_off = std::env::var("PLACEOFF").is_ok();
+    w.code_place = std::env::var("CODEPLACE").is_ok();
+    w.code5 = std::env::var("CODE5").is_ok();
     w.bound = {
         let area = alphabet as f64 * 3f64.sqrt() / 2.0;
         let radius = (area / std::f64::consts::PI).sqrt();
@@ -3147,6 +3316,45 @@ fn main() {
         match load_weights(&path, &mut w, alphabet, d, max_len) {
             Ok(()) => {
                 println!("LOAD|{path}|the weights read back|measured");
+                // **The score reads the pair only through its product.** `score(t,j) = (row_t wq1) . (row_j wk1) =
+                // row_t M row_j` with `M = wq1 wk1^T`, so the two 20x20 matrices are one 20x20 matrix and 400 cells
+                // come off with the forward untouched. `FOLD=2` keeps only `M`'s symmetric part, which is what a form
+                // on one vector would read; the score here is between two different rows, so that is a change to the
+                // model and its price is the measurement. `CONV` puts a convolution between the projection and the
+                // score, so the fold is only exact with `CONV=0`.
+                let fold = number("FOLD");
+                if fold > 0 && number("CONV") == 0 {
+                    let mut m = vec![0.0f64; d * d];
+                    // `row_times` is the matrix times the row, so `q = wq1 row` and `k = wk1 row`, and the score is
+                    // `row_t (wq1^T wk1) row_j`: the product is `wk1^T wq1` in this layout.
+                    for i in 0..d {
+                        for k in 0..d {
+                            let mut sum = 0.0f64;
+                            for j in 0..d {
+                                sum += w.wk1[j * d + i] * w.wq1[j * d + k];
+                            }
+                            m[i * d + k] = sum;
+                        }
+                    }
+                    if fold > 1 {
+                        for i in 0..d {
+                            for k in 0..d {
+                                let mean = 0.5 * (m[i * d + k] + m[k * d + i]);
+                                m[i * d + k] = mean;
+                            }
+                        }
+                    }
+                    w.wq1.copy_from_slice(&m);
+                    for i in 0..d {
+                        for k in 0..d {
+                            w.wk1[i * d + k] = if i == k { 1.0 } else { 0.0 };
+                        }
+                    }
+                    println!(
+                        "FOLD|{}|wq1 x wk1 into one matrix|d {d}|cells 800 -> 400|measured",
+                        if fold > 1 { "symmetric" } else { "exact" }
+                    );
+                }
                 if std::env::var("TIEAVG").is_ok() {
                     let head = w.head.clone();
                     for (e, h) in w.embed.iter_mut().zip(head.iter()) {
@@ -3170,6 +3378,44 @@ fn main() {
     // +0.0001; from eight to four it is 5,554 bytes, 0.055 saved, for a price that moved +0.182. Eight is the one that pays
     // and four is kept as a key for a ground where it does. A run that trains keeps full precision: the step is applied to
     // the walk that is read out, not to the one that is still being written.
+    // **The feed-forward with the smallest blocks of its two matrices dropped.** No training: the blocks are chosen by
+    // their own length on a checkpoint and the price is read after they are gone, which is the curve a sparsity pattern
+    // has to beat.
+    if let Ok(text) = std::env::var("PRUNE")
+        && let Ok(share) = text.parse::<f64>()
+    {
+        let block: usize = std::env::var("BLOCK").ok().and_then(|v| v.parse().ok()).unwrap_or(16);
+        let first = prune_blocks(&mut w.w1, block, share);
+        let second = prune_blocks(&mut w.w2, block, share);
+        let (cut, counted) = price(&w, &eval_words, d, alphabet, max_len);
+        println!(
+            "PRUNE|block {block}|share {share:.2}|{} blocks dropped|bits per symbol {:.4}|positions {counted}|measured",
+            first + second,
+            cut / counted.max(1) as f64
+        );
+    }
+    // **A quantized walk.** The step is decided per row or per field, and the two biases keep their precision, because a
+    // 4-bit weight is a weight with a step and the step is what the group's own largest number decides.
+    // **The feed-forward read at a lower rank.** The checkpoint is truncated, not retrained: `w1` is `d` by `ff` and
+    // `w2` is `ff` by `d`, and keeping the `r` strongest directions of each is the best a factorization of that rank can
+    // do without a single training step.
+    if let Ok(text) = std::env::var("LOWRANK")
+        && let Ok(r) = text.parse::<usize>()
+        && r > 0
+    {
+        let ff = number("FF").max(1);
+        let first = truncated(&w.w1, ff, d, r);
+        let second = truncated(&w.w2, d, ff, r);
+        w.w1.copy_from_slice(&first);
+        w.w2.copy_from_slice(&second);
+        let (cut, counted) = price(&w, &eval_words, d, alphabet, max_len);
+        println!(
+            "LOWRANK|r {r}|{} cells in the two factors against {}|bits per symbol {:.4}|positions {counted}|measured",
+            2 * (d * r + r * ff),
+            2 * d * ff,
+            cut / counted.max(1) as f64
+        );
+    }
     if number("QUANT") > 0 && number("STEPS") == 0 {
         let bits: u32 = number("QUANT") as u32;
         let per_row = std::env::var("QUANT_GRAN").map(|v| v == "row").unwrap_or(true);
