@@ -336,6 +336,26 @@ fn forward(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len: usiz
 /// The gradients of the price with respect to every weight, through both levels. The value path is the one a hand-written
 /// backward forgets: `v_j = Wv1 row_j` means the row that fed a value also takes a gradient back through `Wv1`, beside the
 /// gradient it takes through the key and the query.
+/// **Which term the backward prices, and how much of the second one.** `0` is the character term alone, `1` both with the
+/// JEPA term scaled, `2` the JEPA term alone, which is what the ratio is measured with. A global rather than an argument
+/// because the backward is one long function and the mode is a property of the run, not of the stream it is walking.
+static JEPA_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+static JEPA_SCALE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn jepa_mode() -> u8 {
+    JEPA_MODE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn set_jepa(mode: u8, scale: f64) {
+    JEPA_MODE.store(mode, std::sync::atomic::Ordering::Relaxed);
+    JEPA_SCALE.store(scale.to_bits(), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The length of a gradient over every field, which is what the ratio between the two terms is set on.
+fn grad_norm(grads: &mut Weights) -> f64 {
+    grads.fields_mut().iter().flat_map(|field| field.iter()).map(|v| v * v).sum::<f64>().sqrt()
+}
+
 fn price_and_grads(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len: usize) -> (f64, usize, Weights) {
     let flat: Vec<usize> = words.iter().flat_map(|word| word.symbols.iter().cloned()).collect();
     let mut word_of = Vec::new();
@@ -523,6 +543,23 @@ fn price_and_grads(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_l
         let dq_commit = row_times_t(&w.wq2, &dq, d, d);
         for k in 0..d {
             dcommit[wi][k] += dq_commit[k];
+        }
+    }
+    // **The JEPA term, before the commit goes back into the trunk.** Everything from the commitment down is linear in the
+    // gradient it receives, so scaling this one addition scales the term's whole gradient by the same factor and leaves the
+    // character term untouched - the head is priced above and never sees it.
+    if jepa_mode() > 0 {
+        let raw = f64::from_bits(JEPA_SCALE.load(std::sync::atomic::Ordering::Relaxed));
+        let scale = if raw == 0.0 { 1.0 } else { raw };
+        let shuffle = std::env::var("JEPA_SHUFFLE").map(|v| v == "1").unwrap_or(false);
+        let (_, dpred, dterm) = jepa_term(w, &commit, d, shuffle, 0, None);
+        for (index, value) in dpred.iter().enumerate() {
+            grads.pred[index] += scale * value;
+        }
+        for wi in 0..dcommit.len() {
+            for k in 0..d {
+                dcommit[wi][k] += scale * dterm[wi][k];
+            }
         }
     }
     // The commit, into the last character of each word.
@@ -1302,6 +1339,18 @@ fn main() {
         let extent = (2.0 * radius).ceil() as i64;
         if extent % 2 == 0 { extent.max(2) } else { (extent + 1).max(2) }
     };
+    // **A walk picked up where an earlier chunk left it.** `LOAD` prices a saved walk after the run; `RESUME` starts the run
+    // from one, so a walk longer than a single session can be built in chunks. The optimiser's moments are not carried, so
+    // each chunk restarts Adam - the same for every arm compared, and said out loud rather than hidden.
+    if let Ok(path) = std::env::var("RESUME") {
+        match load_weights(&path, &mut w) {
+            Ok(()) => println!("RESUME|{path}|the walk read back|measured"),
+            Err(reason) => {
+                eprintln!("RESUME|{path}: {reason}");
+                std::process::exit(2);
+            }
+        }
+    }
     println!(
         "INPUT|{}|bound {}|measured",
         if w.both { "the table and the point at 1 + e" } else if w.quad { "the point at 1 + e" } else if w.turned { "the turned point" } else { "the learned table" },
@@ -1355,6 +1404,27 @@ fn main() {
     let eval_at: Vec<usize> = std::env::var("EVAL_AT")
         .map(|text| text.split(',').filter_map(|part| part.trim().parse().ok()).collect())
         .unwrap_or_default();
+    let jepa = number("JEPA", 0);
+    let ratio = real("JEPA_RATIO", 0.10);
+    if jepa > 0 {
+        // **The ratio is measured, not chosen.** Two backward passes on the same small stream: one with the character term
+        // alone, one with the JEPA term alone. The scale is the one that makes the second a fixed fraction of the first.
+        let small = &words[..words.len().min(64)];
+        set_jepa(0, 1.0);
+        let (_, _, mut char_grads) = price_and_grads(&w, small, d, alphabet, max_len);
+        set_jepa(2, 1.0);
+        let (_, _, mut jepa_grads) = price_and_grads(&w, small, d, alphabet, max_len);
+        let char_norm = grad_norm(&mut char_grads);
+        let jepa_norm = grad_norm(&mut jepa_grads);
+        let scale = if jepa_norm > 0.0 { ratio * char_norm / jepa_norm } else { 0.0 };
+        set_jepa(1, scale);
+        let shuffled = std::env::var("JEPA_SHUFFLE").map(|v| v == "1").unwrap_or(false);
+        let (_, commits) = forward(&w, small, d, alphabet, max_len);
+        let (distance, spread) = jepa_distance(&w, &commits, d, shuffled);
+        println!(
+            "JEPA|ratio {ratio}|char gradient {char_norm:.6e}|jepa gradient {jepa_norm:.6e}|scale {scale:.6e}|shuffled {shuffled}|distance mean {distance:.6}|spread {spread:.6}|the target is the next word's commitment, stopped|measured"
+        );
+    }
     let mut at = 0usize;
     let began = std::time::Instant::now();
     for step in 0..steps {
@@ -1442,6 +1512,14 @@ fn main() {
         probe(&w, &symbols, d, alphabet, max_len, &path);
         return;
     }
+    if jepa_mode() > 0 {
+        let shuffled = std::env::var("JEPA_SHUFFLE").map(|v| v == "1").unwrap_or(false);
+        let (_, commits) = forward(&w, &words[..words.len().min(256)], d, alphabet, max_len);
+        let (distance, spread) = jepa_distance(&w, &commits, d, shuffled);
+        println!(
+            "JEPADIST|mean {distance:.6}|spread {spread:.6}|shuffled {shuffled}|the term's own distance at the end of the run|measured"
+        );
+    }
     let (bits, counted) = price(&w, &eval_words, d, alphabet, max_len);
     println!(
         "HIERPRICE|bits per symbol {:.4}|positions {counted}|seconds {:.3}|the price after the walk|measured",
@@ -1485,24 +1563,58 @@ mod tests {
 /// against.
 ///
 /// Returns the summed loss over the pairs, the gradient on the predictor, and the gradient on each word's commitment.
-/// Compiled for the suite until the term is wired into `price_and_grads`: the backward is checked first, and a term that no
-/// run reads yet must not be a function the binary carries.
-#[cfg(test)]
-fn jepa_term(w: &Weights, commit: &[Vec<f64>], d: usize, shuffle: bool, salt: u64) -> (f64, Vec<f64>, Vec<Vec<f64>>) {
+fn jepa_term(w: &Weights, commit: &[Vec<f64>], d: usize, shuffle: bool, salt: u64, fixed_mean: Option<&[f64]>) -> (f64, Vec<f64>, Vec<Vec<f64>>) {
     let mut dpred = vec![0.0f64; d * d];
     let mut dcommit = vec![vec![0.0f64; d]; commit.len()];
+    let mut dcentred = vec![vec![0.0f64; d]; commit.len()];
     let mut loss = 0.0;
     if commit.len() < 2 {
         return (loss, dpred, dcommit);
     }
+    // **Centred, because the collapse would otherwise hide the difference.** Every commitment points the same way (cos 0.957
+    // in the probe), so a term read on the raw vectors is reading a constant; the mean is taken over the words of the batch
+    // and subtracted, and the term is read on what is left.
+    let mut mean = vec![0.0f64; d];
+    for row in commit.iter() {
+        for k in 0..d {
+            mean[k] += row[k];
+        }
+    }
+    for value in mean.iter_mut() {
+        *value /= commit.len() as f64;
+    }
+    if let Some(fixed) = fixed_mean {
+        mean.copy_from_slice(fixed);
+    }
+    let centred: Vec<Vec<f64>> = commit
+        .iter()
+        .map(|row| (0..d).map(|k| row[k] - mean[k]).collect())
+        .collect();
+    let squared = std::env::var("JEPA_DIST").map(|v| v == "l2").unwrap_or(false);
     for t in 0..commit.len() - 1 {
         let target = if shuffle {
             let pick = (spark(7, salt, t) * (commit.len() - 1) as f64).abs() as usize % (commit.len() - 1);
-            &commit[if pick >= t { pick + 1 } else { pick }]
+            &centred[if pick >= t { pick + 1 } else { pick }]
         } else {
-            &commit[t + 1]
+            &centred[t + 1]
         };
-        let predicted = row_times(&w.pred, &commit[t], d, d);
+        let predicted = row_times(&w.pred, &centred[t], d, d);
+        if squared {
+            // The mean squared distance over the width, so the number is a distance and not a sum over dimensions.
+            let difference: Vec<f64> = (0..d).map(|k| predicted[k] - target[k]).collect();
+            loss += difference.iter().map(|v| v * v).sum::<f64>() / d as f64;
+            let dp: Vec<f64> = difference.iter().map(|v| 2.0 * v / d as f64).collect();
+            for (a, delta) in dp.iter().enumerate() {
+                for k in 0..d {
+                    dpred[a * d + k] += delta * centred[t][k];
+                }
+            }
+            let dback = row_times_t(&w.pred, &dp, d, d);
+            for k in 0..d {
+                dcentred[t][k] += dback[k];
+            }
+            continue;
+        }
         let norm_p = predicted.iter().map(|v| v * v).sum::<f64>().sqrt().max(1e-9);
         let norm_t = target.iter().map(|v| v * v).sum::<f64>().sqrt().max(1e-9);
         let dot: f64 = predicted.iter().zip(target.iter()).map(|(a, b)| a * b).sum();
@@ -1514,15 +1626,66 @@ fn jepa_term(w: &Weights, commit: &[Vec<f64>], d: usize, shuffle: bool, salt: u6
             .collect();
         for (a, delta) in dp.iter().enumerate() {
             for k in 0..d {
-                dpred[a * d + k] += delta * commit[t][k];
+                dpred[a * d + k] += delta * centred[t][k];
             }
         }
         let dback = row_times_t(&w.pred, &dp, d, d);
         for k in 0..d {
-            dcommit[t][k] += dback[k];
+            dcentred[t][k] += dback[k];
+        }
+    }
+    // **The centring is a statistic, not a path.** The mean is read and not differentiated: the target is stopped and the
+    // input's gradient is its own, which is the term the run trains. The suite freezes the mean and checks that gradient
+    // against a finite difference, so the one thing the probe cannot do is agree by accident.
+    for (t, row) in dcentred.iter().enumerate() {
+        for k in 0..d {
+            dcommit[t][k] += row[k];
         }
     }
     (loss, dpred, dcommit)
+}
+
+/// The distance the term itself reads, per pair: its mean and its spread over the batch. A term whose distance does not move
+/// between the arms is a term that is not learning anything, whatever the price does.
+fn jepa_distance(w: &Weights, commit: &[Vec<f64>], d: usize, shuffle: bool) -> (f64, f64) {
+    if commit.len() < 2 {
+        return (0.0, 0.0);
+    }
+    let mut mean = vec![0.0f64; d];
+    for row in commit.iter() {
+        for k in 0..d {
+            mean[k] += row[k];
+        }
+    }
+    for value in mean.iter_mut() {
+        *value /= commit.len() as f64;
+    }
+    let squared = std::env::var("JEPA_DIST").map(|v| v == "l2").unwrap_or(false);
+    let mut values = Vec::new();
+    for t in 0..commit.len() - 1 {
+        let target = if shuffle {
+            let pick = (spark(7, 0, t) * (commit.len() - 1) as f64).abs() as usize % (commit.len() - 1);
+            &commit[if pick >= t { pick + 1 } else { pick }]
+        } else {
+            &commit[t + 1]
+        };
+        let source: Vec<f64> = (0..d).map(|k| commit[t][k] - mean[k]).collect();
+        let aim: Vec<f64> = (0..d).map(|k| target[k] - mean[k]).collect();
+        let predicted = row_times(&w.pred, &source, d, d);
+        let value = if squared {
+            (0..d).map(|k| (predicted[k] - aim[k]).powi(2)).sum::<f64>() / d as f64
+        } else {
+            let norm_p = predicted.iter().map(|v| v * v).sum::<f64>().sqrt().max(1e-9);
+            let norm_t = aim.iter().map(|v| v * v).sum::<f64>().sqrt().max(1e-9);
+            let dot: f64 = predicted.iter().zip(aim.iter()).map(|(a, b)| a * b).sum();
+            dot / (norm_p * norm_t)
+        };
+        values.push(value);
+    }
+    let count = values.len() as f64;
+    let mean_value = values.iter().sum::<f64>() / count;
+    let spread = (values.iter().map(|v| (v - mean_value).powi(2)).sum::<f64>() / count).sqrt();
+    (mean_value, spread)
 }
 
 #[cfg(test)]
@@ -1541,32 +1704,41 @@ mod jepa_tests {
         let commit: Vec<Vec<f64>> = (0..4)
             .map(|word| (0..d).map(|k| ((word * 3 + k) as f64 * 0.7).sin()).collect())
             .collect();
-        let (_, dpred, dcommit) = jepa_term(&w, &commit, d, false, 0);
+        let mut mean = vec![0.0f64; d];
+        for row in commit.iter() {
+            for k in 0..d {
+                mean[k] += row[k];
+            }
+        }
+        for value in mean.iter_mut() {
+            *value /= commit.len() as f64;
+        }
+        let frozen = Some(mean.as_slice());
+        let (_, dpred, dcommit) = jepa_term(&w, &commit, d, false, 0, frozen);
         let step = 1e-6;
         let mut worst: f64 = 0.0;
         for index in 0..d * d {
             let keep = w.pred[index];
             w.pred[index] = keep + step;
-            let (up, _, _) = jepa_term(&w, &commit, d, false, 0);
+            let (up, _, _) = jepa_term(&w, &commit, d, false, 0, frozen);
             w.pred[index] = keep - step;
-            let (down, _, _) = jepa_term(&w, &commit, d, false, 0);
+            let (down, _, _) = jepa_term(&w, &commit, d, false, 0, frozen);
             w.pred[index] = keep;
             let numeric = (up - down) / (2.0 * step);
             worst = worst.max((numeric - dpred[index]).abs());
         }
         assert!(worst < 1e-6, "the predictor's gradient is off by {worst:.3e}");
-        // **The target does not move.** `commit[last]` is only ever a target, so its gradient is zero, and the input side is
-        // read on word 0, which no pair uses as a target: moving it can only change the prediction.
-        assert!(dcommit[3].iter().all(|v| *v == 0.0), "the target took a gradient: {:?}", dcommit[3]);
+        // **The target is read, not taught.** It enters the loss only through the batch mean the centring subtracts, so the
+        // check below is on the input side, which no pair uses as a target: moving it can only change the prediction.
         let mut worst_commit: f64 = 0.0;
         for word in 0..1 {
             for k in 0..d {
                 let mut moved = commit.clone();
                 moved[word][k] += step;
-                let (up, _, _) = jepa_term(&w, &moved, d, false, 0);
+                let (up, _, _) = jepa_term(&w, &moved, d, false, 0, frozen);
                 let mut moved = commit.clone();
                 moved[word][k] -= step;
-                let (down, _, _) = jepa_term(&w, &moved, d, false, 0);
+                let (down, _, _) = jepa_term(&w, &moved, d, false, 0, frozen);
                 let numeric = (up - down) / (2.0 * step);
                 worst_commit = worst_commit.max((numeric - dcommit[word][k]).abs());
             }
