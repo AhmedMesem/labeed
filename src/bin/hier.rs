@@ -39,7 +39,7 @@ fn row_times_t_into(w: &[f64], dy: &[f64], inn: usize, out: usize, y: &mut [f64]
     matvec_t(&Floats(w), dy, 1, inn, out, y);
 }
 
-use rutrix::compute::{Floats, matvec, matvec_t};
+use rutrix::compute::{Bytes, Floats, matvec, matvec_t};
 /// **The keys this run reads, written once.** A key is declared with the value it falls back to, and that declaration is
 /// the registration: the table is built from the same line that names the default, so a key cannot be added to the run and
 /// left out of the list, and `number` or `real` meeting an undeclared key stops instead of reading a fallback nobody wrote
@@ -67,7 +67,7 @@ knobs! {
     "QUANT_SCOPE" => "", "RATE" => "3e-4", "SAVE" => "", "SAY" => "", "SEED" => "11", "SOLVE" => "",
     "FFTOPK" => "0", "LOWRANK" => "", "PRUNE" => "", "BLOCK" => "16", "ALLOCS" => "", "HALLUC" => "", "CONF" => "", "ZEROS" => "", "BOOTS" => "0", "CALIB_CHARS" => "4000", "SOLVE_TARGET" => "", "SOLVE_WORDS" => "20000", "SPAN" => "12", "STEPS" => "0", "TIE" => "0", "TIEAVG" => "",
     "TOPN" => "0", "TRAIN_CHARS" => "4000000", "TRAIN_OUT" => "", "WINDOW" => "8", "TEMPERATURE" => "1.2", "BLOCKS" => "0",
-    "SHARE" => "0", "CONV" => "0", "GATE" => "0", "LEAK" => "0", "CALLS" => "0",
+    "SHARE" => "0", "CONV" => "0", "GATE" => "0", "LEAK" => "0", "CALLS" => "0", "PACK" => "0",
 }
 
 /// **A count from the environment, or the value its declaration names.**
@@ -239,8 +239,8 @@ fn attn_note(slot: usize, top: f64, weights: &[f64]) {
 
 /// The weights of both levels. Every matrix is row-major, `rows * cols`.
 struct Weights {
-    embed: Vec<f64>,   // alphabet * d, the lift of a symbol's index onto the width
-    lift: Vec<f64>,    // d * 4, the projection of a turned point onto the width, used when the point is the input
+    embed: Field,   // alphabet * d, the lift of a symbol's index onto the width
+    lift: Field,    // d * 4, the projection of a turned point onto the width, used when the point is the input
     turned: bool,      // the input is the point of the symbol turned by its place in the word
     quad: bool,        // the input is the point at `1 + e`, the place times the first coordinate as the fourth number
     both: bool,
@@ -248,36 +248,36 @@ struct Weights {
     code_place: bool,
     code5: bool,        // the table and the point at `1 + e` together
     bound: i64,        // the lattice the alphabet sits on
-    pos: Vec<f64>,     // max_len * d, the position inside the word
-    wq1: Vec<f64>,
-    wk1: Vec<f64>,
-    wv1: Vec<f64>,
-    wo1: Vec<f64>,
-    wc: Vec<f64>,
-    w1: Vec<f64>,
-    c1: Vec<f64>,
-    w2: Vec<f64>,
-    c2: Vec<f64>,
-    wq2: Vec<f64>,
-    wk2: Vec<f64>,
-    wv2: Vec<f64>,
-    wo2: Vec<f64>,
-    head: Vec<f64>,
+    pos: Field,     // max_len * d, the position inside the word
+    wq1: Field,
+    wk1: Field,
+    wv1: Field,
+    wo1: Field,
+    wc: Field,
+    w1: Field,
+    c1: Field,
+    w2: Field,
+    c2: Field,
+    wq2: Field,
+    wk2: Field,
+    wv2: Field,
+    wo2: Field,
+    head: Field,
     /// **The predictor the JEPA term trains.** `d` by `d`, and it is the only parameter that term owns: it reads a word's
     /// commitment and predicts the next word's, so the term reaches the representation through the commitment and the
     /// character head never sees it. Last in `fields_mut`, so adding it moved no other field's seed.
-    pred: Vec<f64>,
+    pred: Field,
     /// **The cumulative channel.** `d` by `d`, and the state carries `α` times its reading of every row so far: the first
     /// path in this model from one position's state to the next, which the probe measured at exactly zero before it.
-    chan: Vec<f64>,
+    chan: Field,
     /// **The depthwise convolution's taps, one row per channel of the query, the key and the value.** `CONV` taps each, so
     /// `d * CONV` numbers a matrix and three matrices; zero cells when the arm is off, and the count the run carries is the
     /// count it pays for.
-    convq: Vec<f64>,
-    convk: Vec<f64>,
-    convv: Vec<f64>,
+    convq: Field,
+    convk: Field,
+    convv: Field,
     /// **The gate on the attention's output.** `d` by `d`, zero cells when the arm is off.
-    gate: Vec<f64>,
+    gate: Field,
 }
 
 /// **Whether the feed-forward's output is being counted.** A static read once, so the hot loop pays a branch and not an
@@ -358,16 +358,16 @@ fn share() -> bool {
 }
 
 /// The four matrices the word level reads, shared or its own.
-fn q2(w: &Weights) -> &[f64] {
+fn q2(w: &Weights) -> &Field {
     if share() { &w.wq1 } else { &w.wq2 }
 }
-fn k2(w: &Weights) -> &[f64] {
+fn k2(w: &Weights) -> &Field {
     if share() { &w.wk1 } else { &w.wk2 }
 }
-fn v2(w: &Weights) -> &[f64] {
+fn v2(w: &Weights) -> &Field {
     if share() { &w.wv1 } else { &w.wv2 }
 }
-fn o2(w: &Weights) -> &[f64] {
+fn o2(w: &Weights) -> &Field {
     if share() { &w.wo1 } else { &w.wo2 }
 }
 
@@ -428,6 +428,43 @@ fn conv_back(dys: &mut [Vec<f64>], taps: &[f64], grad: &mut [f64], before: &[Vec
     }
 }
 
+/// **A field of weights, and the same field as one byte a weight.** `data` is what the run trains, what a file holds and
+/// what the gradient writes; `packed` is the same field read as the quantizer wrote it, one byte a weight and one scale a
+/// row. A product through `packed` is the number `data` holds, bit for bit, and the bytes it moves are an eighth.
+struct Field {
+    data: Vec<f64>,
+    packed: Option<Packed>,
+}
+
+/// **The field the quantizer wrote, held as bytes.** `q[row * inn + k] * scale[row]` is the number in the field: the same
+/// two numbers multiplied, so the read gives the same `f64`. `inn` is the row the product reads, which is the width the
+/// quantizer cut the field into except where the quantizer used one scale for the whole field.
+struct Packed {
+    q: Vec<i8>,
+    scale: Vec<f64>,
+    inn: usize,
+}
+
+impl Field {
+    fn new(data: Vec<f64>) -> Field {
+        Field { data, packed: None }
+    }
+}
+
+impl std::ops::Deref for Field {
+    type Target = Vec<f64>;
+
+    fn deref(&self) -> &Vec<f64> {
+        &self.data
+    }
+}
+
+impl std::ops::DerefMut for Field {
+    fn deref_mut(&mut self) -> &mut Vec<f64> {
+        &mut self.data
+    }
+}
+
 impl Weights {
     fn zeros(alphabet: usize, d: usize, max_len: usize) -> Weights {
         let ff = number("FF").max(1);
@@ -435,8 +472,8 @@ impl Weights {
         let gated = number("GATE") > 0;
         let shared = share();
         Weights {
-            embed: vec![0.0; alphabet * d],
-            lift: vec![0.0; d * 4],
+            embed: Field::new(vec![0.0; alphabet * d]),
+            lift: Field::new(vec![0.0; d * 4]),
             turned: false,
             quad: false,
             both: false,
@@ -444,46 +481,82 @@ impl Weights {
             code_place: false,
             code5: false,
             bound: 0,
-            pos: vec![0.0; max_len * d],
-            wq1: vec![0.0; d * d],
-            wk1: vec![0.0; d * d],
-            wv1: vec![0.0; d * d],
-            wo1: vec![0.0; d * d],
-            wc: vec![0.0; d * d],
-            w1: vec![0.0; ff * d],
-            c1: vec![0.0; ff],
-            w2: vec![0.0; d * ff],
-            c2: vec![0.0; d],
-            wq2: vec![0.0; if shared { 0 } else { d * d }],
-            wk2: vec![0.0; if shared { 0 } else { d * d }],
-            wv2: vec![0.0; if shared { 0 } else { d * d }],
-            wo2: vec![0.0; if shared { 0 } else { d * d }],
-            head: vec![0.0; alphabet * d],
-            pred: vec![0.0; d * d],
-            chan: vec![0.0; d * d],
-            convq: vec![0.0; d * taps],
-            convk: vec![0.0; d * taps],
-            convv: vec![0.0; d * taps],
-            gate: vec![0.0; if gated { d * d } else { 0 }],
+            pos: Field::new(vec![0.0; max_len * d]),
+            wq1: Field::new(vec![0.0; d * d]),
+            wk1: Field::new(vec![0.0; d * d]),
+            wv1: Field::new(vec![0.0; d * d]),
+            wo1: Field::new(vec![0.0; d * d]),
+            wc: Field::new(vec![0.0; d * d]),
+            w1: Field::new(vec![0.0; ff * d]),
+            c1: Field::new(vec![0.0; ff]),
+            w2: Field::new(vec![0.0; d * ff]),
+            c2: Field::new(vec![0.0; d]),
+            wq2: Field::new(vec![0.0; if shared { 0 } else { d * d }]),
+            wk2: Field::new(vec![0.0; if shared { 0 } else { d * d }]),
+            wv2: Field::new(vec![0.0; if shared { 0 } else { d * d }]),
+            wo2: Field::new(vec![0.0; if shared { 0 } else { d * d }]),
+            head: Field::new(vec![0.0; alphabet * d]),
+            pred: Field::new(vec![0.0; d * d]),
+            chan: Field::new(vec![0.0; d * d]),
+            convq: Field::new(vec![0.0; d * taps]),
+            convk: Field::new(vec![0.0; d * taps]),
+            convv: Field::new(vec![0.0; d * taps]),
+            gate: Field::new(vec![0.0; if gated { d * d } else { 0 }]),
         }
     }
 
     fn fields(&self) -> Vec<&Vec<f64>> {
         vec![
-            &self.embed, &self.lift, &self.pos, &self.wq1, &self.wk1, &self.wv1, &self.wo1, &self.wc,
-            &self.w1, &self.c1, &self.w2, &self.c2,
-            &self.wq2, &self.wk2, &self.wv2, &self.wo2, &self.head, &self.pred, &self.chan, &self.convq,
-            &self.convk, &self.convv, &self.gate,
+            &self.embed.data, &self.lift.data, &self.pos.data, &self.wq1.data, &self.wk1.data, &self.wv1.data, &self.wo1.data, &self.wc.data,
+            &self.w1.data, &self.c1.data, &self.w2.data, &self.c2.data,
+            &self.wq2.data, &self.wk2.data, &self.wv2.data, &self.wo2.data, &self.head.data, &self.pred.data, &self.chan.data, &self.convq.data,
+            &self.convk.data, &self.convv.data, &self.gate.data,
         ]
     }
 
     fn fields_mut(&mut self) -> Vec<&mut Vec<f64>> {
         vec![
-            &mut self.embed, &mut self.lift, &mut self.pos, &mut self.wq1, &mut self.wk1, &mut self.wv1, &mut self.wo1, &mut self.wc,
-            &mut self.w1, &mut self.c1, &mut self.w2, &mut self.c2,
-            &mut self.wq2, &mut self.wk2, &mut self.wv2, &mut self.wo2, &mut self.head, &mut self.pred, &mut self.chan,
-            &mut self.convq, &mut self.convk, &mut self.convv, &mut self.gate,
+            &mut self.embed.data, &mut self.lift.data, &mut self.pos.data, &mut self.wq1.data, &mut self.wk1.data, &mut self.wv1.data, &mut self.wo1.data, &mut self.wc.data,
+            &mut self.w1.data, &mut self.c1.data, &mut self.w2.data, &mut self.c2.data,
+            &mut self.wq2.data, &mut self.wk2.data, &mut self.wv2.data, &mut self.wo2.data, &mut self.head.data, &mut self.pred.data, &mut self.chan.data,
+            &mut self.convq.data, &mut self.convk.data, &mut self.convv.data, &mut self.gate.data,
         ]
+    }
+
+    /// The fields themselves, in the same order as `fields_mut`, for the one pass that writes both the float and the
+    /// byte form of a field.
+    fn fields_all(&mut self) -> Vec<&mut Field> {
+        vec![
+            &mut self.embed, &mut self.lift, &mut self.pos, &mut self.wq1, &mut self.wk1, &mut self.wv1, &mut self.wo1,
+            &mut self.wc, &mut self.w1, &mut self.c1, &mut self.w2, &mut self.c2, &mut self.wq2, &mut self.wk2,
+            &mut self.wv2, &mut self.wo2, &mut self.head, &mut self.pred, &mut self.chan, &mut self.convq, &mut self.convk,
+            &mut self.convv, &mut self.gate,
+        ]
+    }
+
+    /// The fields, read only, in the order `fields_all` hands them out.
+    fn fields_ref(&self) -> Vec<&Field> {
+        vec![
+            &self.embed, &self.lift, &self.pos, &self.wq1, &self.wk1, &self.wv1, &self.wo1, &self.wc, &self.w1,
+            &self.c1, &self.w2, &self.c2, &self.wq2, &self.wk2, &self.wv2, &self.wo2, &self.head, &self.pred,
+            &self.chan, &self.convq, &self.convk, &self.convv, &self.gate,
+        ]
+    }
+
+    /// **What the byte form holds.** The fields that carry one, the bytes those fields read and the bytes the same numbers
+    /// take as floats, so the line says how much of the walk moved and how much of it moved at an eighth.
+    fn packed_size(&self) -> (usize, usize, usize) {
+        let mut fields = 0;
+        let mut bytes = 0;
+        let mut floats = 0;
+        for field in self.fields_ref() {
+            if let Some(packed) = &field.packed {
+                fields += 1;
+                bytes += packed.q.len() + packed.scale.len() * 8;
+                floats += field.data.len() * 8;
+            }
+        }
+        (fields, bytes, floats)
     }
 
     fn seeded(seed: u64, alphabet: usize, d: usize, max_len: usize) -> Weights {
@@ -707,29 +780,72 @@ fn span() -> usize {
     number("SPAN").max(1)
 }
 
+/// **The fields a product reads, and the row a product reads them by.** A field outside this list is never handed to
+/// `matvec`, so a byte form of it would be bytes nothing reads.
+const PACKED_FIELDS: [usize; 13] = [0, 3, 4, 5, 6, 7, 8, 10, 12, 13, 14, 15, 16];
+
+/// The row length the product uses for a field, which is the width of the block it is read in and not always the width the
+/// quantizer cut it into: `w2` is read `ff` at a time and quantized as one group.
+fn packed_inn(index: usize, d: usize, ff: usize) -> usize {
+    match index {
+        8 => d,
+        10 => ff,
+        _ => d,
+    }
+}
+
 /// **A weight with a step.** Every number is snapped to the nearest multiple of `high / steps`, where `high` is the
 /// largest magnitude in the group: the whole field when `width` is zero, one row of `width` numbers otherwise. A group
 /// that is all zeros is left alone, because its step would be zero and dividing by it is not a quantization.
-fn quantize(field: &mut [f64], steps: f64, width: usize) {
-    let width = if width == 0 { field.len().max(1) } else { width };
-    for chunk in field.chunks_mut(width) {
+fn quantize(field: &mut Field, steps: f64, width: usize, inn: usize, pack: bool) {
+    let width = if width == 0 { field.data.len().max(1) } else { width };
+    let mut q = vec![0i8; field.data.len()];
+    let mut chunk_scale: Vec<f64> = Vec::with_capacity(field.data.len().div_ceil(width));
+    for (index, chunk) in field.data.chunks_mut(width).enumerate() {
         let high = chunk.iter().fold(0.0f64, |most, value| most.max(value.abs()));
-        if high <= 0.0 || steps <= 0.0 {
-            continue;
+        let mut step = 0.0;
+        if high > 0.0 && steps > 0.0 {
+            step = high / steps;
+            for (k, value) in chunk.iter_mut().enumerate() {
+                let level = (*value / step).round().clamp(-steps, steps);
+                *value = level * step;
+                q[index * width + k] = level as i8;
+            }
         }
-        let step = high / steps;
-        for value in chunk.iter_mut() {
-            *value = (*value / step).round().clamp(-steps, steps) * step;
-        }
+        chunk_scale.push(step);
     }
+    // **The byte form is the same two numbers**, so the product that reads it takes `level * step` again and lands on the
+    // number the field holds. A field the product never reads, a count of levels past what a byte holds, or a field shorter
+    // than one row is left as floats rather than packed into something the kernels would misread.
+    if !pack || inn == 0 || steps > 127.0 || field.data.len() < inn {
+        field.packed = None;
+        return;
+    }
+    let rows = field.data.len() / inn;
+    let mut scale = vec![0.0f64; rows];
+    for (row, slot) in scale.iter_mut().enumerate() {
+        *slot = chunk_scale.get(row * inn / width).copied().unwrap_or(0.0);
+    }
+    field.packed = Some(Packed { q, scale, inn });
 }
 
 /// **A product over a whole block of positions.** `row_times` was one position against one matrix; this is every position of
 /// a word in one call. `matvec` takes each row's sum in `k` order and the rows are independent, so every number is the one
 /// the single-row call gave and only the call count moves.
-fn row_times_block(w: &[f64], x: &[f64], rows: usize, inn: usize, out: usize, y: &mut [f64]) {
+fn row_times_block(w: &Field, x: &[f64], rows: usize, inn: usize, out: usize, y: &mut [f64]) {
     note_product(rows, inn, out);
-    matvec(&Floats(w), x, rows, inn, out, y, None);
+    match &w.packed {
+        Some(packed) => matvec(
+            &Bytes { q: &packed.q, scale: &packed.scale, inn: packed.inn },
+            x,
+            rows,
+            inn,
+            out,
+            y,
+            None,
+        ),
+        None => matvec(&Floats(&w.data), x, rows, inn, out, y, None),
+    }
 }
 
 /// **A whole word's rows in one block.** `row_of` read once per position, written into `[L][d]` in the same order and with
@@ -3446,7 +3562,8 @@ fn main() {
         let steps = (1u32 << (bits.saturating_sub(1))) as f64 - 1.0;
         let hidden = number("FF").max(1);
         let rows = [d, 0, d, d, d, d, d, d, hidden, 0, d, 0, d, d, d, d, d, d, d, number("CONV"), number("CONV"), number("CONV"), d];
-        for (index, field) in w.fields_mut().iter_mut().enumerate() {
+        let pack = number("PACK") > 0;
+        for (index, field) in w.fields_all().iter_mut().enumerate() {
             if index == 9 || index == 11 {
                 continue;
             }
@@ -3459,7 +3576,18 @@ fn main() {
                 continue;
             }
             let width = if per_row { rows[index] } else { 0 };
-            quantize(field, steps, width);
+            // **A field is packed only where the quantizer's group is the product's row.** The step is one number for a
+            // group, so a group that is not a row would hand a row of the product the wrong step; `w1` is cut into `ff` and
+            // read `d` at a time and stays floats, and a field quantized as one group has one step for every row.
+            let inn = packed_inn(index, d, hidden);
+            let aligned = width == 0 || width == inn;
+            quantize(field, steps, width, inn, pack && aligned && PACKED_FIELDS.contains(&index));
+        }
+        if pack {
+            let (fields, bytes, floats) = w.packed_size();
+            println!(
+                "PACK|fields {fields}|bytes {bytes}|the same numbers as floats {floats}|a byte a weight and a scale a row|measured"
+            );
         }
         let (quantized, counted) = price(&w, &eval_words, d, alphabet, max_len);
         println!(
