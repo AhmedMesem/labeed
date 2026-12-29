@@ -88,3 +88,6 @@ pub mod model {
 /// **The compute layer**, where every matrix product, softmax and layer norm in the tree lives. It is a module and not the
 /// root because the transformer is compiled here too, and both crates reach it by the same path: `crate::compute`.
 pub mod compute;
+
+/// **The run's readers of the environment**, one copy for every binary that reads a knob.
+pub mod knobs;
