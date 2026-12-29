@@ -48,6 +48,7 @@ struct Change {
     window: Option<f64>,
     tools: Vec<String>,
     at: Option<f64>,
+    points: Vec<(f64, f64)>,
 }
 
 /// **The floor at the point an arm was read at.** The floor is not a property of the ground, it is a property of the
@@ -93,17 +94,39 @@ fn judged(change: &Change, answer: &Answer, floor: f64, run_window: Option<f64>)
             return "zero-by-construction";
         }
     }
-    if let (Some(from), Some(to)) = (change.from, change.to)
-        && to > from
-    {
-        // **The slope is read against the floor at the end of the run**, because that is the point the arm was read at:
-        // 0.0048 per 100,000 steps is a stopped walk against 0.0381 and a moving one against 0.0020.
-        let slope = change.dh / ((to - from) / 100_000.0);
+    // **The slope is read on the points, not on the means of the points.** A mean over the last four points of a run that
+    // is still falling reads as flat, because the last point - the best one - is averaged with the three before it. The
+    // slope is the least-squares line through the points themselves, per 100,000 steps, and it is read against the floor
+    // at the end of the run: 0.0048 per 100,000 is a stopped walk against 0.0381 and a moving one against 0.0020.
+    if let Some(slope) = change.slope() {
         if slope.abs() < floor {
             return "stopped";
         }
     }
     if answer.worst < answer.limit { "accepted" } else { "rejected" }
+}
+
+impl Change {
+    /// **The slope of the walk over the points it was read at**, per 100,000 steps, or from the two ends when only the
+    /// ends are given. `None` when the arm is not a "more steps" arm.
+    fn slope(&self) -> Option<f64> {
+        if self.points.len() >= 2 {
+            let count = self.points.len() as f64;
+            let mean_step = self.points.iter().map(|(step, _)| step).sum::<f64>() / count;
+            let mean_price = self.points.iter().map(|(_, price)| price).sum::<f64>() / count;
+            let (mut top, mut bottom) = (0.0, 0.0);
+            for (step, price) in &self.points {
+                let step = step / 100_000.0;
+                top += (step - mean_step / 100_000.0) * (price - mean_price);
+                bottom += (step - mean_step / 100_000.0).powi(2);
+            }
+            return (bottom > 0.0).then(|| top / bottom);
+        }
+        match (self.from, self.to) {
+            (Some(from), Some(to)) if to > from => Some(self.dh / ((to - from) / 100_000.0)),
+            _ => None,
+        }
+    }
 }
 
 /// The `key=value` fields a line may carry after its four numbers.
@@ -117,6 +140,15 @@ fn extra(change: &mut Change, fields: &[&str]) {
             "window" => change.window = value.parse().ok(),
             "tool" => change.tools.push(value.to_string()),
             "at" => change.at = value.parse().ok(),
+            "points" => {
+                change.points = value
+                    .split(';')
+                    .filter_map(|pair| {
+                        let (step, price) = pair.split_once(':')?;
+                        Some((step.trim().parse().ok()?, price.trim().parse().ok()?))
+                    })
+                    .collect()
+            }
             _ => {}
         }
     }
@@ -190,6 +222,7 @@ fn ranked(path: &str, n: f64, c: f64, floor: f64) {
             window: None,
             tools: Vec::new(),
             at: None,
+            points: Vec::new(),
         };
         extra(&mut change, &fields[5..]);
         let here = match change.at {
@@ -214,8 +247,9 @@ fn ranked(path: &str, n: f64, c: f64, floor: f64) {
             None => "-".to_string(),
         };
         println!(
-            "RANK|{}|{name}|at {point}|floor {here:.4}|dJ {:.1}|worst {:.1}|limit {:.1}|verdict {verdict}|dominant {}|bar dh {:.4}|measured",
+            "RANK|{}|{name}|at {point}|floor {here:.4}|slope {}|dJ {:.1}|worst {:.1}|limit {:.1}|verdict {verdict}|dominant {}|bar dh {:.4}|measured",
             at + 1,
+            change.slope().map_or("-".to_string(), |slope| format!("{slope:.4}")),
             answer.point,
             answer.worst,
             answer.limit,
@@ -277,6 +311,7 @@ fn main() {
         window: None,
         tools: Vec::new(),
         at: None,
+        points: Vec::new(),
     };
     let extra_fields: Vec<String> = std::env::var("SHAPE").map(|v| v.split_whitespace().map(|s| s.to_string()).collect()).unwrap_or_default();
     let borrowed: Vec<&str> = extra_fields.iter().map(String::as_str).collect();
