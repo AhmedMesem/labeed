@@ -23,6 +23,7 @@ fn row_times_t(w: &[f64], dy: &[f64], inn: usize, out: usize) -> Vec<f64> {
 
 use rutrix::compute::{Floats, matvec, matvec_t};
 use rutrix::knobs::{number, real};
+use rutrix::model::{required, sha256};
 
 fn spark(seed: u64, salt: u64, index: usize) -> f64 {
     let mut z = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(salt.wrapping_mul(0xD1B5_4A32_D192_ED03));
@@ -920,7 +921,319 @@ fn solve_head(w: &mut Weights, words: &[Word], d: usize, alphabet: usize, max_le
     (count, began.elapsed().as_secs_f64())
 }
 
+
+/// **One symbol at a time, drawn from the head's own distribution.** The text so far is segmented and read through both
+/// levels, the row at the last position is turned into a softmax, and one symbol is drawn from it with the run's seed. The
+/// same prompt and the same seed say the same thing twice, and nothing is smoothed on the way out.
+struct Voice<'a> {
+    w: &'a Weights,
+    symbols: &'a [char],
+    space: usize,
+    d: usize,
+    max_len: usize,
+    seed: u64,
+}
+
+impl Voice<'_> {
+    fn code(&self, character: char) -> usize {
+        self.symbols.iter().position(|s| *s == character).unwrap_or(self.symbols.len() - 1)
+    }
+
+    fn speak(&self, said: &str, count: usize) -> String {
+        let alphabet = self.symbols.len();
+        let mut said: String = said.to_string();
+        for step in 0..count {
+            let codes: Vec<usize> = said.chars().map(|c| self.code(c)).collect();
+            let words = segment(&codes, self.space, self.max_len);
+            let (logits, _) = forward(self.w, &words, self.d, alphabet, self.max_len);
+            let Some(row) = logits.last() else { break };
+            let high = row.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+            let exps: Vec<f64> = row.iter().map(|v| (v - high).exp()).collect();
+            let total: f64 = exps.iter().sum();
+            let draw = (spark(self.seed, 9000 + step as u64, 0) + 1.0) / 2.0;
+            let mut running = 0.0;
+            let mut chosen = 0usize;
+            for (index, value) in exps.iter().enumerate() {
+                running += value / total;
+                if running >= draw {
+                    chosen = index;
+                    break;
+                }
+            }
+            said.push(self.symbols[chosen]);
+        }
+        said
+    }
+}
+
+/// The text, the walk, and the alphabet the corpus carries: one place for the three commands that need all of it.
+fn ground() -> (Weights, Vec<char>, usize) {
+    let corpus_path = std::env::var("CORPUS").unwrap_or_else(|_| "corpus/train.txt".to_string());
+    let state_path = std::env::var("LOAD").unwrap_or_default();
+    let d = number("D", 20);
+    let max_len = number("MAXLEN", 36);
+    let take = number("TRAIN_CHARS", 4000000);
+    let text: String = std::fs::read_to_string(&corpus_path).unwrap_or_else(|e| {
+        eprintln!("{corpus_path}: {e}");
+        std::process::exit(2);
+    });
+    let text: String = if take > 0 { text.chars().take(take).collect() } else { text };
+    let mut symbols: Vec<char> = Vec::new();
+    for character in text.chars() {
+        if !symbols.contains(&character) {
+            symbols.push(character);
+        }
+    }
+    let unknown = symbols.len();
+    symbols.push('\u{fffd}');
+    let space = symbols.iter().position(|c| *c == ' ').unwrap_or(0);
+    let mut w = Weights::zeros(symbols.len(), d, max_len);
+    w.bound = {
+        let area = symbols.len() as f64 * 3f64.sqrt() / 2.0;
+        let radius = (area / std::f64::consts::PI).sqrt();
+        let extent = (2.0 * radius).ceil() as i64;
+        if extent % 2 == 0 { extent.max(2) } else { (extent + 1).max(2) }
+    };
+    if !state_path.is_empty() {
+        match load_weights(&state_path, &mut w) {
+            Ok(()) => println!("LOAD|{state_path}|the walk read back|measured"),
+            Err(reason) => {
+                eprintln!("LOAD|{state_path}: {reason}");
+                std::process::exit(2);
+            }
+        }
+    } else {
+        eprintln!("LOAD is not set: there is no walk to speak from");
+        std::process::exit(2);
+    }
+    let _ = unknown;
+    (w, symbols, space)
+}
+
+/// **The model says something.** The prompt comes from stdin and the walk from the file `SAVE` wrote, and the command says
+/// exactly what it was given before it speaks, so a sentence can be traced to the prompt and the seed that made it.
+fn talk() {
+    let say: usize = std::env::var("SAY").ok().and_then(|v| v.parse().ok()).unwrap_or(120);
+    let seed = number("SEED", 11) as u64;
+    let d = number("D", 20);
+    let max_len = number("MAXLEN", 36);
+    let (w, symbols, space) = ground();
+    let mut prompt = String::new();
+    if std::io::Read::read_to_string(&mut std::io::stdin(), &mut prompt).is_err() {
+        return;
+    }
+    println!(
+        "SETTINGS|{} symbols|{d} of context|{max_len} is the longest word|seed {seed}|{say} symbols to say|the two levels, the feed-forward and the softmax|measured",
+        symbols.len()
+    );
+    let voice = Voice { w: &w, symbols: &symbols, space, d, max_len, seed };
+    let said = voice.speak(&prompt, say);
+    println!("SAID|{said}");
+}
+
+/// **An action and a reply.** Three actions and no more - read a file, run a command, reply - and the rule that picks one is
+/// a word in the request: `read` or `اقرأ` takes the word after it as a path, `run` or `شغّل` takes the rest of the line as a
+/// command. Whatever comes back joins the context, and the model speaks from the whole of it.
+#[derive(Debug)]
+pub enum Action {
+    Read(String),
+    Run(Vec<String>),
+}
+
+/// Where `needle` starts a word in `text`, case-insensitively, as a byte index of `text`.
+fn find_word(text: &str, needle: &str) -> Option<usize> {
+    let wanted: Vec<char> = needle.chars().collect();
+    for (at, _) in text.char_indices() {
+        let before_ok = at == 0 || !text[..at].chars().next_back().is_some_and(|c| c.is_alphanumeric());
+        if !before_ok {
+            continue;
+        }
+        let mut here = text[at..].chars();
+        let matched = wanted.iter().all(|w| here.next().is_some_and(|c| c.eq_ignore_ascii_case(w)));
+        if matched {
+            return Some(at);
+        }
+    }
+    None
+}
+
+pub fn action_of(request: &str) -> Option<Action> {
+    for needle in ["read ", "اقرأ "] {
+        if let Some(at) = find_word(request, needle) {
+            let rest = &request[at + needle.len()..];
+            let path = rest.split_whitespace().next().unwrap_or("");
+            if !path.is_empty() {
+                return Some(Action::Read(path.to_string()));
+            }
+        }
+    }
+    for needle in ["run ", "شغّل "] {
+        if let Some(at) = find_word(request, needle) {
+            let rest = request[at + needle.len()..].trim();
+            let words: Vec<String> = rest.split_whitespace().map(|w| w.to_string()).collect();
+            if !words.is_empty() {
+                return Some(Action::Run(words));
+            }
+        }
+    }
+    None
+}
+
+/// How much of a file or a command's result the agent keeps, and how much of the context the walk reads back.
+const KEPT_CHARACTERS: usize = 2000;
+const KEPT_CONTEXT: usize = 400;
+
+fn agent() {
+    let say: usize = std::env::var("SAY").ok().and_then(|v| v.parse().ok()).unwrap_or(200);
+    let seed = number("SEED", 11) as u64;
+    let d = number("D", 20);
+    let max_len = number("MAXLEN", 36);
+    let mut request = String::new();
+    if std::io::Read::read_to_string(&mut std::io::stdin(), &mut request).is_err() {
+        return;
+    }
+    let request = request.trim().to_string();
+    let mut context = request.clone();
+    let mut step = 0usize;
+    let action = action_of(&request);
+    if let Some(Action::Read(path)) = &action {
+        step += 1;
+        match std::fs::read(path).map(|bytes| String::from_utf8_lossy(&bytes).to_string()) {
+            Ok(content) => {
+                let kept: String = content.chars().take(KEPT_CHARACTERS).collect();
+                println!(
+                    "STEP|{step}|the rule read the file {path}|{} bytes came back, {} characters kept|measured",
+                    content.len(),
+                    kept.chars().count()
+                );
+                context.push_str("\n[read ");
+                context.push_str(path);
+                context.push_str("] ");
+                context.push_str(&kept);
+            }
+            Err(error) => {
+                println!("STEP|{step}|the rule read the file {path}|it could not be read: {error}");
+                context.push_str("\n[read ");
+                context.push_str(path);
+                context.push_str("] nothing");
+            }
+        }
+    }
+    if let Some(Action::Run(words)) = &action {
+        step += 1;
+        let command = words.join(" ");
+        let mut run = std::process::Command::new(&words[0]);
+        run.args(&words[1..]);
+        match run.output() {
+            Ok(output) => {
+                let text = String::from_utf8_lossy(&output.stdout).to_string();
+                let kept: String = text.chars().take(KEPT_CHARACTERS).collect();
+                let errors = String::from_utf8_lossy(&output.stderr).to_string();
+                let kept_errors: String = errors.chars().take(KEPT_CHARACTERS).collect();
+                println!(
+                    "STEP|{step}|the rule ran the command {command}|{} bytes came back, {} of them stdout, {} of them stderr",
+                    output.stdout.len() + output.stderr.len(),
+                    output.stdout.len(),
+                    output.stderr.len()
+                );
+                context.push_str("\n[run ");
+                context.push_str(&command);
+                context.push_str("] ");
+                context.push_str(&kept);
+                if !kept_errors.trim().is_empty() {
+                    context.push_str("\n[run stderr] ");
+                    context.push_str(&kept_errors);
+                }
+            }
+            Err(error) => {
+                println!("STEP|{step}|the rule ran the command {command}|it could not run: {error}");
+                context.push_str("\n[run ");
+                context.push_str(&command);
+                context.push_str("] it could not run");
+            }
+        }
+    }
+    if step == 0 {
+        println!("STEP|1|no rule found an action in the request|the model replies on its own");
+    }
+    context.push_str("\nقال: ");
+    let (w, symbols, space) = ground();
+    println!(
+        "PATH|the two levels, the feed-forward and the softmax|{} symbols|{} of the context read back|measured",
+        symbols.len(),
+        KEPT_CONTEXT
+    );
+    let tail: String = {
+        let all: Vec<char> = context.chars().collect();
+        let from = all.len().saturating_sub(KEPT_CONTEXT);
+        all[from..].iter().collect()
+    };
+    let voice = Voice { w: &w, symbols: &symbols, space, d, max_len, seed };
+    let reply = voice.speak(&tail, say);
+    println!("SAID|{reply}");
+}
+
+/// The corpus: the pairs file cut into the two texts the measurements run on. `CUT` pairs in a hundred go to the learning and
+/// the rest to the price, each pair's two sides on their own line, and the two files' shas are printed so a number measured
+/// on them names the text it was measured on.
+pub fn corpus() {
+    let pairs_path = required("PAIRS");
+    let train_out = required("TRAIN_OUT");
+    let eval_out = required("EVAL_OUT");
+    let cut: usize = std::env::var("CUT").ok().and_then(|v| v.parse().ok()).unwrap_or(90).min(100);
+    let bytes = std::fs::read(&pairs_path).unwrap_or_else(|e| {
+        eprintln!("{pairs_path}: {e}");
+        std::process::exit(2);
+    });
+    let text = String::from_utf8_lossy(&bytes);
+    let mut pairs: Vec<(&str, &str)> = Vec::new();
+    for line in text.lines() {
+        let mut fields = line.split('\t');
+        if let (Some(english), Some(portuguese)) = (fields.next(), fields.next())
+            && !english.is_empty()
+            && !portuguese.is_empty()
+        {
+            pairs.push((english, portuguese));
+        }
+    }
+    let split = pairs.len() * cut / 100;
+    let mut train = String::new();
+    let mut eval = String::new();
+    for (at, (english, portuguese)) in pairs.iter().enumerate() {
+        let out = if at < split { &mut train } else { &mut eval };
+        out.push_str(english);
+        out.push('\n');
+        out.push_str(portuguese);
+        out.push('\n');
+    }
+    for (path, body) in [(&train_out, &train), (&eval_out, &eval)] {
+        if let Err(error) = std::fs::write(path, body.as_bytes()) {
+            eprintln!("{path}: {error}");
+            std::process::exit(2);
+        }
+    }
+    println!(
+        "CORPUS|{pairs_path} sha {} {} bytes|{} pairs|{cut} in a hundred to the learning, {} pairs, {} bytes, sha {}|the rest to the price, {} pairs, {} bytes, sha {}|measured",
+        sha256(&bytes),
+        bytes.len(),
+        pairs.len(),
+        split,
+        train.len(),
+        sha256(train.as_bytes()),
+        pairs.len() - split,
+        eval.len(),
+        sha256(eval.as_bytes())
+    );
+}
+
 fn main() {
+    let command = std::env::args().nth(1).unwrap_or_default();
+    match command.as_str() {
+        "talk" => return talk(),
+        "agent" => return agent(),
+        "corpus" => return corpus(),
+        _ => {}
+    }
     let d = number("D", 16);
     let max_len = number("MAXLEN", 36);
     let steps = number("STEPS", 0);
@@ -1117,4 +1430,30 @@ fn main() {
         bits / counted.max(1) as f64,
         began.elapsed().as_secs_f64()
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Action, action_of};
+
+    /// **The request that opens a file, runs a command, or panics.** Three things went wrong in one rule: the search was a
+    /// substring of a lowercased copy and its index cut the original, so `İ` moved the cut by a byte; the needle was not
+    /// anchored, so `bread` read and `rerun` ran; and what it ran went to `sh -c`, where the rest of the request is syntax.
+    #[test]
+    fn a_request_is_read_as_a_word_and_never_as_syntax() {
+        assert!(matches!(action_of("İ read سلام"), Some(Action::Read(p)) if p == "سلام"));
+        assert!(matches!(action_of("İ read hello"), Some(Action::Read(p)) if p == "hello"));
+        assert!(action_of("bread /no_such_file").is_none());
+        assert!(action_of("rerun echo hi").is_none());
+        assert!(action_of("overrun now").is_none());
+        match action_of("run echo hi; rm -rf /") {
+            Some(Action::Run(words)) => {
+                assert_eq!(words[0], "echo");
+                assert!(words.contains(&"hi;".to_string()), "{words:?}");
+            }
+            other => panic!("a run request became {:?}", other.is_some()),
+        }
+        assert!(matches!(action_of("اقرأ /tmp/x"), Some(Action::Read(p)) if p == "/tmp/x"));
+        assert!(action_of("tell me a story").is_none());
+    }
 }
