@@ -78,7 +78,8 @@ impl Floors {
 /// the first is known before the arm is run, so the bar on `ΔH` is `−2σ − (8·ΔV + c·ΔT·n)/n`. A change whose `ΔH` is not
 /// under its bar is a measurement to make, not a decision to take.
 fn bar(change: &Change, n: f64, c: f64, sigma: f64) -> f64 {
-    -2.0 * sigma - (8.0 * change.dv + c * change.dt * n) / n
+    let rho = given("RHO").unwrap_or(0.0);
+    -2.0 * sigma - ((8.0 + c * rho * 4.0 * n) * change.dv + c * change.dt * n) / n
 }
 
 /// **The three laws a verdict is read through, before the arithmetic.** A verdict that ignores the shape of the arm is a
@@ -165,7 +166,11 @@ struct Answer {
 fn answer(change: &Change, n: f64, c: f64, floor: f64) -> Answer {
     let sigma = change.sigma.max(floor);
     let price = n * change.dh;
-    let weights = 8.0 * change.dv;
+    // **A cell costs eight bits to keep and `rho` bytes to read.** `rho` is the machine's rate of multiply-adds over its
+    // rate of bytes, so a cell is `8 + c*rho*4*n` bits in `J`: the storage term plus the read of four bytes at every
+    // position. With `RHO` unset the term is the storage alone, which is the law before the byte term existed.
+    let rho = given("RHO").unwrap_or(0.0);
+    let weights = (8.0 + c * rho * 4.0 * n) * change.dv;
     let work = c * change.dt * n;
     let point = price + weights + work;
     let worst = n * sigma + point;
