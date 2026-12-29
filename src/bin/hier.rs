@@ -36,6 +36,47 @@ fn spark(seed: u64, salt: u64, index: usize) -> f64 {
     (z as f64 / u64::MAX as f64) * 2.0 - 1.0
 }
 
+/// **The attention's spread, recorded on a diagnostic pass only.** The scores the softmax sees, the entropy of the weights
+/// it makes and the largest weight it makes are the three numbers that say whether a layer is looking at one place or at
+/// many. `None` means no pass is recording, so the training loop pays nothing for this.
+#[derive(Clone, Copy, Default)]
+struct AttnStats {
+    n: u64,
+    max_score: f64,
+    sum_h: f64,
+    sum_logn: f64,
+    max_w: f64,
+}
+
+static ATTN: std::sync::Mutex<Option<[AttnStats; 2]>> = std::sync::Mutex::new(None);
+
+/// Record one position's attention: the largest score, the entropy of the weights, the ceiling that entropy could reach
+/// at this length, and the largest single weight.
+fn attn_note(slot: usize, top: f64, weights: &[f64]) {
+    let mut guard = match ATTN.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    let Some(stats) = guard.as_mut() else { return };
+    // A row that sees one place has one weight of one: it says nothing about spread and would pin the maximum at 1.
+    if weights.len() < 2 {
+        return;
+    }
+    let s = &mut stats[slot];
+    s.n += 1;
+    if top > s.max_score {
+        s.max_score = top;
+    }
+    let h: f64 = weights.iter().filter(|p| **p > 0.0).map(|p| -p * p.ln()).sum();
+    s.sum_h += h;
+    s.sum_logn += (weights.len() as f64).ln();
+    for p in weights {
+        if *p > s.max_w {
+            s.max_w = *p;
+        }
+    }
+}
+
 /// The weights of both levels. Every matrix is row-major, `rows * cols`.
 struct Weights {
     embed: Vec<f64>,   // alphabet * d, the lift of a symbol's index onto the width
@@ -285,6 +326,7 @@ fn forward(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len: usiz
                 scores.push(query.iter().zip(key.iter()).map(|(a, b)| a * b).sum::<f64>() / (d as f64).sqrt());
             }
             let weights = top_only(&softmax(&scores), number("TOPN", 0));
+            attn_note(0, scores.iter().cloned().fold(f64::NEG_INFINITY, f64::max), &weights);
             let mut mixed = vec![0.0f64; d];
             for (offset, weight) in weights.iter().enumerate() {
                 for k in 0..d {
@@ -321,6 +363,7 @@ fn forward(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len: usiz
             scores.push(query.iter().zip(key.iter()).map(|(a, b)| a * b).sum::<f64>() / (d as f64).sqrt());
         }
         let weights = softmax(&scores);
+        attn_note(1, scores.iter().cloned().fold(f64::NEG_INFINITY, f64::max), &weights);
         let mut mixed = vec![0.0f64; d];
         for (offset, weight) in weights.iter().enumerate() {
             let value = row_times(&w.wv2, &commit[from + offset], d, d);
@@ -518,6 +561,7 @@ fn price_and_grads(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_l
         }
         // The same cut the forward makes: with `TOPN` set, a price trained on the full softmax is not the price printed.
         let a = top_only(&softmax(&scores), number("TOPN", 0));
+        attn_note(0, scores.iter().cloned().fold(f64::NEG_INFINITY, f64::max), &a);
         let mut mixed = vec![0.0f64; d];
         for (offset, weight) in a.iter().enumerate() {
             let value = row_times(&w.wv1, &rows[start[wi] + from + offset], d, d);
@@ -561,6 +605,7 @@ fn price_and_grads(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_l
             scores.push(q.iter().zip(key.iter()).map(|(a, b)| a * b).sum::<f64>() / (d as f64).sqrt());
         }
         let b = softmax(&scores);
+        attn_note(1, scores.iter().cloned().fold(f64::NEG_INFINITY, f64::max), &b);
         let mut mixed = vec![0.0f64; d];
         for (offset, weight) in b.iter().enumerate() {
             let wj = from + offset;
@@ -1835,6 +1880,35 @@ fn main() {
                 total / count as f64,
                 began.elapsed().as_secs_f64()
             );
+        }
+        if step % 10000 == 0 && step > 0 {
+            if let Ok(mut guard) = ATTN.lock() {
+                *guard = Some([AttnStats::default(); 2]);
+            }
+            let (_, seen) = price(&w, &words[..words.len().min(200)], d, alphabet, max_len);
+            let recorded = match ATTN.lock() {
+                Ok(guard) => *guard,
+                Err(poisoned) => *poisoned.into_inner(),
+            };
+            if let Some(stats) = recorded {
+                for (slot, name) in ["char", "word"].iter().enumerate() {
+                    let s = stats[slot];
+                    if s.n == 0 {
+                        continue;
+                    }
+                    println!(
+                        "ATTN|step {step}|{name}|max score {:.4}|entropy {:.4}|log n {:.4}|max weight {:.4}|positions {}|seen {seen}|measured",
+                        s.max_score,
+                        s.sum_h / s.n as f64,
+                        s.sum_logn / s.n as f64,
+                        s.max_w,
+                        s.n
+                    );
+                }
+            }
+            if let Ok(mut guard) = ATTN.lock() {
+                *guard = None;
+            }
         }
         if step % 1000 == 0 && step > 0 {
             let (bits, counted) = price(&w, &eval_words[..eval_words.len().min(400)], d, alphabet, max_len);
