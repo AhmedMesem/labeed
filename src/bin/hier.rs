@@ -47,7 +47,7 @@ knobs! {
     "EVAL_CHARS" => "20000", "EVAL_OUT" => "", "FF" => "128", "GRADCHECK" => "", "GROUND_D" => "20", "INPUT" => "", "LAMBDA" => "0.0", "LOAD" => "",
     "MAXLEN" => "36", "UNKNOWN" => "1", "JEPA" => "0", "JEPA_DIST" => "", "JEPA_SHUFFLE" => "0", "LYAP" => "", "RESUME" => "", "VOLUME" => "", "JEPA_RATIO" => "0.10", "WR" => "0", "DESTINY_T" => "0.01", "PAIRS" => "", "PERTURB" => "", "PERTURB_IN" => "", "PROBE" => "", "QUANT" => "", "QUANT_GRAN" => "",
     "QUANT_SCOPE" => "", "RATE" => "3e-4", "SAVE" => "", "SAY" => "", "SEED" => "11", "SOLVE" => "",
-    "HALLUC" => "", "BOOTS" => "0", "CALIB_CHARS" => "4000", "SOLVE_TARGET" => "", "SOLVE_WORDS" => "20000", "SPAN" => "12", "STEPS" => "0", "TIE" => "", "TIEAVG" => "",
+    "HALLUC" => "", "CONF" => "", "ZEROS" => "", "BOOTS" => "0", "CALIB_CHARS" => "4000", "SOLVE_TARGET" => "", "SOLVE_WORDS" => "20000", "SPAN" => "12", "STEPS" => "0", "TIE" => "", "TIEAVG" => "",
     "TOPN" => "0", "TRAIN_CHARS" => "4000000", "TRAIN_OUT" => "", "WINDOW" => "8", "TEMPERATURE" => "1.2",
 }
 
@@ -146,6 +146,48 @@ struct Weights {
     /// **The cumulative channel.** `d` by `d`, and the state carries `α` times its reading of every row so far: the first
     /// path in this model from one position's state to the next, which the probe measured at exactly zero before it.
     chan: Vec<f64>,
+}
+
+/// **Whether the feed-forward's output is being counted.** A static read once, so the hot loop pays a branch and not an
+/// environment lookup, and the four counters are the number the skip-a-multiply ideas are priced from.
+static COUNTING: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+static ZERO_PRE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static ZERO_EXACT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static ZERO_TINY: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static ZERO_SMALL: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static ZERO_ALL: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn counting_zeros() -> bool {
+    *COUNTING.get_or_init(|| std::env::var("ZEROS").is_ok())
+}
+
+/// **How many of the feed-forward's units carry nothing.** A unit whose output is exactly zero is a multiply nobody has to
+/// do; a unit whose output is nearly zero is not, and the gap between the two numbers is the whole premise of the
+/// skip-the-multiply family. The activation decides which number is real: a rectifier gives exact zeros and a smooth one
+/// gives small numbers that are not zero.
+fn zeros() {
+    let (w, symbols, space) = ground();
+    let d = number("GROUND_D");
+    let max_len = number("MAXLEN");
+    let alphabet = symbols.len();
+    let path = std::env::var("EVAL").unwrap_or_default();
+    let take = number("EVAL_CHARS");
+    let text: String = std::fs::read_to_string(&path).unwrap_or_default().chars().take(take).collect();
+    let codes: Vec<usize> = text
+        .chars()
+        .map(|character| symbols.iter().position(|s| *s == character).unwrap_or(alphabet - 1))
+        .collect();
+    let words = segment(&codes, space, max_len);
+    let _ = forward(&w, &words, d, alphabet, max_len);
+    let all = ZERO_ALL.load(std::sync::atomic::Ordering::Relaxed).max(1) as f64;
+    let share = |count: &std::sync::atomic::AtomicUsize| count.load(std::sync::atomic::Ordering::Relaxed) as f64 / all;
+    println!(
+        "ZEROS|{all:.0} units|pre below zero {:.4}|exactly zero {:.4}|under 1e-6 {:.4}|under 1e-2 {:.4}|measured",
+        share(&ZERO_PRE),
+        share(&ZERO_EXACT),
+        share(&ZERO_TINY),
+        share(&ZERO_SMALL)
+    );
 }
 
 /// **How many numbers the model carries.** Printed with every arm, so a price and its V are read off the same
@@ -417,6 +459,25 @@ fn forward(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len: usiz
                 .map(|(v, b)| v + b)
                 .collect();
             let hidden: Vec<f64> = pre.iter().map(|v| gelu(*v)).collect();
+            if counting_zeros() {
+                for value in &pre {
+                    if *value <= 0.0 {
+                        ZERO_PRE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+                for value in &hidden {
+                    if *value == 0.0 {
+                        ZERO_EXACT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    if value.abs() < 1e-6 {
+                        ZERO_TINY.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    if value.abs() < 1e-2 {
+                        ZERO_SMALL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    ZERO_ALL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
             let back = row_times(&w.w2, &hidden, hidden.len(), d);
             for k in 0..d {
                 row[k] += back[k] + w.c2[k];
@@ -1764,6 +1825,55 @@ fn gram(codes: &[usize]) -> u64 {
 /// there, whether its own first choice was that symbol, and the gap between confidence and accuracy over ten bins,
 /// weighted by the positions in each. Repetition and the n-gram block are drawing rules and not scoring rules, so a
 /// sampler that carries them is scored at the distribution it starts from.
+/// **How sure the walk is, position by position.** The probability it gives its own first choice at every position of the
+/// price text, counted in ten bins, and the share of positions above each of the three thresholds a person would name.
+/// It is the cheapest question there is - no sampling, no model change, one pass over the text - and it is the number an
+/// early exit has to be built on.
+fn conf() {
+    let (w, symbols, space) = ground();
+    let d = number("GROUND_D");
+    let max_len = number("MAXLEN");
+    let alphabet = symbols.len();
+    let path = std::env::var("EVAL").unwrap_or_default();
+    let take = number("EVAL_CHARS");
+    let text: String = std::fs::read_to_string(&path).unwrap_or_default().chars().take(take).collect();
+    let codes: Vec<usize> = text
+        .chars()
+        .map(|character| symbols.iter().position(|s| *s == character).unwrap_or(alphabet - 1))
+        .collect();
+    let words = segment(&codes, space, max_len);
+    let (logits, _) = forward(&w, &words, d, alphabet, max_len);
+    let mut bins = [0usize; 10];
+    let mut above = [0usize; 3];
+    let mut counted = 0usize;
+    let mut bits = 0.0f64;
+    let flat: Vec<usize> = words.iter().flat_map(|word| word.symbols.iter().cloned()).collect();
+    for at in 0..logits.len().saturating_sub(1) {
+        let row = &logits[at];
+        let high = row.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+        let exps: Vec<f64> = row.iter().map(|value| (value - high).exp()).collect();
+        let total: f64 = exps.iter().sum();
+        let best = exps.iter().cloned().fold(0.0f64, f64::max) / total;
+        bits -= (exps[flat[at + 1]] / total).max(1e-12).log2();
+        bins[((best * 10.0) as usize).min(9)] += 1;
+        for (slot, threshold) in [0.9, 0.95, 0.99].iter().enumerate() {
+            if best > *threshold {
+                above[slot] += 1;
+            }
+        }
+        counted += 1;
+    }
+    let share = |count: usize| count as f64 / counted.max(1) as f64;
+    println!(
+        "CONF|{counted} positions|bits per symbol {:.4}|above 0.9 {:.4}|above 0.95 {:.4}|above 0.99 {:.4}|bins {:?}|measured",
+        bits / counted.max(1) as f64,
+        share(above[0]),
+        share(above[1]),
+        share(above[2]),
+        bins
+    );
+}
+
 fn halluc() {
     let (w, symbols, space) = ground();
     let d = number("GROUND_D");
@@ -2561,6 +2671,12 @@ fn main() {
     }
     if std::env::var("HALLUC").is_ok() {
         halluc();
+    }
+    if std::env::var("CONF").is_ok() {
+        conf();
+    }
+    if std::env::var("ZEROS").is_ok() {
+        zeros();
     }
     if let Ok(text) = std::env::var("SOLVE") {
         // The head is solved on a slice of the training words and the price is read on the held-out slice.
