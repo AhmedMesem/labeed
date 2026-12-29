@@ -47,7 +47,7 @@ knobs! {
     "EVAL_CHARS" => "20000", "EVAL_OUT" => "", "FF" => "128", "GRADCHECK" => "", "GROUND_D" => "20", "INPUT" => "", "LAMBDA" => "0.0", "LOAD" => "",
     "MAXLEN" => "36", "UNKNOWN" => "1", "JEPA" => "0", "JEPA_DIST" => "", "JEPA_SHUFFLE" => "0", "LYAP" => "", "RESUME" => "", "VOLUME" => "", "JEPA_RATIO" => "0.10", "WR" => "0", "DESTINY_T" => "0.01", "PAIRS" => "", "PERTURB" => "", "PERTURB_IN" => "", "PROBE" => "", "QUANT" => "8", "QUANT_GRAN" => "",
     "QUANT_SCOPE" => "", "RATE" => "3e-4", "SAVE" => "", "SAY" => "", "SEED" => "11", "SOLVE" => "",
-    "HALLUC" => "", "CONF" => "", "ZEROS" => "", "BOOTS" => "0", "CALIB_CHARS" => "4000", "SOLVE_TARGET" => "", "SOLVE_WORDS" => "20000", "SPAN" => "12", "STEPS" => "0", "TIE" => "", "TIEAVG" => "",
+    "ALLOCS" => "", "HALLUC" => "", "CONF" => "", "ZEROS" => "", "BOOTS" => "0", "CALIB_CHARS" => "4000", "SOLVE_TARGET" => "", "SOLVE_WORDS" => "20000", "SPAN" => "12", "STEPS" => "0", "TIE" => "1", "TIEAVG" => "",
     "TOPN" => "0", "TRAIN_CHARS" => "4000000", "TRAIN_OUT" => "", "WINDOW" => "8", "TEMPERATURE" => "1.2",
     "SHARE" => "0", "CONV" => "0", "GATE" => "0", "FFONCE" => "0", "BLOCKS" => "0",
 }
@@ -64,6 +64,44 @@ fn real(name: &str) -> f64 {
     rutrix::knobs::real(name, fallback.parse().expect("a real's declared fallback is a real"))
 }
 use rutrix::model::{required, sha256};
+
+/// **What one step allocates.** A count and not a duration: a duration depends on the machine, the load and the compiler,
+/// and two runs of the same tree disagree on it. An allocation count is a property of the code, so it can be compared
+/// across arms, and it is the number the pass over the hot path is judged by. `ALLOCS=1` prints it for the first step of a
+/// run and costs nothing when the key is unset but an atomic read.
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+static ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
+static ALLOCATED_BYTES: AtomicUsize = AtomicUsize::new(0);
+static COUNTING_ALLOCATIONS: AtomicBool = AtomicBool::new(false);
+
+struct Counted;
+
+unsafe impl GlobalAlloc for Counted {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        if COUNTING_ALLOCATIONS.load(Ordering::Relaxed) {
+            ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+            ALLOCATED_BYTES.fetch_add(layout.size(), Ordering::Relaxed);
+        }
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        unsafe { System.dealloc(ptr, layout) }
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+        if COUNTING_ALLOCATIONS.load(Ordering::Relaxed) {
+            ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+            ALLOCATED_BYTES.fetch_add(size, Ordering::Relaxed);
+        }
+        unsafe { System.realloc(ptr, layout, size) }
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: Counted = Counted;
 
 fn spark(seed: u64, salt: u64, index: usize) -> f64 {
     let mut z = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(salt.wrapping_mul(0xD1B5_4A32_D192_ED03));
@@ -212,9 +250,13 @@ fn weight_count(w: &Weights) -> usize {
 /// **The head is the table.** `TIE=1` reads the head as the embedding itself, so the two are one matrix and the model
 /// carries one table instead of two. The saving is `alphabet * d` numbers; the cost is that the row a symbol enters by
 /// and the row it is read out by can no longer differ.
+/// **Whether the head is the table.** Tied is the default: one table for the lift and the read-out is 560 columns fewer at
+/// the shape this walk runs, which is 2,240 bytes per symbol and 26,535 bits at the byte bound - eleven times the 2,385-bit
+/// floor the 400k comparisons are judged against. What it costs in price was measured at three seeds and is not a
+/// measurement: -0.0140 +- 0.0254. `TIE=0` keeps the two tables apart.
 fn tied() -> bool {
     static TIED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *TIED.get_or_init(|| std::env::var("TIE").is_ok())
+    *TIED.get_or_init(|| number("TIE") > 0)
 }
 
 /// **Whether the two levels read one set of attention matrices.** `SHARE=1` is one `Wq`, one `Wk`, one `Wv` and one `Wo`
@@ -2859,7 +2901,23 @@ fn main() {
         }
         let end = (at + window).min(words.len());
         let slice = &words[at..end];
+        let counting = step == 0 && std::env::var("ALLOCS").is_ok();
+        if counting {
+            ALLOCATIONS.store(0, Ordering::Relaxed);
+            ALLOCATED_BYTES.store(0, Ordering::Relaxed);
+            COUNTING_ALLOCATIONS.store(true, Ordering::Relaxed);
+        }
         let (_, _, mut grads) = price_and_grads(&w, slice, d, alphabet, max_len);
+        if counting {
+            COUNTING_ALLOCATIONS.store(false, Ordering::Relaxed);
+            println!(
+                "ALLOC|one step|{} allocations|{} bytes|{} words|d {d}|window {}|measured",
+                ALLOCATIONS.load(Ordering::Relaxed),
+                ALLOCATED_BYTES.load(Ordering::Relaxed),
+                slice.len(),
+                window
+            );
+        }
         // **One table means one gradient.** When the head is the table, its gradient is the table's, so it is added in
         // before the step and the head's own slot moves nothing.
         if tied() {
