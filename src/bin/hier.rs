@@ -62,7 +62,7 @@ macro_rules! knobs {
 
 knobs! {
     "CHARMASK" => "0", "CORPUS" => "", "CUT" => "", "D" => "16", "EVAL" => "", "EVAL_AT" => "",
-    "FOLD" => "0", "PLACEOFF" => "0", "CODEPLACE" => "0", "CODE5" => "0", "EVAL_CHARS" => "20000", "EVAL_OUT" => "", "FF" => "128", "FFSTAT" => "0", "GRADCHECK" => "", "GROUND_D" => "20", "INPUT" => "", "LAMBDA" => "0.0", "LOAD" => "",
+    "FOLD" => "0", "PLACEOFF" => "0", "CODEPLACE" => "0", "CODE5" => "0", "EVAL_CHARS" => "20000", "EVAL_OUT" => "", "FF" => "128", "FFSTAT" => "0", "CHARACROSS" => "0", "GRADCHECK" => "", "GROUND_D" => "20", "INPUT" => "", "LAMBDA" => "0.0", "LOAD" => "",
     "MAXLEN" => "36", "UNKNOWN" => "1", "JEPA" => "0", "JEPA_DIST" => "", "JEPA_SHUFFLE" => "0", "LYAP" => "", "RESUME" => "", "VOLUME" => "", "JEPA_RATIO" => "0.10", "WR" => "0", "DESTINY_T" => "0.01", "PAIRS" => "", "PERTURB" => "", "PERTURB_IN" => "", "PROBE" => "", "QUANT" => "8", "QUANT_GRAN" => "",
     "QUANT_SCOPE" => "", "RATE" => "3e-4", "SAVE" => "", "SAY" => "", "SEED" => "11", "SOLVE" => "",
     "FFTOPK" => "0", "LOWRANK" => "", "PRUNE" => "", "BLOCK" => "16", "ALLOCS" => "", "HALLUC" => "", "CONF" => "", "ZEROS" => "", "BOOTS" => "0", "CALIB_CHARS" => "4000", "SOLVE_TARGET" => "", "SOLVE_WORDS" => "20000", "SPAN" => "12", "STEPS" => "0", "TIE" => "0", "TIEAVG" => "",
@@ -924,16 +924,33 @@ fn convolve_flat(xs: &mut [f64], taps: &[f64], d: usize, width: usize, len: usiz
     }
 }
 
+/// **Where a position's attention window begins, in the whole slice.** The word's own characters unless `CHARACROSS` is
+/// on, and then the last `k` characters whatever words they fall in. `g` is the position in the slice, `t` in the word and
+/// `begin` the slice position the word starts at.
+fn window_begin(g: usize, t: usize, begin: usize, window: usize, across: usize) -> usize {
+    if across > 0 {
+        g.saturating_sub(across - 1)
+    } else if window > 0 {
+        begin + t.saturating_sub(window - 1)
+    } else {
+        begin
+    }
+}
+
 fn forward(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len: usize) -> (Vec<Vec<f64>>, Vec<Vec<f64>>) {
     let taps = number("CONV");
     let gated = number("GATE") > 0;
     let window = number("CHARMASK");
+    let across = number("CHARACROSS");
     let topn = number("TOPN");
     let root = (d as f64).sqrt();
     let count = words.len();
     let mut out: Vec<Vec<f64>> = Vec::new();
     let mut rows_flat: Vec<Vec<f64>> = Vec::new();
     let mut last_at: Vec<Option<usize>> = Vec::with_capacity(count);
+    // The keys and values of the last `across - 1` characters of the words already walked, carried into the next word.
+    let mut carry_keys: Vec<Vec<f64>> = Vec::new();
+    let mut carry_values: Vec<Vec<f64>> = Vec::new();
     // **A word's own characters as one block.** The rows, the query, the key, the value, the mix the attention writes and
     // the projection of it are each `[L][d]`, and every product over them is one call with `L` rows instead of `L` calls
     // with one row each. Nothing is reordered: `matvec` takes each row's sum in `k` order and the rows are independent, so
@@ -944,6 +961,7 @@ fn forward(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len: usiz
             last_at.push(None);
             continue;
         }
+        let begin_global = out.len();
         let block = rows_of_block(w, &word.symbols, d, max_len);
         for t in 0..l {
             rows_flat.push(block[t * d..t * d + d].to_vec());
@@ -962,26 +980,30 @@ fn forward(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len: usiz
         // **The scores as one block with the mask written into it.** A position's row of scores is `[L]`, with the entries
         // the mask cuts and the ones after it set to `-inf`: the maximum and the total are then the ones the short row gave,
         // and the weights read below are that row's own weights.
-        let mut scores = vec![f64::NEG_INFINITY; l * l];
-        let mut tops = vec![0.0f64; l];
-        for t in 0..l {
-            let from = if window > 0 { t.saturating_sub(window - 1) } else { 0 };
-            for j in from..=t {
-                scores[t * l + j] = dot_seq(&q[t * d..t * d + d], &k[j * d..j * d + d]) / root;
-            }
-            tops[t] = scores[t * l + from..t * l + t + 1]
-                .iter()
-                .cloned()
-                .fold(f64::NEG_INFINITY, f64::max);
+        // **The window over the whole slice, not only this word.** `CHARACROSS=k` lets a position read the last `k`
+        // characters whatever words they fall in: the keys and values of the positions before this word are carried, and the
+        // word's own rows are appended to them. With the key off the carry is empty and the window is the word's own.
+        let mut ext_keys: Vec<Vec<f64>> = carry_keys.clone();
+        let mut ext_values: Vec<Vec<f64>> = carry_values.clone();
+        for t2 in 0..l {
+            ext_keys.push(k[t2 * d..t2 * d + d].to_vec());
+            ext_values.push(v[t2 * d..t2 * d + d].to_vec());
         }
-        softmax_block(&mut scores, l);
+        let ext_begin = begin_global - carry_keys.len();
+        let mut tops = vec![0.0f64; l];
         let mut mixed = vec![0.0f64; l * d];
         for t in 0..l {
-            let from = if window > 0 { t.saturating_sub(window - 1) } else { 0 };
-            let a = top_only(&scores[t * l + from..t * l + t + 1], topn);
+            let g = begin_global + t;
+            let from = window_begin(g, t, begin_global, window, across);
+            let first = from - ext_begin;
+            let mut scores: Vec<f64> = (first..=first + (g - from))
+                .map(|e| dot_seq(&q[t * d..t * d + d], &ext_keys[e]) / root)
+                .collect();
+            tops[t] = scores.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+            let a = top_only(&softmax(&scores), topn);
             attn_note(0, tops[t], &a);
             for (offset, weight) in a.iter().enumerate() {
-                let value = &v[(from + offset) * d..(from + offset) * d + d];
+                let value = &ext_values[first + offset];
                 for c in 0..d {
                     mixed[t * d + c] += weight * value[c];
                 }
@@ -999,6 +1021,14 @@ fn forward(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len: usiz
             } else {
                 out.push((0..d).map(|c| row[c] + work[c]).collect());
             }
+        }
+        if across > 1 {
+            let keep = (across - 1).min(ext_keys.len());
+            carry_keys = ext_keys[ext_keys.len() - keep..].to_vec();
+            carry_values = ext_values[ext_values.len() - keep..].to_vec();
+        } else {
+            carry_keys.clear();
+            carry_values.clear();
         }
         last_at.push(Some(out.len() - 1));
     }
@@ -1336,10 +1366,11 @@ fn price_and_grads(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_l
         let wi = word_of[i];
         let q = &queries[i];
         let window = number("CHARMASK");
-        let from = if window > 0 { t.saturating_sub(window - 1) } else { 0 };
-        let mut scores = Vec::with_capacity(t + 1 - from);
-        for j in from..=t {
-            let key = &keys[start[wi] + j];
+        let g = start[wi] + t;
+        let from = window_begin(g, t, start[wi], window, number("CHARACROSS"));
+        let mut scores = Vec::with_capacity(g + 1 - from);
+        for j in from..=g {
+            let key = &keys[j];
             scores.push(q.iter().zip(key.iter()).map(|(a, b)| a * b).sum::<f64>() / (d as f64).sqrt());
         }
         // **The training path prunes the same way the price does.** Without this the arm trains one function and
@@ -1348,7 +1379,7 @@ fn price_and_grads(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_l
         attn_note(0, scores.iter().cloned().fold(f64::NEG_INFINITY, f64::max), &a);
         mix_row.fill(0.0);
         for (offset, weight) in a.iter().enumerate() {
-            let value = &values[start[wi] + from + offset];
+            let value = &values[from + offset];
             for k in 0..d {
                 mix_row[k] += weight * value[k];
             }
@@ -1623,7 +1654,8 @@ fn price_and_grads(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_l
         let t = position[i];
         let wi = word_of[i];
         let window = number("CHARMASK");
-        let from = if window > 0 { t.saturating_sub(window - 1) } else { 0 };
+        let g = start[wi] + t;
+        let from = window_begin(g, t, start[wi], window, number("CHARACROSS"));
         // **The gate sits between the projection and the residual.** `y = sigmoid(Wg x) * (Wo m)`, so the gradient splits
         // three ways: one into the gate's matrix through the sigmoid's own derivative, one into the row through `Wg`
         // transposed, and the rest into `Wo`.
@@ -1651,7 +1683,7 @@ fn price_and_grads(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_l
         }
         mix_row.fill(0.0);
         for (offset, weight) in alpha[i].iter().enumerate() {
-            let value = &values[start[wi] + from + offset];
+            let value = &values[from + offset];
             for k in 0..d {
                 mix_row[k] += weight * value[k];
             }
@@ -1664,10 +1696,9 @@ fn price_and_grads(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_l
         row_times_t_into(&w.wo1, dp, d, d, &mut query_row);
         let dmixed = &query_row;
         let q = &queries[i];
-        let mut dalpha = vec![0.0f64; t + 1 - from];
+        let mut dalpha = vec![0.0f64; g + 1 - from];
         for (offset, slot) in dalpha.iter_mut().enumerate() {
-            let j = from + offset;
-            let j_index = start[wi] + j;
+            let j_index = from + offset;
             let value = &values[j_index];
             *slot = dmixed.iter().zip(value.iter()).map(|(a, b)| a * b).sum();
             let dv: Vec<f64> = (0..d).map(|k| alpha[i][offset] * dmixed[k]).collect();
@@ -1678,8 +1709,7 @@ fn price_and_grads(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_l
         let dot: f64 = alpha[i].iter().zip(dalpha.iter()).map(|(a, b)| a * b).sum();
         let mut dq = vec![0.0f64; d];
         for (offset, slot) in dalpha.iter().enumerate() {
-            let j = from + offset;
-            let j_index = start[wi] + j;
+            let j_index = from + offset;
             let ds = alpha[i][offset] * (slot - dot);
             let key = &keys[j_index];
             for k in 0..d {
