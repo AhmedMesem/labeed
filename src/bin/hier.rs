@@ -47,7 +47,7 @@ knobs! {
     "EVAL_CHARS" => "20000", "EVAL_OUT" => "", "FF" => "128", "GRADCHECK" => "", "GROUND_D" => "20", "INPUT" => "", "LAMBDA" => "0.0", "LOAD" => "",
     "MAXLEN" => "36", "UNKNOWN" => "1", "JEPA" => "0", "JEPA_DIST" => "", "JEPA_SHUFFLE" => "0", "LYAP" => "", "RESUME" => "", "VOLUME" => "", "JEPA_RATIO" => "0.10", "WR" => "0", "DESTINY_T" => "0.01", "PAIRS" => "", "PERTURB" => "", "PERTURB_IN" => "", "PROBE" => "", "QUANT" => "8", "QUANT_GRAN" => "",
     "QUANT_SCOPE" => "", "RATE" => "3e-4", "SAVE" => "", "SAY" => "", "SEED" => "11", "SOLVE" => "",
-    "HALLUC" => "", "CALIB_CHARS" => "4000", "SOLVE_TARGET" => "", "SOLVE_WORDS" => "20000", "SPAN" => "12", "STEPS" => "0", "TIE" => "", "TIEAVG" => "",
+    "HALLUC" => "", "CONF" => "", "ZEROS" => "", "BOOTS" => "0", "CALIB_CHARS" => "4000", "SOLVE_TARGET" => "", "SOLVE_WORDS" => "20000", "SPAN" => "12", "STEPS" => "0", "TIE" => "", "TIEAVG" => "",
     "TOPN" => "0", "TRAIN_CHARS" => "4000000", "TRAIN_OUT" => "", "WINDOW" => "8", "TEMPERATURE" => "1.2",
 }
 
@@ -146,6 +146,48 @@ struct Weights {
     /// **The cumulative channel.** `d` by `d`, and the state carries `α` times its reading of every row so far: the first
     /// path in this model from one position's state to the next, which the probe measured at exactly zero before it.
     chan: Vec<f64>,
+}
+
+/// **Whether the feed-forward's output is being counted.** A static read once, so the hot loop pays a branch and not an
+/// environment lookup, and the four counters are the number the skip-a-multiply ideas are priced from.
+static COUNTING: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+static ZERO_PRE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static ZERO_EXACT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static ZERO_TINY: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static ZERO_SMALL: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static ZERO_ALL: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn counting_zeros() -> bool {
+    *COUNTING.get_or_init(|| std::env::var("ZEROS").is_ok())
+}
+
+/// **How many of the feed-forward's units carry nothing.** A unit whose output is exactly zero is a multiply nobody has to
+/// do; a unit whose output is nearly zero is not, and the gap between the two numbers is the whole premise of the
+/// skip-the-multiply family. The activation decides which number is real: a rectifier gives exact zeros and a smooth one
+/// gives small numbers that are not zero.
+fn zeros() {
+    let (w, symbols, space) = ground();
+    let d = number("GROUND_D");
+    let max_len = number("MAXLEN");
+    let alphabet = symbols.len();
+    let path = std::env::var("EVAL").unwrap_or_default();
+    let take = number("EVAL_CHARS");
+    let text: String = std::fs::read_to_string(&path).unwrap_or_default().chars().take(take).collect();
+    let codes: Vec<usize> = text
+        .chars()
+        .map(|character| symbols.iter().position(|s| *s == character).unwrap_or(alphabet - 1))
+        .collect();
+    let words = segment(&codes, space, max_len);
+    let _ = forward(&w, &words, d, alphabet, max_len);
+    let all = ZERO_ALL.load(std::sync::atomic::Ordering::Relaxed).max(1) as f64;
+    let share = |count: &std::sync::atomic::AtomicUsize| count.load(std::sync::atomic::Ordering::Relaxed) as f64 / all;
+    println!(
+        "ZEROS|{all:.0} units|pre below zero {:.4}|exactly zero {:.4}|under 1e-6 {:.4}|under 1e-2 {:.4}|measured",
+        share(&ZERO_PRE),
+        share(&ZERO_EXACT),
+        share(&ZERO_TINY),
+        share(&ZERO_SMALL)
+    );
 }
 
 /// **How many numbers the model carries.** Printed with every arm, so a price and its V are read off the same
@@ -417,6 +459,25 @@ fn forward(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len: usiz
                 .map(|(v, b)| v + b)
                 .collect();
             let hidden: Vec<f64> = pre.iter().map(|v| gelu(*v)).collect();
+            if counting_zeros() {
+                for value in &pre {
+                    if *value <= 0.0 {
+                        ZERO_PRE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+                for value in &hidden {
+                    if *value == 0.0 {
+                        ZERO_EXACT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    if value.abs() < 1e-6 {
+                        ZERO_TINY.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    if value.abs() < 1e-2 {
+                        ZERO_SMALL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    ZERO_ALL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
             let back = row_times(&w.w2, &hidden, hidden.len(), d);
             for k in 0..d {
                 row[k] += back[k] + w.c2[k];
@@ -1764,6 +1825,55 @@ fn gram(codes: &[usize]) -> u64 {
 /// there, whether its own first choice was that symbol, and the gap between confidence and accuracy over ten bins,
 /// weighted by the positions in each. Repetition and the n-gram block are drawing rules and not scoring rules, so a
 /// sampler that carries them is scored at the distribution it starts from.
+/// **How sure the walk is, position by position.** The probability it gives its own first choice at every position of the
+/// price text, counted in ten bins, and the share of positions above each of the three thresholds a person would name.
+/// It is the cheapest question there is - no sampling, no model change, one pass over the text - and it is the number an
+/// early exit has to be built on.
+fn conf() {
+    let (w, symbols, space) = ground();
+    let d = number("GROUND_D");
+    let max_len = number("MAXLEN");
+    let alphabet = symbols.len();
+    let path = std::env::var("EVAL").unwrap_or_default();
+    let take = number("EVAL_CHARS");
+    let text: String = std::fs::read_to_string(&path).unwrap_or_default().chars().take(take).collect();
+    let codes: Vec<usize> = text
+        .chars()
+        .map(|character| symbols.iter().position(|s| *s == character).unwrap_or(alphabet - 1))
+        .collect();
+    let words = segment(&codes, space, max_len);
+    let (logits, _) = forward(&w, &words, d, alphabet, max_len);
+    let mut bins = [0usize; 10];
+    let mut above = [0usize; 3];
+    let mut counted = 0usize;
+    let mut bits = 0.0f64;
+    let flat: Vec<usize> = words.iter().flat_map(|word| word.symbols.iter().cloned()).collect();
+    for at in 0..logits.len().saturating_sub(1) {
+        let row = &logits[at];
+        let high = row.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+        let exps: Vec<f64> = row.iter().map(|value| (value - high).exp()).collect();
+        let total: f64 = exps.iter().sum();
+        let best = exps.iter().cloned().fold(0.0f64, f64::max) / total;
+        bits -= (exps[flat[at + 1]] / total).max(1e-12).log2();
+        bins[((best * 10.0) as usize).min(9)] += 1;
+        for (slot, threshold) in [0.9, 0.95, 0.99].iter().enumerate() {
+            if best > *threshold {
+                above[slot] += 1;
+            }
+        }
+        counted += 1;
+    }
+    let share = |count: usize| count as f64 / counted.max(1) as f64;
+    println!(
+        "CONF|{counted} positions|bits per symbol {:.4}|above 0.9 {:.4}|above 0.95 {:.4}|above 0.99 {:.4}|bins {:?}|measured",
+        bits / counted.max(1) as f64,
+        share(above[0]),
+        share(above[1]),
+        share(above[2]),
+        bins
+    );
+}
+
 fn halluc() {
     let (w, symbols, space) = ground();
     let d = number("GROUND_D");
@@ -1870,6 +1980,8 @@ fn halluc() {
         let mut right = 0.0;
         let mut positions = 0.0;
         let mut total_confidence = 0.0;
+        let mut kept: Vec<(f64, f64, f64)> = Vec::new();
+        let mut scaled: Vec<(Vec<f64>, usize)> = Vec::new();
         for at in 0..rows.len().saturating_sub(1) {
             let probs = draw.weights(&rows[at], &[]);
             let target = eval_codes[at + 1];
@@ -1886,6 +1998,10 @@ fn halluc() {
             accuracy[bin] += hit;
             counted[bin] += 1.0;
             positions += 1.0;
+            kept.push((best_p, hit, -probs[target].max(1e-12).log2()));
+            // **The row the sampler actually scores with**: the drawing temperature is part of the distribution it reports,
+            // so the scaling is fitted on top of it and not on the model's raw logits.
+            scaled.push((rows[at].iter().map(|v| v / draw.temperature).collect::<Vec<f64>>(), target));
         }
         let mut ece = 0.0;
         for bin in 0..bins {
@@ -1894,8 +2010,151 @@ fn halluc() {
                     * (confidence[bin] / counted[bin] - accuracy[bin] / counted[bin]).abs();
             }
         }
+        // **The error of the price numbers, over the positions themselves.** The three seeds move the sampling and not the
+        // price, so the spread of `ece` and `bits` is the spread over positions: `BOOTS` resamples of the positions with
+        // replacement, each one a whole calibration curve.
+        let boots: usize = std::env::var("BOOTS").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+        // **The error of a measure over a contiguous text is the error between its blocks.** Positions in one text are
+        // not independent draws: the gap measured over 7,999 positions puts base at 0.0276 and temperature 1.2 at 0.0458,
+        // and the second half alone puts them at 0.0377 and 0.0254, the other way round. A bootstrap inside one set of
+        // positions cannot see that, so the spread printed is the spread between eight contiguous blocks.
+        let block_note = {
+            let measure = |slice: &[(f64, f64, f64)]| -> (f64, f64) {
+                let bins = 10usize;
+                let mut conf = vec![0.0f64; bins];
+                let mut acc = vec![0.0f64; bins];
+                let mut n = vec![0.0f64; bins];
+                let (mut bits, mut places) = (0.0f64, 0.0f64);
+                for (p, hit, cost) in slice {
+                    bits += cost;
+                    let bin = ((p * bins as f64) as usize).min(bins - 1);
+                    conf[bin] += p;
+                    acc[bin] += hit;
+                    n[bin] += 1.0;
+                    places += 1.0;
+                }
+                let mut ece = 0.0;
+                for bin in 0..bins {
+                    if n[bin] > 0.0 {
+                        ece += (n[bin] / places) * (conf[bin] / n[bin] - acc[bin] / n[bin]).abs();
+                    }
+                }
+                (ece, bits / places.max(1.0))
+            };
+            let spread = |values: &Vec<f64>| -> f64 {
+                let mean: f64 = values.iter().sum::<f64>() / values.len() as f64;
+                (values.iter().map(|v| (v - mean) * (v - mean)).sum::<f64>() / (values.len() as f64 - 1.0)).sqrt()
+            };
+            let blocks = 8usize;
+            let mut eces = Vec::new();
+            let mut bitss = Vec::new();
+            for block in 0..blocks {
+                let from = kept.len() * block / blocks;
+                let to = kept.len() * (block + 1) / blocks;
+                if to > from {
+                    let (ece, bits) = measure(&kept[from..to]);
+                    eces.push(ece);
+                    bitss.push(bits);
+                }
+            }
+            if eces.len() > 1 {
+                format!("blocks {blocks}|ece +- {:.4}|bits +- {:.4}", spread(&eces), spread(&bitss))
+            } else {
+                String::from("blocks -")
+            }
+        };
+        let (mut ece_spread, mut bits_spread, mut accuracy_spread) = (0.0f64, 0.0f64, 0.0f64);
+        if boots > 1 && !kept.is_empty() {
+            let mut eces = Vec::new();
+            let mut bitss = Vec::new();
+            let mut accs = Vec::new();
+            for round in 0..boots {
+                let mut bucket_conf = vec![0.0f64; bins];
+                let mut bucket_acc = vec![0.0f64; bins];
+                let mut bucket_n = vec![0.0f64; bins];
+                let (mut b, mut r) = (0.0f64, 0.0f64);
+                for at in 0..kept.len() {
+                    let pick = ((spark(seed, 31000 + round as u64, at) + 1.0) / 2.0 * 1e9) as usize % kept.len();
+                    let (p, hit, cost) = kept[pick];
+                    b += cost;
+                    r += hit;
+                    let bin = ((p * bins as f64) as usize).min(bins - 1);
+                    bucket_conf[bin] += p;
+                    bucket_acc[bin] += hit;
+                    bucket_n[bin] += 1.0;
+                }
+                let mut e = 0.0;
+                for bin in 0..bins {
+                    if bucket_n[bin] > 0.0 {
+                        e += (bucket_n[bin] / kept.len() as f64) * (bucket_conf[bin] / bucket_n[bin] - bucket_acc[bin] / bucket_n[bin]).abs();
+                    }
+                }
+                eces.push(e);
+                bitss.push(b / kept.len() as f64);
+                accs.push(r / kept.len() as f64);
+            }
+            let spread = |values: &Vec<f64>| -> f64 {
+                let mean: f64 = values.iter().sum::<f64>() / values.len() as f64;
+                (values.iter().map(|v| (v - mean) * (v - mean)).sum::<f64>() / (values.len() as f64 - 1.0)).sqrt()
+            };
+            ece_spread = spread(&eces);
+            bits_spread = spread(&bitss);
+            accuracy_spread = spread(&accs);
+        }
+        // **Does one temperature put the calibration back?** The scaling is fitted on the first half of the positions by
+        // the bits it gives the symbols that were actually there, and read on the second half: a scalar that repairs the
+        // gap on positions it never saw is a repair, and one that only repairs the half it was fitted on is a fit.
+        let mut scaled_note = String::from("scale -|ece scaled -|ece unscaled -");
+        if scaled.len() > 20 {
+            let half = scaled.len() / 2;
+            let score = |a: f64, slice: &[(Vec<f64>, usize)]| -> (f64, f64) {
+                let (mut bits, mut right, mut places) = (0.0f64, 0.0f64, 0.0f64);
+                let bins = 10usize;
+                let mut conf = vec![0.0f64; bins];
+                let mut acc = vec![0.0f64; bins];
+                let mut n = vec![0.0f64; bins];
+                for (row, target) in slice {
+                    let high = row.iter().cloned().fold(f64::NEG_INFINITY, f64::max) * a;
+                    let exps: Vec<f64> = row.iter().map(|v| (a * v - high).exp()).collect();
+                    let total: f64 = exps.iter().sum();
+                    let p = exps[*target] / total;
+                    bits -= p.max(1e-12).log2();
+                    let (best, best_p) = exps.iter().enumerate().fold((0usize, f64::NEG_INFINITY), |(bi, bp), (i, v)| if *v > bp { (i, *v) } else { (bi, bp) });
+                    let hit = if best == *target { 1.0 } else { 0.0 };
+                    right += hit;
+                    let bin = ((best_p / total * bins as f64) as usize).min(bins - 1);
+                    conf[bin] += best_p / total;
+                    acc[bin] += hit;
+                    n[bin] += 1.0;
+                    places += 1.0;
+                }
+                let mut ece = 0.0;
+                for bin in 0..bins {
+                    if n[bin] > 0.0 {
+                        ece += (n[bin] / places) * (conf[bin] / n[bin] - acc[bin] / n[bin]).abs();
+                    }
+                }
+                let _ = right;
+                (ece, bits / places.max(1.0))
+            };
+            let mut best = (1.0f64, f64::INFINITY);
+            let mut a = 0.5f64;
+            while a <= 2.0 {
+                let (_, bits) = score(a, &scaled[..half]);
+                if bits < best.1 {
+                    best = (a, bits);
+                }
+                a += 0.01;
+            }
+            let (ece_scaled, bits_scaled) = score(best.0, &scaled[half..]);
+            let (ece_plain, bits_plain) = score(1.0, &scaled[half..]);
+            scaled_note = format!(
+                "scale {:.2}|ece scaled {ece_scaled:.4} against {ece_plain:.4}|bits scaled {bits_scaled:.4} against {bits_plain:.4}",
+                best.0
+            );
+        }
         println!(
-            "HALLUC|{label}|seed tv {:.4}|agree {:.4}|copy5 {:.4} against {:.4}|copy10 {:.4} against {:.4}|ece {:.4}|accuracy {:.4}|confidence {:.4}|bits {:.4}|positions {positions:.0}|measured",
+            "HALLUC|{label}|{scaled_note}|{block_note}|seed tv {:.4}|agree {:.4}|copy5 {:.4} against {:.4}|copy10 {:.4} against {:.4}|ece {:.4} +- {:.4}|accuracy {:.4} +- {:.4}|confidence {:.4}|bits {:.4} +- {:.4}|positions {positions:.0}|measured",
             tv / pairs.max(1.0),
             agree / places.max(1.0),
             copy[0],
@@ -1903,9 +2162,12 @@ fn halluc() {
             copy[1],
             base[1],
             ece,
+            ece_spread,
             right / positions.max(1.0),
+            accuracy_spread,
             total_confidence / positions.max(1.0),
-            bits / positions.max(1.0)
+            bits / positions.max(1.0),
+            bits_spread
         );
     }
 }
@@ -2414,6 +2676,12 @@ fn main() {
     }
     if std::env::var("HALLUC").is_ok() {
         halluc();
+    }
+    if std::env::var("CONF").is_ok() {
+        conf();
+    }
+    if std::env::var("ZEROS").is_ok() {
+        zeros();
     }
     if let Ok(text) = std::env::var("SOLVE") {
         // The head is solved on a slice of the training words and the price is read on the held-out slice.
