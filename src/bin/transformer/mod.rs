@@ -13,7 +13,8 @@
 use std::collections::HashMap;
 
 use crate::compute::{
-    Floats, NormGrads, NormStep, axpy, dot, matvec, matvec_t, norm_backward, norm_forward, outer_add, softmax,
+    Floats, NormGrads, NormStep, axpy, dot, matvec, matvec_t, norm_backward, norm_rows, outer_add,
+    softmax, softmax_rows,
 };
 
 /// A random number in `[-1, 1]` from a seed, a salt and a place: the same three numbers always give the same value, so a
@@ -386,12 +387,10 @@ impl Model {
             let mut a = vec![0.0f64; seq * d];
             let mut mean1 = vec![0.0f64; seq];
             let mut inv1 = vec![0.0f64; seq];
-            for p in 0..seq {
-                let row = norm_forward(&x[p * d..p * d + d], &l.g1, &l.b1, 1e-5);
-                a[p * d..p * d + d].copy_from_slice(&row.out);
-                mean1[p] = row.mean;
-                inv1[p] = row.inv;
-            }
+            // **The whole window's norm in one call.** The row is written over the row it was read from and the two numbers
+            // of every row go into the slices beside it, so the step allocates nothing here and the split is one row a piece.
+            a.copy_from_slice(&x);
+            norm_rows(&mut a, d, &l.g1, &l.b1, 1e-5, &mut mean1, &mut inv1);
             let mut q = vec![0.0f64; seq * d];
             let mut k = vec![0.0f64; seq * d];
             let mut v = vec![0.0f64; seq * d];
@@ -423,12 +422,8 @@ impl Model {
             let mut bn = vec![0.0f64; seq * d];
             let mut mean2 = vec![0.0f64; seq];
             let mut inv2 = vec![0.0f64; seq];
-            for p in 0..seq {
-                let row = norm_forward(&h[p * d..p * d + d], &l.g2, &l.b2, 1e-5);
-                bn[p * d..p * d + d].copy_from_slice(&row.out);
-                mean2[p] = row.mean;
-                inv2[p] = row.inv;
-            }
+            bn.copy_from_slice(&h);
+            norm_rows(&mut bn, d, &l.g2, &l.b2, 1e-5, &mut mean2, &mut inv2);
             let mut f1 = vec![0.0f64; seq * self.ff];
             let mut f2 = vec![0.0f64; seq * self.ff];
             matvec(&Floats(&l.w1), &bn, seq, d, self.ff, &mut f1, Some(&l.c1));
@@ -465,12 +460,8 @@ impl Model {
         let mut z = vec![0.0f64; seq * d];
         let mut mean_f = vec![0.0f64; seq];
         let mut inv_f = vec![0.0f64; seq];
-        for p in 0..seq {
-            let row = norm_forward(&x[p * d..p * d + d], &self.gf, &self.bf, 1e-5);
-            z[p * d..p * d + d].copy_from_slice(&row.out);
-            mean_f[p] = row.mean;
-            inv_f[p] = row.inv;
-        }
+        z.copy_from_slice(&x);
+        norm_rows(&mut z, d, &self.gf, &self.bf, 1e-5, &mut mean_f, &mut inv_f);
         let mut logits = vec![0.0f64; seq * self.alphabet];
         matvec(&Floats(&self.head), &z, seq, d, self.alphabet, &mut logits, None);
         Cache {
@@ -612,15 +603,17 @@ fn loss_and_grads(model: &Model, codes: &[u32]) -> (f64, usize, Grads) {
     let counted = seq;
     let mut bits = 0.0f64;
     let mut dlogits = vec![0.0f64; seq * alphabet];
+    // **The window's probabilities in one call, then the gradient in place.** The row was copied out and softmaxed a
+    // position at a time; the block is copied once and the rows are handed out whole.
+    dlogits.copy_from_slice(&cache.logits[..seq * alphabet]);
+    softmax_rows(&mut dlogits, alphabet);
     for p in 0..counted {
         let target = codes[p + 1] as usize;
-        let mut row: Vec<f64> = cache.logits[p * alphabet..(p + 1) * alphabet].to_vec();
-        softmax(&mut row);
-        bits += -row[target].max(1e-30).log2();
+        bits += -dlogits[p * alphabet + target].max(1e-30).log2();
         for (a, slot) in dlogits[p * alphabet..(p + 1) * alphabet].iter_mut().enumerate() {
             // The price is in bits and the derivative of a natural logarithm is `p - one`, so the one is turned into the
             // other here: without the factor every group of the gradient is short by `ln 2` and the check says so.
-            *slot = (row[a] - if a == target { 1.0 } else { 0.0 }) / counted as f64 * std::f64::consts::LOG2_E;
+            *slot = (*slot - if a == target { 1.0 } else { 0.0 }) / counted as f64 * std::f64::consts::LOG2_E;
         }
     }
     let mut g = Grads::zeros(model);
