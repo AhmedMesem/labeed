@@ -10,7 +10,7 @@
 use std::hint::black_box;
 use std::time::Instant;
 
-use rutrix::compute::{Floats, dot, matvec};
+use rutrix::compute::{Floats, Repr, dot, matvec, matvec_t};
 
 /// **Multiply-adds per second**, over the same shape the model's matrices have: rows of `d` and a matrix of `rows` of them.
 fn macs(d: usize, rows: usize, rounds: usize) -> f64 {
@@ -105,6 +105,41 @@ fn products(inn: usize, out: usize, rounds: usize) -> f64 {
     (rounds as f64 * inn as f64 * out as f64) / seconds
 }
 
+/// **The primitive the transpose is built from**: one row of `d` weights added into a buffer at a scale, which is what
+/// `axpy` answers. The row is read and the buffer is written, and the same `d` multiply-adds are done either way, so the
+/// rate is the one the backward's widest loop runs at.
+fn axpys(inn: usize, rows: usize, rounds: usize) -> f64 {
+    let weights: Vec<f64> = (0..rows * inn).map(|at| ((at % 17) as f64 - 8.0) / 8.0).collect();
+    let w = Floats(&weights);
+    let mut y = vec![0.0f64; inn];
+    let began = Instant::now();
+    for _ in 0..rounds {
+        for row in 0..rows {
+            w.axpy(row, inn, 1.0, &mut y);
+        }
+    }
+    let seconds = began.elapsed().as_secs_f64();
+    black_box(&y);
+    (rounds as f64 * rows as f64 * inn as f64) / seconds
+}
+
+/// **The transpose the backward calls.** `matvec_t` adds every row of the weight into a column of the gradient at a scale,
+/// so it does the multiply-adds the forward product does and reads the weight the other way round: the forward reduces a
+/// row against a vector, the transpose walks a column of rows. Both are measured on the same shape, and the two rates
+/// differ by that pattern and by nothing else.
+fn transposes(inn: usize, out: usize, rows: usize, rounds: usize) -> f64 {
+    let weights: Vec<f64> = (0..out * inn).map(|at| ((at % 17) as f64 - 8.0) / 8.0).collect();
+    let dy: Vec<f64> = (0..rows * out).map(|at| ((at % 5) as f64 - 2.0) / 4.0).collect();
+    let mut dx = vec![0.0f64; rows * inn];
+    let began = Instant::now();
+    for _ in 0..rounds {
+        matvec_t(&Floats(&weights), &dy, rows, inn, out, &mut dx);
+    }
+    let seconds = began.elapsed().as_secs_f64();
+    black_box(&dx);
+    (rounds as f64 * rows as f64 * inn as f64 * out as f64) / seconds
+}
+
 /// **One position of the channel, and the same work with the carry taken out.** The channel is
 /// `carry[a] = lambda * carry[a] + gain * moved[a]` with `moved = W * row_i`, and the carry is what makes the walk
 /// sequential: position `i` cannot finish until `i - 1` has. The second arm does the same multiply-adds with no `carry`
@@ -183,6 +218,32 @@ fn main() {
             "PRODUCT|inn {inn}|out {out}|rounds {rounds}|best {best:.0}|mean {:.0} +- {:.0}|mac per second|measured",
             mean(&rates),
             spread(&rates)
+        );
+    }
+    // **The backward's two calls, at the shapes the walk reads.** The transpose is the same multiply-adds as the product
+    // on the same shape and the other access pattern; `axpy` is the loop it is built from. The ratio is what the backward
+    // pays against the forward for the same work, and it is a ratio of two rates on one machine, not a second.
+    let positions = 64usize;
+    for (inn, out) in [(d, 120usize), (d, 224)] {
+        let axpy_rates: Vec<f64> = (0..repeats).map(|_| axpys(inn, 4096, rounds)).collect();
+        let axpy_best = axpy_rates.iter().cloned().fold(0.0f64, f64::max);
+        println!(
+            "AXPY|inn {inn}|rows 4096|rounds {rounds}|best {axpy_best:.0}|mean {:.0} +- {:.0}|mac per second|measured",
+            mean(&axpy_rates),
+            spread(&axpy_rates)
+        );
+        let product_rates: Vec<f64> = (0..repeats).map(|_| products(inn, out, rounds)).collect();
+        let transpose_rates: Vec<f64> = (0..repeats).map(|_| transposes(inn, out, positions, rounds)).collect();
+        let product_best = product_rates.iter().cloned().fold(0.0f64, f64::max);
+        let transpose_best = transpose_rates.iter().cloned().fold(0.0f64, f64::max);
+        println!(
+            "TRANSPOSE|inn {inn}|out {out}|positions {positions}|rounds {rounds}|best {transpose_best:.0}|mean {:.0} +- {:.0}|mac per second|measured",
+            mean(&transpose_rates),
+            spread(&transpose_rates)
+        );
+        println!(
+            "TRANSPOSEVSPRODUCT|inn {inn}|out {out}|transpose {transpose_best:.0}|product {product_best:.0}|transpose/product {:.3}|measured",
+            transpose_best / product_best
         );
     }
     // **The same shape, twice: eight bytes a weight and four.** A matrix large enough that it is read from outside the
