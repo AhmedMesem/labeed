@@ -854,6 +854,30 @@ fn loss_and_grads(model: &Model, codes: &[u32]) -> (f64, usize, Grads) {
 }
 
 /// The price of the eval, window by window: the mean cross-entropy in bits a symbol and the positions it was read on.
+/// **The clean windows, counted the way the counts path counts them.** `CLEAN=1` in the counts path prices only the
+/// positions whose `order`-symbol context is absent from the learning text, and a context is packed as `sum code * base^i`
+/// with `base = alphabet + 1`. The transformer has to skip the same positions by the same key or the two prices are two
+/// measurements: a different hash is a different set of positions, and a number on a different set is not a comparison.
+static CLEAN_WINDOWS: std::sync::OnceLock<(std::collections::HashSet<u64>, u64, usize)> = std::sync::OnceLock::new();
+
+/// Whether the position `at` of the evaluation is priced: true when its context is a window the learning text never showed.
+fn clean_at(codes: &[Option<u32>], at: usize) -> bool {
+    let Some((seen, base, order)) = CLEAN_WINDOWS.get() else {
+        return true;
+    };
+    if at + 1 < *order {
+        return false;
+    }
+    let mut packed = 0u64;
+    for code in &codes[at + 1 - *order..=at] {
+        match code {
+            Some(code) => packed = packed * *base + u64::from(*code),
+            None => return false,
+        }
+    }
+    !seen.contains(&packed)
+}
+
 fn price(model: &Model, codes: &[Option<u32>], sample: usize) -> (f64, usize, f64) {
     let began = std::time::Instant::now();
     let seq = model.seq;
@@ -866,6 +890,9 @@ fn price(model: &Model, codes: &[Option<u32>], sample: usize) -> (f64, usize, f6
             let flat: Vec<u32> = window.iter().map(|c| c.unwrap_or(0)).collect();
             let cache = model.forward(&flat[..seq]);
             for p in 0..seq {
+                if !clean_at(codes, start + p) {
+                    continue;
+                }
                 let target = flat[p + 1] as usize;
                 let row = &cache.logits[p * model.alphabet..(p + 1) * model.alphabet];
                 let top = row.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
@@ -1385,8 +1412,33 @@ pub fn run() {
     // **A piece of a walk does not need to price.** A price over two hundred thousand positions costs more than a piece of
     // training does, so a piece that will be followed by another piece skips both prices and the walk is priced once at the
     // end. `PRICE=0` is that switch, and a run with it prints no price at all.
+    // **The clean ground, built once from the learning text at the window the counts path reads.** `CLEAN=1` and
+    // `CLEAN_ORDER` is the rank the count was priced at, seven unless it is said otherwise.
+    if std::env::var("CLEAN").is_ok() {
+        let order = number("CLEAN_ORDER", 7).max(1);
+        let base = alphabet as u64 + 1;
+        let mut seen = std::collections::HashSet::new();
+        if train_codes.len() >= order {
+            for start in 0..=train_codes.len() - order {
+                let mut packed = 0u64;
+                for code in &train_codes[start..start + order] {
+                    packed = packed * base + u64::from(*code);
+                }
+                seen.insert(packed);
+            }
+        }
+        let _ = CLEAN_WINDOWS.set((seen, base, order));
+        println!(
+            "CLEAN|order {order}|base {base}|{} windows of the learning text|priced only where the context is absent|measured",
+            CLEAN_WINDOWS.get().map_or(0, |(seen, _, _)| seen.len())
+        );
+    }
     let pricing = std::env::var("PRICE").as_deref() != Ok("0");
-    let (init_bits, init_positions, init_seconds) = if pricing {
+    // **A run that walks no step prices once.** With `STEPS=0` the start price and the end price are the same price, and
+    // the run was paying for it twice: a price over two hundred thousand positions is seventy-three seconds, so the second
+    // one is the difference between a run that finishes and one that is killed. The start line is printed only when a walk
+    // follows it.
+    let (init_bits, init_positions, init_seconds) = if pricing && steps > 0 {
         price(&model, &eval_codes[..slice], sample)
     } else {
         (0.0, 0, 0.0)
