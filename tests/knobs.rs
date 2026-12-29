@@ -69,6 +69,7 @@ fn value_of(key: &str) -> Option<&'static str> {
         | "TRAIN_OUT" | "EVAL_OUT" | "RESUME" | "HALLUC" | "CONF" | "ZEROS" => return None,
         "ATTN" | "CHARMASK" | "GRADCHECK" | "PERTURB" | "TIE" | "TIEAVG" | "TOPN" => "1",
         "PERTURB_IN" => "0.001",
+        "ALLOCS" => "1",
         "QUANT" => "4",
         "QUANT_GRAN" => "row",
         "QUANT_SCOPE" => "all",
