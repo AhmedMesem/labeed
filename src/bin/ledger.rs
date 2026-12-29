@@ -100,9 +100,8 @@ fn squeeze(text: &str, alphabet: Alphabet) -> String {
 /// point of the shuffle is that where a sentence sits in the file cannot choose its side of the cut. A clock or a system
 /// seed would make the ground a different ground on the next run and no number taken on it comparable to the one before.
 ///
-/// **This one is the identity of the ground already published**, so it stays even though another implementation uses a
-/// different generator: the shas on main were taken with it, and changing it would change the ground under numbers that
-/// have already been quoted.
+/// **One generator for the whole tool.** The ground's shas are its identity, so a second generator would be a second
+/// ground: the split and the cut draw from this one and from nothing else.
 struct Draw(u64);
 
 impl Draw {
@@ -119,28 +118,6 @@ impl Draw {
 
     /// A number below `bound`. The modulo's small bias over a range this wide is far under the one line the cut moves by
     /// when the seed changes, so it is not a bias the ground carries.
-    fn below(&mut self, bound: usize) -> usize {
-        (self.next() % bound as u64) as usize
-    }
-}
-
-/// **The generator another implementation writes the split with**: xorshift on the shifts 13, 7 and 17, no constant
-/// multiply, the state is the output, and the seed goes into the state as `seed | 1`. It is kept apart from `Draw`
-/// because the two give different orders from the same seed and a ground is its sha, not its seed.
-struct Rng(u64);
-
-impl Rng {
-    fn seeded(seed: u64) -> Rng {
-        Rng(seed | 1)
-    }
-
-    fn next(&mut self) -> u64 {
-        self.0 ^= self.0 >> 13;
-        self.0 ^= self.0 << 7;
-        self.0 ^= self.0 >> 17;
-        self.0
-    }
-
     fn below(&mut self, bound: usize) -> usize {
         (self.next() % bound as u64) as usize
     }
@@ -230,7 +207,7 @@ fn main() {
                     std::process::exit(2);
                 });
                 let mut docs: Vec<&str> = text.lines().map(str::trim).filter(|line| !line.is_empty()).collect();
-                let mut draw = Rng::seeded(seed);
+                let mut draw = Draw::seeded(seed);
                 for at in (1..docs.len()).rev() {
                     let other = draw.below(at + 1);
                     docs.swap(at, other);
