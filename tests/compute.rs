@@ -5,7 +5,7 @@
 //! The inputs are made here and not read from a file, so the suite needs nothing on disk and no environment.
 
 use rutrix::compute::{
-    Floats, NormGrads, NormStep, Repr, axpy, dot, matvec, matvec_t, norm_backward, norm_forward, outer_add, pieces_of,
+    Bytes, Floats, NormGrads, NormStep, Repr, axpy, dot, matvec, matvec_t, norm_backward, norm_forward, outer_add, pieces_of,
     softmax,
 };
 
@@ -217,5 +217,52 @@ fn a_row_is_read_the_same_way_when_four_are_read_together() {
             "row {at} read differently"
         );
         }
+    }
+}
+
+#[test]
+fn a_byte_arm_reads_the_numbers_the_float_arm_holds() {
+    // The byte arm is not a second arithmetic: it is the same arithmetic with the quantizer's own product `q * scale`
+    // taken again at the read. Every function of the arm is compared with the float arm on the field the quantizer writes,
+    // as bits, because "close" is not the property being kept.
+    let rows = 8usize;
+    let inn = 20usize;
+    let w = sparks(rows * inn, 79);
+    let x = sparks(inn, 83);
+    let mut q = vec![0i8; rows * inn];
+    let mut scale = vec![0.0f64; rows];
+    let mut back = vec![0.0f64; rows * inn];
+    for row in 0..rows {
+        let high = w[row * inn..row * inn + inn].iter().fold(0.0f64, |most, value| most.max(value.abs()));
+        let step = high / 127.0;
+        scale[row] = step;
+        for k in 0..inn {
+            let level = (w[row * inn + k] / step).round().clamp(-127.0, 127.0);
+            q[row * inn + k] = level as i8;
+            back[row * inn + k] = level * step;
+        }
+    }
+    let floats = Floats(&back);
+    let bytes = Bytes { q: &q, scale: &scale, inn };
+    for row in 0..rows {
+        assert_eq!(
+            bytes.dot(row, inn, &x).to_bits(),
+            floats.dot(row, inn, &x).to_bits(),
+            "row {row} is not the number the float arm holds"
+        );
+    }
+    let mut from_bytes = [0.0f64; 4];
+    let mut from_floats = [0.0f64; 4];
+    bytes.dots4([0, 2, 4, 6], inn, &x, &mut from_bytes);
+    floats.dots4([0, 2, 4, 6], inn, &x, &mut from_floats);
+    for j in 0..4 {
+        assert_eq!(from_bytes[j].to_bits(), from_floats[j].to_bits(), "the four rows read together moved");
+    }
+    let mut yb = vec![0.25f64; inn];
+    let mut yf = vec![0.25f64; inn];
+    bytes.axpy(3, inn, 0.7, &mut yb);
+    floats.axpy(3, inn, 0.7, &mut yf);
+    for k in 0..inn {
+        assert_eq!(yb[k].to_bits(), yf[k].to_bits(), "axpy column {k} moved");
     }
 }

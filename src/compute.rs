@@ -416,6 +416,193 @@ impl Repr for Floats<'_> {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
+// The byte arm.
+// ---------------------------------------------------------------------------------------------------------------
+
+/// **The weights as one byte each, with one scale a row.** The number a float matrix held is `q[k] * scale[row]`: that is
+/// the product the quantizer wrote into the field, taken again at the read. It gives the same `f64` bit for bit, because it
+/// is the same multiply of the same two numbers, so a price read through this arm is the price read through the float arm.
+/// What moves is not the number but the bytes: a row of `inn` weights is `inn` bytes and one scale instead of `8 * inn`.
+///
+/// **Every sum is taken where the float arm takes it.** The four lanes, the order inside a lane, and the tail added after
+/// the four lanes are put back: the kernels below are the float kernels with the multiply by the scale in front of each
+/// product and nothing else changed.
+pub struct Bytes<'a> {
+    pub q: &'a [i8],
+    pub scale: &'a [f64],
+    pub inn: usize,
+}
+
+/// One byte read as the number the quantizer wrote.
+#[inline]
+fn widened(q: i8, scale: f64) -> f64 {
+    f64::from(q) * scale
+}
+
+impl Repr for Bytes<'_> {
+    fn dot(&self, row: usize, inn: usize, x: &[f64]) -> f64 {
+        let scale = self.scale[row];
+        let q = &self.q[row * inn..row * inn + inn];
+        #[cfg(target_arch = "x86_64")]
+        if avx2() {
+            // SAFETY: `avx2()` answered that this machine has the instruction set, and `q` is one row of `inn` bytes.
+            return unsafe { avx2_bytes_dot(q, scale, x) };
+        }
+        let n = q.len().min(x.len());
+        let mut p = [0.0f64; 4];
+        let mut i = 0;
+        while i + 4 <= n {
+            p[0] += widened(q[i], scale) * x[i];
+            p[1] += widened(q[i + 1], scale) * x[i + 1];
+            p[2] += widened(q[i + 2], scale) * x[i + 2];
+            p[3] += widened(q[i + 3], scale) * x[i + 3];
+            i += 4;
+        }
+        while i < n {
+            p[0] += widened(q[i], scale) * x[i];
+            i += 1;
+        }
+        (p[0] + p[1]) + (p[2] + p[3])
+    }
+
+    fn dots4(&self, rows: [usize; 4], inn: usize, x: &[f64], out: &mut [f64; 4]) {
+        #[cfg(target_arch = "x86_64")]
+        {
+            let top = rows[0].max(rows[1]).max(rows[2]).max(rows[3]);
+            let inside = x.len() >= inn
+                && top
+                    .checked_mul(inn)
+                    .and_then(|base| base.checked_add(inn))
+                    .is_some_and(|end| end <= self.q.len());
+            if inside && avx2() {
+                // SAFETY: `inside` says every one of the four rows ends inside `self.q` and that `x` holds a whole row.
+                unsafe {
+                    avx2_bytes_dots4(self.q, rows, self.scale, inn, x, out);
+                }
+                return;
+            }
+        }
+        for (j, row) in rows.iter().enumerate() {
+            out[j] = self.dot(*row, inn, x);
+        }
+    }
+
+    unsafe fn dots4_trusted(&self, rows: [usize; 4], inn: usize, x: &[f64], out: &mut [f64; 4]) {
+        #[cfg(target_arch = "x86_64")]
+        if avx2() {
+            // SAFETY: the caller's promise, which is this method's: every row ends inside `self.q` and `x` holds a row.
+            unsafe {
+                avx2_bytes_dots4(self.q, rows, self.scale, inn, x, out);
+            }
+            return;
+        }
+        self.dots4(rows, inn, x, out);
+    }
+
+    fn axpy(&self, row: usize, inn: usize, a: f64, y: &mut [f64]) {
+        let scale = self.scale[row];
+        let q = &self.q[row * inn..row * inn + inn];
+        let n = y.len().min(q.len());
+        for (k, slot) in y[..n].iter_mut().enumerate() {
+            *slot += a * widened(q[k], scale);
+        }
+    }
+
+    fn numbers(&self) -> Option<usize> {
+        Some(self.q.len())
+    }
+}
+
+/// One row of bytes against one vector, four numbers at a time: the byte is widened, multiplied by the row's scale and
+/// then by the vector, and added to the lane it belongs to - the float kernel's own four lanes in the float kernel's own
+/// order, with the widening in front.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn avx2_bytes_dot(q: &[i8], scale: f64, x: &[f64]) -> f64 {
+    use std::arch::x86_64::*;
+    let n = q.len().min(x.len());
+    let s = _mm256_set1_pd(scale);
+    let mut acc = _mm256_setzero_pd();
+    let mut k = 0;
+    // SAFETY: every load below stays inside `q` and `x`, whose lengths are both at least `n`.
+    unsafe {
+        while k + 4 <= n {
+            let four = _mm_cvtsi32_si128(std::ptr::read_unaligned(q.as_ptr().add(k).cast::<i32>()));
+            let wide = _mm256_cvtepi32_pd(_mm_cvtepi8_epi32(four));
+            let xv = _mm256_loadu_pd(x.as_ptr().add(k));
+            acc = _mm256_add_pd(acc, _mm256_mul_pd(_mm256_mul_pd(wide, s), xv));
+            k += 4;
+        }
+    }
+    let mut lanes = [0.0f64; 4];
+    // SAFETY: `lanes` is four numbers and the register holds four.
+    unsafe {
+        _mm256_storeu_pd(lanes.as_mut_ptr(), acc);
+    }
+    let mut total = (lanes[0] + lanes[1]) + (lanes[2] + lanes[3]);
+    while k < n {
+        total += widened(q[k], scale) * x[k];
+        k += 1;
+    }
+    total
+}
+
+/// Four rows of bytes against one vector at once, each row with its own scale, in the float kernel's order.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn avx2_bytes_dots4(
+    q: &[i8],
+    rows: [usize; 4],
+    scale: &[f64],
+    inn: usize,
+    x: &[f64],
+    out: &mut [f64; 4],
+) {
+    use std::arch::x86_64::*;
+    // SAFETY: the caller promised that every row ends inside `q` and that `x` holds a whole row of `inn` numbers.
+    unsafe {
+        let mut acc = [
+            _mm256_setzero_pd(),
+            _mm256_setzero_pd(),
+            _mm256_setzero_pd(),
+            _mm256_setzero_pd(),
+        ];
+        let s = [
+            _mm256_set1_pd(scale[rows[0]]),
+            _mm256_set1_pd(scale[rows[1]]),
+            _mm256_set1_pd(scale[rows[2]]),
+            _mm256_set1_pd(scale[rows[3]]),
+        ];
+        let mut k = 0;
+        while k + 4 <= inn {
+            let xv = _mm256_loadu_pd(x.as_ptr().add(k));
+            let mut j = 0;
+            while j < 4 {
+                let base = rows[j] * inn + k;
+                let four = _mm_cvtsi32_si128(std::ptr::read_unaligned(q.as_ptr().add(base).cast::<i32>()));
+                let wide = _mm256_cvtepi32_pd(_mm_cvtepi8_epi32(four));
+                acc[j] = _mm256_add_pd(acc[j], _mm256_mul_pd(_mm256_mul_pd(wide, s[j]), xv));
+                j += 1;
+            }
+            k += 4;
+        }
+        let mut j = 0;
+        while j < 4 {
+            let mut lanes = [0.0f64; 4];
+            _mm256_storeu_pd(lanes.as_mut_ptr(), acc[j]);
+            let mut total = (lanes[0] + lanes[1]) + (lanes[2] + lanes[3]);
+            let mut tail = k;
+            while tail < inn {
+                total += widened(q[rows[j] * inn + tail], scale[rows[j]]) * x[tail];
+                tail += 1;
+            }
+            out[j] = total;
+            j += 1;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
 // The five operations.
 // ---------------------------------------------------------------------------------------------------------------
 
