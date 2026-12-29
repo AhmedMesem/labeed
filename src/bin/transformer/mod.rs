@@ -1382,7 +1382,15 @@ pub fn run() {
             (alphabet as f64).log2()
         );
     }
-    let (init_bits, init_positions, init_seconds) = price(&model, &eval_codes[..slice], sample);
+    // **A piece of a walk does not need to price.** A price over two hundred thousand positions costs more than a piece of
+    // training does, so a piece that will be followed by another piece skips both prices and the walk is priced once at the
+    // end. `PRICE=0` is that switch, and a run with it prints no price at all.
+    let pricing = std::env::var("PRICE").as_deref() != Ok("0");
+    let (init_bits, init_positions, init_seconds) = if pricing {
+        price(&model, &eval_codes[..slice], sample)
+    } else {
+        (0.0, 0, 0.0)
+    };
     println!(
         "INIT|bits per symbol {:.4}|log2({alphabet}) {:.4}|positions {init_positions}|seconds {init_seconds:.3}|weights {}|the price before any training|measured",
         per_position(init_bits, init_positions),
@@ -1438,7 +1446,11 @@ pub fn run() {
         }
     }
     let trained = began.elapsed().as_secs_f64();
-    let (bits, positions, seconds) = price(&model, &eval_codes[..slice], sample);
+    let (bits, positions, seconds) = if pricing {
+        price(&model, &eval_codes[..slice], sample)
+    } else {
+        (0.0, 0, 0.0)
+    };
     let mean = model
         .fields()
         .iter()
