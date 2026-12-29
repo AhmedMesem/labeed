@@ -1871,6 +1871,7 @@ fn halluc() {
         let mut positions = 0.0;
         let mut total_confidence = 0.0;
         let mut kept: Vec<(f64, f64, f64)> = Vec::new();
+        let mut scaled: Vec<(Vec<f64>, usize)> = Vec::new();
         for at in 0..rows.len().saturating_sub(1) {
             let probs = draw.weights(&rows[at], &[]);
             let target = eval_codes[at + 1];
@@ -1888,6 +1889,9 @@ fn halluc() {
             counted[bin] += 1.0;
             positions += 1.0;
             kept.push((best_p, hit, -probs[target].max(1e-12).log2()));
+            // **The row the sampler actually scores with**: the drawing temperature is part of the distribution it reports,
+            // so the scaling is fitted on top of it and not on the model's raw logits.
+            scaled.push((rows[at].iter().map(|v| v / draw.temperature).collect::<Vec<f64>>(), target));
         }
         let mut ece = 0.0;
         for bin in 0..bins {
@@ -1938,8 +1942,60 @@ fn halluc() {
             bits_spread = spread(&bitss);
             accuracy_spread = spread(&accs);
         }
+        // **Does one temperature put the calibration back?** The scaling is fitted on the first half of the positions by
+        // the bits it gives the symbols that were actually there, and read on the second half: a scalar that repairs the
+        // gap on positions it never saw is a repair, and one that only repairs the half it was fitted on is a fit.
+        let mut scaled_note = String::from("scale -|ece scaled -|ece unscaled -");
+        if scaled.len() > 20 {
+            let half = scaled.len() / 2;
+            let score = |a: f64, slice: &[(Vec<f64>, usize)]| -> (f64, f64) {
+                let (mut bits, mut right, mut places) = (0.0f64, 0.0f64, 0.0f64);
+                let bins = 10usize;
+                let mut conf = vec![0.0f64; bins];
+                let mut acc = vec![0.0f64; bins];
+                let mut n = vec![0.0f64; bins];
+                for (row, target) in slice {
+                    let high = row.iter().cloned().fold(f64::NEG_INFINITY, f64::max) * a;
+                    let exps: Vec<f64> = row.iter().map(|v| (a * v - high).exp()).collect();
+                    let total: f64 = exps.iter().sum();
+                    let p = exps[*target] / total;
+                    bits -= p.max(1e-12).log2();
+                    let (best, best_p) = exps.iter().enumerate().fold((0usize, f64::NEG_INFINITY), |(bi, bp), (i, v)| if *v > bp { (i, *v) } else { (bi, bp) });
+                    let hit = if best == *target { 1.0 } else { 0.0 };
+                    right += hit;
+                    let bin = ((best_p / total * bins as f64) as usize).min(bins - 1);
+                    conf[bin] += best_p / total;
+                    acc[bin] += hit;
+                    n[bin] += 1.0;
+                    places += 1.0;
+                }
+                let mut ece = 0.0;
+                for bin in 0..bins {
+                    if n[bin] > 0.0 {
+                        ece += (n[bin] / places) * (conf[bin] / n[bin] - acc[bin] / n[bin]).abs();
+                    }
+                }
+                let _ = right;
+                (ece, bits / places.max(1.0))
+            };
+            let mut best = (1.0f64, f64::INFINITY);
+            let mut a = 0.5f64;
+            while a <= 2.0 {
+                let (_, bits) = score(a, &scaled[..half]);
+                if bits < best.1 {
+                    best = (a, bits);
+                }
+                a += 0.01;
+            }
+            let (ece_scaled, bits_scaled) = score(best.0, &scaled[half..]);
+            let (ece_plain, bits_plain) = score(1.0, &scaled[half..]);
+            scaled_note = format!(
+                "scale {:.2}|ece scaled {ece_scaled:.4} against {ece_plain:.4}|bits scaled {bits_scaled:.4} against {bits_plain:.4}",
+                best.0
+            );
+        }
         println!(
-            "HALLUC|{label}|seed tv {:.4}|agree {:.4}|copy5 {:.4} against {:.4}|copy10 {:.4} against {:.4}|ece {:.4} +- {:.4}|accuracy {:.4} +- {:.4}|confidence {:.4}|bits {:.4} +- {:.4}|positions {positions:.0}|measured",
+            "HALLUC|{label}|{scaled_note}|seed tv {:.4}|agree {:.4}|copy5 {:.4} against {:.4}|copy10 {:.4} against {:.4}|ece {:.4} +- {:.4}|accuracy {:.4} +- {:.4}|confidence {:.4}|bits {:.4} +- {:.4}|positions {positions:.0}|measured",
             tv / pairs.max(1.0),
             agree / places.max(1.0),
             copy[0],
