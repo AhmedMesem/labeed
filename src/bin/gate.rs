@@ -2,11 +2,20 @@
 //!
 //! A change is worth making when the worst it could be still beats what it costs:
 //!
-//! `N·(ΔH + σ) + 8·ΔV + c·ΔT·N < −σ·N`
+//! `N·(ΔH + σ) + ΔV·(8 + 4·ρ·c·N) + c·ΔT·N < −σ·N`
 //!
 //! The left side is the change in `J` read pessimistically: the price moves by the measured `ΔH` plus its own `σ`, every
-//! weight it adds or removes is paid at eight bits, and the work it adds or removes is paid at `c` bits a MAC on every
-//! position the model prices. The right side is the same `σ` read as a gain that has to be there at all - a change whose
+//! weight it adds or removes is paid at eight bits of storage **and** at what it costs to read it once per position, and
+//! the work it adds or removes is paid at `c` bits a MAC on every position the model prices. The read term is Law 18: a
+//! cell is `4` bytes in memory, one byte costs `ρ` MACs and a MAC costs `c` bits, so a cell costs `8 + 4·ρ·c·N` bits over
+//! the run - 55.4 at `N = 1,192,559`, against the 8 the older form priced. The old form is the case `ρ = 0`.
+//!
+//! **Five things the gate refuses before it does any arithmetic**, because each is a claim that would otherwise enter as
+//! a number: a `σ` with no evaluation point named (a floor borrowed from another point is an assumption, not a floor); a
+//! structural arm - one that changes the activation or the shape - read at fewer than three seeds, or read against the
+//! base's spread instead of its own; a figure that came from a paper or another ground, which orders the queue and does
+//! not decide; and a change to `ΔV` or `ΔT` with no checkpoint measurement behind it, unless it says why that measurement
+//! is impossible. The right side is the same `σ` read as a gain that has to be there at all - a change whose
 //! whole improvement is inside its own error is not a decision, it is a measurement that has not been made.
 //!
 //! **One change, or a list of them.** With `DH`, `SIGMA` and `N` in the environment the gate answers for one change. With
@@ -49,6 +58,16 @@ struct Change {
     tools: Vec<String>,
     at: Option<f64>,
     points: Vec<(f64, f64)>,
+    /// The seeds the arm was read at. A structural arm needs three.
+    seeds: Option<f64>,
+    /// The arm changes the activation or the shape of the computation, so its spread is not the base's.
+    structural: bool,
+    /// The number came from a paper or another ground: it may order the queue, it may not decide.
+    prior: bool,
+    /// The checkpoint was measured, so the worst the arm can do is known before it is trained.
+    checked: bool,
+    /// Why the checkpoint measurement cannot be made. An arm with neither is refused.
+    nocheck: Option<String>,
 }
 
 /// **The floor at the point an arm was read at.** The floor is not a property of the ground, it is a property of the
@@ -77,15 +96,50 @@ impl Floors {
 /// **The `ΔH` a change has to beat.** The gate accepts when `n·(ΔH + σ) + 8·ΔV + c·ΔT·n < −σ·n`, and every term except
 /// the first is known before the arm is run, so the bar on `ΔH` is `−2σ − (8·ΔV + c·ΔT·n)/n`. A change whose `ΔH` is not
 /// under its bar is a measurement to make, not a decision to take.
-fn bar(change: &Change, n: f64, c: f64, sigma: f64) -> f64 {
-    let rho = given("RHO").unwrap_or(0.0);
-    -2.0 * sigma - ((8.0 + c * rho * 4.0 * n) * change.dv + c * change.dt * n) / n
+fn bar(change: &Change, n: f64, c: f64, rho: f64, sigma: f64) -> f64 {
+    -2.0 * sigma - (cell(c, rho, n) * change.dv + c * change.dt * n) / n
+}
+
+/// **What one cell costs over the run.** Eight bits of storage plus the read: `4` bytes in memory, `ρ` MACs a byte, `c`
+/// bits a MAC, `N` positions. 55.4 bits at `N = 1,192,559` against the 8 the older form priced, and the term that turned
+/// the ranking of every structural idea over.
+fn cell(c: f64, rho: f64, n: f64) -> f64 {
+    8.0 + 4.0 * rho * c * n
+
 }
 
 /// **The three laws a verdict is read through, before the arithmetic.** A verdict that ignores the shape of the arm is a
 /// number about an experiment nobody ran: a "more steps" arm whose slope is under the ground's floor has stopped, a
 /// context claim that leaves `WINDOW` where it was cannot have moved the context, and two tools are two grounds.
 fn judged(change: &Change, answer: &Answer, floor: f64, run_window: Option<f64>) -> &'static str {
+    // **A prior orders the queue and does not decide.** A figure from a paper, another project or another ground is a
+    // reason to try something first; it is not a measurement of this model on this text, and the gate says which it is
+    // reading rather than letting the two look the same on one line.
+    if change.prior {
+        return "prior";
+    }
+    // **A structural arm is judged on its own spread.** Changing the activation or the shape makes the run itself more
+    // variable - 0.0262 against a base's 0.0020 on the same ground - so the base's floor is the wrong one and one seed is
+    // a coin: the first seed of the rectifier read -0.0356 and the three read -0.0040 +- 0.0281.
+    if change.structural {
+        if change.seeds.unwrap_or(1.0) < 3.0 {
+            return "structural-one-seed";
+        }
+        if !change.sigma.is_finite() || change.sigma <= 0.0 {
+            return "structural-no-spread";
+        }
+    }
+    // **A floor with no point is somebody else's floor.** Sigma is a function of the evaluation point and it does not
+    // fall monotonically, so it is read where the decision is made or it is not read at all.
+    if change.at.is_none() {
+        return "sigma-without-point";
+    }
+    // **A change to V or T is bounded from a checkpoint before it is trained.** The loss of the arm applied to a trained
+    // walk is the worst the arm can do, and if that already exceeds the allowance the run is not worth making. An arm
+    // that says why the measurement is impossible is read on its numbers and carries the reason.
+    if (change.dv != 0.0 || change.dt != 0.0) && !change.checked && change.nocheck.is_none() {
+        return "no-checkpoint";
+    }
     if change.tools.len() > 1 && change.tools.windows(2).any(|pair| pair[0] != pair[1]) {
         return "two-tools";
     }
@@ -133,6 +187,23 @@ impl Change {
 /// The `key=value` fields a line may carry after its four numbers.
 fn extra(change: &mut Change, fields: &[&str]) {
     for field in fields {
+        // **A flag with no value is still a flag.** `checked`, `structural` and `prior` say what kind of number the line
+        // carries and carry none themselves, so they are read before the `key=value` split rather than falling through it.
+        match *field {
+            "checked" => {
+                change.checked = true;
+                continue;
+            }
+            "structural" => {
+                change.structural = true;
+                continue;
+            }
+            "prior" => {
+                change.prior = true;
+                continue;
+            }
+            _ => {}
+        }
         let Some((key, value)) = field.split_once('=') else { continue };
         match key {
             "from" => change.from = value.parse().ok(),
@@ -140,6 +211,8 @@ fn extra(change: &mut Change, fields: &[&str]) {
             "span" => change.span = value.parse().ok(),
             "window" => change.window = value.parse().ok(),
             "tool" => change.tools.push(value.to_string()),
+            "seeds" => change.seeds = value.parse().ok(),
+            "nocheck" => change.nocheck = Some(value.replace('_', " ")),
             "at" => change.at = value.parse().ok(),
             "points" => {
                 change.points = value
@@ -163,14 +236,11 @@ struct Answer {
     dominant: &'static str,
 }
 
-fn answer(change: &Change, n: f64, c: f64, floor: f64) -> Answer {
+fn answer(change: &Change, n: f64, c: f64, rho: f64, floor: f64) -> Answer {
     let sigma = change.sigma.max(floor);
     let price = n * change.dh;
-    // **A cell costs eight bits to keep and `rho` bytes to read.** `rho` is the machine's rate of multiply-adds over its
-    // rate of bytes, so a cell is `8 + c*rho*4*n` bits in `J`: the storage term plus the read of four bytes at every
-    // position. With `RHO` unset the term is the storage alone, which is the law before the byte term existed.
-    let rho = given("RHO").unwrap_or(0.0);
-    let weights = (8.0 + c * rho * 4.0 * n) * change.dv;
+    let weights = cell(c, rho, n) * change.dv;
+
     let work = c * change.dt * n;
     let point = price + weights + work;
     let worst = n * sigma + point;
@@ -186,7 +256,7 @@ fn answer(change: &Change, n: f64, c: f64, floor: f64) -> Answer {
 /// **Every change in a file, in the order they are worth trying.** Each line is `name DH SIGMA DV DT`, and a line whose
 /// `DH` is not a number is a change with no number: it is printed with `no-number` and sorted last, because a claim
 /// nobody has measured cannot outrank one that was.
-fn ranked(path: &str, n: f64, c: f64, floor: f64) {
+fn ranked(path: &str, n: f64, c: f64, rho: f64, floor: f64) {
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
         Err(reason) => {
@@ -228,6 +298,11 @@ fn ranked(path: &str, n: f64, c: f64, floor: f64) {
             tools: Vec::new(),
             at: None,
             points: Vec::new(),
+            seeds: None,
+            structural: false,
+            prior: false,
+            checked: false,
+            nocheck: None,
         };
         extra(&mut change, &fields[5..]);
         let here = match change.at {
@@ -238,7 +313,7 @@ fn ranked(path: &str, n: f64, c: f64, floor: f64) {
             floorless.push(format!("{} (no floor at {} steps)", change.name, change.at.unwrap_or(0.0)));
             continue;
         };
-        let verdict = answer(&change, n, c, here);
+        let verdict = answer(&change, n, c, rho, here);
         numbered.push((change.name.clone(), change, verdict, here));
     }
     // The biggest gain first: the change that moves `J` furthest down is the one to try first.
@@ -259,7 +334,7 @@ fn ranked(path: &str, n: f64, c: f64, floor: f64) {
             answer.worst,
             answer.limit,
             answer.dominant,
-            bar(change, n, c, sigma)
+            bar(change, n, c, rho, sigma)
         );
     }
     for name in &floorless {
@@ -273,6 +348,8 @@ fn ranked(path: &str, n: f64, c: f64, floor: f64) {
 fn main() {
     let n = given("N");
     let c = given("C").unwrap_or(0.0);
+    // The price of a byte in MACs, measured on the machine the model runs on: 0.475 +- 0.024, and flat in buffer size.
+    let rho = given("RHO").unwrap_or(0.475);
     let floor = real("FLOOR", 0.0);
 
     if let Ok(path) = std::env::var("CHANGES") {
@@ -280,7 +357,7 @@ fn main() {
             println!("GATE|worst -|limit -|verdict no-number|dominant none|assumed");
             return;
         };
-        ranked(&path, n, c, floor);
+        ranked(&path, n, c, rho, floor);
         return;
     }
 
@@ -317,6 +394,11 @@ fn main() {
         tools: Vec::new(),
         at: None,
         points: Vec::new(),
+        seeds: None,
+        structural: false,
+        prior: false,
+        checked: false,
+        nocheck: None,
     };
     let extra_fields: Vec<String> = std::env::var("SHAPE").map(|v| v.split_whitespace().map(|s| s.to_string()).collect()).unwrap_or_default();
     let borrowed: Vec<&str> = extra_fields.iter().map(String::as_str).collect();
@@ -326,7 +408,7 @@ fn main() {
         println!("GATE|worst -|limit -|verdict no-floor-at-point|dominant none|assumed");
         return;
     };
-    let answer = answer(&change, n, c, here);
+    let answer = answer(&change, n, c, rho, here);
     let verdict = judged(&change, &answer, here, given("WINDOW"));
     let measured = if std::env::var("ASSUMED").is_ok() { "assumed" } else { "measured" };
     println!(
