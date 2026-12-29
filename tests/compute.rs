@@ -5,7 +5,8 @@
 //! The inputs are made here and not read from a file, so the suite needs nothing on disk and no environment.
 
 use rutrix::compute::{
-    Floats, Repr, axpy, dot, matvec, matvec_t, norm_backward, norm_forward, outer_add, pieces_of, softmax,
+    Floats, NormGrads, NormStep, Repr, axpy, dot, matvec, matvec_t, norm_backward, norm_forward, outer_add, pieces_of,
+    softmax,
 };
 
 /// A small deterministic generator: the same inputs on every machine, so a failure is a failure about the code.
@@ -132,7 +133,10 @@ fn the_norm_is_the_loop_it_replaced() {
         let mut fast_dx = vec![0.0f64; width];
         let mut fast_gain = vec![0.0f64; width];
         let mut fast_shift = vec![0.0f64; width];
-        norm_backward(&dy, &x, &gain, mean, inv, &mut fast_dx, &mut fast_gain, &mut fast_shift);
+        norm_backward(
+            NormStep { dy: &dy, x: &x, gain: &gain, mean, inv },
+            NormGrads { dx: &mut fast_dx, dgain: &mut fast_gain, dshift: &mut fast_shift },
+        );
         let mut slow_dx = vec![0.0f64; width];
         let mut slow_gain = vec![0.0f64; width];
         let mut slow_shift = vec![0.0f64; width];
