@@ -1,12 +1,18 @@
 //! **A transformer, written out.** Attention with real heads, a feed-forward, residuals, layer norm, several layers, the
-//! positional encoding, AdamW and a sampler with a temperature. No crate: the matrices are loops and the derivatives are
-//! written beside the functions that compute them.
+//! positional encoding, AdamW and a sampler with a temperature. No crate: the derivatives are written beside the functions
+//! that compute them.
+//!
+//! **The arithmetic is not here.** Every matrix product, every softmax and both halves of the layer norm are the compute
+//! layer's, `src/lib.rs`, and this file calls it: one implementation of a matrix product in the tree, so the price this path
+//! reports and the price any other path reports cannot drift because two loops round differently.
 //!
 //! The price this path reports is the same price the rest of the binary reports: the cross-entropy of the next symbol in
 //! bits, on a text the weights were not fitted on, before any training and after it. `INIT` is the price at the start.
 
 
 use std::collections::HashMap;
+
+use crate::compute::{Floats, axpy, dot, matvec, matvec_t, norm_backward, norm_forward, outer_add, softmax};
 
 /// A random number in `[-1, 1]` from a seed, a salt and a place: the same three numbers always give the same value, so a
 /// run is repeatable and a weight that moves can be pointed at.
@@ -37,100 +43,22 @@ fn real(name: &str, fallback: f64) -> f64 {
         .unwrap_or(fallback)
 }
 
-/// The layer norm: the row's mean and spread taken out, a gain and a shift put back.
-fn norm_forward(x: &[f64], gain: &[f64], shift: &[f64]) -> (Vec<f64>, f64, f64) {
-    let n = x.len() as f64;
-    let mean = x.iter().sum::<f64>() / n;
-    let var = x.iter().map(|v| (v - mean) * (v - mean)).sum::<f64>() / n;
-    let inv = 1.0 / (var + 1e-5).sqrt();
-    let out: Vec<f64> = x
-        .iter()
-        .zip(gain.iter().zip(shift.iter()))
-        .map(|(v, (g, b))| (v - mean) * inv * g + b)
-        .collect();
-    (out, mean, inv)
-}
-
-/// One call of the layer norm backwards: the gradient that arrives, the row it was taken on, the gain it used, and the two
-/// numbers the forward pass kept.
-struct Norm<'a> {
-    dy: &'a [f64],
-    x: &'a [f64],
-    gain: &'a [f64],
-    mean: f64,
-    inv: f64,
-}
-
-/// The same step backwards, into the input, the gain and the shift.
-fn norm_backward(call: Norm, dx: &mut [f64], dgain: &mut [f64], dshift: &mut [f64]) {
-    let dy = call.dy;
-    let x = call.x;
-    let gain = call.gain;
-    let mean = call.mean;
-    let inv = call.inv;
-    let n = dy.len() as f64;
-    let mut dnorm = vec![0.0f64; dy.len()];
-    for i in 0..dy.len() {
-        dnorm[i] = dy[i] * gain[i];
-        dgain[i] += dy[i] * (x[i] - mean) * inv;
-        dshift[i] += dy[i];
-    }
-    let sum: f64 = dnorm.iter().sum();
-    let weighted: f64 = dnorm
-        .iter()
-        .zip(x.iter())
-        .map(|(d, v)| d * (v - mean))
-        .sum();
-    for i in 0..dy.len() {
-        dx[i] += inv / n * (n * dnorm[i] - sum - (x[i] - mean) * inv * inv * weighted);
-    }
-}
+// **The layer norm and the matrix are the compute layer's.** `norm_forward`, `norm_backward`, `matvec`, `matvec_t`,
+// `outer_add` and `softmax` are `src/lib.rs`'s and are called from here; this file used to carry a copy of each, which is
+// the copy that made two prices two measurements.
 
 /// The Gaussian error linear unit, and its derivative.
 fn gelu(v: f64) -> f64 {
     0.5 * v * (1.0 + (0.797_884_560_802_865_4 * (v + 0.044_715 * v * v * v)).tanh())
 }
 
+/// The Gaussian error linear unit's derivative.
 fn gelu_back(v: f64) -> f64 {
     let c = 0.797_884_560_802_865_4;
     let inner = c * (v + 0.044_715 * v * v * v);
     let t = inner.tanh();
     let d_inner = c * (1.0 + 3.0 * 0.044_715 * v * v);
     0.5 * (1.0 + t) + 0.5 * v * (1.0 - t * t) * d_inner
-}
-
-/// A matrix on a row: `out[i] = sum_k w[i * inn + k] * x[k]`.
-fn row_times(w: &[f64], x: &[f64], inn: usize, out: usize) -> Vec<f64> {
-    let mut y = vec![0.0f64; out];
-    for (i, slot) in y.iter_mut().enumerate() {
-        *slot = w[i * inn..i * inn + inn]
-            .iter()
-            .zip(x.iter())
-            .map(|(a, b)| a * b)
-            .sum();
-    }
-    y
-}
-
-/// The transpose of the same: `out[k] = sum_i w[i * inn + k] * dy[i]`.
-fn row_times_t(w: &[f64], dy: &[f64], inn: usize, out: usize) -> Vec<f64> {
-    let mut dx = vec![0.0f64; inn];
-    for (i, d) in dy.iter().enumerate() {
-        for (k, slot) in dx.iter_mut().enumerate() {
-            *slot += w[i * inn + k] * d;
-        }
-    }
-    let _ = out;
-    dx
-}
-
-/// The outer product added into a weight: `dw[i * inn + k] += dy[i] * x[k]`.
-fn outer_add(dw: &mut [f64], dy: &[f64], x: &[f64], inn: usize) {
-    for (i, d) in dy.iter().enumerate() {
-        for (k, v) in x.iter().enumerate() {
-            dw[i * inn + k] += d * v;
-        }
-    }
 }
 
 /// **A symbol as a point of the Eisenstein integers.** The index is written as a pair `(a, b)` and the pair is the number
@@ -428,12 +356,28 @@ impl Model {
         let seq = codes.len();
         let dh = d / self.heads;
         let root = (dh as f64).sqrt();
-        let mut x: Vec<f64> = Vec::with_capacity(seq * d);
-        for (p, code) in codes.iter().enumerate() {
-            let point = eisenstein(*code as usize, self.bound);
-            for i in 0..d {
-                x.push(self.pos[p * d + i] + self.lift(&point)[i]);
-            }
+        // **The lift is computed once per position and not once per column.** It was called inside `for i in 0..d`, so
+        // the same 4,352 products were taken sixty-four times a position: the lift alone cost more than every projection
+        // in the model together. The numbers are the same ones - same weights, same point, same order - and the run only
+        // stops paying for them sixty-four times.
+        let points: Vec<[f64; 4]> = codes
+            .iter()
+            .map(|code| eisenstein(*code as usize, self.bound))
+            .collect();
+        let mut flat = vec![0.0f64; seq * 4];
+        for (p, point) in points.iter().enumerate() {
+            flat[p * 4..p * 4 + 4].copy_from_slice(point);
+        }
+        let mut hidden = vec![0.0f64; seq * 64];
+        matvec(&Floats(&self.pw1), &flat, seq, 4, 64, &mut hidden, Some(&self.pc1));
+        for value in hidden.iter_mut() {
+            *value = value.tanh();
+        }
+        let mut lifted = vec![0.0f64; seq * d];
+        matvec(&Floats(&self.pw2), &hidden, seq, 64, d, &mut lifted, Some(&self.pc2));
+        let mut x: Vec<f64> = vec![0.0f64; seq * d];
+        for i in 0..seq * d {
+            x[i] = self.pos[i] + lifted[i];
         }
         let mut caches = Vec::new();
         for l in &self.block {
@@ -441,19 +385,17 @@ impl Model {
             let mut mean1 = vec![0.0f64; seq];
             let mut inv1 = vec![0.0f64; seq];
             for p in 0..seq {
-                let (row, mean, inv) = norm_forward(&x[p * d..p * d + d], &l.g1, &l.b1);
-                a[p * d..p * d + d].copy_from_slice(&row);
-                mean1[p] = mean;
-                inv1[p] = inv;
+                let row = norm_forward(&x[p * d..p * d + d], &l.g1, &l.b1, 1e-5);
+                a[p * d..p * d + d].copy_from_slice(&row.out);
+                mean1[p] = row.mean;
+                inv1[p] = row.inv;
             }
             let mut q = vec![0.0f64; seq * d];
             let mut k = vec![0.0f64; seq * d];
             let mut v = vec![0.0f64; seq * d];
-            for p in 0..seq {
-                q[p * d..p * d + d].copy_from_slice(&row_times(&l.wq, &a[p * d..p * d + d], d, d));
-                k[p * d..p * d + d].copy_from_slice(&row_times(&l.wk, &a[p * d..p * d + d], d, d));
-                v[p * d..p * d + d].copy_from_slice(&row_times(&l.wv, &a[p * d..p * d + d], d, d));
-            }
+            matvec(&Floats(&l.wq), &a, seq, d, d, &mut q, None);
+            matvec(&Floats(&l.wk), &a, seq, d, d, &mut k, None);
+            matvec(&Floats(&l.wv), &a, seq, d, d, &mut v, None);
             let mut prob = vec![0.0f64; self.heads * seq * seq];
             let mut att = vec![0.0f64; seq * d];
             for head in 0..self.heads {
@@ -461,30 +403,17 @@ impl Model {
                 for p in 0..seq {
                     let mut scores = vec![0.0f64; p + 1];
                     for (j, slot) in scores.iter_mut().enumerate() {
-                        let mut dot = 0.0f64;
-                        for i in 0..dh {
-                            dot += q[p * d + base + i] * k[j * d + base + i];
-                        }
-                        *slot = dot / root;
+                        *slot = dot(&q[p * d + base..p * d + base + dh], &k[j * d + base..j * d + base + dh]) / root;
                     }
-                    let top = scores.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
-                    let mut total = 0.0f64;
-                    for s in scores.iter_mut() {
-                        *s = (*s - top).exp();
-                        total += *s;
-                    }
+                    softmax(&mut scores);
                     for (j, s) in scores.iter().enumerate() {
-                        prob[(head * seq + p) * seq + j] = *s / total;
-                        for i in 0..dh {
-                            att[p * d + base + i] += (*s / total) * v[j * d + base + i];
-                        }
+                        prob[(head * seq + p) * seq + j] = *s;
+                        axpy(&mut att[p * d + base..p * d + base + dh], *s, &v[j * d + base..j * d + base + dh]);
                     }
                 }
             }
             let mut o = vec![0.0f64; seq * d];
-            for p in 0..seq {
-                o[p * d..p * d + d].copy_from_slice(&row_times(&l.wo, &att[p * d..p * d + d], d, d));
-            }
+            matvec(&Floats(&l.wo), &att, seq, d, d, &mut o, None);
             let mut h = vec![0.0f64; seq * d];
             for i in 0..seq * d {
                 h[i] = x[i] + o[i];
@@ -493,27 +422,21 @@ impl Model {
             let mut mean2 = vec![0.0f64; seq];
             let mut inv2 = vec![0.0f64; seq];
             for p in 0..seq {
-                let (row, mean, inv) = norm_forward(&h[p * d..p * d + d], &l.g2, &l.b2);
-                bn[p * d..p * d + d].copy_from_slice(&row);
-                mean2[p] = mean;
-                inv2[p] = inv;
+                let row = norm_forward(&h[p * d..p * d + d], &l.g2, &l.b2, 1e-5);
+                bn[p * d..p * d + d].copy_from_slice(&row.out);
+                mean2[p] = row.mean;
+                inv2[p] = row.inv;
             }
             let mut f1 = vec![0.0f64; seq * self.ff];
             let mut f2 = vec![0.0f64; seq * self.ff];
+            matvec(&Floats(&l.w1), &bn, seq, d, self.ff, &mut f1, Some(&l.c1));
             for p in 0..seq {
-                let row = row_times(&l.w1, &bn[p * d..p * d + d], d, self.ff);
-                for (j, value) in row.iter().enumerate() {
-                    f1[p * self.ff + j] = value + l.c1[j];
+                for j in 0..self.ff {
                     f2[p * self.ff + j] = gelu(f1[p * self.ff + j]);
                 }
             }
             let mut f3 = vec![0.0f64; seq * d];
-            for p in 0..seq {
-                let row = row_times(&l.w2, &f2[p * self.ff..p * self.ff + self.ff], self.ff, d);
-                for (j, value) in row.iter().enumerate() {
-                    f3[p * d + j] = value + l.c2[j];
-                }
-            }
+            matvec(&Floats(&l.w2), &f2, seq, self.ff, d, &mut f3, Some(&l.c2));
             let mut y = vec![0.0f64; seq * d];
             for i in 0..seq * d {
                 y[i] = h[i] + f3[i];
@@ -541,16 +464,13 @@ impl Model {
         let mut mean_f = vec![0.0f64; seq];
         let mut inv_f = vec![0.0f64; seq];
         for p in 0..seq {
-            let (row, mean, inv) = norm_forward(&x[p * d..p * d + d], &self.gf, &self.bf);
-            z[p * d..p * d + d].copy_from_slice(&row);
-            mean_f[p] = mean;
-            inv_f[p] = inv;
+            let row = norm_forward(&x[p * d..p * d + d], &self.gf, &self.bf, 1e-5);
+            z[p * d..p * d + d].copy_from_slice(&row.out);
+            mean_f[p] = row.mean;
+            inv_f[p] = row.inv;
         }
         let mut logits = vec![0.0f64; seq * self.alphabet];
-        for p in 0..seq {
-            let row = row_times(&self.head, &z[p * d..p * d + d], d, self.alphabet);
-            logits[p * self.alphabet..(p + 1) * self.alphabet].copy_from_slice(&row);
-        }
+        matvec(&Floats(&self.head), &z, seq, d, self.alphabet, &mut logits, None);
         Cache {
             layers: caches,
             xf: x.clone(),
@@ -691,35 +611,29 @@ fn loss_and_grads(model: &Model, codes: &[u32]) -> (f64, usize, Grads) {
     let mut bits = 0.0f64;
     let mut dlogits = vec![0.0f64; seq * alphabet];
     for p in 0..counted {
-        let row = &cache.logits[p * alphabet..(p + 1) * alphabet];
-        let top = row.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
-        let exps: Vec<f64> = row.iter().map(|v| (v - top).exp()).collect();
-        let total: f64 = exps.iter().sum();
         let target = codes[p + 1] as usize;
-        let prob = exps[target] / total;
-        bits += -prob.max(1e-30).log2();
+        let mut row: Vec<f64> = cache.logits[p * alphabet..(p + 1) * alphabet].to_vec();
+        softmax(&mut row);
+        bits += -row[target].max(1e-30).log2();
         for (a, slot) in dlogits[p * alphabet..(p + 1) * alphabet].iter_mut().enumerate() {
             // The price is in bits and the derivative of a natural logarithm is `p - one`, so the one is turned into the
             // other here: without the factor every group of the gradient is short by `ln 2` and the check says so.
-            *slot = (exps[a] / total - if a == target { 1.0 } else { 0.0 }) / counted as f64
-                * std::f64::consts::LOG2_E;
+            *slot = (row[a] - if a == target { 1.0 } else { 0.0 }) / counted as f64 * std::f64::consts::LOG2_E;
         }
     }
     let mut g = Grads::zeros(model);
     // The head and the last norm.
     let mut dx = vec![0.0f64; seq * d];
+    matvec_t(&Floats(&model.head), &dlogits, seq, d, alphabet, &mut dx);
+    outer_add(&mut g.head, &dlogits, &cache.z, seq, d, alphabet);
     for p in 0..seq {
-        let dz_row = row_times_t(&model.head, &dlogits[p * alphabet..(p + 1) * alphabet], d, alphabet);
-        outer_add(&mut g.head, &dlogits[p * alphabet..(p + 1) * alphabet], &cache.z[p * d..p * d + d], d);
         let mut dzin = vec![0.0f64; d];
         norm_backward(
-            Norm {
-                dy: &dz_row,
-                x: &cache.xf[p * d..p * d + d],
-                gain: &model.gf,
-                mean: cache.mean_f[p],
-                inv: cache.inv_f[p],
-            },
+            &dx[p * d..p * d + d],
+            &cache.xf[p * d..p * d + d],
+            &model.gf,
+            cache.mean_f[p],
+            cache.inv_f[p],
             &mut dzin,
             &mut g.gf,
             &mut g.bf,
@@ -733,14 +647,10 @@ fn loss_and_grads(model: &Model, codes: &[u32]) -> (f64, usize, Grads) {
         let df3 = dx.clone();
         // The feed-forward.
         let mut df2 = vec![0.0f64; seq * model.ff];
+        matvec_t(&Floats(&l.w2), &df3, seq, model.ff, d, &mut df2);
+        outer_add(&mut lg.w2, &df3, &c.f2, seq, model.ff, d);
         for p in 0..seq {
-            let row = &df3[p * d..p * d + d];
-            let back = row_times_t(&l.w2, row, model.ff, d);
-            for (j, value) in back.iter().enumerate() {
-                df2[p * model.ff + j] = *value;
-            }
-            outer_add(&mut lg.w2, row, &c.f2[p * model.ff..p * model.ff + model.ff], model.ff);
-            for (j, value) in row.iter().enumerate() {
+            for (j, value) in df3[p * d..p * d + d].iter().enumerate() {
                 lg.c2[j] += value;
             }
         }
@@ -749,27 +659,24 @@ fn loss_and_grads(model: &Model, codes: &[u32]) -> (f64, usize, Grads) {
             for j in 0..model.ff {
                 df1[p * model.ff + j] = df2[p * model.ff + j] * gelu_back(c.f1[p * model.ff + j]);
             }
-            outer_add(&mut lg.w1, &df1[p * model.ff..p * model.ff + model.ff], &c.bn[p * d..p * d + d], d);
+        }
+        outer_add(&mut lg.w1, &df1, &c.bn, seq, d, model.ff);
+        for p in 0..seq {
             for j in 0..model.ff {
                 lg.c1[j] += df1[p * model.ff + j];
             }
         }
         // The second norm, back into the residual.
         let mut dbn = vec![0.0f64; seq * d];
-        for p in 0..seq {
-            let back = row_times_t(&l.w1, &df1[p * model.ff..p * model.ff + model.ff], d, model.ff);
-            dbn[p * d..p * d + d].copy_from_slice(&back);
-        }
+        matvec_t(&Floats(&l.w1), &df1, seq, d, model.ff, &mut dbn);
         for p in 0..seq {
             let mut dhin = vec![0.0f64; d];
             norm_backward(
-                Norm {
-                    dy: &dbn[p * d..p * d + d],
-                    x: &c.h[p * d..p * d + d],
-                    gain: &l.g2,
-                    mean: c.mean2[p],
-                    inv: c.inv2[p],
-                },
+                &dbn[p * d..p * d + d],
+                &c.h[p * d..p * d + d],
+                &l.g2,
+                c.mean2[p],
+                c.inv2[p],
                 &mut dhin,
                 &mut lg.g2,
                 &mut lg.b2,
@@ -780,11 +687,8 @@ fn loss_and_grads(model: &Model, codes: &[u32]) -> (f64, usize, Grads) {
         }
         // The attention.
         let mut datt = vec![0.0f64; seq * d];
-        for p in 0..seq {
-            let back = row_times_t(&l.wo, &dres[p * d..p * d + d], d, d);
-            datt[p * d..p * d + d].copy_from_slice(&back);
-            outer_add(&mut lg.wo, &dres[p * d..p * d + d], &c.att[p * d..p * d + d], d);
-        }
+        matvec_t(&Floats(&l.wo), &dres, seq, d, d, &mut datt);
+        outer_add(&mut lg.wo, &dres, &c.att, seq, d, d);
         let mut dq = vec![0.0f64; seq * d];
         let mut dk = vec![0.0f64; seq * d];
         let mut dv = vec![0.0f64; seq * d];
@@ -793,11 +697,10 @@ fn loss_and_grads(model: &Model, codes: &[u32]) -> (f64, usize, Grads) {
             for p in 0..seq {
                 let mut dprob = vec![0.0f64; p + 1];
                 for (j, slot) in dprob.iter_mut().enumerate() {
-                    let mut dot = 0.0f64;
-                    for i in 0..dh {
-                        dot += datt[p * d + base + i] * c.v[j * d + base + i];
-                    }
-                    *slot = dot;
+                    *slot = dot(
+                        &datt[p * d + base..p * d + base + dh],
+                        &c.v[j * d + base..j * d + base + dh],
+                    );
                 }
                 let mut sum = 0.0f64;
                 for (j, d) in dprob.iter().enumerate() {
@@ -816,19 +719,19 @@ fn loss_and_grads(model: &Model, codes: &[u32]) -> (f64, usize, Grads) {
                 }
             }
         }
-        for p in 0..seq {
-            let arow = &c.a[p * d..p * d + d];
-            outer_add(&mut lg.wq, &dq[p * d..p * d + d], arow, d);
-            outer_add(&mut lg.wk, &dk[p * d..p * d + d], arow, d);
-            outer_add(&mut lg.wv, &dv[p * d..p * d + d], arow, d);
-        }
+        outer_add(&mut lg.wq, &dq, &c.a, seq, d, d);
+        outer_add(&mut lg.wk, &dk, &c.a, seq, d, d);
+        outer_add(&mut lg.wv, &dv, &c.a, seq, d, d);
         let mut da = vec![0.0f64; seq * d];
+        let mut bq = vec![0.0f64; seq * d];
+        let mut bk = vec![0.0f64; seq * d];
+        let mut bv = vec![0.0f64; seq * d];
+        matvec_t(&Floats(&l.wq), &dq, seq, d, d, &mut bq);
+        matvec_t(&Floats(&l.wk), &dk, seq, d, d, &mut bk);
+        matvec_t(&Floats(&l.wv), &dv, seq, d, d, &mut bv);
         for p in 0..seq {
-            let bq = row_times_t(&l.wq, &dq[p * d..p * d + d], d, d);
-            let bk = row_times_t(&l.wk, &dk[p * d..p * d + d], d, d);
-            let bv = row_times_t(&l.wv, &dv[p * d..p * d + d], d, d);
             for i in 0..d {
-                da[p * d + i] = bq[i] + bk[i] + bv[i];
+                da[p * d + i] = bq[p * d + i] + bk[p * d + i] + bv[p * d + i];
             }
         }
         // The first norm, back into the row it read.
@@ -836,13 +739,11 @@ fn loss_and_grads(model: &Model, codes: &[u32]) -> (f64, usize, Grads) {
         for p in 0..seq {
             let mut drow = vec![0.0f64; d];
             norm_backward(
-                Norm {
-                    dy: &da[p * d..p * d + d],
-                    x: &c.x[p * d..p * d + d],
-                    gain: &l.g1,
-                    mean: c.mean1[p],
-                    inv: c.inv1[p],
-                },
+                &da[p * d..p * d + d],
+                &c.x[p * d..p * d + d],
+                &l.g1,
+                c.mean1[p],
+                c.inv1[p],
                 &mut drow,
                 &mut lg.g1,
                 &mut lg.b1,
@@ -855,8 +756,10 @@ fn loss_and_grads(model: &Model, codes: &[u32]) -> (f64, usize, Grads) {
     }
     for (p, code) in codes[..seq].iter().enumerate() {
         let point = eisenstein(*code as usize, model.bound);
+        // **The hidden row once a position and not once a column.** It was recomputed inside `for i in 0..d` with the same
+        // point every time; the value is the same one and the run stops paying for it sixty-four times.
+        let hidden = model.lift_hidden(&point);
         for i in 0..d {
-            let hidden = model.lift_hidden(&point);
             let dvalue = dx[p * d + i];
             for (k, h) in hidden.iter().enumerate() {
                 g.pw2[i * 64 + k] += dvalue * h;
@@ -905,6 +808,7 @@ fn price(model: &Model, codes: &[Option<u32>], sample: usize, clean: bool) -> (f
     let mut bits = 0.0f64;
     let mut measured = 0usize;
     let mut start = 0usize;
+    let mut row = vec![0.0f64; model.alphabet];
     while start + seq < codes.len() {
         let window: Vec<Option<u32>> = codes[start..start + seq + 1].to_vec();
         if window.iter().all(|c| c.is_some()) {
@@ -915,11 +819,9 @@ fn price(model: &Model, codes: &[Option<u32>], sample: usize, clean: bool) -> (f
                     continue;
                 }
                 let target = flat[p + 1] as usize;
-                let row = &cache.logits[p * model.alphabet..(p + 1) * model.alphabet];
-                let top = row.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
-                let total: f64 = row.iter().map(|v| (v - top).exp()).sum();
-                let prob = (row[target] - top).exp() / total;
-                bits += -prob.max(1e-30).log2();
+                row.copy_from_slice(&cache.logits[p * model.alphabet..(p + 1) * model.alphabet]);
+                softmax(&mut row);
+                bits += -row[target].max(1e-30).log2();
                 measured += 1;
             }
         }
