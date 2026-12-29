@@ -16,11 +16,6 @@ name: verify
 # subset chosen to fit.
 
 on:
-  # **The run a branch can ask for itself.** `pull_request` answers "would main be green if this merged"; a push to the
-  # branch answers "is this branch green", and the two are not the same question. The pull request run is the one that
-  # counts before a merge; the push run is the one that still arrives when the pull request event does not, and the manual
-  # dispatch is the one that arrives when neither does. Neither of the two below replaces the first.
-  workflow_dispatch:
   pull_request:
   # **The queue's own commit.** A pull request's merge ref is built against the main of the moment the run starts, so a
   # green run is a statement about a tree main may have moved away from: a merge that landed in between makes a new merge
@@ -28,7 +23,7 @@ on:
   # would push exactly the commit no job has seen. It stays silent until the queue is enabled on the branch.
   merge_group:
   push:
-    branches: [main, 'lane/**']
+    branches: [main]
 
 permissions:
   contents: read
