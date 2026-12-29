@@ -69,12 +69,12 @@ fn judged(change: &Change, answer: &Answer, floor: f64, run_window: Option<f64>)
             return "zero-by-construction";
         }
     }
-    if let (Some(from), Some(to)) = (change.from, change.to) {
-        if to > from {
-            let slope = change.dh / ((to - from) / 100_000.0);
-            if slope.abs() < floor {
-                return "stopped";
-            }
+    if let (Some(from), Some(to)) = (change.from, change.to)
+        && to > from
+    {
+        let slope = change.dh / ((to - from) / 100_000.0);
+        if slope.abs() < floor {
+            return "stopped";
         }
     }
     if answer.worst < answer.limit { "accepted" } else { "rejected" }
