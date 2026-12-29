@@ -227,7 +227,7 @@ struct Layer {
     b2: Vec<f64>,
 }
 
-struct Model {
+pub struct Model {
     d: usize,
     heads: usize,
     layers: usize,
@@ -247,13 +247,13 @@ struct Model {
 }
 
 /// What the backward pass needs from the forward one.
-struct LayerCache {
-    a: Vec<f64>,
-    q: Vec<f64>,
+pub struct LayerCache {
+    pub a: Vec<f64>,
+    pub q: Vec<f64>,
     k: Vec<f64>,
     v: Vec<f64>,
-    prob: Vec<f64>,
-    att: Vec<f64>,
+    pub prob: Vec<f64>,
+    pub att: Vec<f64>,
     h: Vec<f64>,
     x: Vec<f64>,
     mean1: Vec<f64>,
@@ -265,8 +265,8 @@ struct LayerCache {
     inv2: Vec<f64>,
 }
 
-struct Cache {
-    layers: Vec<LayerCache>,
+pub struct Cache {
+    pub layers: Vec<LayerCache>,
     xf: Vec<f64>,
     z: Vec<f64>,
     logits: Vec<f64>,
@@ -275,7 +275,7 @@ struct Cache {
 }
 
 /// The model's shape, so the constructor is three arguments and a run's settings are one object.
-struct Shape {
+pub struct Shape {
     d: usize,
     heads: usize,
     layers: usize,
@@ -285,7 +285,7 @@ struct Shape {
 }
 
 impl Model {
-    fn new(shape: Shape, seed: u64) -> Model {
+    pub fn new(shape: Shape, seed: u64) -> Model {
         let Shape {
             d,
             heads,
@@ -423,7 +423,7 @@ impl Model {
     }
 
     /// The forward pass over one sequence: every position attends to the positions before it and to itself.
-    fn forward(&self, codes: &[u32]) -> Cache {
+    pub fn forward(&self, codes: &[u32]) -> Cache {
         let d = self.d;
         let seq = codes.len();
         let dh = d / self.heads;
