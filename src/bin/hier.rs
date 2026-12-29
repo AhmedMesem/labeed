@@ -360,7 +360,8 @@ fn price_and_grads(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_l
             let key = row_times(&w.wk1, &rows[start[wi] + j], d, d);
             scores.push(q.iter().zip(key.iter()).map(|(a, b)| a * b).sum::<f64>() / (d as f64).sqrt());
         }
-        let a = softmax(&scores);
+        // The same cut the forward makes: with `TOPN` set, a price trained on the full softmax is not the price printed.
+        let a = top_only(&softmax(&scores), number("TOPN", 0));
         let mut mixed = vec![0.0f64; d];
         for (offset, weight) in a.iter().enumerate() {
             let value = row_times(&w.wv1, &rows[start[wi] + from + offset], d, d);
@@ -692,6 +693,17 @@ fn load_weights(path: &str, w: &mut Weights) -> Result<(), String> {
     let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
     if bytes.len() < 24 {
         return Err("the file is shorter than its header".to_string());
+    }
+    // **The file's length is the shape.** The header carries the alphabet, the width and the longest word, and not the
+    // hidden layer - but every one of them changes the number of weights, so `24 + 8V` is the shape written as a number.
+    // A walk saved at another shape is another length; filling fields from a stream of the wrong size prices something
+    // that is not the file, and it does it silently.
+    let expected = 24 + 8 * w.fields_mut().iter().map(|field| field.len()).sum::<usize>();
+    if bytes.len() != expected {
+        return Err(format!(
+            "the file is {} bytes and this run's fields are {expected}: the walk was saved at another shape (alphabet, width, hidden layer or longest word) and a walk read across shapes is a different walk",
+            bytes.len()
+        ));
     }
     let mut at = 24usize;
     for field in w.fields_mut() {
