@@ -966,15 +966,13 @@ impl Voice<'_> {
     }
 }
 
-/// The text, the walk, and the alphabet the corpus carries: one place for the three commands that need all of it.
-fn ground() -> (Weights, Vec<char>, usize) {
-    let corpus_path = std::env::var("CORPUS").unwrap_or_else(|_| "corpus/train.txt".to_string());
-    let state_path = std::env::var("LOAD").unwrap_or_default();
-    let d = number("D", 20);
-    let max_len = number("MAXLEN", 36);
-    let take = number("TRAIN_CHARS", 4000000);
-    let text: String = std::fs::read_to_string(&corpus_path).unwrap_or_else(|e| {
-        eprintln!("{corpus_path}: {e}");
+/// **The learning text and the alphabet it carries.** One place for the slice and its symbols, because a symbol the slice
+/// never shows is one the walk cannot learn: pricing on the whole file prices a ground no run trains on, so the measurement
+/// and the commands that speak take the same default slice and read the same characters. The unknown placeholder is the last
+/// symbol, and it is the code every character outside the slice falls to.
+fn learning_slice(path: &str, take: usize) -> (String, Vec<char>) {
+    let text: String = std::fs::read_to_string(path).unwrap_or_else(|e| {
+        eprintln!("{path}: {e}");
         std::process::exit(2);
     });
     let text: String = if take > 0 { text.chars().take(take).collect() } else { text };
@@ -984,8 +982,18 @@ fn ground() -> (Weights, Vec<char>, usize) {
             symbols.push(character);
         }
     }
-    let unknown = symbols.len();
     symbols.push('\u{fffd}');
+    (text, symbols)
+}
+
+/// The text, the walk, and the alphabet the corpus carries: one place for the three commands that need all of it.
+fn ground() -> (Weights, Vec<char>, usize) {
+    let corpus_path = std::env::var("CORPUS").unwrap_or_else(|_| "corpus/train.txt".to_string());
+    let state_path = std::env::var("LOAD").unwrap_or_default();
+    let d = number("D", 20);
+    let max_len = number("MAXLEN", 36);
+    let take = number("TRAIN_CHARS", 4000000);
+    let (_text, symbols) = learning_slice(&corpus_path, take);
     let space = symbols.iter().position(|c| *c == ' ').unwrap_or(0);
     let mut w = Weights::zeros(symbols.len(), d, max_len);
     w.bound = {
@@ -1006,7 +1014,6 @@ fn ground() -> (Weights, Vec<char>, usize) {
         eprintln!("LOAD is not set: there is no walk to speak from");
         std::process::exit(2);
     }
-    let _ = unknown;
     (w, symbols, space)
 }
 
@@ -1242,33 +1249,23 @@ fn main() {
     let window = number("WINDOW", 8).max(2);
     let corpus_path = std::env::var("CORPUS").unwrap_or_else(|_| "corpus/train.txt".to_string());
     let eval_path = std::env::var("EVAL").unwrap_or_else(|_| "corpus/eval.txt".to_string());
-    let train_chars = number("TRAIN_CHARS", 0);
+    let train_chars = number("TRAIN_CHARS", 4000000);
     let eval_chars = number("EVAL_CHARS", 20000);
-    let train_text: String = std::fs::read_to_string(&corpus_path).unwrap_or_else(|e| {
-        eprintln!("{corpus_path}: {e}");
-        std::process::exit(2);
-    });
-    let train_text: String = if train_chars > 0 { train_text.chars().take(train_chars).collect() } else { train_text };
+    let (train_text, symbols) = learning_slice(&corpus_path, train_chars);
     let eval_text: String = std::fs::read_to_string(&eval_path).unwrap_or_else(|e| {
         eprintln!("{eval_path}: {e}");
         std::process::exit(2);
     });
     let eval_text: String = eval_text.chars().take(eval_chars).collect();
-    let mut symbols: Vec<char> = Vec::new();
-    for character in train_text.chars() {
-        if !symbols.contains(&character) {
-            symbols.push(character);
-        }
-    }
-    let unknown = symbols.len();
-    symbols.push('\u{fffd}');
     let alphabet = symbols.len();
+    let unknown = alphabet - 1;
     let space = symbols.iter().position(|c| *c == ' ').unwrap_or(0);
     let code = |c: char| symbols.iter().position(|s| *s == c).unwrap_or(unknown);
     let codes: Vec<usize> = train_text.chars().map(code).collect();
     let eval_codes: Vec<usize> = eval_text.chars().map(code).collect();
     let words = segment(&codes, space, max_len);
     let eval_words = segment(&eval_codes, space, max_len);
+    println!("SHAPE|alphabet {alphabet}|train_chars {train_chars}|measured");
     println!(
         "HIER|alphabet {alphabet}|d {d}|max word {max_len}|words {}|eval words {}|window {window}|steps {steps}|rate {rate}|seed {seed}|measured",
         words.len(),
