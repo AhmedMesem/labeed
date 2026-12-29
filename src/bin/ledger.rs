@@ -195,6 +195,9 @@ fn main() {
             );
         }
         Some("sources") => {
+            // **The ground is the text the walk reads**, so the squeeze runs before the split and not after it: a sha taken
+            // on a document nobody trains on is a ground that will be compared with numbers taken on another one.
+            let alphabet = Alphabet::named(&std::env::var("ALPHABET").unwrap_or_else(|_| "latin".to_string()));
             let (Some(out_dir), Some(seed), Some(cut)) = (args.get(1), args.get(2), args.get(3)) else {
                 eprintln!("ledger sources OUT_DIR SEED CUT INPUT...");
                 std::process::exit(2);
@@ -206,7 +209,8 @@ fn main() {
                     eprintln!("{path}: {e}");
                     std::process::exit(2);
                 });
-                let mut docs: Vec<&str> = text.lines().map(str::trim).filter(|line| !line.is_empty()).collect();
+                let squeezed: Vec<String> = text.lines().map(|line| squeeze(line, alphabet)).collect();
+                let mut docs: Vec<&str> = squeezed.iter().map(String::as_str).filter(|line| !line.is_empty()).collect();
                 let mut draw = Draw::seeded(seed);
                 for at in (1..docs.len()).rev() {
                     let other = draw.below(at + 1);
