@@ -24,6 +24,15 @@
 //! `K` and `M` are comma-separated lists and default to `1,2,3,4,5,6,7,8` and `16,64,256`. Every line
 //! carries the positions it was measured on and the states or contexts the run actually visited, so a
 //! row cannot be read as a claim about a space the text never entered.
+//!
+//! `SIZES` is the same price with the table cut: for the lengths in `SIZE_K` (1, 2 and 3 by default)
+//! only the `SIZES` most frequent contexts are kept, the rest read the unigram, and each row prints the
+//! cells the kept contexts actually carry. It is the answer to "how small can the table be and still
+//! beat a model of this many weights", and it is measured, not argued:
+//!
+//! ```text
+//! SIZES=128,256,512,1024,2048 cargo run --release --bin state
+//! ```
 
 use rutrix::knobs::number;
 use std::collections::{HashMap, HashSet};
@@ -248,25 +257,46 @@ struct Measure<'a> {
     cut: usize,
 }
 
+/// What one row carries: the price, how many positions had their context seen, and the two numbers
+/// that say how big the table the price was read from actually is.
+struct Price {
+    bits: f64,
+    covered: usize,
+    contexts: usize,
+    cells: usize,
+}
+
 impl Measure<'_> {
-    /// The price of the eval positions and how many of them had their context seen in the learning text.
-    fn price(&self, train_ids: &[u64], eval_ids: &[Option<u64>]) -> (f64, usize) {
+    /// The positions the weights are fitted on: the last tenth of the learning text, strided down.
+    fn sample(&self) -> Vec<usize> {
         let span = self.corpus.len().saturating_sub(self.cut).max(1);
         let stride = (span / SAMPLE).max(1);
-        let sample: Vec<usize> = (self.cut.max(self.k)..self.corpus.len())
+        (self.cut.max(self.k)..self.corpus.len())
             .step_by(stride)
             .take(SAMPLE)
-            .collect();
+            .collect()
+    }
+
+    /// The price of the eval positions with the table holding the eval's own contexts and the fitting
+    /// sample's: the whole history and the whole state space.
+    fn price(&self, train_ids: &[u64], eval_ids: &[Option<u64>]) -> Price {
         let mut wanted: HashSet<u64> = HashSet::new();
         for at in self.positions {
             if let Some(id) = eval_ids[*at - self.k] {
                 wanted.insert(id);
             }
         }
-        for at in &sample {
+        for at in &self.sample() {
             wanted.insert(train_ids[*at - self.k]);
         }
-        let counts = count(train_ids, self.corpus, self.k, &wanted, self.cut);
+        self.price_with(train_ids, eval_ids, &wanted)
+    }
+
+    /// The same price with only `wanted` contexts allowed in the table. A context outside it reads no
+    /// counts, so its rank falls back to the unigram: the table cut to the contexts it keeps.
+    fn price_with(&self, train_ids: &[u64], eval_ids: &[Option<u64>], wanted: &HashSet<u64>) -> Price {
+        let sample = self.sample();
+        let counts = count(train_ids, self.corpus, self.k, wanted, self.cut);
         let prefix_total = self.cut as f64;
         let mut fitting: Vec<(f64, f64)> = Vec::with_capacity(sample.len());
         for at in &sample {
@@ -325,7 +355,12 @@ impl Measure<'_> {
             let mix = (weights[0] * p1 + weights[1] * p2).max(1e-12);
             bits += -mix.log2();
         }
-        (bits / self.positions.len() as f64, covered)
+        Price {
+            bits: bits / self.positions.len() as f64,
+            covered,
+            contexts: counts.contexts.len(),
+            cells: counts.cells.len(),
+        }
     }
 }
 
@@ -361,6 +396,9 @@ fn main() {
     let seq = number("SEQ", 64).max(2);
     let ks = list("K", &[1, 2, 3, 4, 5, 6, 7, 8]);
     let ms = list("M", &[16, 64, 256]);
+    // The size sweep: for these k, the table cut to its `SIZES` most frequent contexts. Empty runs none.
+    let sizes = list("SIZES", &[]);
+    let size_ks = list("SIZE_K", &[1, 2, 3]);
     if ground.held.len() <= seq {
         eprintln!(
             "the eval slice is {} symbols and the window is {seq}: there is no position to price",
@@ -407,10 +445,14 @@ fn main() {
         };
         let train_keys = packed(&ground.corpus, k, base);
         let eval_keys = packed_held(&ground.held, k, base);
-        let (price, covered) = measure.price(&train_keys, &eval_keys);
+        let history = measure.price(&train_keys, &eval_keys);
         println!(
-            "HISTORY|k {k}|price {price:.4}|contexts seen at eval {covered} of {}|positions {}|measured",
+            "HISTORY|k {k}|price {:.4}|contexts seen at eval {} of {}|contexts {}|cells {}|positions {}|measured",
+            history.bits,
+            history.covered,
             positions.len(),
+            history.contexts,
+            history.cells,
             positions.len()
         );
         for m in &ms {
@@ -420,13 +462,37 @@ fn main() {
             let size = m * m;
             let ids = states(&ground.corpus, k, *m as i64, &ground.points);
             let eval_ids = states_held(&ground.held, k, *m as i64, &ground.points);
-            let (price, covered) = measure.price(&ids, &eval_ids);
+            let state = measure.price(&ids, &eval_ids);
             println!(
-                "STATE|m {m}|k {k}|price {price:.4}|states visited {} of {size}|eval states {}|contexts seen at eval {covered} of {}|measured",
+                "STATE|m {m}|k {k}|price {:.4}|states visited {} of {size}|eval states {}|contexts seen at eval {} of {}|cells {}|measured",
+                state.bits,
                 visited(&ids, size),
                 visited_held(&eval_ids, size),
-                positions.len()
+                state.covered,
+                positions.len(),
+                state.cells
             );
+        }
+        if !sizes.is_empty() && size_ks.contains(&k) {
+            let mut all: HashMap<u64, u32> = HashMap::new();
+            for id in &train_keys {
+                *all.entry(*id).or_insert(0) += 1;
+            }
+            let mut ranked: Vec<(u64, u32)> = all.into_iter().collect();
+            ranked.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+            println!(
+                "SIZES|k {k}|contexts in the learning text {}|the table cut to its most frequent contexts|measured",
+                ranked.len()
+            );
+            for keep in &sizes {
+                let keep = (*keep).min(ranked.len());
+                let kept: HashSet<u64> = ranked[..keep].iter().map(|(id, _)| *id).collect();
+                let cut_price = measure.price_with(&train_keys, &eval_keys, &kept);
+                println!(
+                    "SIZE|k {k}|contexts kept {keep}|contexts seen {}|cells {}|price {:.4}|positions {}|measured",
+                    cut_price.contexts, cut_price.cells, cut_price.bits, positions.len()
+                );
+            }
         }
     }
 }
