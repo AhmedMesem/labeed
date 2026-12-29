@@ -165,6 +165,7 @@ fn sum4(values: &[f64]) -> f64 {
 
 /// `sum_k a[k] * b[k]`, in four partial sums added at the end.
 pub fn dot(a: &[f64], b: &[f64]) -> f64 {
+    let _clock = Clock::on(3);
     #[cfg(target_arch = "x86_64")]
     if avx2() {
         // SAFETY: `avx2()` answered that this machine has the instruction set.
@@ -603,6 +604,84 @@ unsafe fn avx2_bytes_dots4(
 }
 
 // ---------------------------------------------------------------------------------------------------------------
+// ---------------------------------------------------------------------------------------------------------------
+// What the calls cost, when a run asks.
+// ---------------------------------------------------------------------------------------------------------------
+
+/// **The five calls a step is made of, in the order the report prints them.** A slot's time is its own body, and one slot can
+/// sit inside another - `matvec` calls `dot` for the rows a group of four did not take - so the shares are read as a tree and
+/// not as a partition: the total at the end is what the five add up to, not what a step cost.
+const SLOTS: [&str; 5] = ["matvec", "matvec_t", "outer_add", "dot", "softmax"];
+
+static NANOS: [std::sync::atomic::AtomicU64; 5] = [
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+];
+static CALLS: [std::sync::atomic::AtomicUsize; 5] = [
+    std::sync::atomic::AtomicUsize::new(0),
+    std::sync::atomic::AtomicUsize::new(0),
+    std::sync::atomic::AtomicUsize::new(0),
+    std::sync::atomic::AtomicUsize::new(0),
+    std::sync::atomic::AtomicUsize::new(0),
+];
+
+/// **Whether a run asked for the clocks.** Read once: a run that did not ask pays one branch a call and nothing else.
+fn timing() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("TIME").map(|value| value == "1").unwrap_or(false))
+}
+
+/// **One call's clock, closed by the drop.** The body is not wrapped in a block, so the time measured is the whole call and
+/// not the part a reader remembered to bracket.
+struct Clock(Option<(usize, std::time::Instant)>);
+
+impl Clock {
+    fn on(slot: usize) -> Self {
+        Clock(if timing() { Some((slot, std::time::Instant::now())) } else { None })
+    }
+}
+
+impl Drop for Clock {
+    fn drop(&mut self) {
+        if let Some((slot, began)) = self.0 {
+            let relaxed = std::sync::atomic::Ordering::Relaxed;
+            NANOS[slot].fetch_add(began.elapsed().as_nanos() as u64, relaxed);
+            CALLS[slot].fetch_add(1, relaxed);
+        }
+    }
+}
+
+/// **The counters back to zero**, so a report covers the walk and not the reading that came before it.
+pub fn timing_reset() {
+    let relaxed = std::sync::atomic::Ordering::Relaxed;
+    for slot in 0..SLOTS.len() {
+        NANOS[slot].store(0, relaxed);
+        CALLS[slot].store(0, relaxed);
+    }
+}
+
+/// **The shares, one line a call.** A line per call and a total, so a reader sees which one is worth an hour before the hour
+/// is spent on the one that was easiest to measure.
+pub fn timing_report() {
+    if !timing() {
+        return;
+    }
+    let relaxed = std::sync::atomic::Ordering::Relaxed;
+    let total: u64 = (0..SLOTS.len()).map(|slot| NANOS[slot].load(relaxed)).sum();
+    for (slot, name) in SLOTS.iter().enumerate() {
+        let nanos = NANOS[slot].load(relaxed);
+        let calls = CALLS[slot].load(relaxed);
+        println!(
+            "TIME|{name}|{nanos} ns|{calls} calls|{:.4} of the five|measured",
+            if total > 0 { nanos as f64 / total as f64 } else { 0.0 }
+        );
+    }
+    println!("TIME|the five together|{total} ns|measured");
+}
+
 // The five operations.
 // ---------------------------------------------------------------------------------------------------------------
 
@@ -621,6 +700,7 @@ pub fn matvec<R: Repr + ?Sized>(
     y: &mut [f64],
     bias: Option<&[f64]>,
 ) {
+    let _clock = Clock::on(0);
     let work = rows.saturating_mul(inn).saturating_mul(out);
     let per_piece = per_piece(rows, pieces_for(work));
     // **The range checked once for the product and not once for every four rows.** `out` rows of `inn` numbers is the most
@@ -703,6 +783,7 @@ pub fn matvec_t<R: Repr + ?Sized>(
     out: usize,
     dx: &mut [f64],
 ) {
+    let _clock = Clock::on(1);
     let work = rows.saturating_mul(inn).saturating_mul(out);
     let per_piece = per_piece(rows, pieces_for(work));
     parallel(dx, per_piece * inn, |first, piece| {
@@ -721,6 +802,7 @@ pub fn matvec_t<R: Repr + ?Sized>(
 /// The sum over `p` is taken in `p` order, so the gradient of a weight is the number the loop gave. The rows `i` are
 /// split across threads because each row is a buffer of its own and two threads never write the same column.
 pub fn outer_add(dw: &mut [f64], dy: &[f64], x: &[f64], rows: usize, inn: usize, out: usize) {
+    let _clock = Clock::on(2);
     let work = rows.saturating_mul(inn).saturating_mul(out);
     let per_piece = per_piece(out, pieces_for(work));
     parallel(dw, per_piece * inn, |first, piece| {
@@ -738,6 +820,7 @@ pub fn outer_add(dw: &mut [f64], dy: &[f64], x: &[f64], rows: usize, inn: usize,
 /// four partial sums and put back, and every entry is divided by it. Returns the maximum and the total, which the price's
 /// gradient reads.
 pub fn softmax(row: &mut [f64]) -> (f64, f64) {
+    let _clock = Clock::on(4);
     let mut top = f64::NEG_INFINITY;
     for value in row.iter() {
         if *value > top {
