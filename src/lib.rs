@@ -84,3 +84,7 @@ pub mod model {
         h.iter().map(|x| format!("{x:08x}")).collect()
     }
 }
+
+/// **The compute layer**, where every matrix product, softmax and layer norm in the tree lives. It is a module and not the
+/// root because the transformer is compiled here too, and both crates reach it by the same path: `crate::compute`.
+pub mod compute;
