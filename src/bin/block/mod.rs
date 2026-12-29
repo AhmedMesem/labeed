@@ -1456,13 +1456,6 @@ struct Backoff {
     base: u64,
 }
 
-/// **The key has to fit.** A context is packed into a `u64` as `sum code * base^i` with `base = alphabet + 1`, so a rank of
-/// nine over a byte alphabet asks for `257^9`, which is larger than a `u64`: the multiplication wrapped in release and two
-/// different contexts landed on one key, which is a count that is wrong and a price that looks fine. The run refuses the
-/// order instead of packing it.
-pub fn packing_fits(alphabet: usize, order: usize) -> bool {
-    (alphabet as u64 + 1).checked_pow(order as u32).is_some()
-}
 
 impl Backoff {
     /// The number of distinct contexts a rank reads, which is the rank below's keys: rank 2 reads one symbol of context, so
@@ -1932,64 +1925,6 @@ fn teacher_price(
     (bits, measured, picks)
 }
 
-/// The corpus: the pairs file cut into the two texts the measurements run on. `CUT` pairs in a
-/// hundred go to the learning and the rest to the price, each pair's two sides on their own line, and
-/// the two files' shas are printed so a number measured on them names the text it was measured on.
-pub fn corpus() {
-    let pairs_path = crate::model::required("PAIRS");
-    let train_out = crate::model::required("TRAIN_OUT");
-    let eval_out = crate::model::required("EVAL_OUT");
-    // **Assumed, not measured.** The evaluation's cut. What would measure it: the price at two cuts on the same eval, which
-    // says whether the number is the ground's or the cut's.
-    let cut: usize = std::env::var("CUT")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(90)
-        .min(100);
-    let bytes = std::fs::read(&pairs_path).unwrap_or_else(|e| {
-        eprintln!("{pairs_path}: {e}");
-        std::process::exit(2);
-    });
-    let text = String::from_utf8_lossy(&bytes);
-    let mut pairs: Vec<(&str, &str)> = Vec::new();
-    for line in text.lines() {
-        let mut fields = line.split('\t');
-        if let (Some(english), Some(portuguese)) = (fields.next(), fields.next())
-            && !english.is_empty()
-            && !portuguese.is_empty()
-        {
-            pairs.push((english, portuguese));
-        }
-    }
-    let split = pairs.len() * cut / 100;
-    let mut train = String::new();
-    let mut eval = String::new();
-    for (at, (english, portuguese)) in pairs.iter().enumerate() {
-        let out = if at < split { &mut train } else { &mut eval };
-        out.push_str(english);
-        out.push('\n');
-        out.push_str(portuguese);
-        out.push('\n');
-    }
-    for (path, body) in [(&train_out, &train), (&eval_out, &eval)] {
-        if let Err(error) = std::fs::write(path, body.as_bytes()) {
-            eprintln!("{path}: {error}");
-            std::process::exit(2);
-        }
-    }
-    println!(
-        "CORPUS|{pairs_path} sha {} {} bytes|{} pairs|{cut} in a hundred to the learning, {} pairs, {} bytes, sha {}|the rest to the price, {} pairs, {} bytes, sha {}|measured",
-        sha256(&bytes),
-        bytes.len(),
-        pairs.len(),
-        split,
-        train.len(),
-        sha256(train.as_bytes()),
-        pairs.len() - split,
-        eval.len(),
-        sha256(eval.as_bytes())
-    );
-}
 
 /// **The state probe.** Does the state carry the window at all? Three numbers: how far apart the states of a hundred
 /// different windows are, how far the state and the logits move when one symbol of a window changes, and whether the
@@ -2475,7 +2410,7 @@ pub fn run() {
     let limit = cap.min(train_codes.len().saturating_sub(1));
     // **The mixture is built from the whole training text**, because it is the ground the block is measured against and
     // not a property of the slice this sitting happens to read.
-    if !packing_fits(alphabet, order) {
+    if !crate::model::packing_fits(alphabet, order) {
         eprintln!(
             "the alphabet is {alphabet} and the order is {order}: a context of that rank does not fit in the sixty-four bits a key is packed into"
         );
