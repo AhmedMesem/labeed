@@ -59,6 +59,10 @@ struct Weights {
     wv2: Vec<f64>,
     wo2: Vec<f64>,
     head: Vec<f64>,
+    /// **The predictor the JEPA term trains.** `d` by `d`, and it is the only parameter that term owns: it reads a word's
+    /// commitment and predicts the next word's, so the term reaches the representation through the commitment and the
+    /// character head never sees it. Last in `fields_mut`, so adding it moved no other field's seed.
+    pred: Vec<f64>,
 }
 
 impl Weights {
@@ -86,6 +90,7 @@ impl Weights {
             wv2: vec![0.0; d * d],
             wo2: vec![0.0; d * d],
             head: vec![0.0; alphabet * d],
+            pred: vec![0.0; d * d],
         }
     }
 
@@ -93,7 +98,7 @@ impl Weights {
         vec![
             &mut self.embed, &mut self.lift, &mut self.pos, &mut self.wq1, &mut self.wk1, &mut self.wv1, &mut self.wo1, &mut self.wc,
             &mut self.w1, &mut self.c1, &mut self.w2, &mut self.c2,
-            &mut self.wq2, &mut self.wk2, &mut self.wv2, &mut self.wo2, &mut self.head,
+            &mut self.wq2, &mut self.wk2, &mut self.wv2, &mut self.wo2, &mut self.head, &mut self.pred,
         ]
     }
 
@@ -1261,6 +1266,10 @@ fn main() {
     let window = number("WINDOW", 8).max(2);
     let corpus_path = std::env::var("CORPUS").unwrap_or_else(|_| "corpus/train.txt".to_string());
     let eval_path = std::env::var("EVAL").unwrap_or_else(|_| "corpus/eval.txt".to_string());
+    // **The default is the slice every number in the log was measured on.** It was `0`, which reads the whole file, and the
+    // file carries 150 symbols against the 120 of the 4,000,000-character slice: a run that named no `TRAIN_CHARS` priced a
+    // different alphabet than the one the walk speaks, and two numbers that look comparable were not. `TRAIN_CHARS=0` still
+    // reads the whole file, said out loud.
     let train_chars = number("TRAIN_CHARS", 4000000);
     let eval_chars = number("EVAL_CHARS", 20000);
     let (train_text, symbols) = learning_slice(&corpus_path, train_chars);
@@ -1464,5 +1473,104 @@ mod tests {
         }
         assert!(matches!(action_of("اقرأ /tmp/x"), Some(Action::Read(p)) if p == "/tmp/x"));
         assert!(action_of("tell me a story").is_none());
+    }
+}
+
+/// **The JEPA term: a word's commitment predicts the next word's, and the target does not move.**
+///
+/// The loss is `-cos(pred(commit[t]), stop_gradient(commit[t+1]))`, so the target is the trunk's own reading of the next
+/// word with no gradient through it, and the only thing that can improve the term is a representation in which one word's
+/// commitment already points at the next one. `JEPA_SHUFFLE=1` pairs each word with a commitment drawn from elsewhere in the
+/// batch - the same bound, the same cost, the same parameters, and no information - which is the control the gain is read
+/// against.
+///
+/// Returns the summed loss over the pairs, the gradient on the predictor, and the gradient on each word's commitment.
+/// Compiled for the suite until the term is wired into `price_and_grads`: the backward is checked first, and a term that no
+/// run reads yet must not be a function the binary carries.
+#[cfg(test)]
+fn jepa_term(w: &Weights, commit: &[Vec<f64>], d: usize, shuffle: bool, salt: u64) -> (f64, Vec<f64>, Vec<Vec<f64>>) {
+    let mut dpred = vec![0.0f64; d * d];
+    let mut dcommit = vec![vec![0.0f64; d]; commit.len()];
+    let mut loss = 0.0;
+    if commit.len() < 2 {
+        return (loss, dpred, dcommit);
+    }
+    for t in 0..commit.len() - 1 {
+        let target = if shuffle {
+            let pick = (spark(7, salt, t) * (commit.len() - 1) as f64).abs() as usize % (commit.len() - 1);
+            &commit[if pick >= t { pick + 1 } else { pick }]
+        } else {
+            &commit[t + 1]
+        };
+        let predicted = row_times(&w.pred, &commit[t], d, d);
+        let norm_p = predicted.iter().map(|v| v * v).sum::<f64>().sqrt().max(1e-9);
+        let norm_t = target.iter().map(|v| v * v).sum::<f64>().sqrt().max(1e-9);
+        let dot: f64 = predicted.iter().zip(target.iter()).map(|(a, b)| a * b).sum();
+        let cosine = dot / (norm_p * norm_t);
+        loss -= cosine;
+        // d(-cos)/dp = -(t/(|p||t|) - cos * p/|p|^2)
+        let dp: Vec<f64> = (0..d)
+            .map(|k| -(target[k] / (norm_p * norm_t) - cosine * predicted[k] / (norm_p * norm_p)))
+            .collect();
+        for (a, delta) in dp.iter().enumerate() {
+            for k in 0..d {
+                dpred[a * d + k] += delta * commit[t][k];
+            }
+        }
+        let dback = row_times_t(&w.pred, &dp, d, d);
+        for k in 0..d {
+            dcommit[t][k] += dback[k];
+        }
+    }
+    (loss, dpred, dcommit)
+}
+
+#[cfg(test)]
+mod jepa_tests {
+    use super::{Weights, jepa_term};
+
+    /// **The term's two gradients against the finite difference.** A term whose backward is wrong prices the arm with a
+    /// gradient that is not the one the loss has, which is the failure that hid the character path's backward at 9.29.
+    #[test]
+    fn the_jepa_term_gradient_is_the_finite_difference() {
+        let d = 3;
+        let mut w = Weights::zeros(4, d, 4);
+        for (i, value) in w.pred.iter_mut().enumerate() {
+            *value = 0.1 * ((i % 5) as f64 - 2.0);
+        }
+        let commit: Vec<Vec<f64>> = (0..4)
+            .map(|word| (0..d).map(|k| ((word * 3 + k) as f64 * 0.7).sin()).collect())
+            .collect();
+        let (_, dpred, dcommit) = jepa_term(&w, &commit, d, false, 0);
+        let step = 1e-6;
+        let mut worst: f64 = 0.0;
+        for index in 0..d * d {
+            let keep = w.pred[index];
+            w.pred[index] = keep + step;
+            let (up, _, _) = jepa_term(&w, &commit, d, false, 0);
+            w.pred[index] = keep - step;
+            let (down, _, _) = jepa_term(&w, &commit, d, false, 0);
+            w.pred[index] = keep;
+            let numeric = (up - down) / (2.0 * step);
+            worst = worst.max((numeric - dpred[index]).abs());
+        }
+        assert!(worst < 1e-6, "the predictor's gradient is off by {worst:.3e}");
+        // **The target does not move.** `commit[last]` is only ever a target, so its gradient is zero, and the input side is
+        // read on word 0, which no pair uses as a target: moving it can only change the prediction.
+        assert!(dcommit[3].iter().all(|v| *v == 0.0), "the target took a gradient: {:?}", dcommit[3]);
+        let mut worst_commit: f64 = 0.0;
+        for word in 0..1 {
+            for k in 0..d {
+                let mut moved = commit.clone();
+                moved[word][k] += step;
+                let (up, _, _) = jepa_term(&w, &moved, d, false, 0);
+                let mut moved = commit.clone();
+                moved[word][k] -= step;
+                let (down, _, _) = jepa_term(&w, &moved, d, false, 0);
+                let numeric = (up - down) / (2.0 * step);
+                worst_commit = worst_commit.max((numeric - dcommit[word][k]).abs());
+            }
+        }
+        assert!(worst_commit < 1e-6, "the commitment's gradient is off by {worst_commit:.3e}");
     }
 }
