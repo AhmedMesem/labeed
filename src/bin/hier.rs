@@ -47,7 +47,7 @@ knobs! {
     "EVAL_CHARS" => "20000", "EVAL_OUT" => "", "FF" => "128", "GRADCHECK" => "", "GROUND_D" => "20", "INPUT" => "", "LAMBDA" => "0.0", "LOAD" => "",
     "MAXLEN" => "36", "UNKNOWN" => "1", "JEPA" => "0", "JEPA_DIST" => "", "JEPA_SHUFFLE" => "0", "LYAP" => "", "RESUME" => "", "VOLUME" => "", "JEPA_RATIO" => "0.10", "WR" => "0", "DESTINY_T" => "0.01", "PAIRS" => "", "PERTURB" => "", "PERTURB_IN" => "", "PROBE" => "", "QUANT" => "", "QUANT_GRAN" => "",
     "QUANT_SCOPE" => "", "RATE" => "3e-4", "SAVE" => "", "SAY" => "", "SEED" => "11", "SOLVE" => "",
-    "HALLUC" => "", "CALIB_CHARS" => "4000", "SOLVE_TARGET" => "", "SOLVE_WORDS" => "20000", "SPAN" => "12", "STEPS" => "0", "TIE" => "", "TIEAVG" => "",
+    "HALLUC" => "", "BOOTS" => "0", "CALIB_CHARS" => "4000", "SOLVE_TARGET" => "", "SOLVE_WORDS" => "20000", "SPAN" => "12", "STEPS" => "0", "TIE" => "", "TIEAVG" => "",
     "TOPN" => "0", "TRAIN_CHARS" => "4000000", "TRAIN_OUT" => "", "WINDOW" => "8", "TEMPERATURE" => "1.2",
 }
 
@@ -1870,6 +1870,7 @@ fn halluc() {
         let mut right = 0.0;
         let mut positions = 0.0;
         let mut total_confidence = 0.0;
+        let mut kept: Vec<(f64, f64, f64)> = Vec::new();
         for at in 0..rows.len().saturating_sub(1) {
             let probs = draw.weights(&rows[at], &[]);
             let target = eval_codes[at + 1];
@@ -1886,6 +1887,7 @@ fn halluc() {
             accuracy[bin] += hit;
             counted[bin] += 1.0;
             positions += 1.0;
+            kept.push((best_p, hit, -probs[target].max(1e-12).log2()));
         }
         let mut ece = 0.0;
         for bin in 0..bins {
@@ -1894,8 +1896,50 @@ fn halluc() {
                     * (confidence[bin] / counted[bin] - accuracy[bin] / counted[bin]).abs();
             }
         }
+        // **The error of the price numbers, over the positions themselves.** The three seeds move the sampling and not the
+        // price, so the spread of `ece` and `bits` is the spread over positions: `BOOTS` resamples of the positions with
+        // replacement, each one a whole calibration curve.
+        let boots: usize = std::env::var("BOOTS").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+        let (mut ece_spread, mut bits_spread, mut accuracy_spread) = (0.0f64, 0.0f64, 0.0f64);
+        if boots > 1 && !kept.is_empty() {
+            let mut eces = Vec::new();
+            let mut bitss = Vec::new();
+            let mut accs = Vec::new();
+            for round in 0..boots {
+                let mut bucket_conf = vec![0.0f64; bins];
+                let mut bucket_acc = vec![0.0f64; bins];
+                let mut bucket_n = vec![0.0f64; bins];
+                let (mut b, mut r) = (0.0f64, 0.0f64);
+                for at in 0..kept.len() {
+                    let pick = ((spark(seed, 31000 + round as u64, at) + 1.0) / 2.0 * 1e9) as usize % kept.len();
+                    let (p, hit, cost) = kept[pick];
+                    b += cost;
+                    r += hit;
+                    let bin = ((p * bins as f64) as usize).min(bins - 1);
+                    bucket_conf[bin] += p;
+                    bucket_acc[bin] += hit;
+                    bucket_n[bin] += 1.0;
+                }
+                let mut e = 0.0;
+                for bin in 0..bins {
+                    if bucket_n[bin] > 0.0 {
+                        e += (bucket_n[bin] / kept.len() as f64) * (bucket_conf[bin] / bucket_n[bin] - bucket_acc[bin] / bucket_n[bin]).abs();
+                    }
+                }
+                eces.push(e);
+                bitss.push(b / kept.len() as f64);
+                accs.push(r / kept.len() as f64);
+            }
+            let spread = |values: &Vec<f64>| -> f64 {
+                let mean: f64 = values.iter().sum::<f64>() / values.len() as f64;
+                (values.iter().map(|v| (v - mean) * (v - mean)).sum::<f64>() / (values.len() as f64 - 1.0)).sqrt()
+            };
+            ece_spread = spread(&eces);
+            bits_spread = spread(&bitss);
+            accuracy_spread = spread(&accs);
+        }
         println!(
-            "HALLUC|{label}|seed tv {:.4}|agree {:.4}|copy5 {:.4} against {:.4}|copy10 {:.4} against {:.4}|ece {:.4}|accuracy {:.4}|confidence {:.4}|bits {:.4}|positions {positions:.0}|measured",
+            "HALLUC|{label}|seed tv {:.4}|agree {:.4}|copy5 {:.4} against {:.4}|copy10 {:.4} against {:.4}|ece {:.4} +- {:.4}|accuracy {:.4} +- {:.4}|confidence {:.4}|bits {:.4} +- {:.4}|positions {positions:.0}|measured",
             tv / pairs.max(1.0),
             agree / places.max(1.0),
             copy[0],
@@ -1903,9 +1947,12 @@ fn halluc() {
             copy[1],
             base[1],
             ece,
+            ece_spread,
             right / positions.max(1.0),
+            accuracy_spread,
             total_confidence / positions.max(1.0),
-            bits / positions.max(1.0)
+            bits / positions.max(1.0),
+            bits_spread
         );
     }
 }
