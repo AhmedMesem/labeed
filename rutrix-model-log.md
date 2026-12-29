@@ -4072,3 +4072,16 @@ the **table** arm: `ARM=point` arrives later in the same entry as a separate exp
 **What is still missing.** No run in this log holds one ground, one evaluation slice and one step count across three seeds,
 so the spread a seed is worth on the transformer is not measured, and a difference smaller than that spread is not a
 difference. That measurement is the next entry.
+
+## 140 - the ground is the alphabet the run prints, not the price it starts at
+
+**139 said a number's ground is known from its `INIT`, and that is wrong as an equality.** `INIT` is the model's own price
+at its random start, and a random start is above the uniform price and not at it: on the 116-symbol text the run prints
+`alphabet 116`, `log2 6.8580` and `INIT` 7.14, and on the 255-symbol ground it prints `alphabet 255`, `log2 7.9944` and
+`INIT` 8.21 with the same 8000-symbol slice. Both starts sit about a fifth of a bit above their own uniform, so an `INIT`
+is a start and not a floor. **The ground is the alphabet the run prints and its `log2`; the uniform is that `log2`; the
+`INIT` is the walk's first price and is read beside them.**
+
+**The evaluation slice is not the alphabet.** `EVAL_CHARS=8000` on the 116-symbol text holds 61 of its 116 symbols, with 1
+to 1379 positions a symbol; on the 255-symbol ground it holds 73 of 255. A price on such a slice is a price on a skewed
+part of the alphabet, and two runs with different slices are two grounds however equal their alphabets are.

@@ -1363,6 +1363,25 @@ pub fn run() {
     // be told apart - memorising the text and failing on new text is a different fault from walking off both.
     let seen_len = train_codes.len().min(eval_chars);
     let seen: Vec<Option<u32>> = train_codes[..seen_len].iter().map(|code| Some(*code)).collect();
+    {
+        // **The ground, printed before the price.** `INIT` is the model's own price at its random start and is not the
+        // uniform price: the uniform is `log2(alphabet)` and the run prints both. What decides the ground is the alphabet
+        // the model distributes over, the alphabet of the evaluation slice, and how many positions each symbol of the slice
+        // holds - a slice that leaves symbols out is not the ground the alphabet names.
+        let mut counts = vec![0usize; alphabet];
+        for code in eval_codes[..slice].iter().flatten() {
+            counts[*code as usize] += 1;
+        }
+        let held: Vec<usize> = counts.iter().copied().filter(|c| *c > 0).collect();
+        let low = held.iter().copied().min().unwrap_or(0);
+        let high = held.iter().copied().max().unwrap_or(0);
+        println!(
+            "GROUND|alphabet {alphabet}|log2 {:.4}|the evaluation slice holds {} of {alphabet} symbols|{low} to {high} positions a symbol|slice {slice} symbols|uniform is log2 {:.4}|measured",
+            (alphabet as f64).log2(),
+            held.len(),
+            (alphabet as f64).log2()
+        );
+    }
     let (init_bits, init_positions, init_seconds) = price(&model, &eval_codes[..slice], sample);
     println!(
         "INIT|bits per symbol {:.4}|log2({alphabet}) {:.4}|positions {init_positions}|seconds {init_seconds:.3}|weights {}|the price before any training|measured",
