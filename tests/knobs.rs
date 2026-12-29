@@ -107,6 +107,7 @@ fn value_of(key: &str) -> Option<&'static str> {
         "GATE" => "1",
         "LEAK" => "1",
         "CALLS" => "1",
+        "AGREE" => "1",
         "PLASTIC" => "1",
         "PLASTIC_EVERY" => "position",
         "PLASTIC_RATE" => "1.0",
