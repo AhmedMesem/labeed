@@ -322,14 +322,34 @@ fn zeros() {
     );
 }
 
-/// **How many numbers the model carries.** Printed with every arm, so a price and its V are read off the same
+/// **How many numbers the price reads.** Every field the struct carries, less the ones it carries and does not read.
+/// Printed with every arm, so a price and its V are read off the same
 /// run and never taken from another ground.
+///
+/// **The count is the fields, not a list of them.** It was a hand-written sum of twenty-one fields, and the struct grew two
+/// more — the predictor and the channel — that the sum never learned: `V` in the objective was short by `2d²` cells every
+/// run that had `JEPA` or `LAMBDA` on, which is the number every price in the round was divided by. Reading `fields()` makes
+/// the two impossible to disagree, because the same list is what the optimiser moves.
 fn weight_count(w: &Weights) -> usize {
-    let _ = w;
-    w.embed.len() + w.lift.len() + w.pos.len() + w.wq1.len() + w.wk1.len() + w.wv1.len()
-        + w.wo1.len() + w.wc.len() + w.w1.len() + w.c1.len() + w.w2.len() + w.c2.len()
-        + w.wq2.len() + w.wk2.len() + w.wv2.len() + w.wo2.len() + w.head.len()
-        + w.convq.len() + w.convk.len() + w.convv.len() + w.gate.len()
+    w.fields().iter().map(|field| field.len()).sum::<usize>() - dormant(w)
+}
+
+/// **The cells that are carried and not read.** A field is dormant when the term that reads it is off: the predictor with
+/// no prediction mode set, the channel at `LAMBDA = 0`. They sit in the walk's file and in the optimiser's state, so a run
+/// that carries them is the same run the day it starts reading them; what they are not is part of the price, so `V` counts
+/// what the forward reads and the file's own length is a separate number.
+fn dormant(w: &Weights) -> usize {
+    // The prediction term is read from the knob as well as from the mode: a run sets the mode from `JEPA` after it has
+    // built the walk, so a count taken at the top would say the predictor is dormant in a run that goes on to train it.
+    let predicting = number("JEPA") > 0 || jepa_mode() > 0;
+    dormant_of(w.pred.len(), w.chan.len(), predicting, real("LAMBDA") > 0.0)
+}
+
+/// The rule itself, on the two widths and the two switches, so a test can put the terms on without an environment.
+fn dormant_of(pred: usize, chan: usize, jepa: bool, channel: bool) -> usize {
+    let predictor = if jepa { 0 } else { pred };
+    let carry = if channel { 0 } else { chan };
+    predictor + carry
 }
 
 /// **The head is the table.** `TIE=1` reads the head as the embedding itself, so the two are one matrix and the model
@@ -3173,12 +3193,11 @@ fn main() {
     // `V active` is what the forward actually reads: the predictor and the channel are only alive when their terms are on,
     // so a run with both off is a smaller model than its file says and every L has to be read against the active count.
     let total: usize = w.fields().iter().map(|field| field.len()).sum();
-    let dormant = if number("JEPA") > 0 { 0 } else { w.pred.len() }
-        + if real("LAMBDA") > 0.0 { 0 } else { w.chan.len() };
+    let dormant_cells = dormant(&w);
     println!(
-        "CONFIG|A {alphabet}|d {d}|FF {}|maxlen {max_len}|V {total}|V active {}|dormant {dormant}|measured",
+        "CONFIG|A {alphabet}|d {d}|FF {}|maxlen {max_len}|V {total}|V active {}|dormant {dormant_cells}|measured",
         number("FF"),
-        total - dormant
+        total - dormant_cells
     );
     // **V as the run carries it.** A tied run carries one table, so its V is the count less `alphabet * d`.
     let w_count = weight_count(&w) - if tied() { alphabet * d } else { 0 };
@@ -3825,9 +3844,7 @@ fn main() {
     let live: usize = w.fields().iter().map(|field| field.len()).sum();
     // The dormant fields - the predictor and the channel - are in the file but not in the forward, so L is printed both
     // ways: against every weight the walk carries, and against the ones the price actually reads.
-    let dormant = if jepa_mode() > 0 { 0 } else { w.pred.len() }
-        + if real("LAMBDA") > 0.0 { 0 } else { w.chan.len() };
-    let active = live - dormant;
+    let active = live - dormant(&w);
     // **The cell the price was read through.** A number read from a byte and a number read from eight bytes are two
     // different claims about the same bits, so the line says which one it is: the fields that carry a byte form, and the
     // width they are read at.
@@ -3881,11 +3898,29 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{Action, action_of};
+    use super::{Action, Weights, action_of, dormant, dormant_of, weight_count};
 
-    /// **The request that opens a file, runs a command, or panics.** Three things went wrong in one rule: the search was a
-    /// substring of a lowercased copy and its index cut the original, so `İ` moved the cut by a byte; the needle was not
-    /// anchored, so `bread` read and `rerun` ran; and what it ran went to `sh -c`, where the rest of the request is syntax.
+    /// **The count is the fields, less the ones the price does not read.** `weight_count` was a hand-written list of
+    /// twenty-one fields and the struct outgrew it: `pred` and `chan` were allocated and moved by the optimiser and never
+    /// counted, so `V` in `J = H*N + 8*V` was short by `2d^2` on every run that had `JEPA` or `LAMBDA` on. The count is now
+    /// the field list less `dormant`, and the two rules are held apart on purpose: the list is what the walk carries, the
+    /// rule is what the price reads.
+    #[test]
+    fn the_size_is_the_fields_less_the_ones_the_price_does_not_read() {
+        let (d, alphabet, max_len) = (8usize, 5usize, 4usize);
+        let w = Weights::zeros(alphabet, d, max_len);
+        let carried: usize = w.fields().iter().map(|field| field.len()).sum();
+        assert_eq!(w.pred.len(), d * d, "the predictor is carried");
+        assert_eq!(w.chan.len(), d * d, "the channel is carried");
+        assert_eq!(weight_count(&w) + dormant(&w), carried, "the count and the dormant fields are the carried ones");
+        // The rule at the two ends and in between, on widths and switches and not on an environment.
+        assert_eq!(dormant_of(d * d, d * d, false, false), 2 * d * d, "both terms off");
+        assert_eq!(dormant_of(d * d, d * d, false, true), d * d, "the prediction off, the carry on");
+        assert_eq!(dormant_of(d * d, d * d, true, false), d * d, "the prediction on, the carry off");
+        assert_eq!(dormant_of(d * d, d * d, true, true), 0, "both terms on");
+        assert_eq!(dormant_of(0, 0, false, false), 0, "a walk that carries neither pays for neither");
+    }
+
     #[test]
     fn a_request_is_read_as_a_word_and_never_as_syntax() {
         assert!(matches!(action_of("İ read سلام"), Some(Action::Read(p)) if p == "سلام"));
