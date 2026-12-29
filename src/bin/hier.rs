@@ -67,7 +67,7 @@ knobs! {
     "QUANT_SCOPE" => "", "RATE" => "3e-4", "SAVE" => "", "SAY" => "", "SEED" => "11", "SOLVE" => "",
     "FFTOPK" => "0", "LOWRANK" => "", "PRUNE" => "", "BLOCK" => "16", "ALLOCS" => "", "HALLUC" => "", "CONF" => "", "ZEROS" => "", "BOOTS" => "0", "CALIB_CHARS" => "4000", "SOLVE_TARGET" => "", "SOLVE_WORDS" => "20000", "SPAN" => "12", "STEPS" => "0", "TIE" => "0", "TIEAVG" => "",
     "TOPN" => "0", "TRAIN_CHARS" => "4000000", "TRAIN_OUT" => "", "WINDOW" => "8", "TEMPERATURE" => "1.2", "BLOCKS" => "0",
-    "SHARE" => "0", "CONV" => "0", "GATE" => "0", "LEAK" => "0", "CALLS" => "0",
+    "SHARE" => "0", "CONV" => "0", "GATE" => "0", "LEAK" => "0", "CALLS" => "0", "AGREE" => "0",
 }
 
 /// **A count from the environment, or the value its declaration names.**
@@ -3804,6 +3804,20 @@ fn main() {
         reset_calls();
     }
     let price_began = std::time::Instant::now();
+    if number("AGREE") > 0 {
+        // **Two implementations of one function, read against each other.** `price_stats` walks `forward` and `price_and_grads`
+        // walks its own pass for the gradient; a mask that reaches one and not the other is two models in one file, and the
+        // price they disagree by is the size of it. The slice is short because the second one builds every gradient.
+        let short: Vec<Word> = eval_words[..eval_words.len().min(64)].to_vec();
+        let (bits_stats, counted_stats, _, _) = price_stats(&w, &short, d, alphabet, max_len);
+        let (bits_grads, counted_grads, _) = price_and_grads(&w, &short, d, alphabet, max_len);
+        let each_stats = bits_stats / counted_stats.max(1) as f64;
+        let each_grads = bits_grads / counted_grads.max(1) as f64;
+        println!(
+            "AGREE|price_stats {each_stats:.9}|price_and_grads {each_grads:.9}|difference per position {:.3e}|positions {counted_stats} {counted_grads}|the two passes on the same words|measured",
+            (each_stats - each_grads).abs()
+        );
+    }
     let (_bits, counted, mean, spread) = price_stats(&w, &eval_words, d, alphabet, max_len);
     if number("CALLS") > 0 {
         print_calls(counted, price_began.elapsed().as_secs_f64());
