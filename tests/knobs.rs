@@ -92,6 +92,7 @@ fn value_of(key: &str) -> Option<&'static str> {
         "SEED" => "7",
         "SPAN" => "2",
         "STEPS" => "2",
+        "BOOTS" => "0",
         "CALIB_CHARS" => "64",
         "TRAIN_CHARS" => "2048",
         "UNKNOWN" => "0",
