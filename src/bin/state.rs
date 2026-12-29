@@ -261,6 +261,10 @@ struct Measure<'a> {
 /// that say how big the table the price was read from actually is.
 struct Price {
     bits: f64,
+    /// The standard deviation of the per-position bits: one number cannot say whether it came from one point or many.
+    spread: f64,
+    /// How many positions the mean was taken over, on the line, so a single measurement cannot pass for an average.
+    points: usize,
     covered: usize,
     contexts: usize,
     cells: usize,
@@ -329,6 +333,7 @@ impl Measure<'_> {
             weights[1] /= sum;
         }
         let mut bits = 0.0f64;
+        let mut squares = 0.0f64;
         let mut covered = 0usize;
         for at in self.positions {
             let context = eval_ids[*at - self.k]
@@ -353,10 +358,18 @@ impl Measure<'_> {
                 self.held[*at],
             );
             let mix = (weights[0] * p1 + weights[1] * p2).max(1e-12);
-            bits += -mix.log2();
+            let at_bits = -mix.log2();
+            bits += at_bits;
+            squares += at_bits * at_bits;
         }
+        // **The spread as well as the mean.** One number cannot say whether it came from one point or from many, so the
+        // price carries the standard deviation over the positions it read and the count of them.
+        let n = self.positions.len().max(1) as f64;
+        let mean = bits / n;
         Price {
-            bits: bits / self.positions.len() as f64,
+            bits: mean,
+            spread: (squares / n - mean * mean).max(0.0).sqrt(),
+            points: self.positions.len(),
             covered,
             contexts: counts.contexts.len(),
             cells: counts.cells.len(),
@@ -447,8 +460,10 @@ fn main() {
         let eval_keys = packed_held(&ground.held, k, base);
         let history = measure.price(&train_keys, &eval_keys);
         println!(
-            "HISTORY|k {k}|price {:.4}|contexts seen at eval {} of {}|contexts {}|cells {}|positions {}|measured",
+            "HISTORY|k {k}|price {:.4}|spread {:.4}|points {}|contexts seen at eval {} of {}|contexts {}|cells {}|positions {}|measured",
             history.bits,
+            history.spread,
+            history.points,
             history.covered,
             positions.len(),
             history.contexts,
@@ -464,8 +479,10 @@ fn main() {
             let eval_ids = states_held(&ground.held, k, *m as i64, &ground.points);
             let state = measure.price(&ids, &eval_ids);
             println!(
-                "STATE|m {m}|k {k}|price {:.4}|states visited {} of {size}|eval states {}|contexts seen at eval {} of {}|cells {}|measured",
+                "STATE|m {m}|k {k}|price {:.4}|spread {:.4}|points {}|states visited {} of {size}|eval states {}|contexts seen at eval {} of {}|cells {}|measured",
                 state.bits,
+                state.spread,
+                state.points,
                 visited(&ids, size),
                 visited_held(&eval_ids, size),
                 state.covered,

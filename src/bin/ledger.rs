@@ -90,6 +90,9 @@ fn main() {
                 return;
             }
             let break_even = 8.0 * d_v.abs() / d_h.abs();
+            // **The one line every weight decision has to print.** A change of `dV` weights costs `8*dV` bits and buys
+            // `dH` bits per position, so the two cancel at `N = 8*|dV|/|dH|`; below that the cut pays and above it it does not.
+            println!("BREAKEVEN|dV {d_v}|dH {d_h}|N {break_even:.0}|measured");
             println!(
                 "TABLE|{name}|dV {d_v}|dH {d_h}|break even {break_even:.0} positions|measured"
             );
