@@ -3722,6 +3722,9 @@ fn main() {
             quantized / counted.max(1) as f64
         );
     }
+    // **The walk's own clocks.** `TIME=1` puts one on each of the five calls in `compute` and the report at the end of the walk
+    // says what each took; the counters are zeroed here so the reading before the walk is not in the numbers.
+    rutrix::compute::timing_reset();
     let mut at = cursor_offset;
     let began = std::time::Instant::now();
     for step in 0..steps {
@@ -3920,6 +3923,8 @@ fn main() {
     if number("CALLS") > 0 {
         reset_calls();
     }
+    // The five calls' shares of the walk, printed before the price so the price's own reading is not in them.
+    rutrix::compute::timing_report();
     let price_began = std::time::Instant::now();
     if number("AGREE") > 0 {
         // **Two implementations of one function, read against each other.** `price_stats` walks `forward` and `price_and_grads`
