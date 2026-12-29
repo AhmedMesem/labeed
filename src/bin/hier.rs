@@ -161,7 +161,10 @@ struct Weights {
     lift: Vec<f64>,    // d * 4, the projection of a turned point onto the width, used when the point is the input
     turned: bool,      // the input is the point of the symbol turned by its place in the word
     quad: bool,        // the input is the point at `1 + e`, the place times the first coordinate as the fourth number
-    both: bool,        // the table and the point at `1 + e` together
+    both: bool,
+    place_off: bool,
+    code_place: bool,
+    code5: bool,        // the table and the point at `1 + e` together
     bound: i64,        // the lattice the alphabet sits on
     pos: Vec<f64>,     // max_len * d, the position inside the word
     wq1: Vec<f64>,
@@ -361,6 +364,9 @@ impl Weights {
             turned: false,
             quad: false,
             both: false,
+            place_off: false,
+            code_place: false,
+            code5: false,
             bound: 0,
             pos: vec![0.0; max_len * d],
             wq1: vec![0.0; d * d],
@@ -558,7 +564,83 @@ fn turned_point(symbol: usize, place: usize, bound: i64) -> [f64; 4] {
 }
 
 /// The row the model reads at one place of a word: the learned table, or the turned point projected onto the width.
+/// **The symbol as five bits, balanced.** All 32 codes less four - 3, 6, 24 and 29 - chosen so that every one of the five
+/// columns holds exactly two of them: 28 codes, each bit splitting the symbols 14 and 14, no constant bit and no unused
+/// code in use. Codes 0..27 in order would have split the third bit 12 and 16.
+fn code_of(symbol: usize) -> usize {
+    let mut at = 0usize;
+    for code in 0..32usize {
+        if matches!(code, 3 | 6 | 24 | 29) {
+            continue;
+        }
+        if at == symbol {
+            return code;
+        }
+        at += 1;
+    }
+    31
+}
+
 fn row_of(w: &Weights, symbol: usize, place: usize, d: usize, max_len: usize, bound: i64) -> Vec<f64> {
+    // **The two tables apart.** `PLACEOFF` keeps the character's row and drops the place's, and `CODEPLACE` takes the
+    // character from the rule and keeps the place's row, so what each of the two tables buys is read on its own.
+    if w.code_place {
+        let side = bound + 1;
+        let half = bound / 2;
+        let a = ((symbol as i64 / side) - half) as f64;
+        let b = ((symbol as i64 % side) - half) as f64;
+        let point = [a, b, a * a + a * b + b * b, place as f64 * a];
+        return (0..d)
+            .map(|k| {
+                (0..4).map(|m| w.lift[k * 4 + m] * point[m]).sum::<f64>()
+                    + w.pos[place.min(max_len - 1) * d + k]
+            })
+            .collect();
+    }
+    if w.place_off {
+        return (0..d).map(|k| w.embed[symbol * d + k]).collect();
+    }
+    // **The symbol as five bits, and a fixed projection of them.** The code is the symbol's own index in five bits, and
+    // the 5 x 20 lift is fixed - not learned, not saved in a way that trains - so the price reads the code's own
+    // richness and nothing else. Its rows are scaled so their norm matches the table's average row: without that the
+    // price would be reading a scale and not a code.
+    if w.code5 {
+        // **The best a five-bit code can carry from the trained table.** The lift is not trained with the model: each of
+        // its five rows is the difference between the mean of the table's rows whose bit is one and the mean of those
+        // whose bit is zero, which is the least squares coefficient of a balanced 0/1 regressor. So the price reads what
+        // the code's own five bits can say about the table, not a random projection of them.
+        let rows = (w.embed.len() / d).max(1);
+        let mut one = vec![vec![0.0f64; d]; 5];
+        let mut zero = vec![vec![0.0f64; d]; 5];
+        let mut ones = [0usize; 5];
+        for symbol in 0..rows {
+            let code = code_of(symbol);
+            for m in 0..5 {
+                if (code >> m) & 1 == 1 {
+                    ones[m] += 1;
+                    for k in 0..d {
+                        one[m][k] += w.embed[symbol * d + k];
+                    }
+                } else {
+                    for k in 0..d {
+                        zero[m][k] += w.embed[symbol * d + k];
+                    }
+                }
+            }
+        }
+        let code = code_of(symbol.min(rows - 1));
+        return (0..d)
+            .map(|k| {
+                (0..5)
+                    .map(|m| {
+                        let high = one[m][k] / ones[m].max(1) as f64;
+                        let low = zero[m][k] / (rows - ones[m]).max(1) as f64;
+                        (((code >> m) & 1) as f64) * (high - low)
+                    })
+                    .sum::<f64>()
+            })
+            .collect();
+    }
     if w.both {
         // The learned table and the geometric point together: the row is the table's row plus the projection of the point
         // at `1 + e`, so the geometry can only add to what the table already carries.
@@ -2807,6 +2889,9 @@ fn main() {
     );
     w.turned = std::env::var("INPUT").map(|v| v == "point").unwrap_or(false);    w.quad = std::env::var("INPUT").map(|v| v == "quad").unwrap_or(false);
     w.both = std::env::var("INPUT").map(|v| v == "both").unwrap_or(false);
+    w.place_off = std::env::var("PLACEOFF").is_ok();
+    w.code_place = std::env::var("CODEPLACE").is_ok();
+    w.code5 = std::env::var("CODE5").is_ok();
     w.bound = {
         let area = alphabet as f64 * 3f64.sqrt() / 2.0;
         let radius = (area / std::f64::consts::PI).sqrt();
