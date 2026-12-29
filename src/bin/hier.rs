@@ -47,7 +47,7 @@ knobs! {
     "EVAL_CHARS" => "20000", "EVAL_OUT" => "", "FF" => "128", "GRADCHECK" => "", "GROUND_D" => "20", "INPUT" => "", "LAMBDA" => "0.0", "LOAD" => "",
     "MAXLEN" => "36", "UNKNOWN" => "1", "JEPA" => "0", "JEPA_DIST" => "", "JEPA_SHUFFLE" => "0", "LYAP" => "", "RESUME" => "", "VOLUME" => "", "JEPA_RATIO" => "0.10", "WR" => "0", "DESTINY_T" => "0.01", "PAIRS" => "", "PERTURB" => "", "PERTURB_IN" => "", "PROBE" => "", "QUANT" => "8", "QUANT_GRAN" => "",
     "QUANT_SCOPE" => "", "RATE" => "3e-4", "SAVE" => "", "SAY" => "", "SEED" => "11", "SOLVE" => "",
-    "HALLUC" => "", "CONF" => "", "ZEROS" => "", "BOOTS" => "0", "CALIB_CHARS" => "4000", "SOLVE_TARGET" => "", "SOLVE_WORDS" => "20000", "SPAN" => "12", "STEPS" => "0", "TIE" => "", "TIEAVG" => "",
+    "HALLUC" => "", "CONF" => "", "ZEROS" => "", "BOOTS" => "0", "CALIB_CHARS" => "4000", "SOLVE_TARGET" => "", "SOLVE_WORDS" => "20000", "SPAN" => "12", "STEPS" => "0", "TIE" => "1", "TIEAVG" => "",
     "TOPN" => "0", "TRAIN_CHARS" => "4000000", "TRAIN_OUT" => "", "WINDOW" => "8", "TEMPERATURE" => "1.2",
 }
 
@@ -202,9 +202,13 @@ fn weight_count(w: &Weights) -> usize {
 /// **The head is the table.** `TIE=1` reads the head as the embedding itself, so the two are one matrix and the model
 /// carries one table instead of two. The saving is `alphabet * d` numbers; the cost is that the row a symbol enters by
 /// and the row it is read out by can no longer differ.
+/// **Whether the head is the table.** Tied is the default: one table for the lift and the read-out is 560 columns fewer at
+/// the shape this walk runs, which is 2,240 bytes per symbol and 26,535 bits at the byte bound - eleven times the 2,385-bit
+/// floor the 400k comparisons are judged against. What it costs in price was measured at three seeds and is not a
+/// measurement: -0.0140 +- 0.0254. `TIE=0` keeps the two tables apart.
 fn tied() -> bool {
     static TIED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *TIED.get_or_init(|| std::env::var("TIE").is_ok())
+    *TIED.get_or_init(|| number("TIE") > 0)
 }
 
 impl Weights {
