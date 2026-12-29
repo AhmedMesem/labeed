@@ -22,7 +22,46 @@ fn row_times_t(w: &[f64], dy: &[f64], inn: usize, out: usize) -> Vec<f64> {
 }
 
 use rutrix::compute::{Floats, matvec, matvec_t};
-use rutrix::knobs::{number, real};
+/// **The keys this run reads, written once.** A key is declared with the value it falls back to, and that declaration is
+/// the registration: the table is built from the same line that names the default, so a key cannot be added to the run and
+/// left out of the list, and `number` or `real` meeting an undeclared key stops instead of reading a fallback nobody wrote
+/// down. The test reads this block and compares it with the keys the file actually asks for, in both directions.
+macro_rules! knobs {
+    ($($key:literal => $default:literal),* $(,)?) => {
+        /// Every key the two-level run reads, with the value it falls back to.
+        pub const KNOBS: &[(&str, &str)] = &[$(($key, $default)),*];
+
+        /// **The fallback a key was declared with.** A key with no line here is a count that is a claim, so it stops.
+        fn declared_default(name: &str) -> &'static str {
+            KNOBS
+                .iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| *value)
+                .unwrap_or_else(|| panic!("the key {name} is read and is not declared in the knobs! table"))
+        }
+    };
+}
+
+knobs! {
+    "CHARMASK" => "0", "CORPUS" => "", "CUT" => "", "D" => "16", "EVAL" => "", "EVAL_AT" => "",
+    "EVAL_CHARS" => "20000", "EVAL_OUT" => "", "FF" => "128", "GRADCHECK" => "", "GROUND_D" => "20", "INPUT" => "", "LAMBDA" => "0.0", "LOAD" => "",
+    "MAXLEN" => "36", "UNKNOWN" => "1", "JEPA" => "0", "JEPA_DIST" => "", "JEPA_SHUFFLE" => "0", "LYAP" => "", "RESUME" => "", "VOLUME" => "", "JEPA_RATIO" => "0.10", "WR" => "0", "DESTINY_T" => "0.01", "PAIRS" => "", "PERTURB" => "", "PERTURB_IN" => "", "PROBE" => "", "QUANT" => "", "QUANT_GRAN" => "",
+    "QUANT_SCOPE" => "", "RATE" => "3e-4", "SAVE" => "", "SAY" => "", "SEED" => "11", "SOLVE" => "",
+    "SOLVE_TARGET" => "", "SOLVE_WORDS" => "20000", "SPAN" => "12", "STEPS" => "0", "TIE" => "", "TIEAVG" => "",
+    "TOPN" => "0", "TRAIN_CHARS" => "4000000", "TRAIN_OUT" => "", "WINDOW" => "8",
+}
+
+/// **A count from the environment, or the value its declaration names.**
+fn number(name: &str) -> usize {
+    let fallback = declared_default(name);
+    rutrix::knobs::number(name, fallback.parse().expect("a count's declared fallback is a count"))
+}
+
+/// **A real from the environment, or the value its declaration names**, on the same rule as `number`.
+fn real(name: &str) -> f64 {
+    let fallback = declared_default(name);
+    rutrix::knobs::real(name, fallback.parse().expect("a real's declared fallback is a real"))
+}
 use rutrix::model::{required, sha256};
 
 fn spark(seed: u64, salt: u64, index: usize) -> f64 {
@@ -128,7 +167,7 @@ fn tied() -> bool {
 
 impl Weights {
     fn zeros(alphabet: usize, d: usize, max_len: usize) -> Weights {
-        let ff = number("FF", 128).max(1);
+        let ff = number("FF").max(1);
         Weights {
             embed: vec![0.0; alphabet * d],
             lift: vec![0.0; d * 4],
@@ -313,50 +352,24 @@ fn row_of(w: &Weights, symbol: usize, place: usize, d: usize, max_len: usize, bo
 /// How many words back the word level reads: twelve, the window the run trains on. Without a span the level read every
 /// word before it, which is quadratic in the length of the slice.
 fn span() -> usize {
-    number("SPAN", 12).max(1)
+    number("SPAN").max(1)
 }
 
-// **How sharp the attention is.** A saturated softmax is the mechanism QK-norm claims to fix, so the score it would
-// clamp and the entropy it would keep are read here rather than assumed. Two levels: 0 is the character attention
-// inside a word, 1 is the word attention across the span.
-thread_local! {
-    static ATTN_STATS: std::cell::RefCell<(f64, f64, usize, f64, f64, usize)> =
-        const { std::cell::RefCell::new((f64::NEG_INFINITY, 0.0, 0, f64::NEG_INFINITY, 0.0, 0)) };
-}
-
-fn attn_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("ATTN").is_ok())
-}
-
-fn note_attn(scores: &[f64], weights: &[f64], level: usize) {
-    if !attn_on() || scores.is_empty() {
-        return;
-    }
-    let high = scores.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
-    let entropy: f64 = -weights.iter().filter(|p| **p > 0.0).map(|p| p * p.log2()).sum::<f64>();
-    ATTN_STATS.with(|cell| {
-        let mut stats = cell.borrow_mut();
-        if level == 0 {
-            stats.0 = stats.0.max(high);
-            stats.1 += entropy;
-            stats.2 += 1;
-        } else {
-            stats.3 = stats.3.max(high);
-            stats.4 += entropy;
-            stats.5 += 1;
+/// **A weight with a step.** Every number is snapped to the nearest multiple of `high / steps`, where `high` is the
+/// largest magnitude in the group: the whole field when `width` is zero, one row of `width` numbers otherwise. A group
+/// that is all zeros is left alone, because its step would be zero and dividing by it is not a quantization.
+fn quantize(field: &mut [f64], steps: f64, width: usize) {
+    let width = if width == 0 { field.len().max(1) } else { width };
+    for chunk in field.chunks_mut(width) {
+        let high = chunk.iter().fold(0.0f64, |most, value| most.max(value.abs()));
+        if high <= 0.0 || steps <= 0.0 {
+            continue;
         }
-    });
-}
-
-/// The collected attention numbers, and the counter is cleared so each report covers one price.
-fn attn_take() -> (f64, f64, usize, f64, f64, usize) {
-    ATTN_STATS.with(|cell| {
-        let mut stats = cell.borrow_mut();
-        let out = *stats;
-        *stats = (f64::NEG_INFINITY, 0.0, 0, f64::NEG_INFINITY, 0.0, 0);
-        out
-    })
+        let step = high / steps;
+        for value in chunk.iter_mut() {
+            *value = (*value / step).round().clamp(-steps, steps) * step;
+        }
+    }
 }
 
 fn forward(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len: usize) -> (Vec<Vec<f64>>, Vec<Vec<f64>>) {
@@ -377,7 +390,7 @@ fn forward(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len: usiz
         let keys: Vec<Vec<f64>> = rows.iter().map(|row| row_times(&w.wk1, row, d, d)).collect();
         let values: Vec<Vec<f64>> = rows.iter().map(|row| row_times(&w.wv1, row, d, d)).collect();
         let mut local: Vec<Vec<f64>> = Vec::with_capacity(rows.len());
-        let window = number("CHARMASK", 0);
+        let window = number("CHARMASK");
         for (t, row) in rows.iter().enumerate() {
             let query = row_times(&w.wq1, row, d, d);
             let from = if window > 0 { t.saturating_sub(window - 1) } else { 0 };
@@ -385,8 +398,8 @@ fn forward(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len: usiz
             for key in keys[from..=t].iter() {
                 scores.push(query.iter().zip(key.iter()).map(|(a, b)| a * b).sum::<f64>() / (d as f64).sqrt());
             }
-            let weights = top_only(&softmax(&scores), number("TOPN", 0));
-            note_attn(&scores, &weights, 0);
+            let weights = top_only(&softmax(&scores), number("TOPN"));
+            attn_note(0, scores.iter().cloned().fold(f64::NEG_INFINITY, f64::max), &weights);
             let mut mixed = vec![0.0f64; d];
             for (offset, weight) in weights.iter().enumerate() {
                 for k in 0..d {
@@ -423,7 +436,7 @@ fn forward(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len: usiz
             scores.push(query.iter().zip(key.iter()).map(|(a, b)| a * b).sum::<f64>() / (d as f64).sqrt());
         }
         let weights = softmax(&scores);
-        note_attn(&scores, &weights, 1);
+        attn_note(1, scores.iter().cloned().fold(f64::NEG_INFINITY, f64::max), &weights);
         let mut mixed = vec![0.0f64; d];
         for (offset, weight) in weights.iter().enumerate() {
             let value = row_times(&w.wv2, &commit[from + offset], d, d);
@@ -450,7 +463,7 @@ fn forward(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len: usiz
     // **The channel, on the way to the head.** `c_i = λ·c_{i-1} + (1-λ)·g·row_i`, and the state the head reads is the old
     // state plus the carry. The convex form is the correction: the cumulative one grew without bound and priced `inf` at
     // α=0.1 and 34.6286 at α=0.001, while λ keeps the state bounded and still gives `dh'/dh = λ`.
-    let lambda = real("LAMBDA", 0.0);
+    let lambda = real("LAMBDA");
     let states: Vec<Vec<f64>> = if lambda <= 0.0 {
         states
     } else {
@@ -615,7 +628,7 @@ fn price_and_grads(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_l
         let t = position[i];
         let wi = word_of[i];
         let q = row_times(&w.wq1, &rows[i], d, d);
-        let window = number("CHARMASK", 0);
+        let window = number("CHARMASK");
         let from = if window > 0 { t.saturating_sub(window - 1) } else { 0 };
         let mut scores = Vec::with_capacity(t + 1 - from);
         for j in from..=t {
@@ -624,7 +637,7 @@ fn price_and_grads(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_l
         }
         // **The training path prunes the same way the price does.** Without this the arm trains one function and
         // prints another whenever `TOPN` is above zero.
-        let a = top_only(&softmax(&scores), number("TOPN", 0));
+        let a = top_only(&softmax(&scores), number("TOPN"));
         attn_note(0, scores.iter().cloned().fold(f64::NEG_INFINITY, f64::max), &a);
         let mut mixed = vec![0.0f64; d];
         for (offset, weight) in a.iter().enumerate() {
@@ -682,7 +695,7 @@ fn price_and_grads(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_l
         beta[wi] = b;
     }
     // The channel, the same as the forward's: the carry is kept so the backward can walk it in reverse.
-    let lambda = real("LAMBDA", 0.0);
+    let lambda = real("LAMBDA");
     let mut carried: Vec<Vec<f64>> = Vec::with_capacity(flat.len());
     let mut carry = vec![0.0f64; d];
     for i in 0..flat.len() {
@@ -869,7 +882,7 @@ fn price_and_grads(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_l
     for i in 0..flat.len() {
         let t = position[i];
         let wi = word_of[i];
-        let window = number("CHARMASK", 0);
+        let window = number("CHARMASK");
         let from = if window > 0 { t.saturating_sub(window - 1) } else { 0 };
         let mut mixed = vec![0.0f64; d];
         for (offset, weight) in alpha[i].iter().enumerate() {
@@ -1425,9 +1438,9 @@ fn learning_slice(path: &str, take: usize) -> (String, Vec<char>) {
 fn ground() -> (Weights, Vec<char>, usize) {
     let corpus_path = std::env::var("CORPUS").unwrap_or_else(|_| "corpus/train.txt".to_string());
     let state_path = std::env::var("LOAD").unwrap_or_default();
-    let d = number("D", 20);
-    let max_len = number("MAXLEN", 36);
-    let take = number("TRAIN_CHARS", 4000000);
+    let d = number("GROUND_D");
+    let max_len = number("MAXLEN");
+    let take = number("TRAIN_CHARS");
     let (_text, symbols) = learning_slice(&corpus_path, take);
     let space = symbols.iter().position(|c| *c == ' ').unwrap_or(0);
     let mut w = Weights::zeros(symbols.len(), d, max_len);
@@ -1456,9 +1469,9 @@ fn ground() -> (Weights, Vec<char>, usize) {
 /// exactly what it was given before it speaks, so a sentence can be traced to the prompt and the seed that made it.
 fn talk() {
     let say: usize = std::env::var("SAY").ok().and_then(|v| v.parse().ok()).unwrap_or(120);
-    let seed = number("SEED", 11) as u64;
-    let d = number("D", 20);
-    let max_len = number("MAXLEN", 36);
+    let seed = number("SEED") as u64;
+    let d = number("D");
+    let max_len = number("MAXLEN");
     let (w, symbols, space) = ground();
     let mut prompt = String::new();
     if std::io::Read::read_to_string(&mut std::io::stdin(), &mut prompt).is_err() {
@@ -1527,9 +1540,9 @@ const KEPT_CONTEXT: usize = 400;
 
 fn agent() {
     let say: usize = std::env::var("SAY").ok().and_then(|v| v.parse().ok()).unwrap_or(200);
-    let seed = number("SEED", 11) as u64;
-    let d = number("D", 20);
-    let max_len = number("MAXLEN", 36);
+    let seed = number("SEED") as u64;
+    let d = number("D");
+    let max_len = number("MAXLEN");
     let mut request = String::new();
     if std::io::Read::read_to_string(&mut std::io::stdin(), &mut request).is_err() {
         return;
@@ -1622,10 +1635,10 @@ fn agent() {
 /// are. `lambda = 1` is a fixed point - the state stops moving - and a longer `lambda` is a loop.
 fn destiny() {
     let (w, symbols, space) = ground();
-    let d = number("D", 20);
-    let max_len = number("MAXLEN", 36);
-    let seed = number("SEED", 11) as u64;
-    let count = number("SAY", 200);
+    let d = number("GROUND_D");
+    let max_len = number("MAXLEN");
+    let seed = number("SEED") as u64;
+    let count: usize = std::env::var("SAY").ok().and_then(|v| v.parse().ok()).unwrap_or(200);
     let alphabet = symbols.len();
     let prompts = ["the ", "in the ", "she said ", "and then ", "the world "];
     for prompt in prompts {
@@ -1648,7 +1661,7 @@ fn destiny() {
             }
         }
         let mean = total / pairs.max(1.0);
-        let threshold = mean * real("DESTINY_T", 0.01);
+        let threshold = mean * real("DESTINY_T");
         let mut mu = 0usize;
         let mut lambda = 0usize;
         let mut found = false;
@@ -1744,20 +1757,20 @@ fn main() {
         "destiny" => return destiny(),
         _ => {}
     }
-    let d = number("D", 16);
-    let max_len = number("MAXLEN", 36);
-    let steps = number("STEPS", 0);
-    let rate = real("RATE", 3e-4);
-    let seed = number("SEED", 11) as u64;
-    let window = number("WINDOW", 8).max(2);
+    let d = number("D");
+    let max_len = number("MAXLEN");
+    let steps = number("STEPS");
+    let rate = real("RATE");
+    let seed = number("SEED") as u64;
+    let window = number("WINDOW").max(2);
     let corpus_path = std::env::var("CORPUS").unwrap_or_else(|_| "corpus/train.txt".to_string());
     let eval_path = std::env::var("EVAL").unwrap_or_else(|_| "corpus/eval.txt".to_string());
     // **The default is the slice every number in the log was measured on.** It was `0`, which reads the whole file, and the
     // file carries 150 symbols against the 120 of the 4,000,000-character slice: a run that named no `TRAIN_CHARS` priced a
     // different alphabet than the one the walk speaks, and two numbers that look comparable were not. `TRAIN_CHARS=0` still
     // reads the whole file, said out loud.
-    let train_chars = number("TRAIN_CHARS", 4000000);
-    let eval_chars = number("EVAL_CHARS", 20000);
+    let train_chars = number("TRAIN_CHARS");
+    let eval_chars = number("EVAL_CHARS");
     let (train_text, mut symbols) = learning_slice(&corpus_path, train_chars);
     let eval_text: String = std::fs::read_to_string(&eval_path).unwrap_or_else(|e| {
         eprintln!("{eval_path}: {e}");
@@ -1770,7 +1783,7 @@ fn main() {
     // which is said here rather than panicking on an index.
     // `learning_slice` already ends the alphabet with the unknown class, so closing the alphabet removes it rather than
     // adding a second one: a duplicate would move every index after it and change V without changing the text.
-    let closed = number("UNKNOWN", 1) == 0;
+    let closed = number("UNKNOWN") == 0;
     if closed {
         symbols.retain(|c| *c != '\u{fffd}');
     }
@@ -1789,11 +1802,11 @@ fn main() {
     // `V active` is what the forward actually reads: the predictor and the channel are only alive when their terms are on,
     // so a run with both off is a smaller model than its file says and every L has to be read against the active count.
     let total: usize = w.fields().iter().map(|field| field.len()).sum();
-    let dormant = if number("JEPA", 0) > 0 { 0 } else { w.pred.len() }
-        + if real("LAMBDA", 0.0) > 0.0 { 0 } else { w.chan.len() };
+    let dormant = if number("JEPA") > 0 { 0 } else { w.pred.len() }
+        + if real("LAMBDA") > 0.0 { 0 } else { w.chan.len() };
     println!(
         "CONFIG|A {alphabet}|d {d}|FF {}|maxlen {max_len}|V {total}|V active {}|dormant {dormant}|measured",
-        number("FF", 128),
+        number("FF"),
         total - dormant
     );
     // **V as the run carries it.** A tied run carries one table, so its V is the count less `alphabet * d`.
@@ -1938,8 +1951,8 @@ fn main() {
             base.len()
         );
     }
-    let jepa = number("JEPA", 0);
-    let ratio = real("JEPA_RATIO", 0.10);
+    let jepa = number("JEPA");
+    let ratio = real("JEPA_RATIO");
     if jepa > 0 {
         // **The ratio is measured, not chosen.** Two backward passes on the same small stream: one with the character term
         // alone, one with the JEPA term alone. The scale is the one that makes the second a fixed fraction of the first.
@@ -1962,7 +1975,7 @@ fn main() {
     // **A warm restart of the optimiser.** `WR` steps to a run: at every multiple of it Adam's moments go back to zero and the
     // bias correction starts counting again, while the weights and the text cursor carry on. It is a schedule and nothing
     // else - no weights are added and no key of the model changes.
-    let wr = number("WR", 0);
+    let wr = number("WR");
     // **A nudge is applied before the walk**, so two walks from one checkpoint can be started a hair apart and the
     // price they end at says how much the path amplifies a difference it was given.
     if let Ok(text) = std::env::var("PERTURB_IN") {
@@ -2000,7 +2013,37 @@ fn main() {
             }
         }
     }
-    // **The text cursor travels with the walk**, so a chunked run reads the stream where the last chunk stopped.
+    // **A quantized walk.** The step is decided per row or per field, and the two biases keep their precision, because a
+    // 4-bit weight is a weight with a step and the step is what the group's own largest number decides.
+    if let Ok(text) = std::env::var("QUANT") {
+        let bits: u32 = text.parse().unwrap_or(4);
+        let per_row = std::env::var("QUANT_GRAN").map(|v| v == "row").unwrap_or(true);
+        let scope = std::env::var("QUANT_SCOPE").unwrap_or_else(|_| "all".to_string());
+        let steps = (1u32 << (bits.saturating_sub(1))) as f64 - 1.0;
+        let hidden = number("FF").max(1);
+        let rows = [d, 0, d, d, d, d, d, d, hidden, 0, d, 0, d, d, d, d, d, d, d];
+        for (index, field) in w.fields_mut().iter_mut().enumerate() {
+            if index == 9 || index == 11 {
+                continue;
+            }
+            if scope == "ff" && index != 8 && index != 10 {
+                continue;
+            }
+            // The symbol's own table and the head that reads it out are the one path the owner has not decided on, so
+            // `nosym` prices a quantized walk with that path left at full precision.
+            if scope == "nosym" && (index == 0 || index == 16) {
+                continue;
+            }
+            let width = if per_row { rows[index] } else { 0 };
+            quantize(field, steps, width);
+        }
+        let (quantized, counted) = price(&w, &eval_words, d, alphabet, max_len);
+        println!(
+            "QUANT|bits {bits}|gran {}|scope {scope}|bits per symbol {:.4}|positions {counted}|measured",
+            if per_row { "row" } else { "field" },
+            quantized / counted.max(1) as f64
+        );
+    }
     let mut at = cursor_offset;
     let began = std::time::Instant::now();
     for step in 0..steps {
@@ -2090,7 +2133,7 @@ fn main() {
     if let Ok(text) = std::env::var("SOLVE") {
         // The head is solved on a slice of the training words and the price is read on the held-out slice.
         let ridge: f64 = text.parse().unwrap_or(0.0);
-        let take = number("SOLVE_WORDS", 20000).min(words.len());
+        let take = number("SOLVE_WORDS").min(words.len());
         let (count, seconds) = solve_head(&mut w, &words[..take], d, alphabet, max_len, ridge);
         println!(
             "SOLVE|ridge {ridge}|{count} states from {take} words of the training text|seconds {seconds:.3}|measured"
@@ -2143,16 +2186,8 @@ fn main() {
     // The dormant fields - the predictor and the channel - are in the file but not in the forward, so L is printed both
     // ways: against every weight the walk carries, and against the ones the price actually reads.
     let dormant = if jepa_mode() > 0 { 0 } else { w.pred.len() }
-        + if real("LAMBDA", 0.0) > 0.0 { 0 } else { w.chan.len() };
+        + if real("LAMBDA") > 0.0 { 0 } else { w.chan.len() };
     let active = live - dormant;
-    if attn_on() {
-        let (cmax, csum, ccount, wmax, wsum, wcount) = attn_take();
-        println!(
-            "ATTN|char max score {cmax:.4}|char mean entropy {:.4}|char positions {ccount}|word max score {wmax:.4}|word mean entropy {:.4}|word positions {wcount}|measured",
-            if ccount > 0 { csum / ccount as f64 } else { 0.0 },
-            if wcount > 0 { wsum / wcount as f64 } else { 0.0 }
-        );
-    }
     println!(
         "HIERPRICE|bits per symbol {:.4}|spread {spread:.4}|points {counted}|positions {counted}|seconds {:.3}|the price after the walk|measured",
         mean,
