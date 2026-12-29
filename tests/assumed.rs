@@ -14,7 +14,7 @@ use std::path::Path;
 /// picked has nothing to measure, and a `const ASSUMED` that nothing reads is a list the compiler warns about; so the
 /// label is written here, once, with the file and the name. A constant added anywhere in the tree and named neither in
 /// its file's lists nor here fails the test below.
-const REGISTRY: [&str; 14] = [
+const REGISTRY: [&str; 15] = [
     "src/bin/coverage/mod.rs::BASE",
     "src/bin/commits/mod.rs::LABELS",
     "src/bin/eisen.rs::SLOTS",
@@ -23,6 +23,7 @@ const REGISTRY: [&str; 14] = [
     "src/bin/eisen.rs::READ_SHIFT",
     "src/compute.rs::HANDOFF",
     "src/bin/hier.rs::KEPT_CHARACTERS",
+    "src/bin/hier.rs::PACKED_FIELDS",
     "src/bin/hier.rs::KEPT_CONTEXT",
     "src/bin/hier.rs::SPAN",
     "src/bin/state.rs::RATE",
