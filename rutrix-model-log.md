@@ -2405,7 +2405,7 @@ that matters. The encoder is a bijection over every scalar value there is, and t
 passing: the counter, the encoder, and the symbol's round trip.
 
 - **The depth, the table and the bits (entry 82): three inequalities, and the depth comes out of the table.** Law 5:
-  `J(d) = H·N + 8·V`; the tables cost 330,432 / 5,219,936 / 36,908,096 / 327,581,344 bits and `J` on the corpus's scale
+  `J(d) = H·N + 8·V` (this pricing was superseded - see entry 145; the numbers below were measured under it and do not change); the tables cost 330,432 / 5,219,936 / 36,908,096 / 327,581,344 bits and `J` on the corpus's scale
   reads 55,645,971 / 50,191,997 / 74,704,935 / 363,617,227 - **argmin 2 as the table stands, 3 with a table at its
   information** (1 on the eval's scale). Depth three spends 36,908,096 bits of table to save 7,175,222 of data and loses
   24,512,938 against depth two. Law 6: the table's information is 48,167 / 603,472 / 4,084,259 / 18,300,740 bits, so the
@@ -2417,7 +2417,8 @@ Rule: the user's order - the depth `d = 3` is a measured choice and must become 
 or an inequality that bounds the useful `d`, and if the constant cannot be derived, say why. The table and the bits the
 same way: an inequality guides the size, not a measurement.
 **Law 5, the depth.** A model at depth `d` costs the bits it spends on the data plus the bits it takes to write itself
-down, `J(d) = H(d)·N + 8·V(d)`, and the useful depth is the argmin of `J`. By Law 2 the table can only grow with `d`
+down, `J(d) = H(d)·N + 8·V(d)`, and the useful depth is the argmin of `J`. (The pricing in this entry was superseded
+by entry 145: a cell costs its read now. The numbers in this entry were measured under the old form and do not change.) By Law 2 the table can only grow with `d`
 (the rows refine, so `rows_(d+1) >= rows_d` and `cells_(d+1) >= cells_d`) while the bits a byte can only fall, so a
 deeper table pays only while the bits it saves on the data outweigh the bits it costs in the table.
 Number, printed by the run, at the four depths: the table **330,432 / 5,219,936 / 36,908,096 / 327,581,344 bits**, the
@@ -4172,3 +4173,47 @@ pricing.
 **Two counts, one run.** The `AT|` lines price a sample of 1,341 positions while the walk is going; the final `HIERPRICE`
 prices all 199,911. They are the same run and the same weights, and the two position counts are a sample and the whole
 slice, not two measurements that disagree.
+
+## 145 - Law 5 in its current shape: a cell costs its read, and every V decision before this entry was priced at less than a sixth
+
+Law 5 was written as `J = H·N + 8·V`, and that is the form every entry before this one was decided under. The shape the
+run prices with now is the one `gate` carries (`src/bin/gate.rs`, `cell` and `bar`):
+
+```text
+J = H·N + 8·V + c·(T + rho·B)
+```
+
+`H` bits a symbol, `N` positions, `V` cells, `T` MACs a position, `B` bytes the forward actually reads a position, `c`
+the price of one MAC in bits, `rho` the price of one byte in MACs. The old form is the special case `c = 0`.
+
+**The constants, measured, not chosen.** `rho = 0.475 +- 0.024` MACs a byte on this machine (0.4775 on a 44 kB buffer,
+0.4730 on a 4.76 MB one: the ratio does not move with size), and `c = 2.1e-5` bits a MAC. `B` is what the forward reads a
+position, not what the model holds: 41,072 bytes at `V = 10,748`, because `embed`, `pos` and `head` are read a row at a
+time and `lift` is read only when its three keys are on.
+
+**What a cell costs now.** A cell read once a position pays 8 bits of storage plus `4` bytes times `rho` times `c` times
+`N` bits of read. The read is `4·rho·c = 3.99e-5` bits a position a cell, so the cell against the 8 the old form priced
+is `1 + 0.5·rho·c·N`:
+
+| N | storage | read | a cell | against 8 |
+| --- | --- | --- | --- | --- |
+| 1,192,559 | 8 bits | 47.58 bits | 55.58 bits | 6.95 times |
+| 4,000,000 | 8 bits | 159.60 bits | 167.60 bits | 20.95 times |
+
+**On round 17's ground** (`N = 4,000,000`, `V = 14,944`, `main` 77ae064, entry 143's table): the weights term is
+`8·14,944/4,000,000` = **0.0299** bits a symbol under the old form and `8·14,944/4,000,000 + 4·rho·c·14,944` =
+**0.6262** under this one. The storage half does not move. The read is what the old form did not have, and it is
+independent of `N` per position while the storage half is not, which is why the ratio grows with the run.
+
+**What this does not move.** A table's `V` is not read in full every position: a k-gram table reads one row, `d` cells,
+so its read term is `4·d·rho·c` = 1.20e-4 bits a position at `d = 3`, and every table decision in this log - the depth
+(entry 82), the table's shape (entry 83), the packed form - stands as it was measured. The decisions that move are the
+ones whose `V` is read in full every position, which is the dense model's weights, and those are decided through `gate`,
+which has priced the read since `cell` existed.
+
+**The line a reader of the older entries needs.** Every `V` decision taken before this entry was priced at 8 bits a
+cell. The price now is `1 + 0.5·rho·c·N` times that: 6.95 times at `N = 1,192,559` and 20.95 times at `N = 4,000,000`.
+So those decisions were priced at less than a sixth, and on the longer run at less than a twenty-first, of what a cell
+costs now. Their storage half is unchanged, and their measured numbers are unchanged: what was missing is the read.
+
+No measured number in this log changes here. What changes is the price those numbers are read through.
