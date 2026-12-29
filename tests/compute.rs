@@ -266,3 +266,56 @@ fn a_byte_arm_reads_the_numbers_the_float_arm_holds() {
         assert_eq!(yb[k].to_bits(), yf[k].to_bits(), "axpy column {k} moved");
     }
 }
+
+#[test]
+fn a_byte_arm_reads_every_width_the_tail_can_land_on() {
+    // The vectorized loop takes four numbers a step and the tail takes the rest, so a width that is not a multiple of four
+    // is the only width that exercises both - and the tail is where a load can leave the row without the vectorized path
+    // ever running. Every width from 0 to 40 is read by the byte arm and by the float arm on the same field, and the two are
+    // compared as bits: the kernels are the same four lanes in the same order, so a difference is a difference in the load
+    // and not in the arithmetic.
+    let rows = 8usize;
+    let out = 8usize;
+    for inn in 0..=40usize {
+        let w = sparks(rows * inn, 89 + inn as u64);
+        let x = sparks(inn, 97);
+        let bias = sparks(out, 101);
+        let mut q = vec![0i8; rows * inn];
+        let mut scale = vec![0.0f64; rows];
+        let mut back = vec![0.0f64; rows * inn];
+        for row in 0..rows {
+            let high = w[row * inn..row * inn + inn].iter().fold(0.0f64, |most, value| most.max(value.abs()));
+            let step = if high > 0.0 { high / 127.0 } else { 1.0 };
+            scale[row] = step;
+            for k in 0..inn {
+                let level = (w[row * inn + k] / step).round().clamp(-127.0, 127.0);
+                q[row * inn + k] = level as i8;
+                back[row * inn + k] = level * step;
+            }
+        }
+        let bytes = Bytes { q: &q, scale: &scale, inn };
+        let floats = Floats(&back);
+        let mut from_bytes = vec![0.0f64; out];
+        let mut from_floats = vec![0.0f64; out];
+        matvec(&bytes, &x, 1, inn, out, &mut from_bytes, Some(&bias));
+        matvec(&floats, &x, 1, inn, out, &mut from_floats, Some(&bias));
+        for row in 0..out {
+            assert_eq!(
+                from_bytes[row].to_bits(),
+                from_floats[row].to_bits(),
+                "at inn {inn} row {row} the byte arm is not the float arm's number"
+            );
+        }
+        let mut four_bytes = [0.0f64; 4];
+        let mut four_floats = [0.0f64; 4];
+        bytes.dots4([0, 2, 4, 6], inn, &x, &mut four_bytes);
+        floats.dots4([0, 2, 4, 6], inn, &x, &mut four_floats);
+        for j in 0..4 {
+            assert_eq!(
+                four_bytes[j].to_bits(),
+                four_floats[j].to_bits(),
+                "at inn {inn} the four rows read together are not the four single reads"
+            );
+        }
+    }
+}
