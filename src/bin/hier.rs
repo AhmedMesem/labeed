@@ -1371,13 +1371,24 @@ fn price_and_grads(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_l
     // The feed-forward, and the residual kept so the backward can pass the gradient through it.
     let residual: Vec<Vec<f64>> = out.clone();
     let ff = w.w1.len() / d;
+    // **The hidden row, allocated once for the walk and not once for every word.** `pre` and `hidden` are one word's worth
+    // of the hidden layer, and the loop below visits one word's last character per word: two buffers beside the loop are
+    // the same numbers in the same order with two `Vec`s per word taken out of the step. The gradient's own copy of the
+    // feed-forward reads the same two buffers.
+    let mut pre = vec![0.0f64; ff];
+    let mut hidden = vec![0.0f64; ff];
     // The feed-forward runs at a word's last character alone, so its backward runs there too.
     for (i, row) in out.iter_mut().enumerate() {
         if position[i] + 1 != words[word_of[i]].symbols.len() {
             continue;
         }
-        let pre: Vec<f64> = row_times(&w.w1, row, d, ff).iter().zip(w.c1.iter()).map(|(v, b)| v + b).collect();
-        let hidden: Vec<f64> = pre.iter().map(|v| gelu(*v)).collect();
+        row_times_into(&w.w1, row, d, ff, &mut pre);
+        for (value, b) in pre.iter_mut().zip(w.c1.iter()) {
+            *value += b;
+        }
+        for (slot, value) in hidden.iter_mut().zip(pre.iter()) {
+            *slot = gelu(*value);
+        }
         row_times_into(&w.w2, &hidden, ff, d, &mut work_row);
         let back = &work_row;
         for k in 0..d {
@@ -1446,11 +1457,17 @@ fn price_and_grads(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_l
     let mut bits = 0.0f64;
     let mut counted = 0usize;
     let mut dlogits = vec![vec![0.0f64; alphabet]; flat.len()];
+    // **One row of exponentials for the whole walk.** The price is read a position at a time and each position's row is
+    // `alphabet` wide, so a buffer beside the loop is the same sum in the same order with one `Vec` per position taken out
+    // of the step - and the step is taken on every position of the text.
+    let mut exps = vec![0.0f64; alphabet];
     for i in 0..flat.len().saturating_sub(1) {
         let target = flat[i + 1];
         let row = &logits[i];
         let high = row.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
-        let exps: Vec<f64> = row.iter().map(|v| (v - high).exp()).collect();
+        for (a, value) in row.iter().enumerate() {
+            exps[a] = (value - high).exp();
+        }
         let total: f64 = exps.iter().sum();
         bits -= (exps[target] / total).log2();
         counted += 1;
@@ -1583,33 +1600,41 @@ fn price_and_grads(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_l
     }
     // The feed-forward back into the attention's residual: `dy` feeds `w2`, `c2`, `c1`, `w1` and the residual.
     let mut dres = dout.clone();
+    // **The backward's two rows, allocated once for the walk.** `pre` and `hidden` are the forward's own numbers for this
+    // position, recomputed from the residual it kept, and `dh` and `dpre` are the two rows the walk back needs. Four rows
+    // beside the loop instead of four `Vec`s for every position of the text.
+    let mut dh = vec![0.0f64; ff];
+    let mut dpre = vec![0.0f64; ff];
     for i in 0..flat.len() {
         if position[i] + 1 != words[word_of[i]].symbols.len() {
             continue;
         }
-        let pre: Vec<f64> = row_times(&w.w1, &residual[i], d, ff)
-            .iter()
-            .zip(w.c1.iter())
-            .map(|(v, b)| v + b)
-            .collect();
-        let hidden: Vec<f64> = pre.iter().map(|v| gelu(*v)).collect();
+        row_times_into(&w.w1, &residual[i], d, ff, &mut pre);
+        for (value, b) in pre.iter_mut().zip(w.c1.iter()) {
+            *value += b;
+        }
+        for (slot, value) in hidden.iter_mut().zip(pre.iter()) {
+            *slot = gelu(*value);
+        }
         for (a, delta) in dout[i].iter().enumerate() {
             for k in 0..ff {
                 grads.w2[a * ff + k] += delta * hidden[k];
             }
             grads.c2[a] += delta;
         }
-        let dh = row_times_t(&w.w2, &dout[i], ff, d);
-        let dpre: Vec<f64> = dh.iter().zip(pre.iter()).map(|(d, v)| d * gelu_back(*v)).collect();
+        row_times_t_into(&w.w2, &dout[i], ff, d, &mut dh);
+        for ((slot, row), value) in dpre.iter_mut().zip(dh.iter()).zip(pre.iter()) {
+            *slot = *row * gelu_back(*value);
+        }
         for (a, delta) in dpre.iter().enumerate() {
             for k in 0..d {
                 grads.w1[a * d + k] += delta * residual[i][k];
             }
             grads.c1[a] += delta;
         }
-        let dres_row = row_times_t(&w.w1, &dpre, d, ff);
+        row_times_t_into(&w.w1, &dpre, d, ff, &mut work_row);
         for k in 0..d {
-            dres[i][k] += dres_row[k];
+            dres[i][k] += work_row[k];
         }
     }
     // Inside each word. **The gradient of a query, a key and a value is collected per position first**, because with the
