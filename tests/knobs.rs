@@ -96,6 +96,7 @@ fn value_of(key: &str) -> Option<&'static str> {
         "TRAIN_CHARS" => "2048",
         "UNKNOWN" => "0",
         "VOLUME" => "1",
+        "TEMPERATURE" => "1.2",
         "WINDOW" => "2",
         "WR" => "1",
         other => panic!("no value for the key {other}"),
