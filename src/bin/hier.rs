@@ -67,7 +67,7 @@ knobs! {
     "QUANT_SCOPE" => "", "RATE" => "3e-4", "SAVE" => "", "SAY" => "", "SEED" => "11", "SOLVE" => "",
     "FFTOPK" => "0", "LOWRANK" => "", "PRUNE" => "", "BLOCK" => "16", "ALLOCS" => "", "HALLUC" => "", "CONF" => "", "ZEROS" => "", "BOOTS" => "0", "CALIB_CHARS" => "4000", "SOLVE_TARGET" => "", "SOLVE_WORDS" => "20000", "SPAN" => "12", "STEPS" => "0", "TIE" => "0", "TIEAVG" => "",
     "TOPN" => "0", "TRAIN_CHARS" => "4000000", "TRAIN_OUT" => "", "WINDOW" => "8", "TEMPERATURE" => "1.2", "BLOCKS" => "0",
-    "SHARE" => "0", "CONV" => "0", "GATE" => "0", "LEAK" => "0", "CALLS" => "0",
+    "SHARE" => "0", "CONV" => "0", "GATE" => "0", "LEAK" => "0", "CALLS" => "0", "PLASTIC" => "0", "PLASTIC_EVERY" => "word", "PLASTIC_RATE" => "1.0",
 }
 
 /// **A count from the environment, or the value its declaration names.**
@@ -1923,25 +1923,133 @@ fn prune_blocks(field: &mut [f64], block: usize, share: f64) -> usize {
     drop
 }
 
+/// **A linear map that is fitted while the slice is read.** `G` collects `x·xᵀ` and `C` collects `y·xᵀ`, so the map that
+/// predicts `y` from `x` is `G⁻¹ C`, and the prediction a position is priced with is `(C · (G⁻¹ x))`. The inverse is carried
+/// rather than taken: a rank-one addition to `G` is a rank-one subtraction from `G⁻¹` (Sherman-Morrison), which is `d²`
+/// multiplies and one division a step, so the map is exact and the step is cheap.
+///
+/// The map is causal by construction: the contribution at a position is read from `G` and `C` as they stand before that
+/// position's own update, so nothing a position is priced with was learned from it or from anything after it. This is what a
+/// compressor does when it reads, and it is a gain of the slice and not of the walk - the head was trained elsewhere.
+struct Adapter {
+    d: usize,
+    /// `G⁻¹`, carried. It starts at `I / ridge`, which is a prior that the map is small and not a fit to anything.
+    inverse: Vec<f64>,
+    /// `C`, one row a class: `C[a] = sum over the positions so far of y_a · x`.
+    sums: Vec<f64>,
+    updates: usize,
+}
+
+impl Adapter {
+    fn new(d: usize, classes: usize, ridge: f64) -> Adapter {
+        let mut inverse = vec![0.0f64; d * d];
+        for at in 0..d {
+            inverse[at * d + at] = 1.0 / ridge;
+        }
+        Adapter { d, inverse, sums: vec![0.0f64; classes * d], updates: 0 }
+    }
+
+    /// `G⁻¹ x`, the one vector both the prediction and the update need.
+    fn turned(&self, x: &[f64], into: &mut [f64]) {
+        for (a, slot) in into.iter_mut().enumerate() {
+            let mut total = 0.0;
+            for k in 0..self.d {
+                total += self.inverse[a * self.d + k] * x[k];
+            }
+            *slot = total;
+        }
+    }
+
+    /// What the map says the next symbol is, added into the row of scores the price reads.
+    fn add_to(&self, x: &[f64], scores: &mut [f64], turned: &mut [f64], scale: f64) {
+        self.turned(x, turned);
+        for (a, slot) in scores.iter_mut().enumerate() {
+            let row = &self.sums[a * self.d..a * self.d + self.d];
+            let mut total = 0.0;
+            for k in 0..self.d {
+                total += row[k] * turned[k];
+            }
+            *slot += scale * total;
+        }
+    }
+
+    /// `G += x·xᵀ` and `C += y·xᵀ`, with the inverse carried by the same rank-one step.
+    fn update(&mut self, x: &[f64], target: usize, turned: &mut [f64]) {
+        for (k, value) in x.iter().enumerate() {
+            self.sums[target * self.d + k] += value;
+        }
+        self.turned(x, turned);
+        let mut denom = 1.0;
+        for (k, value) in x.iter().enumerate() {
+            denom += value * turned[k];
+        }
+        for a in 0..self.d {
+            let raised = turned[a];
+            for k in 0..self.d {
+                self.inverse[a * self.d + k] -= raised * turned[k] / denom;
+            }
+        }
+        self.updates += 1;
+    }
+}
+
 fn price_stats(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len: usize) -> (f64, usize, f64, f64) {
-    let (logits, _) = forward(w, words, d, alphabet, max_len);
+    let (logits, states) = forward(w, words, d, alphabet, max_len);
     let flat: Vec<usize> = words.iter().flat_map(|word| word.symbols.iter().cloned()).collect();
+    // **The plastic adapter, when it is on.** A linear map from the state the head reads to the next symbol, fitted on the
+    // slice as it is read and never on the position being priced. With `PLASTIC=0` none of this runs and the price is the
+    // one the walk prints.
+    let plastic = number("PLASTIC") > 0;
+    let every_position = std::env::var("PLASTIC_EVERY").map(|v| v == "position").unwrap_or(false);
+    let scale = real("PLASTIC_RATE");
+    let mut adapter = Adapter::new(d, alphabet, 1.0);
+    let mut turned = vec![0.0f64; d];
+    let mut ends = vec![false; flat.len()];
+    if plastic {
+        let mut at = 0usize;
+        for word in words {
+            at += word.symbols.len();
+            if at > 0 && at <= ends.len() {
+                ends[at - 1] = true;
+            }
+        }
+    }
     let mut bits = 0.0f64;
     let mut squares = 0.0f64;
     let mut counted = 0usize;
+    let mut row = vec![0.0f64; alphabet];
     for i in 0..logits.len().saturating_sub(1) {
         let target = flat[i + 1];
-        let row = &logits[i];
+        if plastic {
+            row.copy_from_slice(&logits[i]);
+            adapter.add_to(&states[i], &mut row, &mut turned, scale);
+        }
+        let row: &[f64] = if plastic { &row } else { &logits[i] };
         let high = row.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
         let total: f64 = row.iter().map(|v| (v - high).exp()).sum();
         let at = -(((row[target] - high).exp()) / total).log2();
         bits += at;
         squares += at * at;
         counted += 1;
+        if plastic && (every_position || ends[i]) {
+            adapter.update(&states[i], target, &mut turned);
+        }
     }
     let n = counted.max(1) as f64;
     let mean = bits / n;
     let spread = (squares / n - mean * mean).max(0.0).sqrt();
+    if plastic {
+        // The map costs `d²` for the turn and `classes * d` for the row it is read against, once for the prediction and once
+        // for the update, so the line says what it added rather than what it saved.
+        let each = d * d + alphabet * d;
+        let steps = adapter.updates as f64;
+        let added = steps * 2.0 * each as f64 / n;
+        println!(
+            "PLASTIC|updates {}|every {}|multiplies per position {added:.1}|positions {counted}|bits per symbol {mean:.4}|spread {spread:.4}|a linear map fitted on the slice as it is read|measured",
+            adapter.updates,
+            if every_position { "position" } else { "word" }
+        );
+    }
     (bits, counted, mean, spread)
 }
 
