@@ -1904,6 +1904,55 @@ fn halluc() {
         // price, so the spread of `ece` and `bits` is the spread over positions: `BOOTS` resamples of the positions with
         // replacement, each one a whole calibration curve.
         let boots: usize = std::env::var("BOOTS").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+        // **The error of a measure over a contiguous text is the error between its blocks.** Positions in one text are
+        // not independent draws: the gap measured over 7,999 positions puts base at 0.0276 and temperature 1.2 at 0.0458,
+        // and the second half alone puts them at 0.0377 and 0.0254, the other way round. A bootstrap inside one set of
+        // positions cannot see that, so the spread printed is the spread between eight contiguous blocks.
+        let block_note = {
+            let measure = |slice: &[(f64, f64, f64)]| -> (f64, f64) {
+                let bins = 10usize;
+                let mut conf = vec![0.0f64; bins];
+                let mut acc = vec![0.0f64; bins];
+                let mut n = vec![0.0f64; bins];
+                let (mut bits, mut places) = (0.0f64, 0.0f64);
+                for (p, hit, cost) in slice {
+                    bits += cost;
+                    let bin = ((p * bins as f64) as usize).min(bins - 1);
+                    conf[bin] += p;
+                    acc[bin] += hit;
+                    n[bin] += 1.0;
+                    places += 1.0;
+                }
+                let mut ece = 0.0;
+                for bin in 0..bins {
+                    if n[bin] > 0.0 {
+                        ece += (n[bin] / places) * (conf[bin] / n[bin] - acc[bin] / n[bin]).abs();
+                    }
+                }
+                (ece, bits / places.max(1.0))
+            };
+            let spread = |values: &Vec<f64>| -> f64 {
+                let mean: f64 = values.iter().sum::<f64>() / values.len() as f64;
+                (values.iter().map(|v| (v - mean) * (v - mean)).sum::<f64>() / (values.len() as f64 - 1.0)).sqrt()
+            };
+            let blocks = 8usize;
+            let mut eces = Vec::new();
+            let mut bitss = Vec::new();
+            for block in 0..blocks {
+                let from = kept.len() * block / blocks;
+                let to = kept.len() * (block + 1) / blocks;
+                if to > from {
+                    let (ece, bits) = measure(&kept[from..to]);
+                    eces.push(ece);
+                    bitss.push(bits);
+                }
+            }
+            if eces.len() > 1 {
+                format!("blocks {blocks}|ece +- {:.4}|bits +- {:.4}", spread(&eces), spread(&bitss))
+            } else {
+                String::from("blocks -")
+            }
+        };
         let (mut ece_spread, mut bits_spread, mut accuracy_spread) = (0.0f64, 0.0f64, 0.0f64);
         if boots > 1 && !kept.is_empty() {
             let mut eces = Vec::new();
@@ -1995,7 +2044,7 @@ fn halluc() {
             );
         }
         println!(
-            "HALLUC|{label}|{scaled_note}|seed tv {:.4}|agree {:.4}|copy5 {:.4} against {:.4}|copy10 {:.4} against {:.4}|ece {:.4} +- {:.4}|accuracy {:.4} +- {:.4}|confidence {:.4}|bits {:.4} +- {:.4}|positions {positions:.0}|measured",
+            "HALLUC|{label}|{scaled_note}|{block_note}|seed tv {:.4}|agree {:.4}|copy5 {:.4} against {:.4}|copy10 {:.4} against {:.4}|ece {:.4} +- {:.4}|accuracy {:.4} +- {:.4}|confidence {:.4}|bits {:.4} +- {:.4}|positions {positions:.0}|measured",
             tv / pairs.max(1.0),
             agree / places.max(1.0),
             copy[0],
