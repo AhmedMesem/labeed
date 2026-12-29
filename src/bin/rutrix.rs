@@ -19,6 +19,8 @@
 
 
 
+pub use rutrix::compute;
+
 mod representation {
 //! The encoder and the decoder: a symbol to its six numbers, and the six numbers back to the symbol.
 
