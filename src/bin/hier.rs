@@ -920,7 +920,90 @@ fn solve_head(w: &mut Weights, words: &[Word], d: usize, alphabet: usize, max_le
     (count, began.elapsed().as_secs_f64())
 }
 
+
+/// **The model says something.** The prompt comes from stdin, the alphabet comes from the corpus the run names, and the walk
+/// comes from the file `SAVE` wrote. Each step reads the text so far through both levels, takes the row the head gives at the
+/// last position, and draws one symbol from it with the run's own seed, so the same prompt and the same seed say the same
+/// thing twice. The sampling is a plain cumulative draw over the softmax; nothing is smoothed and nothing is hidden.
+fn talk() {
+    let corpus_path = std::env::var("CORPUS").unwrap_or_else(|_| "corpus/train.txt".to_string());
+    let state_path = std::env::var("LOAD").unwrap_or_default();
+    let say: usize = std::env::var("SAY").ok().and_then(|v| v.parse().ok()).unwrap_or(120);
+    let d = number("D", 20);
+    let max_len = number("MAXLEN", 36);
+    let seed = number("SEED", 11) as u64;
+    let take = number("TRAIN_CHARS", 4000000);
+    let text: String = std::fs::read_to_string(&corpus_path).unwrap_or_else(|e| {
+        eprintln!("{corpus_path}: {e}");
+        std::process::exit(2);
+    });
+    let text: String = if take > 0 { text.chars().take(take).collect() } else { text };
+    let mut symbols: Vec<char> = Vec::new();
+    for character in text.chars() {
+        if !symbols.contains(&character) {
+            symbols.push(character);
+        }
+    }
+    let unknown = symbols.len();
+    symbols.push('\u{fffd}');
+    let alphabet = symbols.len();
+    let space = symbols.iter().position(|c| *c == ' ').unwrap_or(0);
+    let code = |c: char| symbols.iter().position(|s| *s == c).unwrap_or(unknown);
+    let mut w = Weights::zeros(alphabet, d, max_len);
+    w.bound = {
+        let area = alphabet as f64 * 3f64.sqrt() / 2.0;
+        let radius = (area / std::f64::consts::PI).sqrt();
+        let extent = (2.0 * radius).ceil() as i64;
+        if extent % 2 == 0 { extent.max(2) } else { (extent + 1).max(2) }
+    };
+    if !state_path.is_empty() {
+        match load_weights(&state_path, &mut w) {
+            Ok(()) => println!("LOAD|{state_path}|the walk read back|measured"),
+            Err(reason) => {
+                eprintln!("LOAD|{state_path}: {reason}");
+                std::process::exit(2);
+            }
+        }
+    } else {
+        eprintln!("LOAD is not set: there is no walk to speak from");
+        std::process::exit(2);
+    }
+    let mut prompt = String::new();
+    if std::io::Read::read_to_string(&mut std::io::stdin(), &mut prompt).is_err() {
+        return;
+    }
+    let mut said: String = prompt.chars().collect();
+    for step in 0..say {
+        let codes: Vec<usize> = said.chars().map(code).collect();
+        let words = segment(&codes, space, max_len);
+        let (logits, _) = forward(&w, &words, d, alphabet, max_len);
+        let row = match logits.last() {
+            Some(row) => row,
+            None => break,
+        };
+        let high = row.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+        let exps: Vec<f64> = row.iter().map(|v| (v - high).exp()).collect();
+        let total: f64 = exps.iter().sum();
+        let draw = (spark(seed, 9000 + step as u64, 0) + 1.0) / 2.0;
+        let mut running = 0.0;
+        let mut chosen = 0usize;
+        for (index, value) in exps.iter().enumerate() {
+            running += value / total;
+            if running >= draw {
+                chosen = index;
+                break;
+            }
+        }
+        said.push(symbols[chosen]);
+    }
+    println!("SAID|{said}");
+}
+
 fn main() {
+    if std::env::args().any(|arg| arg == "talk") {
+        talk();
+        return;
+    }
     let d = number("D", 16);
     let max_len = number("MAXLEN", 36);
     let steps = number("STEPS", 0);
