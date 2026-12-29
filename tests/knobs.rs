@@ -14,11 +14,11 @@ const SOURCE: &str = "src/bin/hier.rs";
 /// out of here fails the first test below. It lives beside the test and not in the binary because a list nothing in the
 /// run reads is a list the run would carry for the compiler to warn about; the check is the same either way, and the
 /// first test is what keeps the two in step.
-const KNOBS: [&str; 34] = [
+const KNOBS: [&str; 35] = [
     "CHARMASK", "CORPUS", "CUT", "D", "EVAL", "EVAL_AT", "EVAL_CHARS", "EVAL_OUT", "FF", "GRADCHECK", "INPUT", "JEPA",
     "JEPA_DIST", "JEPA_RATIO", "JEPA_SHUFFLE", "LOAD", "RESUME",
     "MAXLEN", "PAIRS", "PERTURB", "PROBE", "RATE", "SAVE", "SAY", "SEED", "SOLVE", "SOLVE_TARGET", "SOLVE_WORDS", "SPAN",
-    "STEPS", "TOPN", "TRAIN_CHARS", "TRAIN_OUT", "WINDOW",
+    "STEPS", "TOPN", "TRAIN_CHARS", "TRAIN_OUT", "UNKNOWN", "WINDOW",
 ];
 
 /// The list above, as a set.
@@ -79,6 +79,7 @@ fn value_of(key: &str) -> Option<&'static str> {
         "SPAN" => "2",
         "STEPS" => "2",
         "TRAIN_CHARS" => "2048",
+        "UNKNOWN" => "0",
         "WINDOW" => "2",
         other => panic!("no value for the key {other}"),
     })
