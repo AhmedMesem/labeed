@@ -65,7 +65,7 @@ knobs! {
     "FOLD" => "0", "PLACEOFF" => "0", "CODEPLACE" => "0", "CODE5" => "0", "EVAL_CHARS" => "20000", "EVAL_OUT" => "", "FF" => "128", "FFSTAT" => "0", "GRADCHECK" => "", "GROUND_D" => "20", "INPUT" => "", "LAMBDA" => "0.0", "LOAD" => "",
     "MAXLEN" => "36", "UNKNOWN" => "1", "JEPA" => "0", "JEPA_DIST" => "", "JEPA_SHUFFLE" => "0", "LYAP" => "", "RESUME" => "", "VOLUME" => "", "JEPA_RATIO" => "0.10", "WR" => "0", "DESTINY_T" => "0.01", "PAIRS" => "", "PERTURB" => "", "PERTURB_IN" => "", "PROBE" => "", "QUANT" => "8", "QUANT_GRAN" => "",
     "QUANT_SCOPE" => "", "RATE" => "3e-4", "SAVE" => "", "SAY" => "", "SEED" => "11", "SOLVE" => "",
-    "FFTOPK" => "0", "LOWRANK" => "", "PRUNE" => "", "BLOCK" => "16", "ALLOCS" => "", "HALLUC" => "", "CONF" => "", "ZEROS" => "", "BOOTS" => "0", "CALIB_CHARS" => "4000", "SOLVE_TARGET" => "", "SOLVE_WORDS" => "20000", "SPAN" => "12", "STEPS" => "0", "TIE" => "0", "TIEAVG" => "",
+    "LOWRANK" => "", "PRUNE" => "", "BLOCK" => "16", "ALLOCS" => "", "HALLUC" => "", "CONF" => "", "ZEROS" => "", "BOOTS" => "0", "CALIB_CHARS" => "4000", "SOLVE_TARGET" => "", "SOLVE_WORDS" => "20000", "SPAN" => "12", "STEPS" => "0", "TIE" => "0", "TIEAVG" => "",
     "TOPN" => "0", "TRAIN_CHARS" => "4000000", "TRAIN_OUT" => "", "WINDOW" => "8", "TEMPERATURE" => "1.2", "BLOCKS" => "0",
     "SHARE" => "0", "CONV" => "0", "GATE" => "0", "LEAK" => "0", "CALLS" => "0", "AGREE" => "0",
 }
@@ -1041,15 +1041,7 @@ fn forward(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len: usiz
                 *value += b;
             }
         }
-        let mut hidden: Vec<f64> = pre.iter().map(|value| gelu(*value)).collect();
-        // **The tool main carries, on the block's own rows.** `FFTOPK` keeps a row's `k` largest units by absolute value
-        // and zeroes the rest, and the rows here are one per word's last character, so the tool reads a row at a time.
-        let k = number("FFTOPK");
-        if k > 0 && k < ff {
-            for row in hidden.chunks_mut(ff) {
-                top_units(row, k);
-            }
-        }
+        let hidden: Vec<f64> = pre.iter().map(|value| gelu(*value)).collect();
         if counting_zeros() {
             for value in &pre {
                 if *value <= 0.0 {
@@ -1865,17 +1857,6 @@ fn block_spread(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len:
     let low = means.iter().cloned().fold(f64::INFINITY, f64::min);
     let high = means.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
     (means, var.sqrt(), high - low, var.sqrt() / k.sqrt())
-}
-
-fn top_units(hidden: &mut [f64], k: usize) {
-    if k == 0 || k >= hidden.len() {
-        return;
-    }
-    let mut order: Vec<usize> = (0..hidden.len()).collect();
-    order.sort_by(|a, b| hidden[*b].abs().partial_cmp(&hidden[*a].abs()).expect("no NaN in an activation"));
-    for &at in &order[k..] {
-        hidden[at] = 0.0;
-    }
 }
 
 fn truncated(matrix: &[f64], rows: usize, cols: usize, r: usize) -> Vec<f64> {
@@ -3151,6 +3132,19 @@ fn main() {
     let d = number("D");
     let max_len = number("MAXLEN");
     let steps = number("STEPS");
+    // **A probe does not train.** `TOPN` cuts an attention row to its `n` largest weights, and which `n` those are is a
+    // choice and not a function of the weights: the price of a run that sets it measures how many positions the model
+    // reads, which is what the knob is for. A walk that descended on it would descend on a function whose kept set moves
+    // under the gradient, so the run is refused rather than priced, and a probe's number can never be filed as a trained
+    // one. Refused and not labelled, because a word in a line of output is not a wall.
+    if number("TOPN") > 0 && steps > 0 {
+        eprintln!(
+            "TOPN {} with STEPS {}: the top-n cut is a probe and a probe does not train, so the run is refused",
+            number("TOPN"),
+            steps
+        );
+        std::process::exit(2);
+    }
     let rate = real("RATE");
     let seed = number("SEED") as u64;
     let window = number("WINDOW").max(2);
