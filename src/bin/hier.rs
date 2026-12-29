@@ -48,7 +48,7 @@ knobs! {
     "MAXLEN" => "36", "UNKNOWN" => "1", "JEPA" => "0", "JEPA_DIST" => "", "JEPA_SHUFFLE" => "0", "LYAP" => "", "RESUME" => "", "VOLUME" => "", "JEPA_RATIO" => "0.10", "WR" => "0", "DESTINY_T" => "0.01", "PAIRS" => "", "PERTURB" => "", "PERTURB_IN" => "", "PROBE" => "", "QUANT" => "8", "QUANT_GRAN" => "",
     "QUANT_SCOPE" => "", "RATE" => "3e-4", "SAVE" => "", "SAY" => "", "SEED" => "11", "SOLVE" => "",
     "ALLOCS" => "", "HALLUC" => "", "CONF" => "", "ZEROS" => "", "BOOTS" => "0", "CALIB_CHARS" => "4000", "SOLVE_TARGET" => "", "SOLVE_WORDS" => "20000", "SPAN" => "12", "STEPS" => "0", "TIE" => "0", "TIEAVG" => "",
-    "TOPN" => "0", "TRAIN_CHARS" => "4000000", "TRAIN_OUT" => "", "WINDOW" => "8", "TEMPERATURE" => "1.2",
+    "TOPN" => "0", "TRAIN_CHARS" => "4000000", "TRAIN_OUT" => "", "WINDOW" => "8", "TEMPERATURE" => "1.2", "BLOCKS" => "0",
 }
 
 /// **A count from the environment, or the value its declaration names.**
@@ -1138,6 +1138,40 @@ fn price(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len: usize)
 /// **The price with its spread.** A single number cannot say whether it came from one measurement or from many, so this
 /// carries the mean and the standard deviation over the positions it read and the count of them: a line that prints them
 /// cannot be mistaken for an average it is not.
+/// **The price cut into blocks.** The slice is walked once and the bits each block of equal length costs are read: the
+/// spread of those block means is the error the whole slice's mean carries, taken from the text's own order and from
+/// nothing resampled. Two arms whose difference is smaller than this spread have not been told apart by the ground.
+fn block_spread(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len: usize, blocks: usize) -> (Vec<f64>, f64, f64, f64) {
+    let (logits, _) = forward(w, words, d, alphabet, max_len);
+    let flat: Vec<usize> = words.iter().flat_map(|word| word.symbols.iter().cloned()).collect();
+    let n = logits.len().saturating_sub(1);
+    let mut per = vec![0.0f64; n];
+    for (i, slot) in per.iter_mut().enumerate() {
+        let target = flat[i + 1];
+        let row = &logits[i];
+        let high = row.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+        let total: f64 = row.iter().map(|v| (v - high).exp()).sum();
+        *slot = -(((row[target] - high).exp()) / total).log2();
+    }
+    let size = (n / blocks.max(1)).max(1);
+    let mut means: Vec<f64> = Vec::new();
+    let mut at = 0usize;
+    while at < n {
+        let end = (at + size).min(n);
+        if end == at {
+            break;
+        }
+        means.push(per[at..end].iter().sum::<f64>() / (end - at) as f64);
+        at = end;
+    }
+    let k = means.len().max(1) as f64;
+    let mean = means.iter().sum::<f64>() / k;
+    let var = means.iter().map(|m| (m - mean) * (m - mean)).sum::<f64>() / k;
+    let low = means.iter().cloned().fold(f64::INFINITY, f64::min);
+    let high = means.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+    (means, var.sqrt(), high - low, var.sqrt() / k.sqrt())
+}
+
 fn price_stats(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len: usize) -> (f64, usize, f64, f64) {
     let (logits, _) = forward(w, words, d, alphabet, max_len);
     let flat: Vec<usize> = words.iter().flat_map(|word| word.symbols.iter().cloned()).collect();
@@ -2808,6 +2842,19 @@ fn main() {
         mean,
         began.elapsed().as_secs_f64()
     );
+    // **The error the mean carries, from the text's own blocks.** Blocks of equal length over the price's slice, each one's
+    // own bits per position, and the spread of those numbers. It is not a bootstrap: nothing is resampled.
+    let blocks = number("BLOCKS");
+    if blocks > 0 {
+        let (means, spread_of_means, range, error) = block_spread(&w, &eval_words, d, alphabet, max_len, blocks);
+        println!(
+            "BLOCKS|n {}|spread of block means {spread_of_means:.4}|range {range:.4}|standard error {error:.5}|measured",
+            means.len()
+        );
+        // **The blocks themselves**, so a difference between two arms is read block by block and not only on the mean.
+        let listed: Vec<String> = means.iter().map(|m| format!("{m:.4}")).collect();
+        println!("BLOCKMEANS|{}|measured", listed.join(","));
+    }
     println!(
         "LOSS|H {mean:.4}|N {counted}|V {live}|V active {active}|8V {}|8V active {}|L {:.1} bits|L active {:.1} bits|L per position {:.4}|L active per position {:.4}|measured",
         8 * live,
