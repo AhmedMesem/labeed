@@ -628,6 +628,45 @@ impl Grads {
         out
     }
 
+    fn fields_mut(&mut self) -> Vec<&mut Vec<f64>> {
+        let mut out = vec![
+            &mut self.pw1,
+            &mut self.pc1,
+            &mut self.pw2,
+            &mut self.pc2,
+            &mut self.head,
+            &mut self.gf,
+            &mut self.bf,
+        ];
+        for l in &mut self.block {
+            out.extend([
+                &mut l.wq, &mut l.wk, &mut l.wv, &mut l.wo, &mut l.g1, &mut l.b1, &mut l.w1, &mut l.c1,
+                &mut l.w2, &mut l.c2, &mut l.g2, &mut l.b2,
+            ]);
+        }
+        out
+    }
+
+    /// **The gradients of several sequences added into one.** A step that reads `BATCH` windows and takes one update
+    /// needs the sum of their gradients and not each of them applied in turn: applied in turn the batch would be `BATCH`
+    /// steps at `BATCH` times the rate. The sum is taken here, outside every calculation `loss_and_grads` makes, so one
+    /// sequence's gradient is the same number it was before the batch existed.
+    fn add(&mut self, other: &Grads) {
+        for (mine, theirs) in self.fields_mut().iter_mut().zip(other.fields()) {
+            for (a, b) in mine.iter_mut().zip(theirs.iter()) {
+                *a += *b;
+            }
+        }
+    }
+
+    fn scale(&mut self, by: f64) {
+        for field in self.fields_mut() {
+            for value in field.iter_mut() {
+                *value *= by;
+            }
+        }
+    }
+
     fn norm(&self) -> f64 {
         self.fields()
             .iter()
@@ -1467,15 +1506,27 @@ pub fn run() {
         );
         std::process::exit(2);
     }
+    // **A step can read more than one window.** Every step read one window of `SEQ` symbols, so twenty-one thousand steps
+    // read 1.34 million symbols of a text of 9.8 million and the walk never saw most of it. `BATCH` windows are read at
+    // different places, their gradients are added and divided by the count, and one update is taken: the update a single
+    // window would take, averaged over the windows instead of following the last one.
+    let batch = number("BATCH", 1).max(1);
     while step < steps {
-        if start + seq + 1 >= train_codes.len() {
-            start = 0;
+        let mut summed = Grads::zeros(&model);
+        let mut read = 0usize;
+        for _ in 0..batch {
+            if start + seq + 1 >= train_codes.len() {
+                start = 0;
+            }
+            let codes = &train_codes[start..start + seq + 1];
+            let (_, _, g) = loss_and_grads(&model, codes);
+            summed.add(&g);
+            start += seq;
+            read += 1;
         }
-        let codes = &train_codes[start..start + seq + 1];
-        let (_, _, g) = loss_and_grads(&model, codes);
-        adam.walk(&mut model, &g, clip);
+        summed.scale(1.0 / read.max(1) as f64);
+        adam.walk(&mut model, &summed, clip);
         step += 1;
-        start += seq;
         if eval_every > 0 && step.is_multiple_of(eval_every) {
             let (bits, positions, _) = price(&model, &eval_codes[..slice], sample, true);
             let (seen_bits, seen_positions, _) = price(&model, &seen, sample, true);
@@ -1483,7 +1534,7 @@ pub fn run() {
                 "AT|step {step}|bits per symbol {}|train bits per symbol {}|positions {positions} and {seen_positions}|gradient norm {:.6e}|measured",
                 per_position(bits, positions),
                 per_position(seen_bits, seen_positions),
-                g.norm()
+                summed.norm()
             );
         }
     }
