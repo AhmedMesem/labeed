@@ -95,29 +95,52 @@ fn squeeze(text: &str, alphabet: Alphabet) -> String {
     out
 }
 
-/// **A shuffle the seed decides and nothing else does.** xorshift64*: the same seed has to give the same ground on every
-/// machine and in every run, because the point of the shuffle is that where a sentence sits in the file cannot choose its
-/// side of the cut. A clock or a system seed would make the ground a different ground on the next run and no number taken
-/// on it comparable to the one before.
-struct Draw(u64, bool);
+/// **A shuffle the seed decides and nothing else does.** xorshift64*, the shifts 12, 25, 27 and the final multiply, with
+/// the seed set into the state: the same seed has to give the same ground on every machine and in every run, because the
+/// point of the shuffle is that where a sentence sits in the file cannot choose its side of the cut. A clock or a system
+/// seed would make the ground a different ground on the next run and no number taken on it comparable to the one before.
+///
+/// **This one is the identity of the ground already published**, so it stays even though another implementation uses a
+/// different generator: the shas on main were taken with it, and changing it would change the ground under numbers that
+/// have already been quoted.
+struct Draw(u64);
 
 impl Draw {
-    /// **A draw from the state, in the xorshift64* form.** `DRAW=plain` is the same shifts without the final
-    /// multiply, which is the older xorshift64: the two are the same order and a different sequence, so a ground built
-    /// by another implementation can be told apart from one built by this one by its sha alone.
+    fn seeded(seed: u64) -> Draw {
+        Draw(seed | 1)
+    }
+
     fn next(&mut self) -> u64 {
         self.0 ^= self.0 >> 12;
         self.0 ^= self.0 << 25;
         self.0 ^= self.0 >> 27;
-        if self.1 {
-            self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
-        } else {
-            self.0
-        }
+        self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
     }
 
     /// A number below `bound`. The modulo's small bias over a range this wide is far under the one line the cut moves by
     /// when the seed changes, so it is not a bias the ground carries.
+    fn below(&mut self, bound: usize) -> usize {
+        (self.next() % bound as u64) as usize
+    }
+}
+
+/// **The generator another implementation writes the split with**: xorshift on the shifts 13, 7 and 17, no constant
+/// multiply, the state is the output, and the seed goes into the state as `seed | 1`. It is kept apart from `Draw`
+/// because the two give different orders from the same seed and a ground is its sha, not its seed.
+struct Rng(u64);
+
+impl Rng {
+    fn seeded(seed: u64) -> Rng {
+        Rng(seed | 1)
+    }
+
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 >> 13;
+        self.0 ^= self.0 << 7;
+        self.0 ^= self.0 >> 17;
+        self.0
+    }
+
     fn below(&mut self, bound: usize) -> usize {
         (self.next() % bound as u64) as usize
     }
@@ -128,7 +151,7 @@ impl Draw {
 /// the difference between a price that says how the walk generalises and one that says how well it read the last pages.
 fn split(lines: Vec<String>, seed: u64, eval_chars: usize) -> (String, String, usize, usize) {
     let mut lines = lines;
-    let mut draw = Draw(seed | 1, true);
+    let mut draw = Draw::seeded(seed);
     for at in (1..lines.len()).rev() {
         let other = draw.below(at + 1);
         lines.swap(at, other);
@@ -201,14 +224,13 @@ fn main() {
             };
             let seed: u64 = seed.parse().unwrap_or(11);
             let cut: usize = cut.parse().unwrap_or(90);
-            let star = std::env::var("DRAW").map(|v| v != "plain").unwrap_or(true);
             for path in &args[4..] {
                 let text = std::fs::read_to_string(path).unwrap_or_else(|e| {
                     eprintln!("{path}: {e}");
                     std::process::exit(2);
                 });
-                let mut docs: Vec<&str> = text.lines().filter(|line| !line.is_empty()).collect();
-                let mut draw = Draw(if seed == 0 { 1 } else { seed }, star);
+                let mut docs: Vec<&str> = text.lines().map(str::trim).filter(|line| !line.is_empty()).collect();
+                let mut draw = Rng::seeded(seed);
                 for at in (1..docs.len()).rev() {
                     let other = draw.below(at + 1);
                     docs.swap(at, other);
@@ -221,19 +243,17 @@ fn main() {
                     .unwrap_or_else(|| "source".to_string());
                 let written = |docs: &[&str]| {
                     let mut out = String::new();
-                    for (at, doc) in docs.iter().enumerate() {
-                        if at > 0 {
-                            out.push('\n');
-                        }
+                    for doc in docs {
                         out.push_str(doc);
+                        out.push('\n');
                     }
                     out
                 };
                 let train_text = written(train);
                 let eval_text = written(eval);
-                for (side, body, count, letters) in [
-                    ("train", &train_text, train.len(), train.iter().map(|doc| doc.chars().count()).sum::<usize>()),
-                    ("eval", &eval_text, eval.len(), eval.iter().map(|doc| doc.chars().count()).sum::<usize>()),
+                for (side, body, count) in [
+                    ("train", &train_text, train.len()),
+                    ("eval", &eval_text, eval.len()),
                 ] {
                     let out_path = format!("{out_dir}/{stem}-{side}.txt");
                     std::fs::write(&out_path, body).unwrap_or_else(|e| {
@@ -241,7 +261,8 @@ fn main() {
                         std::process::exit(2);
                     });
                     println!(
-                        "SOURCE|{stem}|{side}|{count} documents|{letters} characters|sha {}|seed {seed}|cut {cut}|measured",
+                        "SOURCE|{stem}|{side}|{count} documents|{} characters|sha {}|seed {seed}|cut {cut}|measured",
+                        body.chars().count(),
                         sha256(body.as_bytes())
                     );
                 }
