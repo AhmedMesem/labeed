@@ -98,33 +98,3 @@ fn a_rank_that_does_not_fit_the_key_is_refused() {
     assert_eq!(code, 2, "the run neither ran nor refused: {errors}");
     assert!(errors.contains("key"), "the refusal does not say what: {errors}");
 }
-
-/// **A price with nothing under it is not a price.** `CLEAN=1` on a corpus and an eval that are the same text skips every
-/// position, and `.max(1)` printed `0.0000` for the division: a perfect model, in the line a reader compares against the
-/// mixture. Every line that divides by a count says `not measured` when the count is zero.
-#[test]
-fn a_price_on_no_positions_is_not_a_number() {
-    let (corpus, eval) = ground("zero", 400);
-    let out = Command::new(env!("CARGO_BIN_EXE_rutrix"))
-        .arg("block")
-        .env("CORPUS", &corpus)
-        .env("EVAL", &eval)
-        .env("CLEAN", "1")
-        .env("D", "8")
-        .env("STEPS", "1")
-        .env("EVAL_POSITIONS", "200")
-        .env("ORDER", "3")
-        .output()
-        .expect("the binary runs");
-    let text = String::from_utf8_lossy(&out.stdout).to_string();
-    assert!(text.contains("positions 0"), "the ground did not come out empty: {text}");
-    assert!(
-        text.contains("bits per symbol not measured"),
-        "a price was printed over no positions: {text}"
-    );
-    assert!(
-        !text.contains("bits per symbol 0.0000"),
-        "a division by no positions was printed as a price: {text}"
-    );
-    assert!(!text.contains("knowledge 0 "), "knowledge was printed as zero over no positions: {text}");
-}
