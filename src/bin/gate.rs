@@ -33,13 +33,66 @@ fn given(name: &str) -> Option<f64> {
     std::env::var(name).ok().and_then(|value| value.parse().ok())
 }
 
-/// One change: what it does to the price, to the weights and to the work, with the error on the price.
+/// One change: what it does to the price, to the weights and to the work, with the error on the price, and the shape of
+/// the arm that produced it. `from` and `to` are two step counts the arm was read at, `span` and `window` are the two
+/// numbers a context claim is made of, and `tools` are the tools two grounds were built with.
 struct Change {
     name: String,
     dh: f64,
     sigma: f64,
     dv: f64,
     dt: f64,
+    from: Option<f64>,
+    to: Option<f64>,
+    span: Option<f64>,
+    window: Option<f64>,
+    tools: Vec<String>,
+}
+
+/// **The `ΔH` a change has to beat.** The gate accepts when `n·(ΔH + σ) + 8·ΔV + c·ΔT·n < −σ·n`, and every term except
+/// the first is known before the arm is run, so the bar on `ΔH` is `−2σ − (8·ΔV + c·ΔT·n)/n`. A change whose `ΔH` is not
+/// under its bar is a measurement to make, not a decision to take.
+fn bar(change: &Change, n: f64, c: f64, sigma: f64) -> f64 {
+    -2.0 * sigma - (8.0 * change.dv + c * change.dt * n) / n
+}
+
+/// **The three laws a verdict is read through, before the arithmetic.** A verdict that ignores the shape of the arm is a
+/// number about an experiment nobody ran: a "more steps" arm whose slope is under the ground's floor has stopped, a
+/// context claim that leaves `WINDOW` where it was cannot have moved the context, and two tools are two grounds.
+fn judged(change: &Change, answer: &Answer, floor: f64, run_window: Option<f64>) -> &'static str {
+    if change.tools.len() > 1 && change.tools.windows(2).any(|pair| pair[0] != pair[1]) {
+        return "two-tools";
+    }
+    if change.span.is_some() || change.window.is_some() {
+        let moved = matches!((change.window, run_window), (Some(claimed), Some(run)) if (claimed - run).abs() > f64::EPSILON);
+        if !moved {
+            return "zero-by-construction";
+        }
+    }
+    if let (Some(from), Some(to)) = (change.from, change.to) {
+        if to > from {
+            let slope = change.dh / ((to - from) / 100_000.0);
+            if slope.abs() < floor {
+                return "stopped";
+            }
+        }
+    }
+    if answer.worst < answer.limit { "accepted" } else { "rejected" }
+}
+
+/// The `key=value` fields a line may carry after its four numbers.
+fn extra(change: &mut Change, fields: &[&str]) {
+    for field in fields {
+        let Some((key, value)) = field.split_once('=') else { continue };
+        match key {
+            "from" => change.from = value.parse().ok(),
+            "to" => change.to = value.parse().ok(),
+            "span" => change.span = value.parse().ok(),
+            "window" => change.window = value.parse().ok(),
+            "tool" => change.tools.push(value.to_string()),
+            _ => {}
+        }
+    }
 }
 
 /// What one change does to `J`, read both ways: `point` is the change itself and `worst` is the change plus its error.
@@ -77,7 +130,7 @@ fn ranked(path: &str, n: f64, c: f64, floor: f64) {
             std::process::exit(2);
         }
     };
-    let mut numbered: Vec<(String, Answer)> = Vec::new();
+    let mut numbered: Vec<(String, Change, Answer)> = Vec::new();
     let mut unnumbered: Vec<String> = Vec::new();
     for line in text.lines() {
         let line = line.trim();
@@ -90,30 +143,42 @@ fn ranked(path: &str, n: f64, c: f64, floor: f64) {
             continue;
         }
         let parsed: Option<Vec<f64>> = fields[1..5].iter().map(|value| value.parse().ok()).collect();
-        let Some(values) = parsed else {
+        // **A number that is not a number is no number.** `nan` parses as a float and would be sorted and compared as
+        // one, so a line carrying it is read as a claim with nothing measured rather than as a claim with an error.
+        let Some(values) = parsed.filter(|values: &Vec<f64>| values.iter().all(|value| value.is_finite())) else {
             unnumbered.push(fields[0].to_string());
             continue;
         };
-        let change = Change {
+        let mut change = Change {
             name: fields[0].to_string(),
             dh: values[0],
             sigma: values[1],
             dv: values[2],
             dt: values[3],
+            from: None,
+            to: None,
+            span: None,
+            window: None,
+            tools: Vec::new(),
         };
-        numbered.push((change.name.clone(), answer(&change, n, c, floor)));
+        extra(&mut change, &fields[5..]);
+        let verdict = answer(&change, n, c, floor);
+        numbered.push((change.name.clone(), change, verdict));
     }
     // The biggest gain first: the change that moves `J` furthest down is the one to try first.
-    numbered.sort_by(|a, b| a.1.point.partial_cmp(&b.1.point).expect("no NaN in a sum of numbers"));
-    for (at, (name, answer)) in numbered.iter().enumerate() {
-        let verdict = if answer.worst < answer.limit { "accepted" } else { "rejected" };
+    numbered.sort_by(|a, b| a.2.point.partial_cmp(&b.2.point).expect("no NaN in a sum of numbers"));
+    let run_window = given("WINDOW");
+    for (at, (name, change, answer)) in numbered.iter().enumerate() {
+        let sigma = change.sigma.max(floor);
+        let verdict = judged(change, answer, floor, run_window);
         println!(
-            "RANK|{}|{name}|dJ {:.1}|worst {:.1}|limit {:.1}|verdict {verdict}|dominant {}|measured",
+            "RANK|{}|{name}|dJ {:.1}|worst {:.1}|limit {:.1}|verdict {verdict}|dominant {}|bar dh {:.4}|measured",
             at + 1,
             answer.point,
             answer.worst,
             answer.limit,
-            answer.dominant
+            answer.dominant,
+            bar(change, n, c, sigma)
         );
     }
     for name in &unnumbered {
@@ -155,9 +220,23 @@ fn main() {
         return;
     }
 
-    let change = Change { name: String::new(), dh, sigma, dv, dt };
+    let mut change = Change {
+        name: String::new(),
+        dh,
+        sigma,
+        dv,
+        dt,
+        from: None,
+        to: None,
+        span: None,
+        window: None,
+        tools: Vec::new(),
+    };
+    let extra_fields: Vec<String> = std::env::var("SHAPE").map(|v| v.split_whitespace().map(|s| s.to_string()).collect()).unwrap_or_default();
+    let borrowed: Vec<&str> = extra_fields.iter().map(String::as_str).collect();
+    extra(&mut change, &borrowed);
     let answer = answer(&change, n, c, floor);
-    let verdict = if answer.worst < answer.limit { "accepted" } else { "rejected" };
+    let verdict = judged(&change, &answer, floor, given("WINDOW"));
     let measured = if std::env::var("ASSUMED").is_ok() { "assumed" } else { "measured" };
     println!(
         "GATE|worst {:.2}|limit {:.2}|verdict {verdict}|dominant {}|{measured}",
