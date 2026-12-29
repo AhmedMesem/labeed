@@ -49,6 +49,10 @@ struct Weights {
     wv1: Vec<f64>,
     wo1: Vec<f64>,
     wc: Vec<f64>,
+    w1: Vec<f64>,
+    c1: Vec<f64>,
+    w2: Vec<f64>,
+    c2: Vec<f64>,
     wq2: Vec<f64>,
     wk2: Vec<f64>,
     wv2: Vec<f64>,
@@ -58,6 +62,7 @@ struct Weights {
 
 impl Weights {
     fn zeros(alphabet: usize, d: usize, max_len: usize) -> Weights {
+        let ff = number("FF", 128).max(1);
         Weights {
             embed: vec![0.0; alphabet * d],
             lift: vec![0.0; d * 4],
@@ -71,6 +76,10 @@ impl Weights {
             wv1: vec![0.0; d * d],
             wo1: vec![0.0; d * d],
             wc: vec![0.0; d * d],
+            w1: vec![0.0; ff * d],
+            c1: vec![0.0; ff],
+            w2: vec![0.0; d * ff],
+            c2: vec![0.0; d],
             wq2: vec![0.0; d * d],
             wk2: vec![0.0; d * d],
             wv2: vec![0.0; d * d],
@@ -82,6 +91,7 @@ impl Weights {
     fn fields_mut(&mut self) -> Vec<&mut Vec<f64>> {
         vec![
             &mut self.embed, &mut self.lift, &mut self.pos, &mut self.wq1, &mut self.wk1, &mut self.wv1, &mut self.wo1, &mut self.wc,
+            &mut self.w1, &mut self.c1, &mut self.w2, &mut self.c2,
             &mut self.wq2, &mut self.wk2, &mut self.wv2, &mut self.wo2, &mut self.head,
         ]
     }
@@ -124,6 +134,18 @@ fn segment(codes: &[usize], space: usize, max_len: usize) -> Vec<Word> {
         words.push(Word { symbols: codes[begin..at].to_vec() });
     }
     words
+}
+
+fn gelu(v: f64) -> f64 {
+    0.5 * v * (1.0 + (0.797_884_560_802_865_4 * (v + 0.044_715 * v * v * v)).tanh())
+}
+
+fn gelu_back(v: f64) -> f64 {
+    let c = 0.797_884_560_802_865_4;
+    let inner = c * (v + 0.044_715 * v * v * v);
+    let t = inner.tanh();
+    let d_inner = c * (1.0 + 3.0 * 0.044_715 * v * v);
+    0.5 * (1.0 + t) + 0.5 * v * (1.0 - t * t) * d_inner
 }
 
 fn softmax(scores: &[f64]) -> Vec<f64> {
@@ -227,6 +249,19 @@ fn forward(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len: usiz
             let projected = row_times(&w.wo1, &mixed, d, d);
             local.push((0..d).map(|k| row[k] + projected[k]).collect::<Vec<f64>>());
         }
+        // The feed-forward, on the word's own characters: `y = out + w2 * gelu(w1 * out + c1) + c2`.
+        for row in local.iter_mut() {
+            let pre: Vec<f64> = row_times(&w.w1, row, d, w.w1.len() / d)
+                .iter()
+                .zip(w.c1.iter())
+                .map(|(v, b)| v + b)
+                .collect();
+            let hidden: Vec<f64> = pre.iter().map(|v| gelu(*v)).collect();
+            let back = row_times(&w.w2, &hidden, hidden.len(), d);
+            for k in 0..d {
+                row[k] += back[k] + w.c2[k];
+            }
+        }
         let last = local.last().cloned().unwrap_or_else(|| vec![0.0; d]);
         commit.push(row_times(&w.wc, &last, d, d));
         out.extend(local);
@@ -309,6 +344,17 @@ fn price_and_grads(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_l
             out[i][k] = rows[i][k] + projected[k];
         }
         alpha[i] = a;
+    }
+    // The feed-forward, and the residual kept so the backward can pass the gradient through it.
+    let residual: Vec<Vec<f64>> = out.clone();
+    let ff = w.w1.len() / d;
+    for row in out.iter_mut() {
+        let pre: Vec<f64> = row_times(&w.w1, row, d, ff).iter().zip(w.c1.iter()).map(|(v, b)| v + b).collect();
+        let hidden: Vec<f64> = pre.iter().map(|v| gelu(*v)).collect();
+        let back = row_times(&w.w2, &hidden, ff, d);
+        for k in 0..d {
+            row[k] += back[k] + w.c2[k];
+        }
     }
     let mut commit = vec![vec![0.0f64; d]; words.len()];
     for wi in 0..words.len() {
@@ -457,6 +503,34 @@ fn price_and_grads(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_l
             dout[last][k] += dlast[k];
         }
     }
+    // The feed-forward back into the attention's residual: `dy` feeds `w2`, `c2`, `c1`, `w1` and the residual.
+    let mut dres = dout.clone();
+    for i in 0..flat.len() {
+        let pre: Vec<f64> = row_times(&w.w1, &residual[i], d, ff)
+            .iter()
+            .zip(w.c1.iter())
+            .map(|(v, b)| v + b)
+            .collect();
+        let hidden: Vec<f64> = pre.iter().map(|v| gelu(*v)).collect();
+        for (a, delta) in dout[i].iter().enumerate() {
+            for k in 0..ff {
+                grads.w2[a * ff + k] += delta * hidden[k];
+            }
+            grads.c2[a] += delta;
+        }
+        let dh = row_times_t(&w.w2, &dout[i], ff, d);
+        let dpre: Vec<f64> = dh.iter().zip(pre.iter()).map(|(d, v)| d * gelu_back(*v)).collect();
+        for (a, delta) in dpre.iter().enumerate() {
+            for k in 0..d {
+                grads.w1[a * d + k] += delta * residual[i][k];
+            }
+            grads.c1[a] += delta;
+        }
+        let dres_row = row_times_t(&w.w1, &dpre, d, ff);
+        for k in 0..d {
+            dres[i][k] += dres_row[k];
+        }
+    }
     // Inside each word.
     let mut drow = vec![vec![0.0f64; d]; flat.len()];
     for i in 0..flat.len() {
@@ -469,12 +543,12 @@ fn price_and_grads(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_l
                 mixed[k] += alpha[i][j] * value[k];
             }
         }
-        for (a, delta) in dout[i].iter().enumerate() {
+        for (a, delta) in dres[i].iter().enumerate() {
             for k in 0..d {
                 grads.wo1[a * d + k] += delta * mixed[k];
             }
         }
-        let dmixed = row_times_t(&w.wo1, &dout[i], d, d);
+        let dmixed = row_times_t(&w.wo1, &dres[i], d, d);
         let q = row_times(&w.wq1, &rows[i], d, d);
         let mut dalpha = vec![0.0f64; t + 1];
         for j in 0..=t {
@@ -536,23 +610,23 @@ fn price_and_grads(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_l
                 turned_point(flat[i], position[i], w.bound)
             };
             for k in 0..d {
-                let total = drow[i][k] + dout[i][k];
+                let total = drow[i][k] + dres[i][k];
                 for m in 0..4 {
                     grads.lift[k * 4 + m] += total * point[m];
                 }
             }
         } else {
             for k in 0..d {
-                grads.embed[flat[i] * d + k] += drow[i][k] + dout[i][k];
-                grads.pos[position[i].min(max_len - 1) * d + k] += drow[i][k] + dout[i][k];
+                grads.embed[flat[i] * d + k] += drow[i][k] + dres[i][k];
+                grads.pos[position[i].min(max_len - 1) * d + k] += drow[i][k] + dres[i][k];
             }
         }
         if w.both {
             // The table's path is graded above only when the table is the input; with both, the same total feeds the table
             // and the projection.
             for k in 0..d {
-                grads.embed[flat[i] * d + k] += drow[i][k] + dout[i][k];
-                grads.pos[position[i].min(max_len - 1) * d + k] += drow[i][k] + dout[i][k];
+                grads.embed[flat[i] * d + k] += drow[i][k] + dres[i][k];
+                grads.pos[position[i].min(max_len - 1) * d + k] += drow[i][k] + dres[i][k];
             }
         }
     }

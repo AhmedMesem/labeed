@@ -1643,7 +1643,7 @@ pub fn run() {
     // line with the gap between them so a reader sees both states before believing either. The training slice is priced
     // without the clean filter: every context in it is one the learning text showed, so a cleaned price of it is no
     // positions at all.
-    let seen_price = if train_chars > 0 && steps > 0 && train_codes.len() > seq {
+    let seen_price = if train_chars > 0 && steps > 0 && train_codes.len() > seq && std::env::var("SEEN").as_deref() != Ok("0") {
         let slice: Vec<Option<u32>> = train_codes[..train_codes.len().min(train_chars)]
             .iter()
             .map(|code| Some(*code))

@@ -14,10 +14,10 @@ const SOURCE: &str = "src/bin/transformer/mod.rs";
 /// out of here fails the first test below. It lives beside the test and not in the binary because a list nothing in the
 /// run reads is a list the run would carry for the compiler to warn about; the check is the same either way, and the
 /// first test is what keeps the two in step.
-const KNOBS: [&str; 33] = [
+const KNOBS: [&str; 34] = [
     "ALPHABET", "BATCH", "CALIB", "CLEAN", "CLEAN_ORDER", "CORPUS", "D", "DIAG", "EMA_N", "EVAL", "EVAL_CHARS",
     "EVAL_EVERY", "FF", "GEN", "GRADCHECK", "HEADS", "LAYERS", "LOAD", "MASK", "NOISE", "PRICE", "PROBE", "PROMPT",
-    "RARE", "SAMPLE", "SAVE", "SCHEDULE_STEPS", "SEED", "SEQ", "STEPS", "TRAIN_CHARS", "TRAIN_NOISE", "WARM",
+    "RARE", "SAMPLE", "SAVE", "SCHEDULE_STEPS", "SEED", "SEEN", "SEQ", "STEPS", "TRAIN_CHARS", "TRAIN_NOISE", "WARM",
 ];
 
 /// The list above, as a set.
@@ -65,6 +65,7 @@ fn value_of(key: &str) -> Option<&'static str> {
         "NOISE" | "TRAIN_NOISE" => "0.01",
         "PROBE" => "data/probe-pairs.tsv",
         "RARE" => "2",
+        "SEEN" => "1",
         "CLEAN_ORDER" => "2",
         "D" => "8",
         "EVAL_CHARS" => "256",
