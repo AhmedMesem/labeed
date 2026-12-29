@@ -2599,10 +2599,23 @@ fn drawn(probs: &[f64], seed: u64, step: u64) -> usize {
     probs.len() - 1
 }
 
+/// **What a spoken run reads from**: the walk, the alphabet it was built on, and the three numbers that say the shape. They
+/// are one object because they are always passed together, and the two the caller chooses - the seed text and how much of it
+/// to say - stay arguments.
+struct Speaking<'a> {
+    w: &'a Weights,
+    symbols: &'a [char],
+    space: usize,
+    d: usize,
+    max_len: usize,
+}
+
 /// **A run of symbols from one seed text.** The text is written `repeat` times before the walk reads it, so a seed that is
 /// written twice is a seed the walk cannot forget.
-#[allow(clippy::too_many_arguments)]
-fn spoken(w: &Weights, symbols: &[char], space: usize, d: usize, max_len: usize, seed: u64, draw: &Draw, prompt: &str, count: usize) -> Vec<usize> {
+fn spoken(speaking: &Speaking, seed: u64, draw: &Draw, prompt: &str, count: usize) -> Vec<usize> {
+    let w = speaking.w;
+    let symbols = speaking.symbols;
+    let (space, d, max_len) = (speaking.space, speaking.d, speaking.max_len);
     let alphabet = symbols.len();
     let code = |character: char| symbols.iter().position(|s| *s == character).unwrap_or(alphabet - 1);
     let mut said: Vec<usize> = Vec::new();
@@ -2753,10 +2766,11 @@ fn halluc() {
     configs.push(("temp1.2repeat4".to_string(), Draw { temperature: 1.2, repeat: 4, ..Draw::plain() }));
     configs.push(("temp1.2repeat4repen1.2".to_string(), Draw { temperature: 1.2, repeat: 4, repen: 1.2, ..Draw::plain() }));
 
+    let speaking = Speaking { w: &w, symbols: &symbols, space, d, max_len };
     for (label, draw) in &configs {
         let runs: Vec<Vec<usize>> = prompts
             .iter()
-            .map(|prompt| spoken(&w, &symbols, space, d, max_len, seed, draw, prompt, count))
+            .map(|prompt| spoken(&speaking, seed, draw, prompt, count))
             .collect();
         let mut tv = 0.0f64;
         let mut pairs = 0.0f64;
