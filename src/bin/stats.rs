@@ -5,12 +5,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-fn number(name: &str, fallback: usize) -> usize {
-    std::env::var(name)
-        .ok()
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(fallback)
-}
+use rutrix::knobs::number;
 
 /// A word as the text writes it: a run of characters that are neither a space nor a punctuation mark the plain reading
 /// stops at. Apostrophes stay inside a word, so `don't` is one word and not two.

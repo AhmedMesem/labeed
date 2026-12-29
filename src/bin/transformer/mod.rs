@@ -12,6 +12,8 @@
 
 use std::collections::HashMap;
 
+use crate::knobs::{number, real};
+
 use crate::compute::{
     Floats, NormGrads, NormStep, axpy, dot, matvec, matvec_t, norm_backward, norm_rows, outer_add,
     softmax, softmax_rows,
@@ -30,20 +32,6 @@ fn spark(seed: u64, salt: u64, at: usize) -> f64 {
     h = h.wrapping_mul(0xC4CEB9FE1A85EC53);
     h ^= h >> 33;
     (h as f64 / u64::MAX as f64) * 2.0 - 1.0
-}
-
-fn number(name: &str, fallback: usize) -> usize {
-    std::env::var(name)
-        .ok()
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(fallback)
-}
-
-fn real(name: &str, fallback: f64) -> f64 {
-    std::env::var(name)
-        .ok()
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(fallback)
 }
 
 // **The layer norm and the matrix are the compute layer's.** `norm_forward`, `norm_backward`, `matvec`, `matvec_t`,
