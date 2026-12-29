@@ -6,34 +6,23 @@
 //!
 //! The price is bits for each symbol, on the same held-out slice as the flat model, so the two sit on one line.
 
+/// **A row of a weight against a row of input, through the compute layer.** `row_times` was a matrix product written out
+/// in this file; `compute::matvec` is the same product with the same order of sums, split across rows.
 fn row_times(w: &[f64], x: &[f64], inn: usize, out: usize) -> Vec<f64> {
     let mut y = vec![0.0f64; out];
-    for (i, slot) in y.iter_mut().enumerate() {
-        *slot = w[i * inn..i * inn + inn].iter().zip(x.iter()).map(|(a, b)| a * b).sum();
-    }
+    matvec(&Floats(w), x, 1, inn, out, &mut y, None);
     y
 }
 
-
-
-
-fn row_times_t(w: &[f64], dy: &[f64], inn: usize, _out: usize) -> Vec<f64> {
+/// The same product transposed, through `compute::matvec_t`.
+fn row_times_t(w: &[f64], dy: &[f64], inn: usize, out: usize) -> Vec<f64> {
     let mut dx = vec![0.0f64; inn];
-    for (i, d) in dy.iter().enumerate() {
-        for (k, slot) in dx.iter_mut().enumerate() {
-            *slot += w[i * inn + k] * d;
-        }
-    }
+    matvec_t(&Floats(w), dy, 1, inn, out, &mut dx);
     dx
 }
 
-fn number(name: &str, fallback: usize) -> usize {
-    std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(fallback)
-}
-
-fn real(name: &str, fallback: f64) -> f64 {
-    std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(fallback)
-}
+use rutrix::compute::{Floats, matvec, matvec_t};
+use rutrix::knobs::{number, real};
 
 fn spark(seed: u64, salt: u64, index: usize) -> f64 {
     let mut z = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(salt.wrapping_mul(0xD1B5_4A32_D192_ED03));

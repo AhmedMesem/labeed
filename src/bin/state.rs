@@ -25,6 +25,7 @@
 //! carries the positions it was measured on and the states or contexts the run actually visited, so a
 //! row cannot be read as a claim about a space the text never entered.
 
+use rutrix::knobs::number;
 use std::collections::{HashMap, HashSet};
 use std::env;
 
@@ -52,13 +53,6 @@ fn required(key: &str) -> String {
         eprintln!("{key} is not set: the run names its learning text and its eval by path");
         std::process::exit(2);
     })
-}
-
-fn number(key: &str, default: usize) -> usize {
-    env::var(key)
-        .ok()
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(default)
 }
 
 fn list(key: &str, default: &[usize]) -> Vec<usize> {
