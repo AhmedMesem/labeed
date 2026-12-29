@@ -319,3 +319,93 @@ fn a_byte_arm_reads_every_width_the_tail_can_land_on() {
         }
     }
 }
+/// **A matrix that can be made to lie about how much it holds.** The trait's `numbers` is the promise the trusted path is
+/// taken on, so a test that wants to know which path a product took has to be the one making the promise. The two counters
+/// are the two entries, and nothing else in the type is different from `Floats`.
+struct Watched<'a> {
+    w: &'a [f64],
+    claims: Option<usize>,
+    trusted: std::sync::atomic::AtomicUsize,
+    checked: std::sync::atomic::AtomicUsize,
+}
+
+impl<'a> Watched<'a> {
+    fn new(w: &'a [f64], claims: Option<usize>) -> Self {
+        Watched { w, claims, trusted: std::sync::atomic::AtomicUsize::new(0), checked: std::sync::atomic::AtomicUsize::new(0) }
+    }
+
+    fn read(&self, rows: [usize; 4], inn: usize, x: &[f64], out: &mut [f64; 4]) {
+        for (j, row) in rows.iter().enumerate() {
+            let mut total = 0.0f64;
+            for k in 0..inn {
+                total += self.w[row * inn + k] * x[k];
+            }
+            out[j] = total;
+        }
+    }
+}
+
+impl Repr for Watched<'_> {
+    fn dots4(&self, rows: [usize; 4], inn: usize, x: &[f64], out: &mut [f64; 4]) {
+        self.checked.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.read(rows, inn, x, out);
+    }
+
+    unsafe fn dots4_trusted(&self, rows: [usize; 4], inn: usize, x: &[f64], out: &mut [f64; 4]) {
+        self.trusted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.read(rows, inn, x, out);
+    }
+
+    fn numbers(&self) -> Option<usize> {
+        self.claims
+    }
+
+    fn dot(&self, row: usize, inn: usize, x: &[f64]) -> f64 {
+        let mut total = 0.0f64;
+        for k in 0..inn {
+            total += self.w[row * inn + k] * x[k];
+        }
+        total
+    }
+
+    fn axpy(&self, row: usize, inn: usize, a: f64, y: &mut [f64]) {
+        for k in 0..inn {
+            y[k] += a * self.w[row * inn + k];
+        }
+    }
+}
+
+#[test]
+fn the_trusted_path_is_taken_on_the_count_the_matrix_claims() {
+    // `matvec` reads four rows at a time with no test between the loads, and the only thing that makes that safe is the one
+    // check it makes before the loop: `out * inn <= numbers`. A matrix that claims exactly that is read by the kernel; a
+    // matrix that claims less, or claims nothing, is read by the entry that checks. The three cases below are the three the
+    // check can answer, and the counters say which entry was reached.
+    let (rows, inn, out) = (8usize, 4usize, 8usize);
+    let w = sparks(rows * inn, 131);
+    let x = sparks(inn, 137);
+    let mut y = vec![0.0f64; out];
+    // Exactly what it holds: the trusted entry, and the checked one never reached.
+    let exact = Watched::new(&w, Some(rows * inn));
+    matvec(&exact, &x, 1, inn, out, &mut y, None);
+    assert_eq!(exact.trusted.load(std::sync::atomic::Ordering::Relaxed), 1, "a matrix that claims what it holds is trusted");
+    assert_eq!(exact.checked.load(std::sync::atomic::Ordering::Relaxed), 0, "and the checking entry is not reached");
+    // **One row short of what the product reads.** The claim is below `out * inn`, so the product must take the entry that
+    // checks - which then finds the rows inside the array and reads them: the answer is the same and the path is not.
+    let short = Watched::new(&w, Some((rows - 1) * inn));
+    let mut from_short = vec![0.0f64; out];
+    matvec(&short, &x, 1, inn, out, &mut from_short, None);
+    assert_eq!(short.trusted.load(std::sync::atomic::Ordering::Relaxed), 0, "a claim below the product is not trusted");
+    assert!(short.checked.load(std::sync::atomic::Ordering::Relaxed) > 0, "it is read by the entry that checks");
+    for i in 0..out {
+        assert!((from_short[i] - y[i]).abs() <= 1e-12 * y[i].abs().max(1.0), "row {i} reads differently through the checked entry");
+    }
+    // Nothing claimed at all: the checked entry, which is the answer for a representation that is not one array.
+    let silent = Watched::new(&w, None);
+    matvec(&silent, &x, 1, inn, out, &mut y, None);
+    assert_eq!(silent.trusted.load(std::sync::atomic::Ordering::Relaxed), 0, "nothing claimed is nothing trusted");
+    assert!(silent.checked.load(std::sync::atomic::Ordering::Relaxed) > 0, "it is read by the entry that checks");
+    // **The lie this cannot catch is the other direction**: a matrix that claims *more* than it holds is taken at its word
+    // and the kernel reads past the end of the array. That is the contract the `unsafe` entry states, and it is not a test
+    // that can be written - writing it would be the read past the end.
+}
