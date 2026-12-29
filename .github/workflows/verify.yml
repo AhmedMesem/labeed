@@ -17,6 +17,11 @@ name: verify
 
 on:
   pull_request:
+  # **The queue's own commit.** A pull request's merge ref is built against the main of the moment the run starts, so a
+  # green run is a statement about a tree main may have moved away from: a merge that landed in between makes a new merge
+  # nobody ran. `merge_group` is the run over the commit the queue itself will push, and without this trigger a merge queue
+  # would push exactly the commit no job has seen. It stays silent until the queue is enabled on the branch.
+  merge_group:
   push:
     branches: [main]
 
