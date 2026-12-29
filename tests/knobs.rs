@@ -129,10 +129,14 @@ fn every_key_runs() {
     let mut failed: Vec<String> = Vec::new();
     for key in declared() {
         let Some(value) = value_of(&key) else { continue };
+        // **A probe is run as a probe.** `TOPN` cuts an attention row to its largest weights and the run refuses to train
+        // on it, because the kept set is a choice and not a function of the weights. Its key is therefore set on a run that
+        // reads the price and stops, and that run still has to come back zero - which is the thing this test is for.
+        let steps = if key == "TOPN" { "0" } else { "2" };
         let out = Command::new(env!("CARGO_BIN_EXE_hier"))
             .env("CORPUS", &corpus)
             .env("EVAL", &eval)
-            .env("STEPS", "2")
+            .env("STEPS", steps)
             .env("EVAL_CHARS", "64")
             .env("EVAL_AT", "2")
             .env("D", "8")
