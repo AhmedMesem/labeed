@@ -171,6 +171,29 @@ fn main() {
         (2.0 * ((2 * widest + 1) as f64).log2()),
         (vocabulary.len() as f64).log2()
     );
+
+    // **How often the fallback fires.** A vocabulary of the training slice's words covers every word of the training slice by
+    // construction; the question is the held-out slice, which is where an unknown word has to be carried as its own tuple.
+    {
+        let mut known: HashSet<&str> = HashSet::new();
+        for word in &list {
+            known.insert(word);
+        }
+        let eval_words = words(&eval);
+        let outside: Vec<&&str> = eval_words.iter().filter(|word| !known.contains(**word)).collect();
+        let mut outside_types: HashSet<&str> = HashSet::new();
+        for word in &outside {
+            outside_types.insert(**word);
+        }
+        println!(
+            "OOV|{} words in the held-out slice|{} of them outside the training vocabulary ({:.4}%)|{} distinct of {}|measured",
+            eval_words.len(),
+            outside.len(),
+            100.0 * outside.len() as f64 / eval_words.len().max(1) as f64,
+            outside_types.len(),
+            eval_words.iter().collect::<HashSet<_>>().len()
+        );
+    }
     // The trigram on the same slice, priced the way the model's own trigram is: the count of the three symbols over the
     // count of the two before them, with a half added to every count so a trigram the slice never showed is not infinite.
     let mut triple: HashMap<(char, char, char), u64> = HashMap::new();
