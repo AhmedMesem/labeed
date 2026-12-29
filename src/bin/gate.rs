@@ -98,10 +98,10 @@ fn judged(change: &Change, answer: &Answer, floor: f64, run_window: Option<f64>)
     // is still falling reads as flat, because the last point - the best one - is averaged with the three before it. The
     // slope is the least-squares line through the points themselves, per 100,000 steps, and it is read against the floor
     // at the end of the run: 0.0048 per 100,000 is a stopped walk against 0.0381 and a moving one against 0.0020.
-    if let Some(slope) = change.slope() {
-        if slope.abs() < floor {
-            return "stopped";
-        }
+    if let Some(slope) = change.slope()
+        && slope.abs() < floor
+    {
+        return "stopped";
     }
     if answer.worst < answer.limit { "accepted" } else { "rejected" }
 }
@@ -120,7 +120,7 @@ impl Change {
                 top += (step - mean_step / 100_000.0) * (price - mean_price);
                 bottom += (step - mean_step / 100_000.0).powi(2);
             }
-            return (bottom > 0.0).then(|| top / bottom);
+            return (bottom > 0.0).then_some(top / bottom);
         }
         match (self.from, self.to) {
             (Some(from), Some(to)) if to > from => Some(self.dh / ((to - from) / 100_000.0)),
