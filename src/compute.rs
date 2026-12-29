@@ -270,7 +270,8 @@ pub trait Repr: Sync {
     /// # Safety
     ///
     /// Every row in `rows` ends inside the matrix and `x` holds a whole row of `inn` numbers. A row that does not is a read
-    /// past the end of the array, which is the thing `dots4` checks for.
+    /// past the end of the array, which is the thing `dots4` checks for. A representation that carries a number a row is
+    /// scaled by — the byte arm's `scale` — owes that number for every row in `rows` too, and says so in its own impl.
     unsafe fn dots4_trusted(&self, rows: [usize; 4], inn: usize, x: &[f64], out: &mut [f64; 4]) {
         self.dots4(rows, inn, x, out);
     }
@@ -488,9 +489,14 @@ impl Repr for Bytes<'_> {
     }
 
     unsafe fn dots4_trusted(&self, rows: [usize; 4], inn: usize, x: &[f64], out: &mut [f64; 4]) {
+        // **The row width the bytes were laid out with is the one the kernel is handed.** The trusted entry is the only
+        // place a mismatch could be silent: the check above counts `out * inn` bytes of `q`, and a caller that packed at one
+        // `inn` and reads at another reads the wrong rows without ever leaving the array.
+        debug_assert_eq!(self.inn, inn, "the byte arm was packed at one row width and is read at another");
         #[cfg(target_arch = "x86_64")]
         if avx2() {
-            // SAFETY: the caller's promise, which is this method's: every row ends inside `self.q` and `x` holds a row.
+            // SAFETY: the caller's promise, which is this method's: every row ends inside `self.q`, `x` holds a row, and
+            // `self.scale` holds the scale of every row in `rows` - it is one an output row, built beside `q` in `pack`.
             unsafe {
                 avx2_bytes_dots4(self.q, rows, self.scale, inn, x, out);
             }
@@ -621,6 +627,25 @@ pub fn matvec<R: Repr + ?Sized>(
     y: &mut [f64],
     bias: Option<&[f64]>,
 ) {
+    // **A shape with no numbers in it is written, not walked.** A product with no output row has nothing to write, and a
+    // row of no width sums to zero, so the number the row reads is the bias and nothing else. Neither shape reaches the
+    // kernel: `chunks_mut(0)` panics on the first, and on the second a matrix packed at a width is asked for a row of none.
+    if out == 0 {
+        return;
+    }
+    if inn == 0 {
+        for row in y.chunks_mut(out) {
+            for slot in row.iter_mut() {
+                *slot = 0.0;
+            }
+            if let Some(bias) = bias {
+                for (slot, b) in row.iter_mut().zip(bias.iter()) {
+                    *slot += b;
+                }
+            }
+        }
+        return;
+    }
     let work = rows.saturating_mul(inn).saturating_mul(out);
     let per_piece = per_piece(rows, pieces_for(work));
     // **The range checked once for the product and not once for every four rows.** `out` rows of `inn` numbers is the most
@@ -703,6 +728,11 @@ pub fn matvec_t<R: Repr + ?Sized>(
     out: usize,
     dx: &mut [f64],
 ) {
+    // **A column of no width is nothing to add to.** `dx` is empty at that shape, and the piece arithmetic divides by `inn`
+    // before any row is looked at, so the shape leaves here rather than in the middle of the split.
+    if inn == 0 {
+        return;
+    }
     let work = rows.saturating_mul(inn).saturating_mul(out);
     let per_piece = per_piece(rows, pieces_for(work));
     parallel(dx, per_piece * inn, |first, piece| {
@@ -721,6 +751,11 @@ pub fn matvec_t<R: Repr + ?Sized>(
 /// The sum over `p` is taken in `p` order, so the gradient of a weight is the number the loop gave. The rows `i` are
 /// split across threads because each row is a buffer of its own and two threads never write the same column.
 pub fn outer_add(dw: &mut [f64], dy: &[f64], x: &[f64], rows: usize, inn: usize, out: usize) {
+    // **A row of no width has no column to accumulate.** `dw` is empty at that shape and the piece arithmetic divides by
+    // `inn`, so the shape leaves here, before the split and before the first row is named.
+    if inn == 0 {
+        return;
+    }
     let work = rows.saturating_mul(inn).saturating_mul(out);
     let per_piece = per_piece(out, pieces_for(work));
     parallel(dw, per_piece * inn, |first, piece| {
@@ -885,4 +920,28 @@ pub fn softmax_rows(x: &mut [f64], row: usize) {
             softmax(chunk);
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Floats, matvec, matvec_t, outer_add};
+
+    /// **A shape with a zero in it is a shape, not a panic.** A product with no output row and a row of no width both used
+    /// to reach the kernel: the first asked `chunks_mut(0)` for its pieces, and the second asked a matrix packed at a width
+    /// for a row of none. The number at a row of no width is the bias and nothing else, because the sum over no `k` is zero.
+    #[test]
+    fn a_zero_shape_is_written_and_not_walked() {
+        let w = Floats(&[1.0, 2.0, 3.0, 4.0]);
+        let x = [1.0, 1.0, 2.0, 2.0];
+        let mut untouched = [7.0f64; 4];
+        matvec(&w, &x, 2, 2, 0, &mut untouched, None);
+        assert_eq!(untouched, [7.0; 4], "a product of no output rows writes nothing");
+        let mut y = [7.0f64; 4];
+        matvec(&w, &[], 2, 0, 2, &mut y, Some(&[0.5, 1.5]));
+        assert_eq!(y, [0.5, 1.5, 0.5, 1.5], "a row of no width is the bias");
+        let mut dx: [f64; 0] = [];
+        matvec_t(&w, &[1.0, 2.0], 2, 0, 2, &mut dx);
+        let mut dw: [f64; 0] = [];
+        outer_add(&mut dw, &[1.0], &[], 1, 0, 1);
+    }
 }
