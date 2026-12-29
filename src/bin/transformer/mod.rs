@@ -1434,7 +1434,7 @@ pub fn run() {
         (0.0, 0, 0.0)
     };
     println!(
-        "INIT|bits per symbol {:.4}|log2({alphabet}) {:.4}|positions {init_positions}|seconds {init_seconds:.3}|weights {}|the price before any training|measured",
+        "INIT|bits per symbol {}|log2({alphabet}) {:.4}|positions {init_positions}|seconds {init_seconds:.3}|weights {}|the price before any training|measured",
         per_position(init_bits, init_positions),
         (alphabet as f64).log2(),
         model.weights()
@@ -1480,7 +1480,7 @@ pub fn run() {
             let (bits, positions, _) = price(&model, &eval_codes[..slice], sample, true);
             let (seen_bits, seen_positions, _) = price(&model, &seen, sample, true);
             println!(
-                "AT|step {step}|bits per symbol {:.4}|train bits per symbol {:.4}|positions {positions} and {seen_positions}|gradient norm {:.6e}|measured",
+                "AT|step {step}|bits per symbol {}|train bits per symbol {}|positions {positions} and {seen_positions}|gradient norm {:.6e}|measured",
                 per_position(bits, positions),
                 per_position(seen_bits, seen_positions),
                 g.norm()
@@ -1500,7 +1500,7 @@ pub fn run() {
         .sum::<f64>()
         / model.fields().len() as f64;
     println!(
-        "TRANSFORMER|bits per symbol {:.4}|positions {positions}|seconds {seconds:.3}|weights {}|positions trained {}|seconds training {trained:.3}|mean |w| {mean:.6}|the price after the walk|measured",
+        "TRANSFORMER|bits per symbol {}|positions {positions}|seconds {seconds:.3}|weights {}|positions trained {}|seconds training {trained:.3}|mean |w| {mean:.6}|the price after the walk|measured",
         per_position(bits, positions),
         model.weights(),
         steps * seq
