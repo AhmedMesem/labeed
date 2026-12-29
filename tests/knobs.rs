@@ -10,6 +10,9 @@ use std::process::Command;
 
 const SOURCE: &str = "src/bin/hier.rs";
 
+/// The alphabet the gate hands `ALPHABET`, written before the loop because a declaration is a path and a path has to exist.
+const DECLARED: &str = "/tmp/rutrix-knobs-alphabet.txt";
+
 /// **The table the macro builds, read out of the source.** The binary is the only place the declarations exist, so this
 /// reads them instead of keeping a second copy: every `"KEY" => "fallback"` inside the `knobs!` block is a key the run
 /// carries, and the first test below is what keeps that set and the keys the file asks for the same set.
@@ -68,6 +71,9 @@ fn value_of(key: &str) -> Option<&'static str> {
         "CORPUS" | "EVAL" | "LOAD" | "SAVE" | "SOLVE" | "SOLVE_WORDS" | "SOLVE_TARGET" | "PROBE" | "PAIRS"
         | "TRAIN_OUT" | "EVAL_OUT" | "RESUME" | "HALLUC" | "CONF" | "ZEROS" | "PLACEOFF" | "CODEPLACE"
         | "CODE5" => return None,
+        // A declaration is a path, so the gate writes one before it sets the key: `a`, `b` and the space, and the corpus's
+        // own `c` and `d` fall to the unknown class, which is the path this key exists to exercise.
+        "ALPHABET" => DECLARED,
         "ATTN" | "CHARMASK" | "GRADCHECK" | "PERTURB" | "TIE" | "TIEAVG" | "TOPN" => "1",
         "PERTURB_IN" => "0.001",
         "BLOCKS" => "4",
@@ -109,7 +115,6 @@ fn value_of(key: &str) -> Option<&'static str> {
         "CALLS" => "1",
         "AGREE" => "1",
         "FFSTAT" => "1",
-        "FFTOPK" => "2",
         "LOWRANK" => "2",
         "PRUNE" => "0.25",
         "BLOCK" => "4",
@@ -127,6 +132,7 @@ fn every_key_runs() {
     let eval = dir.join("eval.txt");
     std::fs::write(&corpus, "abcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcd").expect("the learning text");
     std::fs::write(&eval, "abcdabcdabcdabcd").expect("the price text");
+    std::fs::write(DECLARED, "U+0061 a\nU+0062 b\nU+0020 space\n").expect("the declared alphabet");
     let mut failed: Vec<String> = Vec::new();
     for key in declared() {
         let Some(value) = value_of(&key) else { continue };
