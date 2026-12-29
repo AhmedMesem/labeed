@@ -324,12 +324,13 @@ fn zeros() {
 
 /// **How many numbers the model carries.** Printed with every arm, so a price and its V are read off the same
 /// run and never taken from another ground.
+///
+/// **The count is the fields, not a list of them.** It was a hand-written sum of twenty-one fields, and the struct grew two
+/// more — the predictor and the channel — that the sum never learned: `V` in the objective was short by `2d²` cells every
+/// run that had `JEPA` or `LAMBDA` on, which is the number every price in the round was divided by. Reading `fields()` makes
+/// the two impossible to disagree, because the same list is what the optimiser moves.
 fn weight_count(w: &Weights) -> usize {
-    let _ = w;
-    w.embed.len() + w.lift.len() + w.pos.len() + w.wq1.len() + w.wk1.len() + w.wv1.len()
-        + w.wo1.len() + w.wc.len() + w.w1.len() + w.c1.len() + w.w2.len() + w.c2.len()
-        + w.wq2.len() + w.wk2.len() + w.wv2.len() + w.wo2.len() + w.head.len()
-        + w.convq.len() + w.convk.len() + w.convv.len() + w.gate.len()
+    w.fields().iter().map(|field| field.len()).sum()
 }
 
 /// **The head is the table.** `TIE=1` reads the head as the embedding itself, so the two are one matrix and the model
@@ -3867,7 +3868,21 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{Action, action_of};
+    use super::{Action, Weights, action_of, weight_count};
+
+    /// **V is every field, and the two it used to miss.** `weight_count` was a hand-written list of twenty-one fields and
+    /// the struct outgrew it: `pred` and `chan` are allocated and moved by the optimiser and were never counted, so the `V`
+    /// in `J = H·N + 8·V` was short by `2d²` cells on every run that had `JEPA` or `LAMBDA` on. The count now reads
+    /// `fields()`, and this is the test that keeps the two from parting again.
+    #[test]
+    fn the_size_is_every_field_and_nothing_else() {
+        let (d, alphabet, max_len) = (8usize, 5usize, 4usize);
+        let w = Weights::zeros(alphabet, d, max_len);
+        let sum: usize = w.fields().iter().map(|field| field.len()).sum();
+        assert_eq!(weight_count(&w), sum, "the count is the sum of the fields");
+        assert_eq!(w.pred.len(), d * d, "the predictor is one field of the count");
+        assert_eq!(w.chan.len(), d * d, "the channel is one field of the count");
+    }
 
     /// **The request that opens a file, runs a command, or panics.** Three things went wrong in one rule: the search was a
     /// substring of a lowercased copy and its index cut the original, so `İ` moved the cut by a byte; the needle was not
