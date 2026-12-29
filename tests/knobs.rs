@@ -14,10 +14,11 @@ const SOURCE: &str = "src/bin/hier.rs";
 /// out of here fails the first test below. It lives beside the test and not in the binary because a list nothing in the
 /// run reads is a list the run would carry for the compiler to warn about; the check is the same either way, and the
 /// first test is what keeps the two in step.
-const KNOBS: [&str; 33] = [
-    "ATTN", "CHARMASK", "CORPUS", "CUT", "D", "EVAL", "EVAL_AT", "EVAL_CHARS", "EVAL_OUT", "FF", "GRADCHECK", "INPUT",
-    "LOAD", "MAXLEN", "PAIRS", "PERTURB", "PERTURB_IN", "PROBE", "RATE", "SAVE", "SAY", "SEED", "SOLVE", "SOLVE_TARGET",
-    "SOLVE_WORDS", "SPAN", "STEPS", "TIE", "TIEAVG", "TOPN", "TRAIN_CHARS", "TRAIN_OUT", "WINDOW",
+const KNOBS: [&str; 44] = [
+    "ATTN", "CHARMASK", "CORPUS", "CUT", "D", "DESTINY_T", "EVAL", "EVAL_AT", "EVAL_CHARS", "EVAL_OUT", "FF", "GRADCHECK",
+    "INPUT", "JEPA", "JEPA_DIST", "JEPA_RATIO", "JEPA_SHUFFLE", "LAMBDA", "LOAD", "LYAP", "MAXLEN", "PAIRS", "PERTURB",
+    "PERTURB_IN", "PROBE", "RATE", "RESUME", "SAVE", "SAY", "SEED", "SOLVE", "SOLVE_TARGET", "SOLVE_WORDS", "SPAN", "STEPS",
+    "TIE", "TIEAVG", "TOPN", "TRAIN_CHARS", "TRAIN_OUT", "UNKNOWN", "VOLUME", "WINDOW", "WR",
 ];
 
 /// The list above, as a set.
@@ -59,15 +60,22 @@ fn value_of(key: &str) -> Option<&'static str> {
         // `SAVE`, `SOLVE`, `SOLVE_WORDS`, `SOLVE_TARGET`, `PROBE`, `PAIRS`, `TRAIN_OUT` and `EVAL_OUT` are read by the
         // commands that need one, and running them here would be a run of a different command than the one below.
         "CORPUS" | "EVAL" | "LOAD" | "SAVE" | "SOLVE" | "SOLVE_WORDS" | "SOLVE_TARGET" | "PROBE" | "PAIRS"
-        | "TRAIN_OUT" | "EVAL_OUT" => return None,
+        | "TRAIN_OUT" | "EVAL_OUT" | "RESUME" => return None,
         "ATTN" | "CHARMASK" | "GRADCHECK" | "PERTURB" | "TIE" | "TIEAVG" | "TOPN" => "1",
         "PERTURB_IN" => "0.001",
+        "JEPA" => "1",
+        "JEPA_DIST" => "l2",
+        "JEPA_RATIO" => "0.1",
+        "JEPA_SHUFFLE" => "0",
         "CUT" => "90",
+        "DESTINY_T" => "0.05",
         "D" => "8",
         "EVAL_AT" => "2",
         "EVAL_CHARS" => "64",
         "FF" => "8",
         "INPUT" => "1",
+        "LAMBDA" => "0.9",
+        "LYAP" => "1",
         "MAXLEN" => "8",
         "RATE" => "0.01",
         "SAY" => "1",
@@ -75,7 +83,10 @@ fn value_of(key: &str) -> Option<&'static str> {
         "SPAN" => "2",
         "STEPS" => "2",
         "TRAIN_CHARS" => "2048",
+        "UNKNOWN" => "0",
+        "VOLUME" => "1",
         "WINDOW" => "2",
+        "WR" => "1",
         other => panic!("no value for the key {other}"),
     })
 }
