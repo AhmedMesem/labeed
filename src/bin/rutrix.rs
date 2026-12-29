@@ -1722,6 +1722,9 @@ pub fn corpus() {
 
 /// The block: one tensor in three dimensions, the slices and the extension it carries, and the
 /// backoff mixture as a loss. `block` is its command and `src/bin/block.rs` its file.
+/// **The environment readers the library owns**, reachable from this binary as `crate::knobs`.
+pub use rutrix::knobs;
+
 mod commits;
 mod coverage;
 mod transformer;

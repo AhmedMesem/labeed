@@ -6,9 +6,7 @@
 
 use std::collections::HashMap;
 
-fn number(name: &str, fallback: usize) -> usize {
-    std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(fallback)
-}
+use rutrix::knobs::number;
 
 /// A point of the lattice: `a + b*w`.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
