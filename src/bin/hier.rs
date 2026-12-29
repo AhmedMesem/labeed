@@ -2998,6 +2998,7 @@ fn main() {
         "talk" => return talk(),
         "agent" => return agent(),
         "corpus" => return corpus(),
+        "unk" => return unk(),
         "destiny" => return destiny(),
         _ => {}
     }
@@ -3939,4 +3940,68 @@ mod jepa_tests {
         }
         assert!(worst_commit < 1e-6, "the commitment's gradient is off by {worst_commit:.3e}");
     }
+}
+
+/// **What the evaluation slice carries that the alphabet cannot say.** A count over the text, not a walk: the alphabet is
+/// the training slice's own, built exactly as the run builds it, and every line names the slice it was counted on. A target
+/// outside the alphabet is a position the model cannot get right except by falling to the unknown class, and the price is
+/// where that shows up.
+fn unk() {
+    let corpus_path = std::env::var("CORPUS").unwrap_or_else(|_| "corpus/train.txt".to_string());
+    let eval_path = std::env::var("EVAL").unwrap_or_else(|_| "corpus/eval.txt".to_string());
+    let train_chars = number("TRAIN_CHARS");
+    let eval_chars = number("EVAL_CHARS");
+    let max_len = number("MAXLEN");
+    let d = number("D");
+    let (_train_text, symbols) = learning_slice(&corpus_path, train_chars);
+    let eval_text: String = std::fs::read_to_string(&eval_path).unwrap_or_else(|e| {
+        eprintln!("{eval_path}: {e}");
+        std::process::exit(2);
+    });
+    let eval_text: String = eval_text.chars().take(eval_chars).collect();
+    let real: Vec<char> = symbols.iter().cloned().filter(|c| *c != '\u{fffd}').collect();
+    let chars: Vec<char> = eval_text.chars().collect();
+    let positions = chars.len().saturating_sub(1);
+    let mut counts: Vec<(char, usize)> = Vec::new();
+    let mut out = 0usize;
+    for target in &chars[1..] {
+        if !real.contains(target) {
+            out += 1;
+            match counts.iter_mut().find(|(c, _)| c == target) {
+                Some(entry) => entry.1 += 1,
+                None => counts.push((*target, 1)),
+            }
+        }
+    }
+    counts.sort_by(|a, b| b.1.cmp(&a.1));
+    let share = out as f64 / positions.max(1) as f64;
+    println!(
+        "SLICE|train {corpus_path}|train_chars {train_chars}|eval {eval_path}|eval_chars {eval_chars}|maxlen {max_len}|unknown {unknown}|alphabet {alphabet}|real symbols {real}|priced positions {positions}|measured",
+        unknown = number("UNKNOWN"),
+        alphabet = symbols.len(),
+        real = real.len()
+    );
+    println!(
+        "UNK|positions {positions}|out of alphabet {out}|share {share:.6}|distinct out {}|sha train {}|sha eval {}|measured",
+        counts.len(),
+        std::env::var("SHA_TRAIN").unwrap_or_default(),
+        std::env::var("SHA_EVAL").unwrap_or_default()
+    );
+    for (c, n) in &counts {
+        println!("UNKSYM|{}|{}|{:.6}|measured", *c as u32, n, *n as f64 / positions.max(1) as f64);
+    }
+    println!("UNKLOSS|targets out of alphabet {out}|share {share:.6}|the target is the next symbol, as the price takes it|measured");
+    let mut need: Vec<char> = Vec::new();
+    for c in &chars {
+        if !need.contains(c) {
+            need.push(*c);
+        }
+    }
+    let extra = need.len().saturating_sub(real.len());
+    let cells = extra * d * 2;
+    println!(
+        "ALPHA|needs {}|extra cells {cells}|extra bits per position {:.4}|cells are the embedding and the head, a row each, at 16 bits a cell over {positions} positions|measured",
+        need.len(),
+        cells as f64 * 16.0 / positions.max(1) as f64
+    );
 }
