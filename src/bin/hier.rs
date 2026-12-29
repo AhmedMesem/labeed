@@ -9,6 +9,7 @@
 /// **A row of a weight against a row of input, through the compute layer.** `row_times` was a matrix product written out
 /// in this file; `compute::matvec` is the same product with the same order of sums, split across rows.
 fn row_times(w: &[f64], x: &[f64], inn: usize, out: usize) -> Vec<f64> {
+    note_product(1, inn, out);
     let mut y = vec![0.0f64; out];
     matvec(&Floats(w), x, 1, inn, out, &mut y, None);
     y
@@ -16,6 +17,7 @@ fn row_times(w: &[f64], x: &[f64], inn: usize, out: usize) -> Vec<f64> {
 
 /// The same product transposed, through `compute::matvec_t`.
 fn row_times_t(w: &[f64], dy: &[f64], inn: usize, out: usize) -> Vec<f64> {
+    note_product(1, inn, out);
     let mut dx = vec![0.0f64; inn];
     matvec_t(&Floats(w), dy, 1, inn, out, &mut dx);
     dx
@@ -25,12 +27,14 @@ fn row_times_t(w: &[f64], dy: &[f64], inn: usize, out: usize) -> Vec<f64> {
 /// the products a position reads once and drops - the mix the attention writes into, the projection, the last row of a
 /// word, and the transposed gradient of each - write over one buffer instead.
 fn row_times_into(w: &[f64], x: &[f64], inn: usize, out: usize, y: &mut [f64]) {
+    note_product(1, inn, out);
     matvec(&Floats(w), x, 1, inn, out, y, None);
 }
 
 /// The same product transposed into a buffer the caller owns. `matvec_t` adds into the row it is given, so the buffer is
 /// cleared first: the `Vec` of zeros `row_times_t` used to hand it is the same zeros without the allocation.
 fn row_times_t_into(w: &[f64], dy: &[f64], inn: usize, out: usize, y: &mut [f64]) {
+    note_product(1, inn, out);
     y.fill(0.0);
     matvec_t(&Floats(w), dy, 1, inn, out, y);
 }
@@ -63,7 +67,7 @@ knobs! {
     "QUANT_SCOPE" => "", "RATE" => "3e-4", "SAVE" => "", "SAY" => "", "SEED" => "11", "SOLVE" => "",
     "ALLOCS" => "", "HALLUC" => "", "CONF" => "", "ZEROS" => "", "BOOTS" => "0", "CALIB_CHARS" => "4000", "SOLVE_TARGET" => "", "SOLVE_WORDS" => "20000", "SPAN" => "12", "STEPS" => "0", "TIE" => "0", "TIEAVG" => "",
     "TOPN" => "0", "TRAIN_CHARS" => "4000000", "TRAIN_OUT" => "", "WINDOW" => "8", "TEMPERATURE" => "1.2", "BLOCKS" => "0",
-    "SHARE" => "0", "CONV" => "0", "GATE" => "0", "LEAK" => "0",
+    "SHARE" => "0", "CONV" => "0", "GATE" => "0", "LEAK" => "0", "CALLS" => "0",
 }
 
 /// **A count from the environment, or the value its declaration names.**
@@ -85,6 +89,66 @@ use rutrix::model::{required, sha256};
 /// run and costs nothing when the key is unset but an atomic read.
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+/// **How often the compute layer is called, and how many rows each call is handed.** A position given to a product alone
+/// costs one call, one `Vec` and one pass over a twenty-long vector; the count says whether a change batched the positions
+/// or only moved the same calls somewhere else. `CALLS=1` zeroes the counters before the price and prints them after it.
+static PRODUCT_CALLS: AtomicUsize = AtomicUsize::new(0);
+static PRODUCT_ROWS: AtomicUsize = AtomicUsize::new(0);
+static KERNEL_CALLS: AtomicUsize = AtomicUsize::new(0);
+static WORK: AtomicUsize = AtomicUsize::new(0);
+
+/// **Whether the counters are being kept.** An `AtomicUsize` add in the middle of a twenty-long product is a cost the timed
+/// run would pay for a count it does not read, so the check is made once and the counters stay off until `CALLS=1`.
+fn calls_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("CALLS").map(|value| value == "1").unwrap_or(false))
+}
+
+/// One product: one call into `matvec` or `matvec_t`, `rows` rows, `inn * out` products a row.
+fn note_product(rows: usize, inn: usize, out: usize) {
+    if !calls_on() {
+        return;
+    }
+    PRODUCT_CALLS.fetch_add(1, Ordering::Relaxed);
+    PRODUCT_ROWS.fetch_add(rows, Ordering::Relaxed);
+    KERNEL_CALLS.fetch_add(1, Ordering::Relaxed);
+    WORK.fetch_add(rows.saturating_mul(inn).saturating_mul(out), Ordering::Relaxed);
+}
+
+/// One kernel that is not a product: a softmax over `len` numbers.
+fn note_kernel(len: usize) {
+    if !calls_on() {
+        return;
+    }
+    KERNEL_CALLS.fetch_add(1, Ordering::Relaxed);
+    WORK.fetch_add(len, Ordering::Relaxed);
+}
+
+/// The counters back to zero, so the line below reads one price and not the walk that came before it.
+fn reset_calls() {
+    PRODUCT_CALLS.store(0, Ordering::Relaxed);
+    PRODUCT_ROWS.store(0, Ordering::Relaxed);
+    KERNEL_CALLS.store(0, Ordering::Relaxed);
+    WORK.store(0, Ordering::Relaxed);
+}
+
+/// **What one position costs in calls.** The calls into the compute layer divided by the positions the price read, the rows
+/// each call was given, the products a position costs and the seconds it costs - the last one printed here and nowhere else.
+fn print_calls(positions: usize, seconds: f64) {
+    let at = positions.max(1) as f64;
+    let calls = PRODUCT_CALLS.load(Ordering::Relaxed);
+    let rows = PRODUCT_ROWS.load(Ordering::Relaxed);
+    let kernels = KERNEL_CALLS.load(Ordering::Relaxed);
+    let work = WORK.load(Ordering::Relaxed);
+    println!(
+        "CALLS|positions {positions}|products {calls}|rows per product {:.3}|kernel calls {kernels}|calls per position {:.3}|products per position {:.0}|seconds per position {:.9}|the per-position work before and after the blocks|measured",
+        rows as f64 / calls.max(1) as f64,
+        kernels as f64 / at,
+        work as f64 / at,
+        seconds / at
+    );
+}
 
 static ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
 static ALLOCATED_BYTES: AtomicUsize = AtomicUsize::new(0);
@@ -486,6 +550,7 @@ fn top_only(weights: &[f64], n: usize) -> Vec<f64> {
 }
 
 fn softmax(scores: &[f64]) -> Vec<f64> {
+    note_kernel(scores.len());
     let high = scores.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
     let exps: Vec<f64> = scores.iter().map(|s| (s - high).exp()).collect();
     let total: f64 = exps.iter().sum();
@@ -3171,7 +3236,14 @@ fn main() {
             "JEPADIST|mean {distance:.6}|spread {spread:.6}|shuffled {shuffled}|the term's own distance at the end of the run|measured"
         );
     }
+    if number("CALLS") > 0 {
+        reset_calls();
+    }
+    let price_began = std::time::Instant::now();
     let (_bits, counted, mean, spread) = price_stats(&w, &eval_words, d, alphabet, max_len);
+    if number("CALLS") > 0 {
+        print_calls(counted, price_began.elapsed().as_secs_f64());
+    }
     let live: usize = w.fields().iter().map(|field| field.len()).sum();
     // The dormant fields - the predictor and the channel - are in the file but not in the forward, so L is printed both
     // ways: against every weight the walk carries, and against the ones the price actually reads.
