@@ -4219,9 +4219,12 @@ factor of **9.05**, and against the every-position upper bound of 0.8883 a facto
 at less than a ninth of what the cells cost now. Their storage half is unchanged and their measured numbers are
 unchanged: what was missing is the read, and the share.
 
-**The width is a design variable, not a constant.** An `f32` read prices 55.6 bits a cell at this `N` and was measured
-**slower** on two machines (`DOTHALF` read 0.816 of the `f64` rate on one), so the equation prices the bytes that move and
-not the conversion instruction: a narrower weight is a change to be measured, not a discount to be taken.
+**The width is a design variable, not a constant.** An `f32` read prices **55.6 bits a cell at this `N` only as a lower
+bound**: it takes `f32`'s `rho` to be `f64`'s, and `f32` was measured **slower** on two machines (`DOTHALF` read 0.816 of
+the `f64` rate on one). If that 0.816 is per byte, `f32`'s `rho` is `0.473/0.816 = 0.580` and the cell is **66.1**; if it
+is per value the price is worse still. `f32`'s own `rho` has not been measured on its own, so the equation prices the
+bytes that move and not the conversion instruction, and a narrower weight is a change to be measured rather than a
+discount to be taken. The number this record prices with is `f64`'s: **103.2** bits a cell, the one the code takes.
 
 This entry replaces the four-byte, every-position form it carried first. No measured number changes here; what changes is
 the price those numbers are read through.
