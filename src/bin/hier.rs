@@ -911,14 +911,13 @@ fn load_weights(path: &str, w: &mut Weights) -> Result<(), String> {
     if bytes.len() < 24 {
         return Err("the file is shorter than its header".to_string());
     }
-    // **The file's length is the shape.** The header carries the alphabet, the width and the longest word, and not the
-    // hidden layer - but every one of them changes the number of weights, so `24 + 8V` is the shape written as a number.
-    // A walk saved at another shape is another length; filling fields from a stream of the wrong size prices something
-    // that is not the file, and it does it silently.
-    let expected = 24 + 8 * w.fields_mut().iter().map(|field| field.len()).sum::<usize>();
-    if bytes.len() != expected {
+    // The width of the hidden layer is not in the header, so the file's length is what carries it: the fields the run
+    // expects are exactly `24 + 8 * V` bytes, and a walk saved at another width is another length.
+    let expected: usize = 24 + 8 * w.fields().iter().map(|field| field.len()).sum::<usize>();
+    let legacy = expected - 8 * (w.pred.len() + w.chan.len());
+    if bytes.len() != expected && bytes.len() != legacy {
         return Err(format!(
-            "the file is {} bytes and this run's fields are {expected}: the walk was saved at another shape (alphabet, width, hidden layer or longest word) and a walk read across shapes is a different walk",
+            "the file is {} bytes and this run's fields are {expected} (or {legacy} for a walk written before the predictor and the channel): the hidden width is not in the header, so the length is what says it",
             bytes.len()
         ));
     }
@@ -1630,6 +1629,17 @@ fn main() {
         eval_words.len()
     );
     let mut w = Weights::seeded(seed, alphabet, d, max_len);
+    // **The size, counted and not remembered.** `V` is the sum of the field lengths in the struct the run is walking, and
+    // `V active` is what the forward actually reads: the predictor and the channel are only alive when their terms are on,
+    // so a run with both off is a smaller model than its file says and every L has to be read against the active count.
+    let total: usize = w.fields().iter().map(|field| field.len()).sum();
+    let dormant = if number("JEPA", 0) > 0 { 0 } else { w.pred.len() }
+        + if real("LAMBDA", 0.0) > 0.0 { 0 } else { w.chan.len() };
+    println!(
+        "CONFIG|A {alphabet}|d {d}|FF {}|maxlen {max_len}|V {total}|V active {}|dormant {dormant}|measured",
+        number("FF", 128),
+        total - dormant
+    );
     w.turned = std::env::var("INPUT").map(|v| v == "point").unwrap_or(false);
     w.quad = std::env::var("INPUT").map(|v| v == "quad").unwrap_or(false);
     w.both = std::env::var("INPUT").map(|v| v == "both").unwrap_or(false);
