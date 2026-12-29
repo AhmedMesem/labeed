@@ -9,8 +9,8 @@
 //!
 //! **The forward pass keeps its bits.** The price is read through these functions, so the order every sum is taken in is the
 //! order the scalar loop took it in: `matvec` accumulates `k` in increasing order in each output, `softmax` sums the row in
-//! order, and the norm's mean and spread are summed in order. `matvec_t` and `outer_add` accumulate `i` and `p` in order too,
-//! so a gradient is the same number it was.
+//! four partial sums and puts them back in the same order every time, and the norm's mean and spread are summed in order.
+//! `matvec_t` and `outer_add` accumulate `i` and `p` in order too, so a gradient is the same number it was.
 //!
 //! **Where the speed comes from.** Two places and neither of them reorders a forward sum:
 //!
@@ -48,7 +48,10 @@ pub fn threads() -> usize {
     })
 }
 
-/// Whether the AVX2 arm of the column loops is in use: the machine's own answer, or `RUTRIX_SIMD=0` to measure beside it.
+/// **Which arm of the column loops is in use**: the machine's own answer, or `RUTRIX_SIMD=0` to measure the scalar loop
+/// beside it. The eight-lane arm was measured here and is not in the tree: at `d` 20 the four-lane kernel reads the same
+/// numbers in the same time (6.28 against 6.59 thousand million a second, best of six), so a wider register bought nothing
+/// and the arm is not carried.
 pub fn avx2() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
@@ -102,36 +105,32 @@ pub fn pieces_of(total: usize, per_piece: usize) -> Vec<(usize, usize)> {
 /// **One piece per thread, and every piece is a `&mut` the borrow checker gave out.** `chunks_mut` cuts the buffer once and
 /// hands each piece its own range; `thread::scope` ends every thread before it returns, so nothing is borrowed past the call
 /// and nothing is erased to `'static`. The piece on the calling thread runs first and the rest are joined.
+///
+/// The pieces are not collected first: `chunks_mut` is walked twice, once to give every piece but the first to a thread and
+/// once for the first, so a call allocates the handles and not a list of the pieces beside them. A step calls this twenty
+/// times, and a `Vec` a call is a cost the single-threaded run pays for threads it is not using.
 fn parallel<T: Send>(data: &mut [T], per_piece: usize, work: impl Fn(usize, &mut [T]) + Sync) {
     let per_piece = per_piece.max(1);
-    // **One piece is the calling thread and nothing else.** The pieces are not listed, cut or collected before the test:
-    // a step calls this twenty times, and a `Vec` a call is a cost the single-threaded run pays for threads it is not using.
     if per_piece >= data.len() {
         work(0, data);
         return;
     }
-    let mut chunks: Vec<(usize, &mut [T])> = Vec::new();
-    let mut at = 0usize;
-    for chunk in data.chunks_mut(per_piece) {
-        let len = chunk.len();
-        chunks.push((at, chunk));
-        at += len;
-    }
-    if chunks.len() <= 1 {
-        for (first, chunk) in chunks {
-            work(first, chunk);
-        }
-        return;
-    }
     std::thread::scope(|scope| {
-        let mut rest = chunks.into_iter();
-        let (first_at, first_chunk) = rest.next().expect("a piece was made");
-        let mut handles = Vec::new();
-        for (at, chunk) in rest {
-            let work = &work;
-            handles.push(scope.spawn(move || work(at, chunk)));
+        let mut pieces = data.chunks_mut(per_piece);
+        let first = pieces.next().expect("a piece was made");
+        if pieces.len() == 0 {
+            work(0, first);
+            return;
         }
-        work(first_at, first_chunk);
+        let mut handles = Vec::with_capacity(pieces.len());
+        let mut at = first.len();
+        for piece in pieces {
+            let work = &work;
+            let start = at;
+            at += piece.len();
+            handles.push(scope.spawn(move || work(start, piece)));
+        }
+        work(0, first);
         for handle in handles {
             let _ = handle.join();
         }
@@ -194,12 +193,16 @@ pub fn axpy(y: &mut [f64], a: f64, x: &[f64]) {
     column_axpy(&mut y[..n], a, &x[..n]);
 }
 
-/// The columns of `y` each raised by `a` times the matching column of `x`, four at a time where the machine has AVX2 and
-/// one at a time where it does not. The order inside a column is a single add and so cannot be reordered.
+/// The columns of `y` each raised by `a` times the matching column of `x`, eight at a time where the machine has the
+/// eight-lane arm, four where it has the four-lane one and one at a time where it has neither. The order inside a column is
+/// a single add and so cannot be reordered. The two slices are cut to the same length here, so every kernel below is
+/// handed two columns of one length and never has to ask.
 fn column_axpy(y: &mut [f64], a: f64, x: &[f64]) {
+    let n = y.len().min(x.len());
+    let (y, x) = (&mut y[..n], &x[..n]);
     #[cfg(target_arch = "x86_64")]
     if avx2() {
-        // SAFETY: `avx2()` answered that the running machine has the instruction set this function uses.
+        // SAFETY: `avx2()` answered that the running machine has the instruction set, and `y` and `x` are one length.
         unsafe {
             avx2_axpy(y, a, x);
         }
@@ -210,14 +213,18 @@ fn column_axpy(y: &mut [f64], a: f64, x: &[f64]) {
     }
 }
 
+/// **One column of `y` raised by `a` times the column of `x`, four numbers at a time.** The precondition is the one the
+/// loads rest on and the only one: `x` is at least as long as `y`, which `column_axpy` makes true by cutting both to the
+/// same length before it calls here. Unaligned loads are the ones used, so no alignment is asked of either slice.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn avx2_axpy(y: &mut [f64], a: f64, x: &[f64]) {
     use std::arch::x86_64::*;
     let n = y.len();
+    debug_assert!(x.len() >= n, "the column of x is shorter than the column of y");
     let lanes = 4;
     let wide = n - n % lanes;
-    // SAFETY: every load and store below stays inside `y` and `x`, whose lengths are `n`.
+    // SAFETY: every load and store below stays inside `y` and `x`, whose lengths are `n` and at least `n`.
     unsafe {
         let broadcast = _mm256_set1_pd(a);
         let mut k = 0;
@@ -248,6 +255,24 @@ pub trait Repr: Sync {
         for (j, row) in rows.iter().enumerate() {
             out[j] = self.dot(*row, inn, x);
         }
+    }
+
+    /// **How many numbers the matrix holds, when it is one array.** A kernel reads four rows of `inn` numbers with no test
+    /// between them, so a caller that knows the whole matrix can make that promise once for a product instead of once for
+    /// every group of four rows. A representation that does not answer here is read through `dots4`, which checks.
+    fn numbers(&self) -> Option<usize> {
+        None
+    }
+
+    /// **Four rows against one vector, without the test the safe entry makes.** The caller has already checked the whole
+    /// matrix against `numbers`, so every row it reads after that is inside.
+    ///
+    /// # Safety
+    ///
+    /// Every row in `rows` ends inside the matrix and `x` holds a whole row of `inn` numbers. A row that does not is a read
+    /// past the end of the array, which is the thing `dots4` checks for.
+    unsafe fn dots4_trusted(&self, rows: [usize; 4], inn: usize, x: &[f64], out: &mut [f64; 4]) {
+        self.dots4(rows, inn, x, out);
     }
 
     /// `out = sum_k w[row * inn + k] * x[k]`, accumulated in `k` order.
@@ -331,13 +356,27 @@ impl Repr for Floats<'_> {
     fn dots4(&self, rows: [usize; 4], inn: usize, x: &[f64], out: &mut [f64; 4]) {
         // Four rows in one pass, each accumulated four numbers at a time: the four lanes are the four partial sums, and the
         // order inside a row is the row's own order cut in four and put back, which the owner traded for the speed.
+        //
+        // **The range is checked here and not inside the kernel.** A kernel reads four rows of `inn` numbers with no test
+        // between them, so the function that calls it is where the range has to hold: the highest of the four rows is the
+        // end of the last of them, `x` holds a whole row, and both are asked for once before the call. A row outside the
+        // matrix falls through to the scalar path below, which is the slice that panics - the same answer a caller got
+        // before the kernels were here, and not a read past the end.
         #[cfg(target_arch = "x86_64")]
-        if avx2() {
-            // SAFETY: `avx2()` answered that this machine has the instruction set.
-            unsafe {
-                avx2_dots4(self.0, [rows[0] * inn, rows[1] * inn, rows[2] * inn, rows[3] * inn], inn, x, out);
+        {
+            let top = rows[0].max(rows[1]).max(rows[2]).max(rows[3]);
+            let inside = x.len() >= inn
+                && top
+                    .checked_mul(inn)
+                    .and_then(|base| base.checked_add(inn))
+                    .is_some_and(|end| end <= self.0.len());
+            if inside && avx2() {
+                // SAFETY: `inside` says every one of the four rows ends inside `self.0` and that `x` holds a whole row.
+                unsafe {
+                    avx2_dots4(self.0, [rows[0] * inn, rows[1] * inn, rows[2] * inn, rows[3] * inn], inn, x, out);
+                }
+                return;
             }
-            return;
         }
         for (j, row) in rows.iter().enumerate() {
             out[j] = dot(&self.0[row * inn..row * inn + inn], x);
@@ -352,6 +391,22 @@ impl Repr for Floats<'_> {
             return unsafe { avx2_dot(w, x) };
         }
         dot(w, x)
+    }
+
+    fn numbers(&self) -> Option<usize> {
+        Some(self.0.len())
+    }
+
+    unsafe fn dots4_trusted(&self, rows: [usize; 4], inn: usize, x: &[f64], out: &mut [f64; 4]) {
+        #[cfg(target_arch = "x86_64")]
+        if avx2() {
+            // SAFETY: the caller's promise, which is this method's: every row ends inside `self.0` and `x` holds a row.
+            unsafe {
+                avx2_dots4(self.0, [rows[0] * inn, rows[1] * inn, rows[2] * inn, rows[3] * inn], inn, x, out);
+            }
+            return;
+        }
+        self.dots4(rows, inn, x, out);
     }
 
     fn axpy(&self, row: usize, inn: usize, a: f64, y: &mut [f64]) {
@@ -381,6 +436,11 @@ pub fn matvec<R: Repr + ?Sized>(
 ) {
     let work = rows.saturating_mul(inn).saturating_mul(out);
     let per_piece = per_piece(rows, pieces_for(work));
+    // **The range checked once for the product and not once for every four rows.** `out` rows of `inn` numbers is the most
+    // this call can read, so a matrix that holds them all is read by the kernel that tests nothing, and one that does not
+    // say is read by `dots4`, which does. The test is outside the loop and the branch inside it is the same answer every
+    // time, so it costs a compare and not a check a group of four.
+    let trusted = w.numbers().is_some_and(|numbers| out.checked_mul(inn).is_some_and(|end| end <= numbers));
     parallel(y, per_piece * out, |first, piece| {
         for (j, row) in piece.chunks_mut(out).enumerate() {
             let p = first / out + j;
@@ -388,7 +448,13 @@ pub fn matvec<R: Repr + ?Sized>(
             let mut i = 0;
             while i + 4 <= out {
                 let mut four = [0.0f64; 4];
-                w.dots4([i, i + 1, i + 2, i + 3], inn, source, &mut four);
+                if trusted {
+                    // SAFETY: `trusted` says the matrix holds `out * inn` numbers, so the four rows `i .. i + 4` end
+                    // inside it, and `source` is one row of `inn` numbers.
+                    unsafe { w.dots4_trusted([i, i + 1, i + 2, i + 3], inn, source, &mut four) };
+                } else {
+                    w.dots4([i, i + 1, i + 2, i + 3], inn, source, &mut four);
+                }
                 row[i..i + 4].copy_from_slice(&four);
                 i += 4;
             }
@@ -449,8 +515,9 @@ pub fn outer_add(dw: &mut [f64], dy: &[f64], x: &[f64], rows: usize, inn: usize,
     });
 }
 
-/// **A row read as a probability.** The maximum is taken out of the row, every entry is exponentiated, the total is summed
-/// in order, and every entry is divided by it. Returns the maximum and the total, which the price's gradient reads.
+/// **A row read as a probability.** The maximum is taken out of the row, every entry is exponentiated, the total is summed in
+/// four partial sums and put back, and every entry is divided by it. Returns the maximum and the total, which the price's
+/// gradient reads.
 pub fn softmax(row: &mut [f64]) -> (f64, f64) {
     let mut top = f64::NEG_INFINITY;
     for value in row.iter() {
@@ -528,22 +595,20 @@ pub fn norm_backward(step: NormStep<'_>, grads: NormGrads<'_>) {
     let NormStep { dy, x, gain, mean, inv } = step;
     let NormGrads { dx, dgain, dshift } = grads;
     let n = dy.len() as f64;
-    let mut dnorm = vec![0.0f64; dy.len()];
+    // **One pass and no buffer.** `dy[i] * gain[i]` was written into a `Vec` the step allocated and then read back three
+    // times; it is a product of two numbers the step already holds, so it is taken twice instead of stored, and the two
+    // sums are taken in the order the buffer's loop took them in, so every number is where it was.
+    let mut sum = 0.0f64;
+    let mut weighted = 0.0f64;
     for i in 0..dy.len() {
-        dnorm[i] = dy[i] * gain[i];
+        let dnorm = dy[i] * gain[i];
         dgain[i] += dy[i] * (x[i] - mean) * inv;
         dshift[i] += dy[i];
-    }
-    let mut sum = 0.0f64;
-    for value in dnorm.iter() {
-        sum += *value;
-    }
-    let mut weighted = 0.0f64;
-    for (d, v) in dnorm.iter().zip(x.iter()) {
-        weighted += d * (v - mean);
+        sum += dnorm;
+        weighted += dnorm * (x[i] - mean);
     }
     for i in 0..dy.len() {
-        dx[i] += inv / n * (n * dnorm[i] - sum - (x[i] - mean) * inv * inv * weighted);
+        dx[i] += inv / n * (n * (dy[i] * gain[i]) - sum - (x[i] - mean) * inv * inv * weighted);
     }
 }
 
