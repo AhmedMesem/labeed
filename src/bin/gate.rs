@@ -47,6 +47,30 @@ struct Change {
     span: Option<f64>,
     window: Option<f64>,
     tools: Vec<String>,
+    at: Option<f64>,
+}
+
+/// **The floor at the point an arm was read at.** The floor is not a property of the ground, it is a property of the
+/// ground at a step count: three seeds at 20,000 steps spread 0.0381 and three at 400,000 spread 0.0020, nineteen times
+/// tighter. So a verdict reads the floor from the point its own arm names, and an arm that names no point, or a point the
+/// table has no floor for, has no floor rather than somebody else's.
+struct Floors(Vec<(f64, f64)>);
+
+impl Floors {
+    fn named(text: &str) -> Floors {
+        Floors(
+            text.split(',')
+                .filter_map(|pair| {
+                    let (at, floor) = pair.split_once(':')?;
+                    Some((at.trim().parse().ok()?, floor.trim().parse().ok()?))
+                })
+                .collect(),
+        )
+    }
+
+    fn at(&self, point: f64) -> Option<f64> {
+        self.0.iter().find(|(at, _)| *at == point).map(|(_, floor)| *floor)
+    }
 }
 
 /// **The `ΔH` a change has to beat.** The gate accepts when `n·(ΔH + σ) + 8·ΔV + c·ΔT·n < −σ·n`, and every term except
@@ -72,6 +96,8 @@ fn judged(change: &Change, answer: &Answer, floor: f64, run_window: Option<f64>)
     if let (Some(from), Some(to)) = (change.from, change.to)
         && to > from
     {
+        // **The slope is read against the floor at the end of the run**, because that is the point the arm was read at:
+        // 0.0048 per 100,000 steps is a stopped walk against 0.0381 and a moving one against 0.0020.
         let slope = change.dh / ((to - from) / 100_000.0);
         if slope.abs() < floor {
             return "stopped";
@@ -90,6 +116,7 @@ fn extra(change: &mut Change, fields: &[&str]) {
             "span" => change.span = value.parse().ok(),
             "window" => change.window = value.parse().ok(),
             "tool" => change.tools.push(value.to_string()),
+            "at" => change.at = value.parse().ok(),
             _ => {}
         }
     }
@@ -130,8 +157,10 @@ fn ranked(path: &str, n: f64, c: f64, floor: f64) {
             std::process::exit(2);
         }
     };
-    let mut numbered: Vec<(String, Change, Answer)> = Vec::new();
+    let mut numbered: Vec<(String, Change, Answer, f64)> = Vec::new();
     let mut unnumbered: Vec<String> = Vec::new();
+    let mut floorless: Vec<String> = Vec::new();
+    let floors = Floors::named(&std::env::var("FLOORS").unwrap_or_default());
     for line in text.lines() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -160,19 +189,32 @@ fn ranked(path: &str, n: f64, c: f64, floor: f64) {
             span: None,
             window: None,
             tools: Vec::new(),
+            at: None,
         };
         extra(&mut change, &fields[5..]);
-        let verdict = answer(&change, n, c, floor);
-        numbered.push((change.name.clone(), change, verdict));
+        let here = match change.at {
+            Some(point) => floors.at(point),
+            None => Some(floor),
+        };
+        let Some(here) = here else {
+            floorless.push(format!("{} (no floor at {} steps)", change.name, change.at.unwrap_or(0.0)));
+            continue;
+        };
+        let verdict = answer(&change, n, c, here);
+        numbered.push((change.name.clone(), change, verdict, here));
     }
     // The biggest gain first: the change that moves `J` furthest down is the one to try first.
     numbered.sort_by(|a, b| a.2.point.partial_cmp(&b.2.point).expect("no NaN in a sum of numbers"));
     let run_window = given("WINDOW");
-    for (at, (name, change, answer)) in numbered.iter().enumerate() {
-        let sigma = change.sigma.max(floor);
-        let verdict = judged(change, answer, floor, run_window);
+    for (at, (name, change, answer, here)) in numbered.iter().enumerate() {
+        let sigma = change.sigma.max(*here);
+        let verdict = judged(change, answer, *here, run_window);
+        let point = match change.at {
+            Some(point) => format!("{point}"),
+            None => "-".to_string(),
+        };
         println!(
-            "RANK|{}|{name}|dJ {:.1}|worst {:.1}|limit {:.1}|verdict {verdict}|dominant {}|bar dh {:.4}|measured",
+            "RANK|{}|{name}|at {point}|floor {here:.4}|dJ {:.1}|worst {:.1}|limit {:.1}|verdict {verdict}|dominant {}|bar dh {:.4}|measured",
             at + 1,
             answer.point,
             answer.worst,
@@ -180,6 +222,9 @@ fn ranked(path: &str, n: f64, c: f64, floor: f64) {
             answer.dominant,
             bar(change, n, c, sigma)
         );
+    }
+    for name in &floorless {
+        println!("RANK|-|{name}|at -|floor -|dJ -|worst -|limit -|verdict no-floor-at-point|dominant none|assumed");
     }
     for name in &unnumbered {
         println!("RANK|-|{name}|dJ -|worst -|limit -|verdict no-number|dominant none|assumed");
@@ -231,15 +276,21 @@ fn main() {
         span: None,
         window: None,
         tools: Vec::new(),
+        at: None,
     };
     let extra_fields: Vec<String> = std::env::var("SHAPE").map(|v| v.split_whitespace().map(|s| s.to_string()).collect()).unwrap_or_default();
     let borrowed: Vec<&str> = extra_fields.iter().map(String::as_str).collect();
     extra(&mut change, &borrowed);
-    let answer = answer(&change, n, c, floor);
-    let verdict = judged(&change, &answer, floor, given("WINDOW"));
+    let floors = Floors::named(&std::env::var("FLOORS").unwrap_or_default());
+    let Some(here) = change.at.map_or(Some(floor), |point| floors.at(point)) else {
+        println!("GATE|worst -|limit -|verdict no-floor-at-point|dominant none|assumed");
+        return;
+    };
+    let answer = answer(&change, n, c, here);
+    let verdict = judged(&change, &answer, here, given("WINDOW"));
     let measured = if std::env::var("ASSUMED").is_ok() { "assumed" } else { "measured" };
     println!(
-        "GATE|worst {:.2}|limit {:.2}|verdict {verdict}|dominant {}|{measured}",
+        "GATE|worst {:.2}|limit {:.2}|verdict {verdict}|dominant {}|floor {here:.4}|{measured}",
         answer.worst, answer.limit, answer.dominant
     );
 }
