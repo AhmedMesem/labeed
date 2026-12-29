@@ -878,7 +878,7 @@ fn clean_at(codes: &[Option<u32>], at: usize) -> bool {
     !seen.contains(&packed)
 }
 
-fn price(model: &Model, codes: &[Option<u32>], sample: usize) -> (f64, usize, f64) {
+fn price(model: &Model, codes: &[Option<u32>], sample: usize, clean: bool) -> (f64, usize, f64) {
     let began = std::time::Instant::now();
     let seq = model.seq;
     let mut bits = 0.0f64;
@@ -890,7 +890,7 @@ fn price(model: &Model, codes: &[Option<u32>], sample: usize) -> (f64, usize, f6
             let flat: Vec<u32> = window.iter().map(|c| c.unwrap_or(0)).collect();
             let cache = model.forward(&flat[..seq]);
             for p in 0..seq {
-                if !clean_at(codes, start + p) {
+                if clean && !clean_at(codes, start + p) {
                     continue;
                 }
                 let target = flat[p + 1] as usize;
@@ -1438,8 +1438,24 @@ pub fn run() {
     // the run was paying for it twice: a price over two hundred thousand positions is seventy-three seconds, so the second
     // one is the difference between a run that finishes and one that is killed. The start line is printed only when a walk
     // follows it.
+    // **The price on the text the walk reads, beside the price on the text it does not.** A model that learns the language
+    // moves both; a model that memorises moves the first and leaves the second. `TRAIN_CHARS` is the slice of the learning
+    // text that first price is read on, the same slice at every checkpoint of every seed, and the two are printed on one
+    // line with the gap between them so a reader sees both states before believing either. The training slice is priced
+    // without the clean filter: every context in it is one the learning text showed, so a cleaned price of it is no
+    // positions at all.
+    let train_chars = number("TRAIN_CHARS", 0);
+    let seen_price = if train_chars > 0 && train_codes.len() > seq {
+        let slice: Vec<Option<u32>> = train_codes[..train_codes.len().min(train_chars)]
+            .iter()
+            .map(|code| Some(*code))
+            .collect();
+        Some(price(&model, &slice, sample, false))
+    } else {
+        None
+    };
     let (init_bits, init_positions, init_seconds) = if pricing && steps > 0 {
-        price(&model, &eval_codes[..slice], sample)
+        price(&model, &eval_codes[..slice], sample, true)
     } else {
         (0.0, 0, 0.0)
     };
@@ -1487,8 +1503,8 @@ pub fn run() {
         step += 1;
         start += seq;
         if eval_every > 0 && step.is_multiple_of(eval_every) {
-            let (bits, positions, _) = price(&model, &eval_codes[..slice], sample);
-            let (seen_bits, seen_positions, _) = price(&model, &seen, sample);
+            let (bits, positions, _) = price(&model, &eval_codes[..slice], sample, true);
+            let (seen_bits, seen_positions, _) = price(&model, &seen, sample, true);
             println!(
                 "AT|step {step}|bits per symbol {:.4}|train bits per symbol {:.4}|positions {positions} and {seen_positions}|gradient norm {:.6e}|measured",
                 per_position(bits, positions),
@@ -1499,7 +1515,7 @@ pub fn run() {
     }
     let trained = began.elapsed().as_secs_f64();
     let (bits, positions, seconds) = if pricing {
-        price(&model, &eval_codes[..slice], sample)
+        price(&model, &eval_codes[..slice], sample, true)
     } else {
         (0.0, 0, 0.0)
     };
@@ -1515,6 +1531,14 @@ pub fn run() {
         model.weights(),
         steps * seq
     );
+    if let (Some((seen_bits, seen_positions, _)), true) = (seen_price, pricing && positions > 0) {
+        let seen = seen_bits / seen_positions.max(1) as f64;
+        let eval = bits / positions.max(1) as f64;
+        println!(
+            "PRICES|training {seen:.4} on {seen_positions} positions|evaluation {eval:.4} on {positions} positions|the gap {:.4} bits|measured",
+            seen - eval
+        );
+    }
     if let Ok(path) = std::env::var("SAVE") {
         match save_state(&path, &model, &adam) {
             Ok(bytes) => println!("SAVE|{bytes} bytes on disk|step {}|measured", adam.step),
