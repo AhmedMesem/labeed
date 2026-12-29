@@ -4260,3 +4260,18 @@ The rule this entry writes down: when a price rises the verdict moves toward ref
 become more interesting, it becomes less affordable, and the gain it would need is larger than the one it was waiting on.
 
 No measured number changes here. The entry reads the two that exist against the price they are paid at now.
+
+## 147 - a checkpoint is read by the tree that wrote it, and nothing else
+
+**The rule.** A checkpoint is a file of numbers whose meaning is the code that wrote it. Loading it into a different tree does not fail loudly: the header carries the alphabet, `d` and `maxlen`, and those can match while the model underneath has moved. So a number read from a checkpoint is a number about *that tree*, and it enters no comparison with a number read from another one.
+
+**The example, measured.** The same checkpoint - 880,000 steps, seed 11, `TIE=0`, `QUANT=0` - read at 200,000 positions:
+
+- on the tree that wrote it: **2.6164**
+- on main after the feed-forward moved to the word's last character: **5.2897**
+
+Same file, same text, same block count, and the price nearly doubles. Nothing about the checkpoint changed; the forward that reads it did. The commit that moved it is the one that put the feed-forward at the word's last character: the checkpoint was written by a forward that ran the feed-forward at every character, and main now runs it at 37.322 per cent of them, so the same numbers are being read as a different function. A `FOLD` check on the second tree still returns the same number with the fold on and off (5.2897 both), which is what a tool is supposed to do, and it says nothing about the 2.6164 that the first tree read.
+
+**What follows for every number in this log.** An old number stays as history: it records what a tree read. It is not a reference another tree can be compared against. When an arm is judged, the arm and its baseline are read on one tree, and the tree is named with the number - the commit, or the merge base, not only the seed and the step count.
+
+**The guarantee we do have, and the one we do not.** We do have it inside one run: both sides of a comparison read the same tree by construction, and that is why `ΔH` is the number a verdict rests on. We do not have it across runs on different trees. Two numbers from two trees can differ by more than an arm is worth, and nothing in the file tells a reader which cause they are looking at. So a cross-tree difference is not evidence about an arm until both sides are re-read on one tree; before that it is two readings of two models that happen to share a seed.
