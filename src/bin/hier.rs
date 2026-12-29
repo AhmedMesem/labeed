@@ -948,6 +948,31 @@ fn price(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len: usize)
 }
 
 
+/// **The price with its spread.** A single number cannot say whether it came from one measurement or from many, so this
+/// carries the mean and the standard deviation over the positions it read and the count of them: a line that prints them
+/// cannot be mistaken for an average it is not.
+fn price_stats(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len: usize) -> (f64, usize, f64, f64) {
+    let (logits, _) = forward(w, words, d, alphabet, max_len);
+    let flat: Vec<usize> = words.iter().flat_map(|word| word.symbols.iter().cloned()).collect();
+    let mut bits = 0.0f64;
+    let mut squares = 0.0f64;
+    let mut counted = 0usize;
+    for i in 0..logits.len().saturating_sub(1) {
+        let target = flat[i + 1];
+        let row = &logits[i];
+        let high = row.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+        let total: f64 = row.iter().map(|v| (v - high).exp()).sum();
+        let at = -(((row[target] - high).exp()) / total).log2();
+        bits += at;
+        squares += at * at;
+        counted += 1;
+    }
+    let n = counted.max(1) as f64;
+    let mean = bits / n;
+    let spread = (squares / n - mean * mean).max(0.0).sqrt();
+    (bits, counted, mean, spread)
+}
+
 /// The weights as little-endian `f64` behind a header of the three numbers that say the shape, so a probe can read a walk
 /// back without repeating it.
 /// Read a walk back from the file `save_weights` wrote, so a price can be read again without repeating the walk.
@@ -1654,9 +1679,11 @@ fn main() {
     // alphabet - the class can never be right and the softmax still spends on it, so `UNKNOWN=0` leaves it out and the
     // alphabet is exactly the characters the text carries. A character that is not in a closed alphabet falls to the space,
     // which is said here rather than panicking on an index.
+    // `learning_slice` already ends the alphabet with the unknown class, so closing the alphabet removes it rather than
+    // adding a second one: a duplicate would move every index after it and change V without changing the text.
     let closed = number("UNKNOWN", 1) == 0;
-    if !closed {
-        symbols.push('\u{fffd}');
+    if closed {
+        symbols.retain(|c| *c != '\u{fffd}');
     }
     let alphabet = symbols.len();
     let unknown = alphabet - 1;
@@ -1868,15 +1895,14 @@ fn main() {
             }
         }
         if eval_at.contains(&(step + 1)) {
-            let (bits, counted) = price(&w, &eval_words, d, alphabet, max_len);
+            let (_, counted, mean, spread) = price_stats(&w, &eval_words, d, alphabet, max_len);
             // A fingerprint of the weights on the same line: two prices that agree while the weights move are two different
             // states, and a price that cannot tell them apart is a price that is not reading them.
             let total: f64 = w.fields_mut().iter().flat_map(|field| field.iter()).map(|v| v.abs()).sum::<f64>();
             let count = w.fields_mut().iter().map(|field| field.len()).sum::<usize>();
             println!(
-                "CURVE|step {}|bits per symbol {:.4}|positions {counted}|mean absolute weight {:.9}|seconds {:.3}|measured",
+                "CURVE|step {}|bits per symbol {mean:.4}|spread {spread:.4}|points {counted}|positions {counted}|mean absolute weight {:.9}|seconds {:.3}|measured",
                 step + 1,
-                bits / counted.max(1) as f64,
                 total / count as f64,
                 began.elapsed().as_secs_f64()
             );
@@ -1979,11 +2005,26 @@ fn main() {
             "JEPADIST|mean {distance:.6}|spread {spread:.6}|shuffled {shuffled}|the term's own distance at the end of the run|measured"
         );
     }
-    let (bits, counted) = price(&w, &eval_words, d, alphabet, max_len);
+    let (_bits, counted, mean, spread) = price_stats(&w, &eval_words, d, alphabet, max_len);
+    let live: usize = w.fields().iter().map(|field| field.len()).sum();
+    // The dormant fields - the predictor and the channel - are in the file but not in the forward, so L is printed both
+    // ways: against every weight the walk carries, and against the ones the price actually reads.
+    let dormant = if jepa_mode() > 0 { 0 } else { w.pred.len() }
+        + if real("LAMBDA", 0.0) > 0.0 { 0 } else { w.chan.len() };
+    let active = live - dormant;
     println!(
-        "HIERPRICE|bits per symbol {:.4}|positions {counted}|seconds {:.3}|the price after the walk|measured",
-        bits / counted.max(1) as f64,
+        "HIERPRICE|bits per symbol {:.4}|spread {spread:.4}|points {counted}|positions {counted}|seconds {:.3}|the price after the walk|measured",
+        mean,
         began.elapsed().as_secs_f64()
+    );
+    println!(
+        "LOSS|H {mean:.4}|N {counted}|V {live}|V active {active}|8V {}|8V active {}|L {:.1} bits|L active {:.1} bits|L per position {:.4}|L active per position {:.4}|measured",
+        8 * live,
+        8 * active,
+        mean * counted as f64 + 8.0 * live as f64,
+        mean * counted as f64 + 8.0 * active as f64,
+        mean + 8.0 * live as f64 / counted.max(1) as f64,
+        mean + 8.0 * active as f64 / counted.max(1) as f64
     );
 }
 
