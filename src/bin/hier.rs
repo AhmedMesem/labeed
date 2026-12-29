@@ -67,7 +67,7 @@ knobs! {
     "QUANT_SCOPE" => "", "RATE" => "3e-4", "SAVE" => "", "SAY" => "", "SEED" => "11", "SOLVE" => "",
     "FFTOPK" => "0", "LOWRANK" => "", "PRUNE" => "", "BLOCK" => "16", "ALLOCS" => "", "HALLUC" => "", "CONF" => "", "ZEROS" => "", "BOOTS" => "0", "CALIB_CHARS" => "4000", "SOLVE_TARGET" => "", "SOLVE_WORDS" => "20000", "SPAN" => "12", "STEPS" => "0", "TIE" => "0", "TIEAVG" => "",
     "TOPN" => "0", "TRAIN_CHARS" => "4000000", "TRAIN_OUT" => "", "WINDOW" => "8", "TEMPERATURE" => "1.2", "BLOCKS" => "0",
-    "SHARE" => "0", "CONV" => "0", "GATE" => "0", "LEAK" => "0", "CALLS" => "0",
+    "SHARE" => "0", "CONV" => "0", "GATE" => "0", "LEAK" => "0", "CALLS" => "0", "FFALL" => "0",
 }
 
 /// **A count from the environment, or the value its declaration names.**
@@ -1013,9 +1013,21 @@ fn forward(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len: usiz
             last_rows[wi * d..wi * d + d].copy_from_slice(&out[*at]);
         }
     }
-    if count > 0 {
-        let mut pre = vec![0.0f64; count * ff];
-        row_times_block(&w.w1, &last_rows, count, d, ff, &mut pre);
+    // **Every position, or every word's last character.** `FFALL=1` reads the whole slice into the block: the rows are the
+    // same rows the head prices, so a word's other characters carry a feed-forward of their own.
+    let ffall = number("FFALL") > 0;
+    let ff_count = if ffall { out.len() } else { count };
+    let mut ff_rows = vec![0.0f64; ff_count * d];
+    if ffall {
+        for (i, row) in out.iter().enumerate() {
+            ff_rows[i * d..i * d + d].copy_from_slice(row);
+        }
+    } else {
+        ff_rows.copy_from_slice(&last_rows);
+    }
+    if ff_count > 0 {
+        let mut pre = vec![0.0f64; ff_count * ff];
+        row_times_block(&w.w1, &ff_rows, ff_count, d, ff, &mut pre);
         for row in pre.chunks_mut(ff) {
             for (value, b) in row.iter_mut().zip(w.c1.iter()) {
                 *value += b;
@@ -1049,11 +1061,12 @@ fn forward(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len: usiz
                 ZERO_ALL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
         }
-        let mut delta = vec![0.0f64; count * d];
-        row_times_block(&w.w2, &hidden, count, ff, d, &mut delta);
+        let mut delta = vec![0.0f64; ff_count * d];
+        row_times_block(&w.w2, &hidden, ff_count, ff, d, &mut delta);
         // **What the feed-forward adds to a row, over the row's own length.** The tool main carries reads one word at a
         // time; here the words are one block, so it walks the block's rows and the ratio is the same number per word.
-        if let Ok(mut guard) = FF_RATIOS.lock()
+        if !ffall
+            && let Ok(mut guard) = FF_RATIOS.lock()
             && let Some(ratios) = guard.as_mut()
         {
             for wi in 0..count {
@@ -1069,14 +1082,27 @@ fn forward(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len: usiz
                 }
             }
         }
-        for wi in 0..count {
-            for c in 0..d {
-                last_rows[wi * d + c] += delta[wi * d + c] + w.c2[c];
+        if ffall {
+            for (i, row) in out.iter_mut().enumerate() {
+                for c in 0..d {
+                    row[c] += delta[i * d + c] + w.c2[c];
+                }
             }
-        }
-        for (wi, at) in last_at.iter().enumerate() {
-            if let Some(at) = at {
-                out[*at].copy_from_slice(&last_rows[wi * d..wi * d + d]);
+            for (wi, at) in last_at.iter().enumerate() {
+                if let Some(at) = at {
+                    last_rows[wi * d..wi * d + d].copy_from_slice(&out[*at]);
+                }
+            }
+        } else {
+            for wi in 0..count {
+                for c in 0..d {
+                    last_rows[wi * d + c] += delta[wi * d + c] + w.c2[c];
+                }
+            }
+            for (wi, at) in last_at.iter().enumerate() {
+                if let Some(at) = at {
+                    out[*at].copy_from_slice(&last_rows[wi * d..wi * d + d]);
+                }
             }
         }
     }
@@ -1373,7 +1399,9 @@ fn price_and_grads(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_l
     let ff = w.w1.len() / d;
     // The feed-forward runs at a word's last character alone, so its backward runs there too.
     for (i, row) in out.iter_mut().enumerate() {
-        if position[i] + 1 != words[word_of[i]].symbols.len() {
+        // **The feed-forward at every position, or at a word's last character alone.** `FFALL=1` runs it everywhere: a
+        // word's other characters then carry a feed-forward of their own instead of passing through the residual untouched.
+        if number("FFALL") == 0 && position[i] + 1 != words[word_of[i]].symbols.len() {
             continue;
         }
         let pre: Vec<f64> = row_times(&w.w1, row, d, ff).iter().zip(w.c1.iter()).map(|(v, b)| v + b).collect();
@@ -1584,7 +1612,9 @@ fn price_and_grads(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_l
     // The feed-forward back into the attention's residual: `dy` feeds `w2`, `c2`, `c1`, `w1` and the residual.
     let mut dres = dout.clone();
     for i in 0..flat.len() {
-        if position[i] + 1 != words[word_of[i]].symbols.len() {
+        // **The feed-forward at every position, or at a word's last character alone.** `FFALL=1` runs it everywhere: a
+        // word's other characters then carry a feed-forward of their own instead of passing through the residual untouched.
+        if number("FFALL") == 0 && position[i] + 1 != words[word_of[i]].symbols.len() {
             continue;
         }
         let pre: Vec<f64> = row_times(&w.w1, &residual[i], d, ff)
