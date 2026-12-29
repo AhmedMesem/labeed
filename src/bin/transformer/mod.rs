@@ -108,24 +108,49 @@ fn lattice_bound(alphabet: usize) -> i64 {
     if extent % 2 == 0 { extent.max(2) } else { (extent + 1).max(2) }
 }
 
+/// The symbol every character the learning slice never showed turns into. One symbol, so a text the alphabet does not
+/// cover is still priced: the price of the unknown is what the model pays for a symbol it has no example of.
+const UNKNOWN: char = '\u{fffd}';
+
 /// Which way a symbol enters the network: the learned table, the Eisenstein point, or the point added to the table.
-/// The alphabet of the training text and both texts in it, with a symbol the training never showed left out of the price
-/// rather than priced on a symbol the model cannot see.
-fn encode(train: &[u8], eval: &[u8]) -> (Vec<char>, Vec<u32>, Vec<Option<u32>>) {
+/// **The alphabet is the learning slice's own.** Every symbol of the learning slice is a symbol of the alphabet, and a
+/// character of the evaluation slice the learning slice never showed is the one unknown symbol rather than a position
+/// left out of the price. `rare_below` merges the learning slice's own rare symbols into that same unknown, so the two
+/// arms - all symbols, and frequent symbols only - read the same text and differ only in how many outputs there are.
+fn encode(train: &[u8], eval: &[u8], rare_below: usize) -> (Vec<char>, Vec<u32>, Vec<Option<u32>>, usize) {
     let train_text: Vec<char> = String::from_utf8_lossy(train).chars().collect();
     let eval_text: Vec<char> = String::from_utf8_lossy(eval).chars().collect();
+    let mut counts: HashMap<char, usize> = HashMap::new();
+    for character in &train_text {
+        *counts.entry(*character).or_insert(0) += 1;
+    }
     let mut index: HashMap<char, u32> = HashMap::new();
     let mut symbols: Vec<char> = Vec::new();
+    let mut merged = 0usize;
     for character in &train_text {
+        if counts[character] < rare_below.max(1) {
+            continue;
+        }
         if let std::collections::hash_map::Entry::Vacant(slot) = index.entry(*character) {
             let next = symbols.len() as u32;
             slot.insert(next);
             symbols.push(*character);
         }
     }
+    for (character, count) in &counts {
+        if *count < rare_below.max(1) && *character != UNKNOWN {
+            merged += 1;
+        }
+    }
+    let unknown = symbols.len() as u32;
+    symbols.push(UNKNOWN);
+    index.insert(UNKNOWN, unknown);
     let train_codes: Vec<u32> = train_text.iter().map(|c| index[c]).collect();
-    let eval_codes: Vec<Option<u32>> = eval_text.iter().map(|c| index.get(c).copied()).collect();
-    (symbols, train_codes, eval_codes)
+    let eval_codes: Vec<Option<u32>> = eval_text
+        .iter()
+        .map(|c| Some(index.get(c).copied().unwrap_or(unknown)))
+        .collect();
+    (symbols, train_codes, eval_codes, merged)
 }
 
 /// The positional encoding: a sine and a cosine at a different rate for every pair of columns.
@@ -405,6 +430,17 @@ impl Model {
                     let mut scores = vec![0.0f64; p + 1];
                     for (j, slot) in scores.iter_mut().enumerate() {
                         *slot = dot(&q[p * d + base..p * d + base + dh], &k[j * d + base..j * d + base + dh]) / root;
+                    }
+                    // **How far back the position may look.** `MASK=n` keeps the row to the last `n` positions and itself;
+                    // unset is every position before it, which is what every run so far used.
+                    let span = number("MASK", 0);
+                    if span > 0 {
+                        let lo = p.saturating_sub(span.saturating_sub(1));
+                        for (j, slot) in scores.iter_mut().enumerate() {
+                            if j < lo {
+                                *slot = f64::NEG_INFINITY;
+                            }
+                        }
                     }
                     softmax(&mut scores);
                     for (j, s) in scores.iter().enumerate() {
@@ -797,6 +833,107 @@ fn clean_at(codes: &[Option<u32>], at: usize) -> bool {
     !seen.contains(&packed)
 }
 
+
+/// **Does the model's state know what a word means, or only how it is spelled?** The probe reads a fixed list of pairs from
+/// `data/probe-pairs.tsv`, runs each word through the model, and asks two questions of every pair: how far apart the two
+/// states are, and how far apart the two next-symbol distributions are. A model that carries meaning puts synonyms closer
+/// than antonyms on both counts; a model that carries a code does not, and the area under the curve of `kl - cos` comes out
+/// at a half. The list is fixed before the measurement, so the number can be compared across runs.
+fn probe(model: &Model, symbols: &[char], path: &str) {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(reason) => {
+            eprintln!("PROBE|{path}: {reason}");
+            return;
+        }
+    };
+    let mut synonym = Vec::new();
+    let mut antonym = Vec::new();
+    let mut shared = [0usize; 2];
+    for line in text.lines() {
+        if line.starts_with('#') || line.starts_with("first\t") || line.trim().is_empty() {
+            continue;
+        }
+        let fields: Vec<&str> = line.split('\t').collect();
+        if fields.len() < 4 {
+            continue;
+        }
+        let (first, second, kind) = (fields[0], fields[1], fields[2]);
+        let read = |word: &str| -> Option<(Vec<f64>, Vec<f64>)> {
+            let codes: Vec<u32> = word
+                .chars()
+                .map(|c| symbols.iter().position(|s| *s == c))
+                .collect::<Option<Vec<usize>>>()?
+                .into_iter()
+                .map(|i| i as u32)
+                .collect();
+            if codes.is_empty() || codes.len() >= model.seq {
+                return None;
+            }
+            let cache = model.forward(&codes);
+            let d = model.d;
+            let last = codes.len() - 1;
+            let state = cache.z[last * d..(last + 1) * d].to_vec();
+            let row = &cache.logits[last * model.alphabet..(last + 1) * model.alphabet];
+            let high = row.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+            let weights: Vec<f64> = row.iter().map(|v| (v - high).exp()).collect();
+            let total: f64 = weights.iter().sum();
+            Some((state, weights.iter().map(|w| w / total).collect()))
+        };
+        let (Some((a, pa)), Some((b, pb))) = (read(first), read(second)) else {
+            continue;
+        };
+        let dot: f64 = a.iter().zip(b.iter()).map(|(x, y)| x * y).sum();
+        let na: f64 = a.iter().map(|x| x * x).sum::<f64>().sqrt();
+        let nb: f64 = b.iter().map(|x| x * x).sum::<f64>().sqrt();
+        let cos = dot / (na * nb).max(1e-12);
+        let kl: f64 = pa
+            .iter()
+            .zip(pb.iter())
+            .map(|(x, y)| if *x > 0.0 { x * (x / y.max(1e-12)).ln() } else { 0.0 })
+            .sum();
+        let entry = (cos, kl);
+        if kind == "synonym" {
+            synonym.push(entry);
+            shared[0] += usize::from(fields[3] == "1");
+        } else {
+            antonym.push(entry);
+            shared[1] += usize::from(fields[3] == "1");
+        }
+    }
+    if synonym.is_empty() || antonym.is_empty() {
+        println!("PROBE|no pairs read from {path}|measured");
+        return;
+    }
+    let mean = |pairs: &Vec<(f64, f64)>, which: usize| -> f64 {
+        pairs.iter().map(|p| if which == 0 { p.0 } else { p.1 }).sum::<f64>() / pairs.len() as f64
+    };
+    // The area under the curve of `kl - cos`: the share of antonym-synonym pairs the score orders the right way, ties
+    // counted a half.
+    let score = |pair: &(f64, f64)| pair.1 - pair.0;
+    let mut wins = 0.0;
+    for a in &antonym {
+        for b in &synonym {
+            let (x, y) = (score(a), score(b));
+            wins += if x > y { 1.0 } else if (x - y).abs() < 1e-12 { 0.5 } else { 0.0 };
+        }
+    }
+    let auc = wins / (antonym.len() * synonym.len()) as f64;
+    println!(
+        "PROBE|{} synonyms|{} antonyms|mean cos {:.4} against {:.4}|mean kl {:.4} against {:.4}|AUC of kl-cos {auc:.4}|shared first letter {} of {} and {} of {}|measured",
+        synonym.len(),
+        antonym.len(),
+        mean(&synonym, 0),
+        mean(&antonym, 0),
+        mean(&synonym, 1),
+        mean(&antonym, 1),
+        shared[0],
+        synonym.len(),
+        shared[1],
+        antonym.len()
+    );
+}
+
 fn price(model: &Model, codes: &[Option<u32>], sample: usize, clean: bool) -> (f64, usize, f64) {
     let began = std::time::Instant::now();
     let seq = model.seq;
@@ -1022,6 +1159,143 @@ fn touch(model: &mut Model, index: usize, at: usize, by: f64) {
     }
 }
 
+/// **Where the gap is: the model against the trigram, bucketed by how often the context was seen.** For every position of
+/// the evaluation slice the trigram's context is looked up in the training text, the position is put in a bucket by how
+/// many times that context occurred, and the two prices are kept apart per bucket. A gap that lives in the rare buckets is
+/// a gap of memory; one that lives in the common buckets is a gap of the shape.
+fn diagnosis(model: &Model, train: &[u32], codes: &[Option<u32>], slice: usize) -> Vec<(usize, f64, usize, f64, usize)> {
+    use std::collections::HashMap;
+    let alphabet = model.alphabet;
+    let seq = model.seq;
+    let mut context_count: HashMap<[u32; 3], u64> = HashMap::new();
+    let mut triple: HashMap<([u32; 3], u32), u64> = HashMap::new();
+    for w in train.windows(4) {
+        let key = [w[0], w[1], w[2]];
+        *context_count.entry(key).or_insert(0) += 1;
+        *triple.entry((key, w[3])).or_insert(0) += 1;
+    }
+    let mut single = vec![0u64; alphabet];
+    for token in train {
+        single[*token as usize] += 1;
+    }
+    let total: u64 = single.iter().sum();
+    // The buckets the question asks for: seen once, two to five, six to twenty, more than twenty.
+    let edges = [1u64, 6, 21];
+    let mut model_bits = [0.0f64; 4];
+    let mut trigram_bits = [0.0f64; 4];
+    let mut positions = [0usize; 4];
+    let mut start = 0usize;
+    while start + seq < codes.len().min(slice) {
+        let window: Vec<Option<u32>> = codes[start..start + seq + 1].to_vec();
+        if window.iter().all(|c| c.is_some()) {
+            let flat: Vec<u32> = window.iter().map(|c| c.unwrap_or(0)).collect();
+            let cache = model.forward(&flat[..seq]);
+            for p in 2..seq {
+                let target = flat[p + 1] as usize;
+                let key = [flat[p - 2], flat[p - 1], flat[p]];
+                let seen = *context_count.get(&key).unwrap_or(&0);
+                let bucket = if seen == 0 {
+                    0
+                } else if seen < edges[1] {
+                    1
+                } else if seen < edges[2] {
+                    2
+                } else {
+                    3
+                };
+                let row = &cache.logits[p * alphabet..(p + 1) * alphabet];
+                let top = row.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+                let exps: Vec<f64> = row.iter().map(|v| (v - top).exp()).collect();
+                let sum: f64 = exps.iter().sum();
+                model_bits[bucket] += -(exps[target] / sum).max(1e-30).log2();
+                let inside = *triple.get(&(key, target as u32)).unwrap_or(&0) as f64;
+                let prob = if seen > 0 {
+                    0.5 * inside / seen as f64
+                        + 0.5 * (single[target] as f64 + 0.5) / (total as f64 + 0.5 * alphabet as f64)
+                } else {
+                    (single[target] as f64 + 0.5) / (total as f64 + 0.5 * alphabet as f64)
+                };
+                trigram_bits[bucket] += -prob.max(1e-30).log2();
+                positions[bucket] += 1;
+            }
+        }
+        start += seq;
+    }
+    let mut out = Vec::new();
+    for b in 0..4 {
+        let n = positions[b].max(1);
+        out.push((b, model_bits[b] / n as f64, positions[b], trigram_bits[b] / n as f64, context_count.len()));
+    }
+    out
+}
+
+/// **Family three: every unit's row is rescaled to the layer's own variance, and the next column is divided by the same
+/// number.** The linear part of the block is unchanged by that pair; the GELU between them is not homogeneous, so the
+/// rescaled model is not the same function and its price is a measurement and not a symmetry.
+///
+/// `per_unit` false uses one number for the whole layer, which is the single global candidate of the same family.
+fn calibrate(model: &mut Model, codes: &[Option<u32>], slice: usize, per_unit: bool) -> Vec<f64> {
+    let d = model.d;
+    let ff = model.ff;
+    let seq = model.seq;
+    let mut sum = vec![vec![0.0f64; ff]; model.block.len()];
+    let mut square = vec![vec![0.0f64; ff]; model.block.len()];
+    let mut seen = 0usize;
+    let mut start = 0usize;
+    while start + seq < codes.len().min(slice) {
+        let window: Vec<Option<u32>> = codes[start..start + seq + 1].to_vec();
+        if window.iter().all(|c| c.is_some()) {
+            let flat: Vec<u32> = window.iter().map(|c| c.unwrap_or(0)).collect();
+            let cache = model.forward(&flat[..seq]);
+            for (l, c) in cache.layers.iter().enumerate() {
+                for p in 0..seq {
+                    for j in 0..ff {
+                        let v = c.f1[p * ff + j];
+                        sum[l][j] += v;
+                        square[l][j] += v * v;
+                    }
+                }
+            }
+            seen += seq;
+        }
+        start += seq;
+    }
+    let mut factors = Vec::new();
+    for l in 0..model.block.len() {
+        let n = seen.max(1) as f64;
+        let mut variance = vec![0.0f64; ff];
+        for j in 0..ff {
+            let mean = sum[l][j] / n;
+            variance[j] = (square[l][j] / n - mean * mean).max(1e-12);
+        }
+        let average = variance.iter().sum::<f64>() / ff as f64;
+        let layer_factor = 1.0f64;
+        let _ = layer_factor;
+        let mut scale = vec![0.0f64; ff];
+        for j in 0..ff {
+            scale[j] = (average / variance[j]).sqrt().clamp(0.25, 4.0);
+        }
+        if !per_unit {
+            let one = scale.iter().sum::<f64>() / ff as f64;
+            for value in scale.iter_mut() {
+                *value = one;
+            }
+        }
+        factors.extend(scale.iter().copied());
+        let block = &mut model.block[l];
+        for j in 0..ff {
+            let k = scale[j];
+            for i in 0..d {
+                block.w1[j * d + i] *= k;
+            }
+            for i in 0..d {
+                block.w2[i * ff + j] /= k;
+            }
+        }
+    }
+    factors
+}
+
 /// The gradient check: the analytic gradient of every group against a central difference on the same window, with both
 /// lengths printed and a group whose numeric length is zero named as one the price does not read.
 fn gradient_check(model: &Model, codes: &[u32]) {
@@ -1231,8 +1505,34 @@ pub fn run() {
             (filtered_train.into_bytes(), filtered_eval.into_bytes())
         }
     };
-    let (symbols, train_codes, eval_codes) = encode(&corpus, &eval);
+    // **The learning slice decides the alphabet, not the file.** The corpus file held symbols that only appear past the
+    // slice the walk reads, so the alphabet named 150 symbols while the learning slice used 119: 31 of the model's
+    // outputs had no example anywhere in the text it learned from, and every price paid for them. The slice is taken
+    // before the alphabet is built, and `RARE=k` merges the slice's own rare symbols into the one unknown so the two arms
+    // read the same text.
+    let train_chars = number("TRAIN_CHARS", 0);
+    let corpus: Vec<u8> = if train_chars > 0 {
+        let text: String = String::from_utf8_lossy(&corpus).chars().take(train_chars).collect();
+        text.into_bytes()
+    } else {
+        corpus
+    };
+    let rare_below = number("RARE", 1);
+    let (symbols, train_codes, eval_codes, merged) = encode(&corpus, &eval, rare_below);
     let alphabet = symbols.len();
+    {
+        // What the unknown symbol costs, said before any price: how many positions of the evaluation slice land on it.
+        let unknown = alphabet as u32 - 1;
+        let slice = eval_codes.len().min(eval_chars);
+        let on_unknown = eval_codes[..slice]
+            .iter()
+            .filter(|code| code == &&Some(unknown))
+            .count();
+        println!(
+            "ALPHABET|{alphabet} symbols of which one unknown|{merged} merged into it below {rare_below}|{} symbols the learning slice uses|learning slice {train_chars} chars|eval positions on the unknown {on_unknown} of {slice}|measured",
+            alphabet - 1
+        );
+    }
     // **The point is the only encoding.** The learned table grew with every symbol the alphabet gained and the point does
     // not: 132,480 weights against 116,160 at 255 symbols. The operator took the table out, and the arms `table` and `both`
     // are gone from the code rather than left switched off, so a run cannot price a path the decision closed.
@@ -1355,8 +1655,7 @@ pub fn run() {
     // line with the gap between them so a reader sees both states before believing either. The training slice is priced
     // without the clean filter: every context in it is one the learning text showed, so a cleaned price of it is no
     // positions at all.
-    let train_chars = number("TRAIN_CHARS", 0);
-    let seen_price = if train_chars > 0 && train_codes.len() > seq {
+    let seen_price = if train_chars > 0 && steps > 0 && train_codes.len() > seq {
         let slice: Vec<Option<u32>> = train_codes[..train_codes.len().min(train_chars)]
             .iter()
             .map(|code| Some(*code))
@@ -1392,6 +1691,20 @@ pub fn run() {
             }
         }
     }
+    if let Ok(path) = std::env::var("PROBE") {
+        probe(&model, &symbols, &path);
+        return;
+    }
+    // **How far the price moves when the weights do.** `NOISE=eps` adds a uniform draw in `[-eps, eps]` to every weight
+    // before anything is priced, from the run's own seed, so the same `eps` and the same seed is the same perturbation.
+    if let Ok(text) = std::env::var("NOISE") {
+        let eps: f64 = text.parse().unwrap_or(0.0);
+        for (index, field) in model.fields_mut().iter_mut().enumerate() {
+            for (i, value) in field.iter_mut().enumerate() {
+                *value += eps * spark(seed, 900 + index as u64, i);
+            }
+        }
+    }
     let mut step = 0usize;
     let mut start = 0usize;
     // **A text shorter than one window is refused.** `start` was reset to zero and the slice taken anyway, so a text of five
@@ -1409,6 +1722,11 @@ pub fn run() {
     // different places, their gradients are added and divided by the count, and one update is taken: the update a single
     // window would take, averaged over the windows instead of following the last one.
     let batch = number("BATCH", 1).max(1);
+    // **The average of the walk.** `EMA_N=n` keeps the last `n` snapshots of the weights and prices their mean at the end:
+    // a walk that oscillates around a floor has a mean nearer the floor than any single point of it.
+    let ema_n = number("EMA_N", 0);
+    let train_noise: f64 = std::env::var("TRAIN_NOISE").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0);
+    let mut history: std::collections::VecDeque<Vec<Vec<f64>>> = std::collections::VecDeque::new();
     while step < steps {
         let mut summed = Grads::zeros(&model);
         let mut read = 0usize;
@@ -1424,7 +1742,22 @@ pub fn run() {
         }
         summed.scale(1.0 / read.max(1) as f64);
         adam.walk(&mut model, &summed, clip);
+        // **A wider floor, asked for by shaking the walk.** `TRAIN_NOISE=eps` adds a uniform draw in `[-eps, eps]` to every
+        // weight after each update, so the walk cannot settle into a floor narrower than the shake.
+        if train_noise > 0.0 {
+            for (index, field) in model.fields_mut().iter_mut().enumerate() {
+                for (i, value) in field.iter_mut().enumerate() {
+                    *value += train_noise * spark(seed, 700 + index as u64, adam.step * 7919 + i);
+                }
+            }
+        }
         step += 1;
+        if ema_n > 0 && adam.step.is_multiple_of(eval_every.max(1)) {
+            history.push_back(model.fields().iter().map(|f| f.to_vec()).collect());
+            while history.len() > ema_n {
+                history.pop_front();
+            }
+        }
         if eval_every > 0 && step.is_multiple_of(eval_every) {
             let (bits, positions, _) = price(&model, &eval_codes[..slice], sample, true);
             let (seen_bits, seen_positions, _) = price(&model, &seen, sample, true);
@@ -1435,6 +1768,16 @@ pub fn run() {
                 summed.norm()
             );
         }
+    }
+    if ema_n > 0 && !history.is_empty() {
+        let count = history.len() as f64;
+        for (index, field) in model.fields_mut().iter_mut().enumerate() {
+            for (i, value) in field.iter_mut().enumerate() {
+                let sum: f64 = history.iter().map(|h| h[index][i]).sum();
+                *value = sum / count;
+            }
+        }
+        println!("EMA|{} snapshots|the mean is what is priced now|measured", history.len());
     }
     let trained = began.elapsed().as_secs_f64();
     let (bits, positions, seconds) = if pricing {
@@ -1470,6 +1813,34 @@ pub fn run() {
                 std::process::exit(2);
             }
         }
+    }
+    if std::env::var("DIAG").is_ok() {
+        let slice = eval_codes.len().min(eval_chars);
+        let rows = diagnosis(&model, &train_codes, &eval_codes[..slice], slice);
+        for (bucket, model_bits, positions, trigram_bits, contexts) in rows {
+            println!(
+                "DIAG|bucket {bucket}|{positions} positions|the model {model_bits:.4}|the trigram {trigram_bits:.4}|the gap {:.4}|{contexts} contexts in the training text|measured",
+                model_bits - trigram_bits
+            );
+        }
+    }
+    if std::env::var("CALIB").is_ok() {
+        let slice = eval_codes.len().min(eval_chars);
+        let (before, positions, _) = price(&model, &eval_codes[..slice], sample, true);
+        let per_unit = std::env::var("CALIB").as_deref() != Ok("one");
+        let factors = calibrate(&mut model, &eval_codes[..slice], slice, per_unit);
+        let (after, _, _) = price(&model, &eval_codes[..slice], sample, true);
+        let spread = factors.iter().cloned().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), v| (lo.min(v), hi.max(v)));
+        println!(
+            "CALIB|{}|{} units|factors from {:.4} to {:.4}|before {:.4}|after {:.4}|difference {:.4}|over {positions} positions|measured",
+            if per_unit { "a factor a unit" } else { "one factor a layer" },
+            factors.len(),
+            spread.0,
+            spread.1,
+            per_position(before, positions),
+            per_position(after, positions),
+            per_position(before, positions).parse::<f64>().unwrap_or(0.0) - per_position(after, positions).parse::<f64>().unwrap_or(0.0)
+        );
     }
     let count = number("GEN", 0);
     if count > 0 {
