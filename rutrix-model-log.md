@@ -4174,7 +4174,7 @@ pricing.
 prices all 199,911. They are the same run and the same weights, and the two position counts are a sample and the whole
 slice, not two measurements that disagree.
 
-## 145 - Law 5 in its current shape: a cell costs its read, and every V decision before this entry was priced at less than a sixth
+## 145 - Law 5 in its current shape: a cell costs its read, in the share of positions it is read
 
 Law 5 was written as `J = H·N + 8·V`, and that is the form every entry before this one was decided under. The shape the
 run prices with now is the one `gate` carries (`src/bin/gate.rs`, `cell` and `bar`):
@@ -4186,34 +4186,42 @@ J = H·N + 8·V + c·(T + rho·B)
 `H` bits a symbol, `N` positions, `V` cells, `T` MACs a position, `B` bytes the forward actually reads a position, `c`
 the price of one MAC in bits, `rho` the price of one byte in MACs. The old form is the special case `c = 0`.
 
-**The constants, measured, not chosen.** `rho = 0.475 +- 0.024` MACs a byte on this machine (0.4775 on a 44 kB buffer,
-0.4730 on a 4.76 MB one: the ratio does not move with size), and `c = 2.1e-5` bits a MAC. `B` is what the forward reads a
-position, not what the model holds: 41,072 bytes at `V = 10,748`, because `embed`, `pos` and `head` are read a row at a
-time and `lift` is read only when its three keys are on.
+**The constants, measured, not chosen.** `rho = 0.473` MACs a byte on the 4.76 MB buffer (0.4775 on the 44 kB one, and
+the two are the same number within their spread), and `c = 2.1e-5` bits a MAC. `c·rho = 9.933e-6` bits a byte.
 
-**What a cell costs now.** A cell read once a position pays 8 bits of storage plus `4` bytes times `rho` times `c` times
-`N` bits of read. The read is `4·rho·c = 3.99e-5` bits a position a cell, so the cell against the 8 the old form priced
-is `1 + 0.5·rho·c·N`:
+**A cell is not read at every position.** The read is `w` bytes times `c·rho`, where `w` is the bytes the weight occupies
+in the run - `8` because the tree stores `f64` (`Weights` is `Vec<f64>`, `Floats` is `&[f64]`) - and a cell a position does
+not read is not moved there. So a cell read in a share `s` of the positions costs `8/N + s·w·rho·c` bits a position, and
+the every-position form is an **upper bound** and not the value.
 
-| N | storage | read | a cell | against 8 |
-| --- | --- | --- | --- | --- |
-| 1,192,559 | 8 bits | 47.58 bits | 55.58 bits | 6.95 times |
-| 4,000,000 | 8 bits | 159.60 bits | 167.60 bits | 20.95 times |
+**On the walk this is measured on** (`N = 1,192,559`, `V = 10,308` cells): 5,040 cells are read at every position and
+5,268 - the feed-forward - in **37.322 per cent** of them after FFONCE.
 
-**On round 17's ground** (`N = 4,000,000`, `V = 14,944`, `main` 77ae064, entry 143's table): the weights term is
-`8·14,944/4,000,000` = **0.0299** bits a symbol under the old form and `8·14,944/4,000,000 + 4·rho·c·14,944` =
-**0.6262** under this one. The storage half does not move. The read is what the old form did not have, and it is
-independent of `N` per position while the storage half is not, which is why the ratio grows with the run.
+| | bits a position |
+| --- | --- |
+| 5,040 cells at every position: `5,040 · (8/N + 8·rho·c)` | 0.4343 |
+| 5,268 cells at 37.322 per cent: `5,268 · (8/N + 0.37322·8·rho·c)` | 0.1916 |
+| **the weights term** | **0.6259** |
+| the every-position form, an upper bound | 0.8883 |
 
-**What this does not move.** A table's `V` is not read in full every position: a k-gram table reads one row, `d` cells,
-so its read term is `4·d·rho·c` = 1.20e-4 bits a position at `d = 3`, and every table decision in this log - the depth
-(entry 82), the table's shape (entry 83), the packed form - stands as it was measured. The decisions that move are the
-ones whose `V` is read in full every position, which is the dense model's weights, and those are decided through `gate`,
-which has priced the read since `cell` existed.
+The difference, **0.2624 bits a position**, is what FFONCE's skipping is worth in traffic alone. The same reading on the
+compute term: `T = 7,145` MACs a position is the count before FFONCE; after it the feed-forward's 5,120 MACs are paid in
+37.322 per cent of the positions - 1,911 - and the rest, 2,025, at every one, so `T = 3,936`.
 
-**The line a reader of the older entries needs.** Every `V` decision taken before this entry was priced at 8 bits a
-cell. The price now is `1 + 0.5·rho·c·N` times that: 6.95 times at `N = 1,192,559` and 20.95 times at `N = 4,000,000`.
-So those decisions were priced at less than a sixth, and on the longer run at less than a twenty-first, of what a cell
-costs now. Their storage half is unchanged, and their measured numbers are unchanged: what was missing is the read.
+**What this does not move.** A table's `V` is not read in full every position either: a k-gram table reads one row, `d`
+cells, so its read is `d·w·rho·c` a position - 1.2e-4 bits at `d = 3` - and every table decision in this log (the depth,
+entry 82; the table's shape, entry 83; the packed form) stands as it was measured. The decisions that move are the ones
+whose `V` is read at every position, which is the dense model's weights, and those are decided through `gate`.
 
-No measured number in this log changes here. What changes is the price those numbers are read through.
+**The line a reader of the older entries needs.** Every `V` decision taken before this entry was priced at 8 bits a cell
+and nothing else. On this walk that was `8·10,308/1,192,559` = **0.0692** bits a position against **0.6259** now, a
+factor of **9.05**, and against the every-position upper bound of 0.8883 a factor of 12.8. So those decisions were priced
+at less than a ninth of what the cells cost now. Their storage half is unchanged and their measured numbers are
+unchanged: what was missing is the read, and the share.
+
+**The width is a design variable, not a constant.** An `f32` read prices 55.6 bits a cell at this `N` and was measured
+**slower** on two machines (`DOTHALF` read 0.816 of the `f64` rate on one), so the equation prices the bytes that move and
+not the conversion instruction: a narrower weight is a change to be measured, not a discount to be taken.
+
+This entry replaces the four-byte, every-position form it carried first. No measured number changes here; what changes is
+the price those numbers are read through.
