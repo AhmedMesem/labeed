@@ -67,7 +67,7 @@ knobs! {
     "QUANT_SCOPE" => "", "RATE" => "3e-4", "SAVE" => "", "SAY" => "", "SEED" => "11", "SOLVE" => "",
     "FFTOPK" => "0", "LOWRANK" => "", "PRUNE" => "", "BLOCK" => "16", "ALLOCS" => "", "HALLUC" => "", "CONF" => "", "ZEROS" => "", "BOOTS" => "0", "CALIB_CHARS" => "4000", "SOLVE_TARGET" => "", "SOLVE_WORDS" => "20000", "SPAN" => "12", "STEPS" => "0", "TIE" => "0", "TIEAVG" => "",
     "TOPN" => "0", "TRAIN_CHARS" => "4000000", "TRAIN_OUT" => "", "WINDOW" => "8", "TEMPERATURE" => "1.2", "BLOCKS" => "0",
-    "SHARE" => "0", "CONV" => "0", "GATE" => "0", "LEAK" => "0", "CALLS" => "0", "PACK" => "0",
+    "SHARE" => "0", "CONV" => "0", "GATE" => "0", "LEAK" => "0", "CALLS" => "0",
 }
 
 /// **A count from the environment, or the value its declaration names.**
@@ -815,8 +815,18 @@ fn quantize(field: &mut Field, steps: f64, width: usize, inn: usize, pack: bool)
         chunk_scale.push(step);
     }
     // **The byte form is the same two numbers**, so the product that reads it takes `level * step` again and lands on the
-    // number the field holds. A field the product never reads, a count of levels past what a byte holds, or a field shorter
-    // than one row is left as floats rather than packed into something the kernels would misread.
+    // number the field holds.
+    //
+    // **Eight bits a cell is what the law says, and the byte read is the only read.** `J = H·N + 8·V` counts a cell as eight
+    // bits, so a field held and read as eight bytes makes every `V` printed from it a number about a machine the law is not
+    // describing. The byte read is 6.7% slower on this walk - 2.250e-6 seconds a position against 2.108e-6 - and that is
+    // measured, not estimated: 37,760 bytes of floats are in cache, the widening costs more than the traffic it saves, and
+    // the sign turns once the walk is larger than the cache. The 6.7% is the price of the number being the one the law is
+    // about, and it is taken deliberately.
+    //
+    // A field the product never reads, a count of levels past what a byte holds, or a field shorter than one row is left as
+    // floats rather than packed into something the kernels would misread; and a field whose quantizer group is not the
+    // product's row is left as floats too, because a row handed another group's step is a different number.
     if !pack || inn == 0 || steps > 127.0 || field.data.len() < inn {
         field.packed = None;
         return;
@@ -3562,7 +3572,6 @@ fn main() {
         let steps = (1u32 << (bits.saturating_sub(1))) as f64 - 1.0;
         let hidden = number("FF").max(1);
         let rows = [d, 0, d, d, d, d, d, d, hidden, 0, d, 0, d, d, d, d, d, d, d, number("CONV"), number("CONV"), number("CONV"), d];
-        let pack = number("PACK") > 0;
         for (index, field) in w.fields_all().iter_mut().enumerate() {
             if index == 9 || index == 11 {
                 continue;
@@ -3581,9 +3590,9 @@ fn main() {
             // read `d` at a time and stays floats, and a field quantized as one group has one step for every row.
             let inn = packed_inn(index, d, hidden);
             let aligned = width == 0 || width == inn;
-            quantize(field, steps, width, inn, pack && aligned && PACKED_FIELDS.contains(&index));
+            quantize(field, steps, width, inn, aligned && PACKED_FIELDS.contains(&index));
         }
-        if pack {
+        {
             let (fields, bytes, floats) = w.packed_size();
             println!(
                 "PACK|fields {fields}|bytes {bytes}|the same numbers as floats {floats}|a byte a weight and a scale a row|measured"
