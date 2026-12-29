@@ -47,7 +47,7 @@ knobs! {
     "EVAL_CHARS" => "20000", "EVAL_OUT" => "", "FF" => "128", "GRADCHECK" => "", "GROUND_D" => "20", "INPUT" => "", "LAMBDA" => "0.0", "LOAD" => "",
     "MAXLEN" => "36", "UNKNOWN" => "1", "JEPA" => "0", "JEPA_DIST" => "", "JEPA_SHUFFLE" => "0", "LYAP" => "", "RESUME" => "", "VOLUME" => "", "JEPA_RATIO" => "0.10", "WR" => "0", "DESTINY_T" => "0.01", "PAIRS" => "", "PERTURB" => "", "PERTURB_IN" => "", "PROBE" => "", "QUANT" => "", "QUANT_GRAN" => "",
     "QUANT_SCOPE" => "", "RATE" => "3e-4", "SAVE" => "", "SAY" => "", "SEED" => "11", "SOLVE" => "",
-    "SOLVE_TARGET" => "", "SOLVE_WORDS" => "20000", "SPAN" => "12", "STEPS" => "0", "TIE" => "", "TIEAVG" => "",
+    "HALLUC" => "", "CALIB_CHARS" => "4000", "SOLVE_TARGET" => "", "SOLVE_WORDS" => "20000", "SPAN" => "12", "STEPS" => "0", "TIE" => "", "TIEAVG" => "",
     "TOPN" => "0", "TRAIN_CHARS" => "4000000", "TRAIN_OUT" => "", "WINDOW" => "8",
 }
 
@@ -1633,6 +1633,273 @@ fn agent() {
 /// back through the walk, the state at each position is kept, and the first position whose state comes within a hundredth of
 /// the mean distance of an earlier one closes the tail: `mu` is where the repeat starts, `lambda` is how far apart the two
 /// are. `lambda = 1` is a fixed point - the state stops moving - and a longer `lambda` is a loop.
+/// **How a symbol is drawn, in the five knobs a sampler carries.** Temperature divides the logits, top-k keeps the `k`
+/// most likely symbols, the repetition penalty divides a logit that was used in the last 64 symbols, the n-gram block
+/// forbids the symbol that would repeat an n-gram already in the text, and the repeat says how many times the seed text is
+/// written before the walk reads it.
+#[derive(Clone, Copy)]
+struct Draw {
+    temperature: f64,
+    topk: usize,
+    repen: f64,
+    block: usize,
+    repeat: usize,
+}
+
+impl Draw {
+    fn plain() -> Draw {
+        Draw { temperature: 1.0, topk: 0, repen: 1.0, block: 0, repeat: 1 }
+    }
+
+    /// **The distribution one position is drawn from**, from its row of logits and the symbols already said. The order is
+    /// the order the heuristics are usually written in: temperature, then the penalty, then the cut, then the block.
+    fn weights(&self, row: &[f64], said: &[usize]) -> Vec<f64> {
+        let mut logits: Vec<f64> = row.iter().map(|value| value / self.temperature).collect();
+        if self.repen != 1.0 {
+            let from = said.len().saturating_sub(64);
+            for &code in &said[from..] {
+                logits[code] = if logits[code] > 0.0 { logits[code] / self.repen } else { logits[code] * self.repen };
+            }
+        }
+        let high = logits.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+        let mut probs: Vec<f64> = logits.iter().map(|value| (value - high).exp()).collect();
+        if self.topk > 0 && self.topk < probs.len() {
+            let mut order: Vec<usize> = (0..probs.len()).collect();
+            order.sort_by(|a, b| probs[*b].partial_cmp(&probs[*a]).expect("no NaN in a softmax"));
+            for &at in &order[self.topk..] {
+                probs[at] = 0.0;
+            }
+        }
+        if self.block > 1 && said.len() >= self.block - 1 {
+            let prefix: Vec<usize> = said[said.len() - (self.block - 1)..].to_vec();
+            for at in 0..said.len().saturating_sub(self.block - 1) {
+                if said[at..at + self.block - 1] == prefix[..]
+                    && let Some(&next) = said.get(at + self.block - 1)
+                {
+                    probs[next] = 0.0;
+                }
+            }
+        }
+        let total: f64 = probs.iter().sum();
+        if total > 0.0 {
+            probs.iter().map(|p| p / total).collect()
+        } else {
+            vec![1.0 / probs.len() as f64; probs.len()]
+        }
+    }
+}
+
+/// The symbol drawn from a distribution, by the same deterministic draw the walk already samples with.
+fn drawn(probs: &[f64], seed: u64, step: u64) -> usize {
+    let draw = (spark(seed, 9000 + step, 0) + 1.0) / 2.0;
+    let mut running = 0.0;
+    for (index, value) in probs.iter().enumerate() {
+        running += value;
+        if running >= draw {
+            return index;
+        }
+    }
+    probs.len() - 1
+}
+
+/// **A run of symbols from one seed text.** The text is written `repeat` times before the walk reads it, so a seed that is
+/// written twice is a seed the walk cannot forget.
+#[allow(clippy::too_many_arguments)]
+fn spoken(w: &Weights, symbols: &[char], space: usize, d: usize, max_len: usize, seed: u64, draw: &Draw, prompt: &str, count: usize) -> Vec<usize> {
+    let alphabet = symbols.len();
+    let code = |character: char| symbols.iter().position(|s| *s == character).unwrap_or(alphabet - 1);
+    let mut said: Vec<usize> = Vec::new();
+    for _ in 0..draw.repeat {
+        said.extend(prompt.chars().map(code));
+    }
+    let from = said.len();
+    for step in 0..count {
+        let words = segment(&said, space, max_len);
+        let (logits, _) = forward(w, &words, d, alphabet, max_len);
+        let Some(row) = logits.last() else { break };
+        let probs = draw.weights(row, &said[from..]);
+        said.push(drawn(&probs, seed, step as u64));
+    }
+    said[from..].to_vec()
+}
+
+/// The share of a run's n-grams that appear in the learning text, and the same share for the same symbols shuffled.
+fn copied(run: &[usize], seen: &std::collections::HashSet<u64>, n: usize) -> f64 {
+    let mut found = 0.0f64;
+    let mut total = 0.0f64;
+    for at in 0..run.len().saturating_sub(n) {
+        if seen.contains(&gram(&run[at..at + n])) {
+            found += 1.0;
+        }
+        total += 1.0;
+    }
+    found / total.max(1.0)
+}
+
+/// An n-gram as one number: FNV-1a over the symbol codes, which is a hash and not a claim about the symbols.
+fn gram(codes: &[usize]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for code in codes {
+        hash ^= *code as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+/// **The three numbers hallucination is measured by, for every sampler in the list.**
+///
+/// `seed` is five different seed texts through the same walk: the mean distance between the symbol distributions they
+/// produce and the share of positions where two of them agree. A walk that ignores its text produces the same run five
+/// times, and both numbers say so.
+///
+/// `copy` is the share of the generated n-grams, n = 5 and 10, that appear verbatim in the learning text, beside the same
+/// share for the same symbols shuffled, which is a text with the run's own frequencies and no order.
+///
+/// `calib` is the price text read position by position: the probability the sampler gives the symbol that was actually
+/// there, whether its own first choice was that symbol, and the gap between confidence and accuracy over ten bins,
+/// weighted by the positions in each. Repetition and the n-gram block are drawing rules and not scoring rules, so a
+/// sampler that carries them is scored at the distribution it starts from.
+fn halluc() {
+    let (w, symbols, space) = ground();
+    let d = number("GROUND_D");
+    let max_len = number("MAXLEN");
+    let seed = number("SEED") as u64;
+    let count: usize = std::env::var("SAY").ok().and_then(|v| v.parse().ok()).unwrap_or(200);
+    let alphabet = symbols.len();
+    let prompts = ["the ", "in the ", "she said ", "and then ", "the world "];
+    let code = |character: char| symbols.iter().position(|s| *s == character).unwrap_or(alphabet - 1);
+
+    let (train, _) = learning_slice(&std::env::var("CORPUS").unwrap_or_default(), number("TRAIN_CHARS"));
+    let train_codes: Vec<usize> = train.chars().map(code).collect();
+    let mut sets: Vec<(usize, std::collections::HashSet<u64>)> = Vec::new();
+    for n in [5usize, 10] {
+        let mut seen = std::collections::HashSet::new();
+        for at in 0..train_codes.len().saturating_sub(n) {
+            seen.insert(gram(&train_codes[at..at + n]));
+        }
+        sets.push((n, seen));
+    }
+
+    let eval_text = std::fs::read_to_string(std::env::var("EVAL").unwrap_or_default()).unwrap_or_default();
+    let take: usize = std::env::var("CALIB_CHARS").ok().and_then(|v| v.parse().ok()).unwrap_or(4000);
+    let eval_text: String = eval_text.chars().take(take).collect();
+    let eval_codes: Vec<usize> = eval_text.chars().map(code).collect();
+    let eval_words = segment(&eval_codes, space, max_len);
+    let (rows, _) = forward(&w, &eval_words, d, alphabet, max_len);
+
+    let mut configs: Vec<(String, Draw)> = vec![("base".to_string(), Draw::plain())];
+    for temperature in [0.5, 0.8, 1.2] {
+        configs.push((format!("temp{temperature}"), Draw { temperature, ..Draw::plain() }));
+    }
+    for topk in [1usize, 10, 40] {
+        configs.push((format!("topk{topk}"), Draw { topk, ..Draw::plain() }));
+    }
+    configs.push(("repen1.2".to_string(), Draw { repen: 1.2, ..Draw::plain() }));
+    for block in [4usize, 8] {
+        configs.push((format!("block{block}"), Draw { block, ..Draw::plain() }));
+    }
+    for repeat in [2usize, 4] {
+        configs.push((format!("repeat{repeat}"), Draw { repeat, ..Draw::plain() }));
+    }
+
+    for (label, draw) in &configs {
+        let runs: Vec<Vec<usize>> = prompts
+            .iter()
+            .map(|prompt| spoken(&w, &symbols, space, d, max_len, seed, draw, prompt, count))
+            .collect();
+        let mut tv = 0.0f64;
+        let mut pairs = 0.0f64;
+        let mut agree = 0.0f64;
+        let mut places = 0.0f64;
+        for i in 0..runs.len() {
+            for j in i + 1..runs.len() {
+                let dist = |run: &Vec<usize>| -> Vec<f64> {
+                    let mut counts = vec![0.0; alphabet];
+                    for &c in run {
+                        counts[c] += 1.0;
+                    }
+                    let total: f64 = counts.iter().sum::<f64>().max(1.0);
+                    counts.iter().map(|v| v / total).collect()
+                };
+                let (a, b) = (dist(&runs[i]), dist(&runs[j]));
+                tv += 0.5 * a.iter().zip(b.iter()).map(|(x, y)| (x - y).abs()).sum::<f64>();
+                pairs += 1.0;
+                for at in 0..runs[i].len().min(runs[j].len()) {
+                    if runs[i][at] == runs[j][at] {
+                        agree += 1.0;
+                    }
+                    places += 1.0;
+                }
+            }
+        }
+        let mut copy = [0.0f64; 2];
+        let mut base = [0.0f64; 2];
+        for (slot, (n, seen)) in sets.iter().enumerate() {
+            let mut found = 0.0;
+            let mut shuffled_found = 0.0;
+            for run in &runs {
+                found += copied(run, seen, *n);
+                let mut shuffled = run.clone();
+                let mut step = 0u64;
+                for at in (1..shuffled.len()).rev() {
+                    step += 1;
+                    let other = ((spark(seed, 7000 + step, at) + 1.0) / 2.0 * 1e6) as usize % (at + 1);
+                    shuffled.swap(at, other);
+                }
+                shuffled_found += copied(&shuffled, seen, *n);
+            }
+            copy[slot] = found / runs.len() as f64;
+            base[slot] = shuffled_found / runs.len() as f64;
+        }
+        // **The price side of the same sampler**: every position, the symbol that was there, and the first choice.
+        let bins = 10usize;
+        let mut confidence = vec![0.0f64; bins];
+        let mut accuracy = vec![0.0f64; bins];
+        let mut counted = vec![0.0f64; bins];
+        let mut bits = 0.0;
+        let mut right = 0.0;
+        let mut positions = 0.0;
+        let mut total_confidence = 0.0;
+        for at in 0..rows.len().saturating_sub(1) {
+            let probs = draw.weights(&rows[at], &[]);
+            let target = eval_codes[at + 1];
+            let (best, best_p) = probs
+                .iter()
+                .enumerate()
+                .fold((0usize, f64::NEG_INFINITY), |(bi, bp), (i, p)| if *p > bp { (i, *p) } else { (bi, bp) });
+            bits -= probs[target].max(1e-12).log2();
+            let hit = if best == target { 1.0 } else { 0.0 };
+            right += hit;
+            total_confidence += best_p;
+            let bin = ((best_p * bins as f64) as usize).min(bins - 1);
+            confidence[bin] += best_p;
+            accuracy[bin] += hit;
+            counted[bin] += 1.0;
+            positions += 1.0;
+        }
+        let mut ece = 0.0;
+        for bin in 0..bins {
+            if counted[bin] > 0.0 {
+                ece += (counted[bin] / positions)
+                    * (confidence[bin] / counted[bin] - accuracy[bin] / counted[bin]).abs();
+            }
+        }
+        println!(
+            "HALLUC|{label}|seed tv {:.4}|agree {:.4}|copy5 {:.4} against {:.4}|copy10 {:.4} against {:.4}|ece {:.4}|accuracy {:.4}|confidence {:.4}|bits {:.4}|positions {positions:.0}|measured",
+            tv / pairs.max(1.0),
+            agree / places.max(1.0),
+            copy[0],
+            base[0],
+            copy[1],
+            base[1],
+            ece,
+            right / positions.max(1.0),
+            total_confidence / positions.max(1.0),
+            bits / positions.max(1.0)
+        );
+    }
+}
+
 fn destiny() {
     let (w, symbols, space) = ground();
     let d = number("GROUND_D");
@@ -2129,6 +2396,9 @@ fn main() {
                 began.elapsed().as_secs_f64()
             );
         }
+    }
+    if std::env::var("HALLUC").is_ok() {
+        halluc();
     }
     if let Ok(text) = std::env::var("SOLVE") {
         // The head is solved on a slice of the training words and the price is read on the held-out slice.
