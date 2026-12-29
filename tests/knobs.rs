@@ -14,8 +14,9 @@ const SOURCE: &str = "src/bin/hier.rs";
 /// out of here fails the first test below. It lives beside the test and not in the binary because a list nothing in the
 /// run reads is a list the run would carry for the compiler to warn about; the check is the same either way, and the
 /// first test is what keeps the two in step.
-const KNOBS: [&str; 29] = [
-    "CHARMASK", "CORPUS", "CUT", "D", "EVAL", "EVAL_AT", "EVAL_CHARS", "EVAL_OUT", "FF", "GRADCHECK", "INPUT", "LOAD",
+const KNOBS: [&str; 34] = [
+    "CHARMASK", "CORPUS", "CUT", "D", "EVAL", "EVAL_AT", "EVAL_CHARS", "EVAL_OUT", "FF", "GRADCHECK", "INPUT", "JEPA",
+    "JEPA_DIST", "JEPA_RATIO", "JEPA_SHUFFLE", "LOAD", "RESUME",
     "MAXLEN", "PAIRS", "PERTURB", "PROBE", "RATE", "SAVE", "SAY", "SEED", "SOLVE", "SOLVE_TARGET", "SOLVE_WORDS", "SPAN",
     "STEPS", "TOPN", "TRAIN_CHARS", "TRAIN_OUT", "WINDOW",
 ];
@@ -59,8 +60,12 @@ fn value_of(key: &str) -> Option<&'static str> {
         // `SAVE`, `SOLVE`, `SOLVE_WORDS`, `SOLVE_TARGET`, `PROBE`, `PAIRS`, `TRAIN_OUT` and `EVAL_OUT` are read by the
         // commands that need one, and running them here would be a run of a different command than the one below.
         "CORPUS" | "EVAL" | "LOAD" | "SAVE" | "SOLVE" | "SOLVE_WORDS" | "SOLVE_TARGET" | "PROBE" | "PAIRS"
-        | "TRAIN_OUT" | "EVAL_OUT" => return None,
+        | "TRAIN_OUT" | "EVAL_OUT" | "RESUME" => return None,
         "CHARMASK" | "GRADCHECK" | "PERTURB" | "TOPN" => "1",
+        "JEPA" => "1",
+        "JEPA_DIST" => "l2",
+        "JEPA_RATIO" => "0.1",
+        "JEPA_SHUFFLE" => "0",
         "CUT" => "90",
         "D" => "8",
         "EVAL_AT" => "2",
