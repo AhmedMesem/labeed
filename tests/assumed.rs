@@ -1,0 +1,91 @@
+//! **Every named constant in the tree is measured or assumed.** A value that carries neither label reads as if it were
+//! measured, which is the one thing a number in this tree is not allowed to do quietly.
+//!
+//! The rule is on the tree and not on one file: every `.rs` under `src/` is read, every `const` at its top level has to
+//! be named in that file's `CLAIMS` (a choice whose value came from a measurement) or in its `ASSUMED` (a value no run
+//! has picked, with the run that would pick it written above it), and a constant named in both fails as well - a value
+//! cannot be known and believed at the same time. The lists are read from the source, so a constant added and forgotten
+//! fails here rather than in a review.
+
+use std::collections::BTreeSet;
+use std::path::Path;
+
+/// **The labels a file carries without a list of its own.** A file whose constants are a format and not a value a run
+/// picked has nothing to measure, and a `const ASSUMED` that nothing reads is a list the compiler warns about; so the
+/// label is written here, once, with the file and the name. A constant added anywhere in the tree and named neither in
+/// its file's lists nor here fails the test below.
+const REGISTRY: [&str; 2] = ["src/bin/coverage/mod.rs::BASE", "src/bin/commits/mod.rs::LABELS"];
+
+/// The names in a `const NAME: [&str; N] = [ ... ];` array of strings, or the empty set when the file has none.
+fn names_in(source: &str, declaration: &str) -> BTreeSet<String> {
+    let Some(start) = source.find(declaration) else {
+        return BTreeSet::new();
+    };
+    let rest = &source[start..];
+    let end = rest.find("];").expect("the end of the array");
+    let mut names = BTreeSet::new();
+    let mut rest = &rest[..end];
+    while let Some(at) = rest.find('"') {
+        let after = &rest[at + 1..];
+        let close = after.find('"').expect("a closing quote");
+        names.insert(after[..close].to_string());
+        rest = &after[close + 1..];
+    }
+    names
+}
+
+/// Every `.rs` file under a directory, in a fixed order.
+fn sources(at: &Path, into: &mut Vec<std::path::PathBuf>) {
+    let mut entries: Vec<_> = std::fs::read_dir(at)
+        .unwrap_or_else(|error| panic!("{}: {error}", at.display()))
+        .map(|entry| entry.expect("an entry").path())
+        .collect();
+    entries.sort();
+    for path in entries {
+        if path.is_dir() {
+            sources(&path, into);
+        } else if path.extension().is_some_and(|e| e == "rs") {
+            into.push(path);
+        }
+    }
+}
+
+#[test]
+fn every_named_constant_is_measured_or_assumed() {
+    let mut files = Vec::new();
+    sources(Path::new("src"), &mut files);
+    assert!(files.len() >= 4, "the tree was not walked: {} files", files.len());
+    // The lists themselves are not values the run reads.
+    let lists: BTreeSet<String> = ["CLAIMS", "ASSUMED", "KNOBS"].iter().map(|s| s.to_string()).collect();
+    let registry: BTreeSet<String> = REGISTRY.iter().map(|s| s.to_string()).collect();
+    let mut counted = 0usize;
+    let mut unlabelled: Vec<String> = Vec::new();
+    let mut both: Vec<String> = Vec::new();
+    for path in &files {
+        let source = std::fs::read_to_string(path).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+        let claims = names_in(&source, "const CLAIMS: [&str;");
+        let assumed = names_in(&source, "const ASSUMED: [&str;");
+        for line in source.lines() {
+            let Some(rest) = line.strip_prefix("const ") else { continue };
+            let name: String = rest.chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
+            if name.is_empty() || lists.contains(&name) {
+                continue;
+            }
+            counted += 1;
+            if registry.contains(&format!("{}::{name}", path.display())) {
+                continue;
+            }
+            match (claims.contains(&name), assumed.contains(&name)) {
+                (false, false) => unlabelled.push(format!("{}: {name}", path.display())),
+                (true, true) => both.push(format!("{}: {name}", path.display())),
+                _ => {}
+            }
+        }
+    }
+    assert!(counted >= 5, "the constants were not found: {counted} read");
+    assert!(
+        unlabelled.is_empty(),
+        "these constants carry neither label, so the counter counts them as measured: {unlabelled:#?}"
+    );
+    assert!(both.is_empty(), "these constants are named as measured and as assumed at once: {both:#?}");
+}
