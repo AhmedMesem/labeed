@@ -388,7 +388,13 @@ fn the_trusted_path_is_taken_on_the_count_the_matrix_claims() {
     // Exactly what it holds: the trusted entry, and the checked one never reached.
     let exact = Watched::new(&w, Some(rows * inn));
     matvec(&exact, &x, 1, inn, out, &mut y, None);
-    assert_eq!(exact.trusted.load(std::sync::atomic::Ordering::Relaxed), 1, "a matrix that claims what it holds is trusted");
+    // One call for every group of four output rows, and eight output rows are two groups: the count is the shape's and not
+    // one, which is what this line said before the toolchain was here to disagree with it.
+    assert_eq!(
+        exact.trusted.load(std::sync::atomic::Ordering::Relaxed),
+        out / 4,
+        "a matrix that claims what it holds is trusted, once for each group of four output rows"
+    );
     assert_eq!(exact.checked.load(std::sync::atomic::Ordering::Relaxed), 0, "and the checking entry is not reached");
     // **One row short of what the product reads.** The claim is below `out * inn`, so the product must take the entry that
     // checks - which then finds the rows inside the array and reads them: the answer is the same and the path is not.
