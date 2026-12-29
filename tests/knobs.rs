@@ -66,7 +66,7 @@ fn value_of(key: &str) -> Option<&'static str> {
         // `SAVE`, `SOLVE`, `SOLVE_WORDS`, `SOLVE_TARGET`, `PROBE`, `PAIRS`, `TRAIN_OUT` and `EVAL_OUT` are read by the
         // commands that need one, and running them here would be a run of a different command than the one below.
         "CORPUS" | "EVAL" | "LOAD" | "SAVE" | "SOLVE" | "SOLVE_WORDS" | "SOLVE_TARGET" | "PROBE" | "PAIRS"
-        | "TRAIN_OUT" | "EVAL_OUT" | "RESUME" | "HALLUC" | "CONF" | "ZEROS" => return None,
+        | "TRAIN_OUT" | "EVAL_OUT" | "RESUME" | "HALLUC" | "CONF" | "ZEROS" | "ACT" | "ZEROONE" => return None,
         "ATTN" | "CHARMASK" | "GRADCHECK" | "PERTURB" | "TIE" | "TIEAVG" | "TOPN" => "1",
         "PERTURB_IN" => "0.001",
         "QUANT" => "4",
@@ -92,8 +92,11 @@ fn value_of(key: &str) -> Option<&'static str> {
         "SEED" => "7",
         "SPAN" => "2",
         "STEPS" => "2",
+        "BLOCK" => "16",
         "BOOTS" => "0",
         "CALIB_CHARS" => "64",
+        "LOWRANK" => "0",
+        "PRUNE" => "0",
         "TRAIN_CHARS" => "2048",
         "UNKNOWN" => "0",
         "VOLUME" => "1",

@@ -47,7 +47,7 @@ knobs! {
     "EVAL_CHARS" => "20000", "EVAL_OUT" => "", "FF" => "128", "GRADCHECK" => "", "GROUND_D" => "20", "INPUT" => "", "LAMBDA" => "0.0", "LOAD" => "",
     "MAXLEN" => "36", "UNKNOWN" => "1", "JEPA" => "0", "JEPA_DIST" => "", "JEPA_SHUFFLE" => "0", "LYAP" => "", "RESUME" => "", "VOLUME" => "", "JEPA_RATIO" => "0.10", "WR" => "0", "DESTINY_T" => "0.01", "PAIRS" => "", "PERTURB" => "", "PERTURB_IN" => "", "PROBE" => "", "QUANT" => "8", "QUANT_GRAN" => "",
     "QUANT_SCOPE" => "", "RATE" => "3e-4", "SAVE" => "", "SAY" => "", "SEED" => "11", "SOLVE" => "",
-    "HALLUC" => "", "ACT" => "", "ZEROONE" => "", "CONF" => "", "ZEROS" => "", "BOOTS" => "0", "CALIB_CHARS" => "4000", "SOLVE_TARGET" => "", "SOLVE_WORDS" => "20000", "SPAN" => "12", "STEPS" => "0", "TIE" => "1", "TIEAVG" => "",
+    "HALLUC" => "", "ACT" => "", "BLOCK" => "16", "ZEROONE" => "", "LOWRANK" => "", "PRUNE" => "", "CONF" => "", "ZEROS" => "", "BOOTS" => "0", "CALIB_CHARS" => "4000", "SOLVE_TARGET" => "", "SOLVE_WORDS" => "20000", "SPAN" => "12", "STEPS" => "0", "TIE" => "1", "TIEAVG" => "",
     "TOPN" => "0", "TRAIN_CHARS" => "4000000", "TRAIN_OUT" => "", "WINDOW" => "8", "TEMPERATURE" => "1.2",
 }
 
@@ -449,6 +449,78 @@ fn span() -> usize {
 /// **A weight with a step.** Every number is snapped to the nearest multiple of `high / steps`, where `high` is the
 /// largest magnitude in the group: the whole field when `width` is zero, one row of `width` numbers otherwise. A group
 /// that is all zeros is left alone, because its step would be zero and dividing by it is not a quantization.
+/// **A matrix read as its `r` strongest directions and nothing else.** The approximation is built by taking the largest
+/// direction, removing it and taking the next, which is the power method with deflation: at these sizes it costs nothing
+/// and it needs no library. It is a truncation of a checkpoint and not a training, so the price it gives is an upper
+/// bound on what a low-rank feed-forward could reach.
+fn truncated(matrix: &[f64], rows: usize, cols: usize, r: usize) -> Vec<f64> {
+    let mut rest = matrix.to_vec();
+    let mut approx = vec![0.0f64; rows * cols];
+    for _ in 0..r.min(rows).min(cols) {
+        let mut u = vec![1.0 / (rows as f64).sqrt(); rows];
+        let mut v = vec![0.0f64; cols];
+        for _ in 0..40 {
+            for j in 0..cols {
+                v[j] = (0..rows).map(|i| rest[i * cols + j] * u[i]).sum();
+            }
+            let norm = v.iter().map(|x| x * x).sum::<f64>().sqrt();
+            if norm <= 0.0 {
+                return approx;
+            }
+            for x in v.iter_mut() {
+                *x /= norm;
+            }
+            for i in 0..rows {
+                u[i] = (0..cols).map(|j| rest[i * cols + j] * v[j]).sum();
+            }
+            let norm = u.iter().map(|x| x * x).sum::<f64>().sqrt();
+            if norm <= 0.0 {
+                return approx;
+            }
+            for x in u.iter_mut() {
+                *x /= norm;
+            }
+        }
+        let mut sigma = 0.0f64;
+        for i in 0..rows {
+            sigma += u[i] * (0..cols).map(|j| rest[i * cols + j] * v[j]).sum::<f64>();
+        }
+        for i in 0..rows {
+            for j in 0..cols {
+                let piece = sigma * u[i] * v[j];
+                approx[i * cols + j] += piece;
+                rest[i * cols + j] -= piece;
+            }
+        }
+    }
+    approx
+}
+
+/// **The blocks of a matrix with the smallest numbers, set to zero.** A block is a run of `block` numbers in the order the
+/// matrix is laid out, which is how a machine reads it; the smallest ones by length are the ones a sparsity pattern would
+/// drop first, and the curve of price against the share dropped is what says whether the pattern is worth a kernel.
+fn prune_blocks(field: &mut [f64], block: usize, share: f64) -> usize {
+    let block = block.max(1);
+    let count = field.len().div_ceil(block);
+    let mut order: Vec<(f64, usize)> = (0..count)
+        .map(|at| {
+            let from = at * block;
+            let to = (from + block).min(field.len());
+            (field[from..to].iter().map(|v| v * v).sum::<f64>().sqrt(), at)
+        })
+        .collect();
+    order.sort_by(|a, b| a.0.partial_cmp(&b.0).expect("no NaN in a norm"));
+    let drop = ((count as f64) * share).round() as usize;
+    for (_, at) in order.iter().take(drop) {
+        let from = at * block;
+        let to = (from + block).min(field.len());
+        for value in field[from..to].iter_mut() {
+            *value = 0.0;
+        }
+    }
+    drop
+}
+
 fn quantize(field: &mut [f64], steps: f64, width: usize) {
     let width = if width == 0 { field.len().max(1) } else { width };
     for chunk in field.chunks_mut(width) {
@@ -2618,8 +2690,44 @@ fn main() {
             }
         }
     }
+    // **The feed-forward with the smallest blocks of its two matrices dropped.** No training: the blocks are chosen by
+    // their own length on a checkpoint and the price is read after they are gone, which is the curve a sparsity pattern
+    // has to beat.
+    if let Ok(text) = std::env::var("PRUNE")
+        && let Ok(share) = text.parse::<f64>()
+    {
+        let block: usize = std::env::var("BLOCK").ok().and_then(|v| v.parse().ok()).unwrap_or(16);
+        let first = prune_blocks(&mut w.w1, block, share);
+        let second = prune_blocks(&mut w.w2, block, share);
+        let (cut, counted) = price(&w, &eval_words, d, alphabet, max_len);
+        println!(
+            "PRUNE|block {block}|share {share:.2}|{} blocks dropped|bits per symbol {:.4}|positions {counted}|measured",
+            first + second,
+            cut / counted.max(1) as f64
+        );
+    }
     // **A quantized walk.** The step is decided per row or per field, and the two biases keep their precision, because a
     // 4-bit weight is a weight with a step and the step is what the group's own largest number decides.
+    // **The feed-forward read at a lower rank.** The checkpoint is truncated, not retrained: `w1` is `d` by `ff` and
+    // `w2` is `ff` by `d`, and keeping the `r` strongest directions of each is the best a factorization of that rank can
+    // do without a single training step.
+    if let Ok(text) = std::env::var("LOWRANK")
+        && let Ok(r) = text.parse::<usize>()
+        && r > 0
+    {
+        let ff = number("FF").max(1);
+        let first = truncated(&w.w1, ff, d, r);
+        let second = truncated(&w.w2, d, ff, r);
+        w.w1.copy_from_slice(&first);
+        w.w2.copy_from_slice(&second);
+        let (cut, counted) = price(&w, &eval_words, d, alphabet, max_len);
+        println!(
+            "LOWRANK|r {r}|{} cells in the two factors against {}|bits per symbol {:.4}|positions {counted}|measured",
+            2 * (d * r + r * ff),
+            2 * d * ff,
+            cut / counted.max(1) as f64
+        );
+    }
     // **Eight bits is the default, and four is a key away.** Every byte removed returns `rho*c` = 9.93e-6 bits per position.
     // From f32 to eight bits that is 33,324 bytes per symbol, so 0.331 bits per position saved for a price that moved
     // +0.0001; from eight to four it is 5,554 bytes, 0.055 saved, for a price that moved +0.182. Eight is the one that pays
