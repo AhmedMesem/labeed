@@ -239,7 +239,7 @@ fn span() -> usize {
     number("SPAN", 12).max(1)
 }
 
-fn forward(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len: usize) -> Vec<Vec<f64>> {
+fn forward(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len: usize) -> (Vec<Vec<f64>>, Vec<Vec<f64>>) {
     // **Each word's keys and values are built once.** They were rebuilt for every position that attended to them, which
     // made the price cubic in the word's length: at a cap of thirty-six the evaluation of one slice took minutes. Built
     // once a word, the same numbers come out and the cost is the attention itself.
@@ -315,14 +315,16 @@ fn forward(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len: usiz
             word_of.push(wi);
         }
     }
-    out.iter()
+    let states: Vec<Vec<f64>> = out
+        .iter()
         .enumerate()
         .map(|(i, row)| {
             let wi = word_of[i];
-            let mixed: Vec<f64> = (0..d).map(|k| row[k] + context[wi][k]).collect();
-            row_times(&w.head, &mixed, d, alphabet)
+            (0..d).map(|k| row[k] + context[wi][k]).collect::<Vec<f64>>()
         })
-        .collect()
+        .collect();
+    let logits = states.iter().map(|state| row_times(&w.head, state, d, alphabet)).collect();
+    (logits, states)
 }
 
 /// The gradients of the price with respect to every weight, through both levels. The value path is the one a hand-written
@@ -666,7 +668,7 @@ fn price_and_grads(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_l
 /// is the next step and is not written here yet, so this file prices a forward pass and nothing else - a run of it says the
 /// shape of the two levels and the price they read before any training.
 fn price(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len: usize) -> (f64, usize) {
-    let logits = forward(w, words, d, alphabet, max_len);
+    let (logits, _) = forward(w, words, d, alphabet, max_len);
     let flat: Vec<usize> = words.iter().flat_map(|word| word.symbols.iter().cloned()).collect();
     let mut bits = 0.0f64;
     let mut counted = 0usize;
@@ -737,7 +739,7 @@ fn probe(w: &Weights, symbols: &[char], d: usize, alphabet: usize, max_len: usiz
             return None;
         }
         let words = vec![Word { symbols: codes }];
-        let logits = forward(w, &words, d, alphabet, max_len);
+        let (logits, _) = forward(w, &words, d, alphabet, max_len);
         let last = logits.len() - 1;
         let row = &logits[last];
         let high = row.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
@@ -833,6 +835,89 @@ fn probe(w: &Weights, symbols: &[char], d: usize, alphabet: usize, max_len: usiz
         shared[1],
         antonym.len()
     );
+}
+
+
+/// **The head solved instead of walked.** The head is linear in the state, so the states of one forward pass over a slice of
+/// the training text and the symbols that follow them are a least-squares problem for the `alphabet` by `d` head:
+/// `W = (Y X^T)(X X^T + ridge I)^-1`, with `Y` the one-hot of the next symbol. The softmax is not linear, so this matches the
+/// logits and not the probabilities; the price afterwards says what that costs. The states come from the training text and the
+/// price is read on the held-out slice, so the solve is not measured on the text it was solved on.
+fn solve_head(w: &mut Weights, words: &[Word], d: usize, alphabet: usize, max_len: usize, ridge: f64) -> (usize, f64) {
+    let began = std::time::Instant::now();
+    let (trained, states) = forward(w, words, d, alphabet, max_len);
+    let flat: Vec<usize> = words.iter().flat_map(|word| word.symbols.iter().cloned()).collect();
+    // The target is the one-hot of the next symbol, or - for the check that the solver itself is right - the logits the
+    // trained head already gives, which the solver should then reproduce.
+    let use_logits = std::env::var("SOLVE_TARGET").as_deref() == Ok("logits");
+    let count = flat.len().saturating_sub(1);
+    // `xx[k][m] = sum_i x_i[k] x_i[m]`, `xy[a][k] = sum_i y_i[a] x_i[k]`.
+    let mut xx = vec![vec![0.0f64; d]; d];
+    let mut xy = vec![vec![0.0f64; d]; alphabet];
+    for i in 0..count {
+        let state = &states[i];
+        let target = flat[i + 1];
+        for k in 0..d {
+            for m in 0..d {
+                xx[k][m] += state[k] * state[m];
+            }
+            if use_logits {
+                for (a, value) in trained[i].iter().enumerate() {
+                    xy[a][k] += value * state[k];
+                }
+            } else {
+                xy[target][k] += state[k];
+            }
+        }
+    }
+    for (k, row) in xx.iter_mut().enumerate() {
+        row[k] += ridge;
+    }
+    // The inverse of the `d` by `d` matrix by Gauss-Jordan with partial pivoting.
+    let mut augmented: Vec<Vec<f64>> = (0..d)
+        .map(|k| {
+            let mut row = xx[k].clone();
+            row.extend((0..d).map(|m| if m == k { 1.0 } else { 0.0 }));
+            row
+        })
+        .collect();
+    for column in 0..d {
+        let mut pivot = column;
+        for row in column + 1..d {
+            if augmented[row][column].abs() > augmented[pivot][column].abs() {
+                pivot = row;
+            }
+        }
+        augmented.swap(column, pivot);
+        let scale = augmented[column][column];
+        if scale.abs() < 1e-12 {
+            continue;
+        }
+        for value in augmented[column].iter_mut() {
+            *value /= scale;
+        }
+        for row in 0..d {
+            if row == column {
+                continue;
+            }
+            let factor = augmented[row][column];
+            for m in 0..2 * d {
+                augmented[row][m] -= factor * augmented[column][m];
+            }
+        }
+    }
+    let inverse: Vec<Vec<f64>> = augmented.iter().map(|row| row[d..].to_vec()).collect();
+    // `W = xy * inverse`.
+    for a in 0..alphabet {
+        for m in 0..d {
+            let mut total = 0.0f64;
+            for k in 0..d {
+                total += xy[a][k] * inverse[k][m];
+            }
+            w.head[a * d + m] = total;
+        }
+    }
+    (count, began.elapsed().as_secs_f64())
 }
 
 fn main() {
@@ -989,6 +1074,15 @@ fn main() {
                 std::process::exit(2);
             }
         }
+    }
+    if let Ok(text) = std::env::var("SOLVE") {
+        // The head is solved on a slice of the training words and the price is read on the held-out slice.
+        let ridge: f64 = text.parse().unwrap_or(0.0);
+        let take = number("SOLVE_WORDS", 20000).min(words.len());
+        let (count, seconds) = solve_head(&mut w, &words[..take], d, alphabet, max_len, ridge);
+        println!(
+            "SOLVE|ridge {ridge}|{count} states from {take} words of the training text|seconds {seconds:.3}|measured"
+        );
     }
     if let Ok(text) = std::env::var("PERTURB") {
         // A state is read by the price or it is not. Every weight is shifted by the same amount and the slice is priced
