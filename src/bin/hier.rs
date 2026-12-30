@@ -4626,6 +4626,11 @@ fn main() {
     // first sixteen words rather than with the shape. The two counters below are the walk's: `WORK` is every multiply-add
     // the steps took since it was zeroed here, and the positions are the ones those steps carried, so their ratio is the
     // price a step actually paid and not the price of the window it was measured on.
+    // **The orbit, and the count is checked against it.** `at` advances by one window a step and wraps to zero, so the
+    // walk is a rotation on the words and one turn of it is `ceil(words / window)` steps. A run of fewer steps prices a
+    // part of the turn, and a part is not the mean: the tail it stops before is the tail the price then does not carry.
+    // The line below prints the turn, so a `TRAINCOST` read from a run shorter than it says `partial` in its own text.
+    let orbit = words.len().div_ceil(window);
     reset_calls();
     let mut train_positions: usize = 0;
     let began = std::time::Instant::now();
@@ -4648,8 +4653,9 @@ fn main() {
         if step + 1 == steps && calls_on() {
             let work = WORK.load(Ordering::Relaxed);
             println!(
-                "TRAINCOST|steps {steps}|positions {train_positions}|macs {work}|macs per position {:.0}|every step the walk took and the positions it took them on, not the first window|measured",
-                work as f64 / train_positions.max(1) as f64
+                "TRAINCOST|steps {steps}|positions {train_positions}|macs {work}|macs per position {:.0}|orbit {orbit} steps|{}|every step the walk took and the positions it took them on, not the first window|measured",
+                work as f64 / train_positions.max(1) as f64,
+                if steps >= orbit { "whole orbit" } else { "partial orbit" }
             );
         }
         if counting {
@@ -4674,7 +4680,12 @@ fn main() {
                 *h = 0.0;
             }
         }
-        at = if end + window >= words.len() { 0 } else { end };
+        // **The tail is a window too.** The guard that wrapped a window early left the last `len % window` words out of
+        // every step of every turn: they were never a slice, so nothing the walk priced ever read them. The slice is
+        // already `min(at + window, len)`, so the short window at the end is a slice like any other and the turn closes
+        // after it. With the wrap at `end >= len` the rotation covers the words exactly and its length is `ceil(len /
+        // window)`, which is the `orbit` the count above is read against.
+        at = if end >= words.len() { 0 } else { end };
         match held.as_mut() {
             Some(sum) => {
                 for (into, from) in sum.fields_mut().iter_mut().zip(grads.fields_mut().iter()) {
