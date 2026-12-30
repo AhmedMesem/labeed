@@ -1073,7 +1073,130 @@ fn convolve_flat(xs: &mut [f64], taps: &[f64], d: usize, width: usize, len: usiz
     }
 }
 
+/// **The count table and its weights, walked once and read at every step.** `count_logprobs` builds this state inside the
+/// pass that spends it, which is right when the stream being priced is the text and wrong when the stream is the text a run
+/// is generating: a table built from ten generated symbols has seen ten symbols, and the mixture it feeds is the corpus seen
+/// through a keyhole. Here the walk is a text - the corpus - done once, and `mixed` reads the distribution the price would
+/// have applied at a history.
+///
+/// **The two constants are the ones `count_logprobs` carries**, `alpha` 0.15 and `step` 0.02, and the context hash and the
+/// smoothing are copied from it line for line so a distribution read here is the distribution the price would have read.
+struct Counts {
+    orders: usize,
+    alpha: f64,
+    tables: Vec<CountTable>,
+    weights: Vec<f64>,
+}
+
+impl Counts {
+    fn build(stream: &[usize], orders: usize, alpha: f64, slots_log: usize, step: f64, alphabet: usize) -> Counts {
+        let slots = 1usize << slots_log;
+        let mut tables: Vec<CountTable> = (0..=orders).map(|_| CountTable::new(slots)).collect();
+        let mut weights = vec![1.0f64; orders + 1];
+        let mut hist: Vec<usize> = Vec::with_capacity(orders);
+        let mut context = vec![0u64; orders + 1];
+        let mut totals = vec![0.0f64; orders + 1];
+        let mut per_order = vec![0.0f64; orders + 1];
+        let mut mixed = vec![0.0f64; alphabet];
+        for at in 0..stream.len() {
+            Self::contexts(&hist, &mut context, orders);
+            for order in 0..=orders {
+                totals[order] = tables[order].get(context[order]) as f64;
+            }
+            let norm: f64 = weights.iter().sum();
+            for (a, slot) in mixed.iter_mut().enumerate() {
+                let mut p = 0.0f64;
+                for order in 0..=orders {
+                    let seen = tables[order].get(context[order] ^ ((a as u64 + 1).wrapping_mul(COUNT_GOLD))) as f64;
+                    let q = (seen + alpha) / (totals[order] + alpha * alphabet as f64);
+                    if a == stream[at] {
+                        per_order[order] = q;
+                    }
+                    p += weights[order] * q;
+                }
+                *slot = (p / norm).max(1e-12);
+            }
+            let hit = mixed[stream[at]];
+            for order in 0..=orders {
+                weights[order] *= 1.0 + step * (per_order[order] / hit - 1.0);
+                weights[order] = weights[order].max(1e-6);
+            }
+            for order in 0..=orders {
+                tables[order].bump(context[order]);
+                tables[order].bump(context[order] ^ ((stream[at] as u64 + 1).wrapping_mul(COUNT_GOLD)));
+            }
+            hist.push(stream[at]);
+            if hist.len() > orders {
+                hist.remove(0);
+            }
+        }
+        Counts { orders, alpha, tables, weights }
+    }
+
+    /// **The context of every order at a history.** The same hash `count_logprobs` builds, and the same sentinel for an
+    /// order the history is too short to fill.
+    fn contexts(hist: &[usize], context: &mut [u64], orders: usize) {
+        for order in 1..=orders {
+            if hist.len() < order {
+                context[order] = u64::MAX - order as u64;
+                continue;
+            }
+            let mut h = 0xcbf2_9ce4_8422_2325u64 ^ order as u64;
+            for &symbol in hist[hist.len() - order..].iter() {
+                h ^= symbol as u64 + 0x100;
+                h = h.wrapping_mul(0x1000_0000_01b3);
+            }
+            context[order] = h;
+        }
+    }
+
+    /// **The mixed distribution for the next symbol**, with the weights the walk ended on and the tables it filled.
+    fn mixed(&self, hist: &[usize], alphabet: usize) -> Vec<f64> {
+        let mut context = vec![0u64; self.orders + 1];
+        Self::contexts(hist, &mut context, self.orders);
+        let norm: f64 = self.weights.iter().sum();
+        let mut totals = vec![0.0f64; self.orders + 1];
+        for order in 0..=self.orders {
+            totals[order] = self.tables[order].get(context[order]) as f64;
+        }
+        let mut out = vec![0.0f64; alphabet];
+        for (a, slot) in out.iter_mut().enumerate() {
+            let mut p = 0.0f64;
+            for order in 0..=self.orders {
+                let seen = self.tables[order].get(context[order] ^ ((a as u64 + 1).wrapping_mul(COUNT_GOLD))) as f64;
+                let q = (seen + self.alpha) / (totals[order] + self.alpha * alphabet as f64);
+                p += self.weights[order] * q;
+            }
+            *slot = (p / norm).max(1e-12);
+        }
+        out
+    }
+
+    fn occupied(&self) -> Vec<usize> {
+        self.tables.iter().map(|table| table.occupied()).collect()
+    }
+}
+
+/// **The mixture added to one row, the way `count_logprobs` adds it.** A negative `MIX` is the count alone, which replaces
+/// the row instead of adding to it; that is the same rule and the same line as the price's.
+fn apply_mix(row: &mut [f64], mixed: &[f64], lambda: f64, alone: bool) {
+    for (slot, p) in row.iter_mut().zip(mixed.iter()) {
+        if alone {
+            *slot = p.ln();
+        } else {
+            *slot += lambda * p.ln();
+        }
+    }
+}
+
 fn forward(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len: usize) -> (Vec<Vec<f64>>, Vec<Vec<f64>>) {
+    forward_mixed(w, words, d, alphabet, max_len, true)
+}
+
+/// **The forward pass, with the count mixture either on or off.** The price turns it on and reads every row but the last; a
+/// run that speaks turns it off here and adds the corpus's own table to the last row itself, because a table walked from the
+/// text being generated is a table that has seen the text being generated and nothing else.
+fn forward_mixed(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len: usize, mix_on: bool) -> (Vec<Vec<f64>>, Vec<Vec<f64>>) {
     let taps = number("CONV");
     let gated = number("GATE") > 0;
     let window = number("CHARMASK");
@@ -1321,7 +1444,7 @@ fn forward(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len: usiz
     // **The count, added in the logit.** `z = H·h + lambda·ln p`: the term carries no weight of the model, so nothing
     // downstream of the logits changes and the gradient of the network's own parameters is the one it always was.
     let lambda = real("MIX");
-    if lambda != 0.0 || number("CURVE") > 0 {
+    if mix_on && (lambda != 0.0 || number("CURVE") > 0) {
         let stream: Vec<usize> = words.iter().flat_map(|word| word.symbols.iter().copied()).collect();
         let mix = Mix {
             alpha: 0.15,
@@ -3212,6 +3335,9 @@ struct Voice<'a> {
     d: usize,
     max_len: usize,
     seed: u64,
+    counts: &'a Counts,
+    lambda: f64,
+    alone: bool,
 }
 
 impl Voice<'_> {
@@ -3230,7 +3356,17 @@ impl Voice<'_> {
         for step in 0..count {
             let codes: Vec<usize> = said.chars().map(|c| self.code(c)).collect();
             let words = segment(&codes, self.space, self.max_len);
-            let (logits, _) = forward(self.w, &words, self.d, alphabet, self.max_len);
+            let (mut logits, _) = forward_mixed(self.w, &words, self.d, alphabet, self.max_len, false);
+            if logits.is_empty() {
+                break;
+            }
+            // **The mixture, from the corpus and not from what has been said.** The row this run samples is the one row the
+            // price never writes, and the table behind it is the one walked once before the first symbol.
+            if self.lambda != 0.0 || self.alone {
+                let start = codes.len().saturating_sub(self.counts.orders);
+                let mixed = self.counts.mixed(&codes[start..], alphabet);
+                apply_mix(logits.last_mut().expect("a row for the last position"), &mixed, self.lambda, self.alone);
+            }
             let Some(row) = logits.last() else { break };
             let high = row.iter().map(|v| v / temperature).fold(f64::NEG_INFINITY, f64::max);
             let exps: Vec<f64> = row.iter().map(|v| (v / temperature - high).exp()).collect();
@@ -3360,6 +3496,25 @@ fn ground() -> (Weights, Vec<char>, usize) {
     (w, symbols, space)
 }
 
+/// **The corpus's count table, walked once before the first symbol.** Every command that speaks reads it from the same slice
+/// the price reads and walks it once: a table built inside the generation loop is a table that has seen only the symbols it
+/// was meant to mix in, and a mixture of ten symbols is not a mixture of the corpus.
+fn corpus_counts(symbols: &[char]) -> Counts {
+    let path = std::env::var("CORPUS").unwrap_or_else(|_| "corpus/train.txt".to_string());
+    let (text, _) = learning_slice(&path, number("TRAIN_CHARS"));
+    let alphabet = symbols.len();
+    let codes: Vec<usize> = text.chars().map(|c| symbols.iter().position(|s| *s == c).unwrap_or(alphabet - 1)).collect();
+    let orders = number("ORDERS").max(1);
+    let counts = Counts::build(&codes, orders, 0.15, number("SLOTSLOG").max(10), 0.02, alphabet);
+    println!(
+        "MIXLINE|MIX {}|orders {orders}|the table walked once from {path} over {} symbols|occupied {}|measured",
+        real("MIX"),
+        codes.len(),
+        counts.occupied().iter().map(|n| n.to_string()).collect::<Vec<_>>().join(",")
+    );
+    counts
+}
+
 /// **The model says something.** The prompt comes from stdin and the walk from the file `SAVE` wrote, and the command says
 /// exactly what it was given before it speaks, so a sentence can be traced to the prompt and the seed that made it.
 fn talk() {
@@ -3376,7 +3531,9 @@ fn talk() {
         "SETTINGS|{} symbols|{d} of context|{max_len} is the longest word|seed {seed}|{say} symbols to say|the two levels, the feed-forward and the softmax|measured",
         symbols.len()
     );
-    let voice = Voice { w: &w, symbols: &symbols, space, d, max_len, seed };
+    let counts = corpus_counts(&symbols);
+    let mix = real("MIX");
+    let voice = Voice { w: &w, symbols: &symbols, space, d, max_len, seed, counts: &counts, lambda: mix.abs(), alone: mix < 0.0 };
     let said = voice.speak(&prompt, say);
     println!("SAID|{said}");
 }
@@ -3518,7 +3675,9 @@ fn agent() {
         let from = all.len().saturating_sub(KEPT_CONTEXT);
         all[from..].iter().collect()
     };
-    let voice = Voice { w: &w, symbols: &symbols, space, d, max_len, seed };
+    let counts = corpus_counts(&symbols);
+    let mix = real("MIX");
+    let voice = Voice { w: &w, symbols: &symbols, space, d, max_len, seed, counts: &counts, lambda: mix.abs(), alone: mix < 0.0 };
     let reply = voice.speak(&tail, say);
     println!("SAID|{reply}");
 }
@@ -3606,6 +3765,9 @@ struct Speaking<'a> {
     space: usize,
     d: usize,
     max_len: usize,
+    counts: &'a Counts,
+    lambda: f64,
+    alone: bool,
 }
 
 /// **A run of symbols from one seed text.** The text is written `repeat` times before the walk reads it, so a seed that is
@@ -3623,7 +3785,15 @@ fn spoken(speaking: &Speaking, seed: u64, draw: &Draw, prompt: &str, count: usiz
     let from = said.len();
     for step in 0..count {
         let words = segment(&said, space, max_len);
-        let (logits, _) = forward(w, &words, d, alphabet, max_len);
+        let (mut logits, _) = forward_mixed(w, &words, d, alphabet, max_len, false);
+        if logits.is_empty() {
+            break;
+        }
+        if speaking.lambda != 0.0 || speaking.alone {
+            let start = said.len().saturating_sub(speaking.counts.orders);
+            let mixed = speaking.counts.mixed(&said[start..], alphabet);
+            apply_mix(logits.last_mut().expect("a row for the last position"), &mixed, speaking.lambda, speaking.alone);
+        }
         let Some(row) = logits.last() else { break };
         let probs = draw.weights(row, &said[from..]);
         said.push(drawn(&probs, seed, step as u64));
@@ -3764,7 +3934,17 @@ fn halluc() {
     configs.push(("temp1.2repeat4".to_string(), Draw { temperature: 1.2, repeat: 4, ..Draw::plain() }));
     configs.push(("temp1.2repeat4repen1.2".to_string(), Draw { temperature: 1.2, repeat: 4, repen: 1.2, ..Draw::plain() }));
 
-    let speaking = Speaking { w: &w, symbols: &symbols, space, d, max_len };
+    let orders = number("ORDERS").max(1);
+    let counts = Counts::build(&train_codes, orders, 0.15, number("SLOTSLOG").max(10), 0.02, alphabet);
+    println!(
+        "MIXLINE|MIX {}|orders {orders}|the table walked once from {} over {} symbols|occupied {}|measured",
+        real("MIX"),
+        std::env::var("CORPUS").unwrap_or_default(),
+        train_codes.len(),
+        counts.occupied().iter().map(|n| n.to_string()).collect::<Vec<_>>().join(",")
+    );
+    let mix = real("MIX");
+    let speaking = Speaking { w: &w, symbols: &symbols, space, d, max_len, counts: &counts, lambda: mix.abs(), alone: mix < 0.0 };
     for (label, draw) in &configs {
         let runs: Vec<Vec<usize>> = prompts
             .iter()
@@ -4023,8 +4203,10 @@ fn destiny() {
     let count: usize = std::env::var("SAY").ok().and_then(|v| v.parse().ok()).unwrap_or(200);
     let alphabet = symbols.len();
     let prompts = ["the ", "in the ", "she said ", "and then ", "the world "];
+    let counts = corpus_counts(&symbols);
+    let mix = real("MIX");
     for prompt in prompts {
-        let voice = Voice { w: &w, symbols: &symbols, space, d, max_len, seed };
+        let voice = Voice { w: &w, symbols: &symbols, space, d, max_len, seed, counts: &counts, lambda: mix.abs(), alone: mix < 0.0 };
         let said = voice.speak(prompt, count);
         let codes: Vec<usize> = said.chars().map(|c| voice.code(c)).collect();
         let words = segment(&codes, space, max_len);
