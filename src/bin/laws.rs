@@ -799,15 +799,15 @@ fn main() -> ExitCode {
                 .split(' ')
                 .next()
                 .and_then(|n| n.parse::<usize>().ok())
-                .is_some_and(|n| n <= 32)
+                .is_some_and(|n| n <= 33)
         })
         .count();
     let tail = lines.iter().filter(|l| l.starts_with("### 22.")).count() - entries;
     println!(
         "counts: entries={entries}, tail sections={tail}, objects={:?}, constants={:?}, branches={:?}",
-        block_rows(&lines, "### 22.34", Some("### 22.35")),
         block_rows(&lines, "### 22.35", Some("### 22.36")),
-        block_rows(&lines, "### 22.36", None),
+        block_rows(&lines, "### 22.36", Some("### 22.37")),
+        block_rows(&lines, "### 22.37", None),
     );
 
     if bad == 0 {
