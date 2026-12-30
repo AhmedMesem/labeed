@@ -67,7 +67,7 @@ knobs! {
     "ALPHABET" => "", "QUANT_SCOPE" => "", "RATE" => "3e-4", "SAVE" => "", "SAY" => "", "SEED" => "11", "SOLVE" => "",
     "LOWRANK" => "", "PRUNE" => "", "BLOCK" => "16", "ALLOCS" => "", "HALLUC" => "", "CONF" => "", "ZEROS" => "", "BOOTS" => "0", "CALIB_CHARS" => "4000", "SOLVE_TARGET" => "", "SOLVE_WORDS" => "20000", "SPAN" => "12", "STEPS" => "0", "TIE" => "0", "TIEAVG" => "",
     "TOPN" => "0", "TRAIN_CHARS" => "4000000", "TRAIN_OUT" => "", "WINDOW" => "8", "TEMPERATURE" => "1.2", "BLOCKS" => "0",
-    "SHARE" => "0", "CONV" => "0", "GATE" => "0", "LEAK" => "0", "CALLS" => "0", "AGREE" => "0",
+    "SHARE" => "0", "CONV" => "0", "GATE" => "0", "LEAK" => "0", "CALLS" => "0", "BATCH" => "1", "AGREE" => "0",
 }
 
 /// **A count from the environment, or the value its declaration names.**
@@ -3381,6 +3381,12 @@ fn main() {
     // fresh one: a walk cut in two is the same walk, and `tests/resume.rs` holds the two files against each other.
     let mut first = Weights::zeros(alphabet, d, max_len);
     let mut second = Weights::zeros(alphabet, d, max_len);
+    // **`BATCH` steps of gradients summed before one Adam step.** A step walks `window` words and Adam touches every weight
+    // of the walk on each one, so the optimiser's `3P` is paid once a window whatever the window holds. A batch of `BATCH`
+    // steps pays it once for `BATCH` windows: the same sum of gradients over more positions, and the model is untouched -
+    // what changes is how often the estimate is spent. `BATCH=1` sums one step and takes it, which is the run as it was.
+    let batch = number("BATCH").max(1);
+    let mut held: Option<Weights> = None;
     let mut step_offset = 0usize;
     let mut cursor_offset = 0usize;
     if let Ok(mut path) = std::env::var("RESUME") {
@@ -3814,6 +3820,36 @@ fn main() {
             }
         }
         at = if end + window >= words.len() { 0 } else { end };
+        match held.as_mut() {
+            Some(sum) => {
+                for (into, from) in sum.fields_mut().iter_mut().zip(grads.fields_mut().iter()) {
+                    for (slot, value) in into.iter_mut().zip(from.iter()) {
+                        *slot += *value;
+                    }
+                }
+            }
+            None => held = Some(grads),
+        }
+        let full = (step + 1) % batch == 0 || step + 1 == steps;
+        let mut grads = match held.as_mut() {
+            Some(sum) if full => std::mem::replace(sum, Weights::zeros(alphabet, d, max_len)),
+            _ => Weights::zeros(alphabet, d, max_len),
+        };
+        let seen_now = if wr > 0 { (step % wr) as i32 + 1 } else { ((step + 1) / batch + step_offset) as i32 };
+        if !full {
+            if eval_at.contains(&(step + 1)) {
+                let (_, counted, mean, spread) = price_stats(&w, &eval_words, d, alphabet, max_len);
+                let total: f64 = w.fields_mut().iter().flat_map(|field| field.iter()).map(|v| v.abs()).sum::<f64>();
+                let count = w.fields_mut().iter().map(|field| field.len()).sum::<usize>();
+                println!(
+                    "CURVE|step {}|bits per symbol {mean:.4}|spread {spread:.4}|points {counted}|positions {counted}|mean absolute weight {:.9}|seconds {:.3}|measured",
+                    step + 1,
+                    total / count as f64,
+                    began.elapsed().as_secs_f64()
+                );
+            }
+            continue;
+        }
         for (index, (field, grad)) in w.fields_mut().iter_mut().zip(grads.fields_mut().iter()).enumerate() {
             let m = &mut first.fields_mut()[index];
             let v = &mut second.fields_mut()[index];
@@ -3821,7 +3857,7 @@ fn main() {
                 let g = grad[i];
                 m[i] = 0.9 * m[i] + 0.1 * g;
                 v[i] = 0.999 * v[i] + 0.001 * g * g;
-                let seen = if wr > 0 { (step % wr) as i32 + 1 } else { (step + step_offset) as i32 + 1 };
+                let seen = seen_now;
                 let mh = m[i] / (1.0 - 0.9f64.powi(seen));
                 let vh = v[i] / (1.0 - 0.999f64.powi(seen));
                 *value -= rate * (mh / (vh.sqrt() + 1e-8) + 0.01 * *value);
