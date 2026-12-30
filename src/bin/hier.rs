@@ -68,7 +68,7 @@ knobs! {
     "LOWRANK" => "", "PRUNE" => "", "BLOCK" => "16", "ALLOCS" => "", "HALLUC" => "", "CONF" => "", "ZEROS" => "", "BOOTS" => "0", "CALIB_CHARS" => "4000", "SOLVE_TARGET" => "", "SOLVE_WORDS" => "20000", "SCHED" => "", "SCHED_END" => "0.1", "TOTAL" => "0", "SPACEWORD" => "0", "SPAN" => "12", "STEPS" => "0", "TIE" => "0", "TIEAVG" => "",
     "HEADOUT" => "", "TOPN" => "0", "TRAIN_CHARS" => "4000000", "TRAIN_OUT" => "", "WINDOW" => "8", "TEMPERATURE" => "1.2", "BLOCKS" => "0",
     "SHARE" => "0", "CONV" => "0", "GATE" => "0", "LEAK" => "0", "CALLS" => "0", "SENS" => "0", "HISTO" => "0", "BATCH" => "1", "AGREE" => "0",
-    "MIX" => "0.0", "ORDERS" => "4", "SLOTSLOG" => "20", "CURVE" => "0",
+    "MIX" => "0.8", "ORDERS" => "4", "SLOTSLOG" => "20", "CURVE" => "0",
 }
 
 /// **A count from the environment, or the value its declaration names.**
@@ -1320,7 +1320,7 @@ fn forward(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len: usiz
     let mut logits: Vec<Vec<f64>> = logits.chunks(alphabet.max(1)).map(|row| row.to_vec()).collect();
     // **The count, added in the logit.** `z = H·h + lambda·ln p`: the term carries no weight of the model, so nothing
     // downstream of the logits changes and the gradient of the network's own parameters is the one it always was.
-    let lambda = std::env::var("MIX").ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0);
+    let lambda = real("MIX");
     if lambda != 0.0 || number("CURVE") > 0 {
         let stream: Vec<usize> = words.iter().flat_map(|word| word.symbols.iter().copied()).collect();
         let mix = Mix {
