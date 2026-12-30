@@ -64,7 +64,7 @@ knobs! {
     "CHARMASK" => "0", "CORPUS" => "", "CUT" => "", "D" => "16", "EVAL" => "", "EVAL_AT" => "",
     "FOLD" => "0", "PLACEOFF" => "0", "CODEPLACE" => "0", "CODE5" => "0", "EVAL_CHARS" => "20000", "EVAL_OUT" => "", "FF" => "128", "FFSTAT" => "0", "GRADCHECK" => "", "GROUND_D" => "20", "INPUT" => "", "LAMBDA" => "0.0", "LOAD" => "",
     "MAXLEN" => "36", "UNKNOWN" => "1", "JEPA" => "0", "JEPA_DIST" => "", "JEPA_SHUFFLE" => "0", "LYAP" => "", "RESUME" => "", "VOLUME" => "", "JEPA_RATIO" => "0.10", "WR" => "0", "DESTINY_T" => "0.01", "PAIRS" => "", "PERTURB" => "", "PERTURB_IN" => "", "ROWPROBE" => "", "GIT_COMMIT" => "", "ALPHA" => "0.15", "QUANT" => "8", "QUANT_GRAN" => "",
-    "ALPHABET" => "", "QUANT_SCOPE" => "", "RATE" => "3e-4", "SAVE" => "", "SAY" => "", "SEED" => "11", "SOLVE" => "",
+    "ALPHABET_FILE" => "", "QUANT_SCOPE" => "", "RATE" => "3e-4", "SAVE" => "", "SAY" => "", "SEED" => "11", "SOLVE" => "",
     "LOWRANK" => "", "PRUNE" => "", "BLOCK" => "16", "ALLOCS" => "", "HALLUC" => "", "CONF" => "", "ZEROS" => "", "BOOTS" => "0", "CALIB_CHARS" => "4000", "SOLVE_TARGET" => "", "SOLVE_WORDS" => "20000", "SCHED" => "", "SCHED_END" => "0.1", "TOTAL" => "0", "SPACEWORD" => "1", "SPAN" => "12", "MIXSTEP" => "0.02", "ORDONLINE" => "0", "HALF" => "0", "ESCAPE" => "0", "EXCLMODE" => "0", "LIFTFILL" => "0", "STEPS" => "0", "TIE" => "0", "TIEAVG" => "",
     "HEADOUT" => "", "TOPN" => "0", "TRAIN_CHARS" => "4000000", "TRAIN_OUT" => "", "WINDOW" => "8", "TEMPERATURE" => "1.2", "BLOCKS" => "0",
     "SHARE" => "0", "CONV" => "0", "GATE" => "0", "LEAK" => "0", "CALLS" => "0", "SENS" => "0", "HISTO" => "0", "SHAPE" => "0", "BATCH" => "1", "AGREE" => "0",
@@ -3719,7 +3719,10 @@ fn learning_slice(path: &str, take: usize) -> (String, Vec<char>) {
     // be two numbers on two alphabets. `ALPHABET` names a file whose first line is the symbols, in the order the tables are
     // built in, and the line below says which of the two a run used. With no file the set is the distinct characters of the
     // slice, which is what every run before this did.
-    let declared = std::env::var("ALPHABET").unwrap_or_default();
+    // **The declared alphabet is a file, and the key says so.** `ALPHABET` was this path here and a name that
+    // `Alphabet::named` resolves (`latin`) in `ledger`: one key, two meanings, two fallbacks, and no line that could see
+    // both. The name keeps `ALPHABET` because a name is what a run writes; the file is `ALPHABET_FILE`.
+    let declared = rutrix::knobs::path_of("ALPHABET_FILE", "");
     let mut symbols: Vec<char> = Vec::new();
     if declared.is_empty() {
         for character in text.chars() {
@@ -3745,11 +3748,11 @@ fn learning_slice(path: &str, take: usize) -> (String, Vec<char>) {
             let word = line.split_whitespace().next().unwrap_or("");
             let hex = word.strip_prefix("U+").or_else(|| word.strip_prefix("u+")).unwrap_or(word);
             let point = u32::from_str_radix(hex, 16).unwrap_or_else(|_| {
-                eprintln!("ALPHABET|{declared}|`{word}` is not a code point, and a declaration is one U+XXXX a line|refused");
+                eprintln!("ALPHABET_FILE|{declared}|`{word}` is not a code point, and a declaration is one U+XXXX a line|refused");
                 std::process::exit(2);
             });
             let character = char::from_u32(point).unwrap_or_else(|| {
-                eprintln!("ALPHABET|{declared}|U+{point:04X} is not a character|refused");
+                eprintln!("ALPHABET_FILE|{declared}|U+{point:04X} is not a character|refused");
                 std::process::exit(2);
             });
             if !symbols.contains(&character) {
@@ -3759,7 +3762,7 @@ fn learning_slice(path: &str, take: usize) -> (String, Vec<char>) {
         // **A set with no space is refused.** The walk segments words on the space and finds it by position; a set without
         // one silently makes its first symbol the separator, and every word in the run is cut at the wrong character.
         if !symbols.contains(&' ') {
-            eprintln!("ALPHABET|{declared}|the declared set has no space, and the walk cuts words on the space|refused");
+            eprintln!("ALPHABET_FILE|{declared}|the declared set has no space, and the walk cuts words on the space|refused");
             std::process::exit(2);
         }
         DECLARED.call_once(|| {

@@ -417,18 +417,9 @@ fn a_key_has_one_fallback() {
             }
         }
     }
-    // **`ALPHABET` is two keys wearing one name**, and it is not fixed here because the fix is a rename and a rename is a
-    // decision: in `hier` it is a path to a file whose first line is the symbols, and in `ledger` it is a name that
-    // `Alphabet::named` resolves (`latin`). One of the two has to move to its own key. Until it does this check names it
-    // instead of passing it - and it still fails if a third fallback is added beside the two.
-    const PENDING: [&str; 1] = ["ALPHABET"];
     let mut split: Vec<String> = Vec::new();
     for (key, seen) in fallbacks.iter().filter(|(_, seen)| seen.len() > 1) {
         let places: Vec<String> = seen.iter().filter_map(|f| where_at.get(&(key.clone(), f.clone())).cloned()).collect();
-        if PENDING.contains(&key.as_str()) {
-            assert_eq!(seen.len(), 2, "{key} has a third fallback: {seen:?} at {places:?}");
-            continue;
-        }
         split.push(format!("{key}: {seen:?} at {places:?}"));
     }
     assert!(split.is_empty(), "these keys are read with more than one fallback:\n{split:#?}");
