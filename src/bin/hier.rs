@@ -65,9 +65,9 @@ knobs! {
     "FOLD" => "0", "PLACEOFF" => "0", "CODEPLACE" => "0", "CODE5" => "0", "EVAL_CHARS" => "20000", "EVAL_OUT" => "", "FF" => "128", "FFSTAT" => "0", "GRADCHECK" => "", "GROUND_D" => "20", "INPUT" => "", "LAMBDA" => "0.0", "LOAD" => "",
     "MAXLEN" => "36", "UNKNOWN" => "1", "JEPA" => "0", "JEPA_DIST" => "", "JEPA_SHUFFLE" => "0", "LYAP" => "", "RESUME" => "", "VOLUME" => "", "JEPA_RATIO" => "0.10", "WR" => "0", "DESTINY_T" => "0.01", "PAIRS" => "", "PERTURB" => "", "PERTURB_IN" => "", "PROBE" => "", "QUANT" => "8", "QUANT_GRAN" => "",
     "ALPHABET" => "", "QUANT_SCOPE" => "", "RATE" => "3e-4", "SAVE" => "", "SAY" => "", "SEED" => "11", "SOLVE" => "",
-    "LOWRANK" => "", "PRUNE" => "", "BLOCK" => "16", "ALLOCS" => "", "HALLUC" => "", "CONF" => "", "ZEROS" => "", "BOOTS" => "0", "CALIB_CHARS" => "4000", "SOLVE_TARGET" => "", "SOLVE_WORDS" => "20000", "SPAN" => "12", "STEPS" => "0", "TIE" => "0", "TIEAVG" => "",
-    "TOPN" => "0", "TRAIN_CHARS" => "4000000", "TRAIN_OUT" => "", "WINDOW" => "8", "TEMPERATURE" => "1.2", "BLOCKS" => "0",
-    "SHARE" => "0", "CONV" => "0", "GATE" => "0", "LEAK" => "0", "CALLS" => "0", "SENS" => "0", "HISTO" => "0", "BATCH" => "1", "AGREE" => "0",
+    "LOWRANK" => "", "PRUNE" => "", "BLOCK" => "16", "ALLOCS" => "", "HALLUC" => "", "CONF" => "", "ZEROS" => "", "BOOTS" => "0", "CALIB_CHARS" => "4000", "SOLVE_TARGET" => "", "SOLVE_WORDS" => "20000", "SCHED" => "", "SCHED_END" => "0.1", "TOTAL" => "0", "SPACEWORD" => "0", "SPAN" => "12", "STEPS" => "0", "TIE" => "0", "TIEAVG" => "",
+    "HEADOUT" => "", "TOPN" => "0", "TRAIN_CHARS" => "4000000", "TRAIN_OUT" => "", "WINDOW" => "8", "TEMPERATURE" => "1.2", "BLOCKS" => "0",
+    "SHARE" => "0", "CONV" => "0", "GATE" => "0", "LEAK" => "0", "CALLS" => "0", "HISTO" => "0", "BATCH" => "1", "AGREE" => "0",
 }
 
 /// **A count from the environment, or the value its declaration names.**
@@ -650,31 +650,19 @@ impl Weights {
 
     /// **What the byte form holds.** The fields that carry one, the bytes those fields read and the bytes the same numbers
     /// take as floats, so the line says how much of the walk moved and how much of it moved at an eighth.
-    fn packed_size(&self) -> (usize, usize, usize, usize) {
+    fn packed_size(&self) -> (usize, usize, usize) {
         let mut fields = 0;
-        let mut values = 0;
-        let mut scales = 0;
+        let mut bytes = 0;
+        let mut floats = 0;
         for field in self.fields_ref() {
             if let Some(packed) = &field.packed {
                 fields += 1;
-                values += if packed.six.is_empty() { packed.q.len() } else { packed.six.len() };
-                scales += packed.scale.len() * 8;
+                bytes += if packed.six.is_empty() { packed.q.len() } else { packed.six.len() };
+                bytes += packed.scale.len() * 8;
+                floats += field.data.len() * 8;
             }
         }
-        (fields, values, scales, 0)
-    }
-
-    /// **The bits the store is charged**, which is the cells at their width and the scales at theirs: a store that holds a
-    /// row's step in eight bytes pays for the step, and a `V` that counts only the cells is a `V` for a store nobody built.
-    fn store_bits(&self) -> usize {
-        let mut bits = 0;
-        for field in self.fields_ref() {
-            if let Some(packed) = &field.packed {
-                bits += if packed.six.is_empty() { packed.q.len() * 8 } else { packed.six.len() * 8 };
-                bits += packed.scale.len() * 64;
-            }
-        }
-        bits
+        (fields, bytes, floats)
     }
 
     fn seeded(seed: u64, alphabet: usize, d: usize, max_len: usize) -> Weights {
@@ -698,10 +686,27 @@ struct Word {
 /// **The stream as words.** A run of non-space symbols is a word; a run of spaces is one space symbol, so a gap of any width
 /// is one boundary and the model reads the same shape whether the text was written with one space or four.
 fn segment(codes: &[usize], space: usize, max_len: usize) -> Vec<Word> {
-    let mut words = Vec::new();
+    // **A space that belongs to the word in front of it.** With `SPACEWORD=1` the run of characters that ends at a space is
+    // one word and the space is its last symbol, so the words a position is read once per halve and `f = W/P` halves with
+    // them. The symbols are the same symbols in the same order, and a space with no word in front of it - the text's first
+    // character, or a run of spaces - keeps a word of its own rather than being dropped, because the price is counted on it.
+    let merge = std::env::var("SPACEWORD").map(|value| value == "1").unwrap_or(false);
+    let mut words: Vec<Word> = Vec::new();
     let mut at = 0usize;
     while at < codes.len() {
         if codes[at] == space {
+            if merge
+                && let Some(last) = words.last_mut()
+                && last.symbols.len() < max_len
+                && last.symbols.last() != Some(&space)
+            {
+                last.symbols.push(space);
+                at += 1;
+                while at < codes.len() && codes[at] == space {
+                    at += 1;
+                }
+                continue;
+            }
             words.push(Word { symbols: vec![space] });
             at += 1;
             while at < codes.len() && codes[at] == space {
@@ -2180,6 +2185,39 @@ fn price_stats(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len: 
     (bits, counted, mean, spread)
 }
 
+/// **How much of the answer the head already holds.** The share of positions whose best symbol carries more than 0.9 and
+/// more than 0.99 of the softmax, read on the same slice as the price. It is the shape of the head and not a price: a head
+/// that saturates on the wrong symbol and one that saturates on the right one print the same share, so it is read beside the
+/// price and never alone.
+fn confidence_share(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len: usize) -> (f64, f64) {
+    let (logits, _) = forward(w, words, d, alphabet, max_len);
+    let mut counted = 0usize;
+    let mut above90 = 0usize;
+    let mut above99 = 0usize;
+    for row in logits.iter().take(logits.len().saturating_sub(1)) {
+        let high = row.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+        let mut total = 0.0f64;
+        let mut best = 0.0f64;
+        for value in row.iter() {
+            let weight = (value - high).exp();
+            total += weight;
+            if weight > best {
+                best = weight;
+            }
+        }
+        let share = best / total;
+        if share > 0.9 {
+            above90 += 1;
+        }
+        if share > 0.99 {
+            above99 += 1;
+        }
+        counted += 1;
+    }
+    let n = counted.max(1) as f64;
+    (above90 as f64 / n, above99 as f64 / n)
+}
+
 /// The weights as little-endian `f64` behind a header of the three numbers that say the shape, so a probe can read a walk
 /// back without repeating it.
 /// Read a walk back from the file `save_weights` wrote, so a price can be read again without repeating the walk.
@@ -3484,6 +3522,8 @@ fn main() {
     let fallback = if closed { space } else { unknown };
     let code = |c: char| symbols.iter().position(|s| *s == c).unwrap_or(fallback);
     let codes: Vec<usize> = train_text.chars().map(code).collect();
+    // Kept for `HEADOUT`: the text's own conditionals are counted on the same codes the walk reads.
+    let cond_codes = codes.clone();
     let eval_codes: Vec<usize> = eval_text.chars().map(code).collect();
     let words = segment(&codes, space, max_len);
     let eval_words = segment(&eval_codes, space, max_len);
@@ -3776,6 +3816,13 @@ fn main() {
     // bias correction starts counting again, while the weights and the text cursor carry on. It is a schedule and nothing
     // else - no weights are added and no key of the model changes.
     let wr = number("WR");
+    // The schedule's three numbers, read once before the walk. `SCHED=cos` takes the rate from `RATE` down to `RATE*SCHED_END`
+    // on a cosine of the step's share of `TOTAL` (or of `STEPS` when no total is named), so a run continued in pieces falls on
+    // the same curve as one run whole. It is a schedule and nothing else: no key of the model changes.
+    let sched_cos = std::env::var("SCHED").map(|v| v == "cos").unwrap_or(false);
+    let sched_end = real("SCHED_END").clamp(0.0, 1.0);
+    let sched_total = number("TOTAL");
+    let steps_total = number("STEPS");
     // **A nudge is applied before the walk**, so two walks from one checkpoint can be started a hair apart and the
     // price they end at says how much the path amplifies a difference it was given.
     if let Ok(text) = std::env::var("PERTURB_IN") {
@@ -3924,14 +3971,9 @@ fn main() {
             quantize(field, steps, width, inn, PACKED_FIELDS.contains(&index));
         }
         {
-            let (fields, values, scales, _) = w.packed_size();
-            let packed_cells: usize = w.fields_ref().iter().filter(|f| f.packed.is_some()).map(|f| f.data.len()).sum();
-            let loose_cells: usize = w.fields_ref().iter().filter(|f| f.packed.is_none()).map(|f| f.data.len()).sum();
+            let (fields, bytes, floats) = w.packed_size();
             println!(
-                "PACK|fields {fields}|packed cells {packed_cells}|values {values} bytes|scales {scales} bytes|packed store {} bytes|loose cells {loose_cells}|loose {} bytes|whole store {} bytes|a scale a row at eight bytes|measured",
-                values + scales,
-                loose_cells * 8,
-                values + scales + loose_cells * 8
+                "PACK|fields {fields}|bytes {bytes}|the same numbers as floats {floats}|a byte a weight and a scale a row|measured"
             );
         }
         let (quantized, counted) = price(&w, &eval_words, d, alphabet, max_len);
@@ -4003,10 +4045,11 @@ fn main() {
         if !full {
             if eval_at.contains(&(step + 1)) {
                 let (_, counted, mean, spread) = price_stats(&w, &eval_words, d, alphabet, max_len);
+                let (above90, above99) = confidence_share(&w, &eval_words, d, alphabet, max_len);
                 let total: f64 = w.fields_mut().iter().flat_map(|field| field.iter()).map(|v| v.abs()).sum::<f64>();
                 let count = w.fields_mut().iter().map(|field| field.len()).sum::<usize>();
                 println!(
-                    "CURVE|step {}|bits per symbol {mean:.4}|spread {spread:.4}|points {counted}|positions {counted}|mean absolute weight {:.9}|seconds {:.3}|measured",
+                    "CURVE|step {}|bits per symbol {mean:.4}|spread {spread:.4}|points {counted}|positions {counted}|mean absolute weight {:.9}|above 0.9 {above90:.4}|above 0.99 {above99:.4}|seconds {:.3}|measured",
                     step + 1,
                     total / count as f64,
                     began.elapsed().as_secs_f64()
@@ -4014,6 +4057,13 @@ fn main() {
             }
             continue;
         }
+        let rate_now = if sched_cos {
+            let total = if sched_total > 0 { sched_total } else { steps_total.max(1) };
+            let share = ((step_offset + step) as f64 / total as f64).min(1.0);
+            rate * (sched_end + (1.0 - sched_end) * 0.5 * (1.0 + (std::f64::consts::PI * share).cos()))
+        } else {
+            rate
+        };
         for (index, (field, grad)) in w.fields_mut().iter_mut().zip(grads.fields_mut().iter()).enumerate() {
             let m = &mut first.fields_mut()[index];
             let v = &mut second.fields_mut()[index];
@@ -4024,17 +4074,18 @@ fn main() {
                 let seen = seen_now;
                 let mh = m[i] / (1.0 - 0.9f64.powi(seen));
                 let vh = v[i] / (1.0 - 0.999f64.powi(seen));
-                *value -= rate * (mh / (vh.sqrt() + 1e-8) + 0.01 * *value);
+                *value -= rate_now * (mh / (vh.sqrt() + 1e-8) + 0.01 * *value);
             }
         }
         if eval_at.contains(&(step + 1)) {
             let (_, counted, mean, spread) = price_stats(&w, &eval_words, d, alphabet, max_len);
+            let (above90, above99) = confidence_share(&w, &eval_words, d, alphabet, max_len);
             // A fingerprint of the weights on the same line: two prices that agree while the weights move are two different
             // states, and a price that cannot tell them apart is a price that is not reading them.
             let total: f64 = w.fields_mut().iter().flat_map(|field| field.iter()).map(|v| v.abs()).sum::<f64>();
             let count = w.fields_mut().iter().map(|field| field.len()).sum::<usize>();
             println!(
-                "CURVE|step {}|bits per symbol {mean:.4}|spread {spread:.4}|points {counted}|positions {counted}|mean absolute weight {:.9}|seconds {:.3}|measured",
+                "CURVE|step {}|bits per symbol {mean:.4}|spread {spread:.4}|points {counted}|positions {counted}|mean absolute weight {:.9}|above 0.9 {above90:.4}|above 0.99 {above99:.4}|seconds {:.3}|measured",
                 step + 1,
                 total / count as f64,
                 began.elapsed().as_secs_f64()
@@ -4191,40 +4242,6 @@ fn main() {
             (each_stats - each_grads).abs()
         );
     }
-    if number("SENS") > 0 {
-        // **What each field is being asked to do.** The gradient of the price with respect to a field, averaged over its
-        // cells, is how hard that field is being pulled at the walk it is at: a field nobody pulls at is a field a level can
-        // be taken from. The slice is short because the pass builds every gradient.
-        let short: Vec<Word> = eval_words[..eval_words.len().min(64)].to_vec();
-        let (_, _, grads) = price_and_grads(&w, &short, d, alphabet, max_len);
-        let mut means: Vec<(usize, f64)> = grads
-            .fields()
-            .iter()
-            .enumerate()
-            .map(|(index, field)| {
-                let total: f64 = field.iter().map(|value| value.abs()).sum();
-                (index, total / field.len().max(1) as f64)
-            })
-            .collect();
-        let named = [
-            "embed", "lift", "pos", "wq1", "wk1", "wv1", "wo1", "wc", "w1", "c1", "w2", "c2", "wq2", "wk2", "wv2",
-            "wo2", "head", "pred", "chan", "convq", "convk", "convv", "gate",
-        ];
-        means.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-        let top = means.first().map(|pair| pair.1).unwrap_or(0.0);
-        let low = means.last().map(|pair| pair.1).unwrap_or(0.0);
-        for (index, value) in &means {
-            println!(
-                "SENS|{}|mean absolute gradient {value:.9}|over the top {:.2}|measured",
-                named.get(*index).copied().unwrap_or("?"),
-                if *value > 0.0 { top / *value } else { f64::INFINITY }
-            );
-        }
-        println!(
-            "SENS|top over bottom {:.2}|the fields ranked by how hard they are pulled|measured",
-            if low > 0.0 { top / low } else { f64::INFINITY }
-        );
-    }
     if number("HISTO") > 0 {
         let (weights, rows, pi, entropy, per_row, one_sigma, _) = histogram(&w, d, number("FF").max(1));
         let n = eval_words.iter().map(|word| word.symbols.len()).sum::<usize>().max(1) as f64;
@@ -4257,7 +4274,7 @@ fn main() {
     // **The cell the price was read through.** A number read from a byte and a number read from eight bytes are two
     // different claims about the same bits, so the line says which one it is: the fields that carry a byte form, and the
     // width they are read at.
-    let (packed_fields, _, _, _) = w.packed_size();
+    let (packed_fields, _, _) = w.packed_size();
     let width = if packed_fields == 0 {
         64
     } else if w.fields_ref().iter().any(|field| field.packed.as_ref().is_some_and(|p| !p.six.is_empty())) {
@@ -4271,6 +4288,35 @@ fn main() {
         mean,
         began.elapsed().as_secs_f64()
     );
+    // **The head written out, and the text's own conditionals.** Two text files: the head as `alphabet` rows of `d` numbers,
+    // and the count of every symbol after every symbol over the learning text. Neither is a measurement. They are the numbers
+    // a reader outside this tree needs to take the spectrum and the divergence itself, and the tree keeps no tool that does it,
+    // so writing them out costs nothing and settles nothing on its own.
+    // **An empty prefix is the key off.** The suite sets every key it declares, and a prefix of nothing would write
+    // `-head.txt` beside the run: the key is read as a name to write under, and no name means no file.
+    if let Some(prefix) = std::env::var("HEADOUT").ok().filter(|name| !name.is_empty()) {
+        let mut head = String::new();
+        for row in 0..alphabet {
+            let line: Vec<String> = (0..d).map(|c| format!("{:.9}", w.head[row * d + c])).collect();
+            head.push_str(&line.join(" "));
+            head.push('\n');
+        }
+        let _ = std::fs::write(format!("{prefix}-head.txt"), head);
+        let mut counts = vec![0u64; alphabet * alphabet];
+        for pair in cond_codes.windows(2) {
+            if pair[0] < alphabet && pair[1] < alphabet {
+                counts[pair[0] * alphabet + pair[1]] += 1;
+            }
+        }
+        let mut out = String::new();
+        for row in 0..alphabet {
+            let line: Vec<String> = (0..alphabet).map(|c| counts[row * alphabet + c].to_string()).collect();
+            out.push_str(&line.join(" "));
+            out.push('\n');
+        }
+        let _ = std::fs::write(format!("{prefix}-cond-train.txt"), out);
+        println!("HEADOUT|{prefix}-head.txt|{prefix}-cond-train.txt|alphabet {alphabet}|d {d}|codes {}|measured", cond_codes.len());
+    }
     // **The error the mean carries, from the text's own blocks.** Blocks of equal length over the price's slice, each one's
     // own bits per position, and the spread of those numbers. It is not a bootstrap: nothing is resampled.
     let blocks = number("BLOCKS");
@@ -4309,17 +4355,12 @@ fn main() {
     } else {
         8
     };
-    // **The scales are part of the store.** A row's step held in eight bytes is paid for beside the cells, so `V` is the
-    // cells at their width plus the scales at theirs; a `V` that counts the cells alone is a store nobody built.
-    let store = w.store_bits();
-    let cells_bits = cell_bits * live;
     println!(
-        "LOSS|H {mean:.4}|N {counted}|V {live}|V active {active}|cells {cells_bits} bits|scales {} bits|{cell_bits}V {}|{cell_bits}V active {}|L {:.1} bits|L active {:.1} bits|L per position {:.4}|L active per position {:.4}|measured",
-        store.saturating_sub(cells_bits),
-        cells_bits,
+        "LOSS|H {mean:.4}|N {counted}|V {live}|V active {active}|{cell_bits}V {}|{cell_bits}V active {}|L {:.1} bits|L active {:.1} bits|L per position {:.4}|L active per position {:.4}|measured",
+        cell_bits * live,
         cell_bits * active,
-        mean * counted as f64 + cells_bits as f64,
-        mean * counted as f64 + (cell_bits * active) as f64 + store.saturating_sub(cells_bits) as f64,
+        mean * counted as f64 + 8.0 * live as f64,
+        mean * counted as f64 + 8.0 * active as f64,
         mean + 8.0 * live as f64 / counted.max(1) as f64,
         mean + 8.0 * active as f64 / counted.max(1) as f64
     );
