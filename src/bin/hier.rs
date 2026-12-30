@@ -4631,6 +4631,11 @@ fn main() {
     // part of the turn, and a part is not the mean: the tail it stops before is the tail the price then does not carry.
     // The line below prints the turn, so a `TRAINCOST` read from a run shorter than it says `partial` in its own text.
     let orbit = words.len().div_ceil(window);
+    // **The turn is counted from where the walk starts.** `RESUME` puts the cursor inside the turn, so a run from a
+    // cursor has `orbit - ceil(cursor / window)` steps in front of it before it comes back round: a label read against
+    // `orbit` alone would call a resumed run a whole turn when it had walked a part of one, which is the one case the
+    // label exists for.
+    let turn = orbit.saturating_sub(cursor_offset.div_ceil(window));
     reset_calls();
     let mut train_positions: usize = 0;
     let began = std::time::Instant::now();
@@ -4653,9 +4658,9 @@ fn main() {
         if step + 1 == steps && calls_on() {
             let work = WORK.load(Ordering::Relaxed);
             println!(
-                "TRAINCOST|steps {steps}|positions {train_positions}|macs {work}|macs per position {:.0}|orbit {orbit} steps|{}|every step the walk took and the positions it took them on, not the first window|measured",
+                "TRAINCOST|steps {steps}|positions {train_positions}|macs {work}|macs per position {:.0}|orbit {orbit} steps|turn from the cursor {turn} steps|{}|every step the walk took and the positions it took them on, not the first window|measured",
                 work as f64 / train_positions.max(1) as f64,
-                if steps >= orbit { "whole orbit" } else { "partial orbit" }
+                if steps >= turn { "whole orbit" } else { "partial orbit" }
             );
         }
         if counting {
