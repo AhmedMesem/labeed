@@ -151,21 +151,39 @@ fn print_calls(positions: usize, seconds: f64) {
 }
 
 static ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
+/// **The bytes asked of the allocator while the counter was on, which is traffic and not what is live.** Every `alloc` adds
+/// the size it was asked for, every `realloc` adds the size it was asked to become, and nothing is taken back: a block that
+/// grows three times contributes all four of its sizes, and a `realloc` that shrinks still adds the smaller one. An `alloc`
+/// that fails adds the size it asked for and never got. So this number is the total the allocator was asked for over one
+/// step, and the `ALLOC` line prints it as bytes without saying which kind - it is not the memory the step holds at the end.
 static ALLOCATED_BYTES: AtomicUsize = AtomicUsize::new(0);
 static COUNTING_ALLOCATIONS: AtomicBool = AtomicBool::new(false);
 
 struct Counted;
 
+/// **The allocator, counted.** Every call here is the system allocator's own call with a counter in front of it, and the
+/// three functions add nothing to the contract: the pointer the system hands back is the pointer this returns, and the
+/// pointer it is handed is the pointer this was given.
+///
+/// # Safety
+///
+/// `alloc` and `realloc` return a pointer to a block of `layout.size()` bytes aligned to `layout.align()` or null, as
+/// `System` does, and the null is passed back unchanged because the caller of `GlobalAlloc` is the one that handles it.
+/// `dealloc` and `realloc` are called with a pointer that came from this allocator, which is the same allocator the system
+/// handed it, so the pointer is the one the system expects - a pointer from anywhere else is the caller's contract broken,
+/// and it was broken before the counter existed.
 unsafe impl GlobalAlloc for Counted {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         if COUNTING_ALLOCATIONS.load(Ordering::Relaxed) {
             ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
             ALLOCATED_BYTES.fetch_add(layout.size(), Ordering::Relaxed);
         }
+        // SAFETY: the same call the system allocator's contract describes, forwarded with the same `layout`.
         unsafe { System.alloc(layout) }
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        // SAFETY: `ptr` came from `alloc` above with this `layout`, because `alloc` returns the system's pointer unchanged.
         unsafe { System.dealloc(ptr, layout) }
     }
 
@@ -174,6 +192,12 @@ unsafe impl GlobalAlloc for Counted {
             ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
             ALLOCATED_BYTES.fetch_add(size, Ordering::Relaxed);
         }
+        // SAFETY: `ptr` is a block this allocator handed out, and this allocator hands back the system's own pointer, so it
+        // is a block the system allocated. `layout` is the layout that block was allocated with and `size` is the new size
+        // being asked for, so the system is handed the old block, its old layout and the new size - the direction is what
+        // `size` against `layout.size()` says, and a grow and a shrink are the same call with the same pair. The pointer it
+        // returns, the same block or a new one, is passed back unchanged, and a null is left for the caller of
+        // `GlobalAlloc` to handle, which is what `alloc` does above.
         unsafe { System.realloc(ptr, layout, size) }
     }
 }
