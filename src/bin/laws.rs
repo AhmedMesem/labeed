@@ -166,19 +166,27 @@ fn check_arithmetic(c: &[char]) -> (usize, Vec<(usize, String, f64, f64)>) {
         } else {
             a / b
         };
+        // **The tolerance is the precision the number was written with**, and not a ratio: `0.21` carries two
+        // places and so says it is right to half a unit in the second, `0.2085` carries four and says the same of
+        // the fourth. A ratio would fail `2,627/12,600 = 0.21` for being a correct rounding, and would pass a small
+        // number wrong by a tenth of its own size.
+        let tolerance = |stated: f64, decimals: usize| {
+            let half = 0.5 * 10f64.powi(-(decimals as i32));
+            // A hair, so a value sitting exactly on the half lands inside it rather than outside by a float step.
+            half.mul_add(1.000_001, 1e-12 * stated.abs().max(1.0))
+        };
+        let (places, exponent) = written_places(c, k, e);
         // **A percentage is read as one only when the direct reading does not hold.** The rescue used to be tried on
         // a slack of `+0.51`, and any result below about `0.005` satisfies that slack on its own: a ratio of two
         // small counts was multiplied by a hundred and then reported as wrong.
-        let tolerance = |v: f64| v.abs() * 0.005;
         let read_as_percent = percent
-            || ((value - stated).abs() > tolerance(value)
-                && (100.0 * value - stated).abs() <= tolerance(100.0 * value));
+            || ((value - stated).abs() > tolerance(stated, places) * 10f64.powi(exponent)
+                && (100.0 * value - stated).abs()
+                    <= tolerance(stated, places) * 10f64.powi(exponent));
         if read_as_percent {
             value *= 100.0;
         }
-        // **No floor on the tolerance.** It was `max(|value| * 0.005, 0.051)`, which let an identity whose result is
-        // small pass while wrong by up to `0.05` - the size of the numbers this file argues in.
-        if (value - stated).abs() > tolerance(value) {
+        if (value - stated).abs() > tolerance(stated, places) * 10f64.powi(exponent) {
             let line = c[..i].iter().filter(|ch| **ch == '\n').count() + 1;
             let snippet: String = c[i..e].iter().collect();
             fails.push((line, snippet, value, stated));
@@ -186,6 +194,41 @@ fn check_arithmetic(c: &[char]) -> (usize, Vec<(usize, String, f64, f64)>) {
         i = e;
     }
     (checked, fails)
+}
+
+/// The decimals a number was written with, read off its own text: `0.21` is two, `0.2085` is four, an integer is
+/// none, and a number in exponent form takes the mantissa's, so `1.25e-3` is two.
+fn written_places(c: &[char], start: usize, end: usize) -> (usize, i32) {
+    let mut after_point = false;
+    let mut count = 0;
+    let mut exponent = 0i32;
+    let mut at = start;
+    while at < end {
+        match c[at] {
+            '.' => after_point = true,
+            'e' | 'E' => {
+                let mut sign = 1i32;
+                at += 1;
+                if at < end && (c[at] == '+' || c[at] == '-') {
+                    if c[at] == '-' {
+                        sign = -1;
+                    }
+                    at += 1;
+                }
+                let mut digits = 0i32;
+                while at < end && c[at].is_ascii_digit() {
+                    digits = digits * 10 + (c[at] as i32 - '0' as i32);
+                    at += 1;
+                }
+                exponent = sign * digits;
+                break;
+            }
+            ch if ch.is_ascii_digit() && after_point => count += 1,
+            _ => {}
+        }
+        at += 1;
+    }
+    (count, exponent)
 }
 
 /// The rows of every table, as (line number, cells).
@@ -878,6 +921,32 @@ mod tests {
         // The tolerance floor of 0.051 used to pass this one.
         let text = "`1,620 / 1,192,559 = 0.05` a position";
         let chars: Vec<char> = text.chars().collect();
+        let (checked, fails) = check_arithmetic(&chars);
+        assert_eq!(checked, 1);
+        assert_eq!(fails.len(), 1, "{fails:?}");
+    }
+
+    #[test]
+    fn a_ratio_stated_to_two_places_passes() {
+        // 2,627/12,600 = 0.208492, and `0.21` is that number rounded to the two places it is written with.
+        let text = "`2627/12600 = 0.21`";
+        let chars: Vec<char> = text.chars().collect();
+        let (checked, fails) = check_arithmetic(&chars);
+        assert_eq!(checked, 1);
+        assert!(fails.is_empty(), "{fails:?}");
+    }
+
+    #[test]
+    fn a_ratio_is_held_to_the_places_it_is_written_with() {
+        let four = "`2627/12600 = 0.2085`";
+        let chars: Vec<char> = four.chars().collect();
+        let (checked, fails) = check_arithmetic(&chars);
+        assert_eq!(checked, 1);
+        assert!(fails.is_empty(), "{fails:?}");
+
+        // The same value, wrong in the fourth place, is wrong.
+        let wrong = "`2627/12600 = 0.2089`";
+        let chars: Vec<char> = wrong.chars().collect();
         let (checked, fails) = check_arithmetic(&chars);
         assert_eq!(checked, 1);
         assert_eq!(fails.len(), 1, "{fails:?}");
