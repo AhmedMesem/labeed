@@ -69,6 +69,14 @@ fn line(out: &str, tag: &str) -> BTreeMap<String, String> {
     first
 }
 
+/// **The one raw line of a run with the given tag.** A cell holding more than one `KEY=VALUE` cannot be read back out of
+/// the parsed map, so the two checks that read the mode line take it from the line itself.
+fn raw_line(out: &str, tag: &str) -> String {
+    let found: Vec<&str> = out.lines().filter(|line| line.starts_with(&format!("{tag}|"))).collect();
+    assert!(!found.is_empty(), "the run printed no {tag} line:\n{out}");
+    found[0].to_string()
+}
+
 fn number_of(map: &BTreeMap<String, String>, key: &str) -> usize {
     map.get(key)
         .unwrap_or_else(|| panic!("the line has no `{key}`: {map:?}"))
@@ -265,11 +273,14 @@ fn a_switch_printed_in_the_mode_line_changes_the_run() {
     let walk_text = walk.to_str().expect("a path");
     let saved = run(&dir, &[("SAVE", walk_text)]);
     let loss = line(&saved, "LOSS");
-    let printed: Vec<String> = loss
-        .iter()
-        .filter(|(key, _)| key.as_str() == "mode")
-        .map(|(_, value)| value.clone())
-        .collect();
+    // The mode cell is read out of the raw line: it holds more than one `KEY=VALUE` in one cell, and a parser that keys
+    // cells on their first word reads `mode SPACEWORD=1 ESCAPE=0` as one key named `mode_SPACEWORD=1`.
+    let raw = raw_line(&saved, "LOSS");
+    let mode_cell = raw
+        .split('|')
+        .find(|cell| cell.starts_with("mode "))
+        .unwrap_or_else(|| panic!("the loss line has no mode cell: {raw}"));
+    let printed: Vec<String> = mode_cell["mode ".len()..].split_whitespace().map(str::to_string).collect();
     assert!(!printed.is_empty(), "the mode line names no switch: {loss:?}");
 
     for switch in printed {

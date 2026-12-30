@@ -65,7 +65,7 @@ knobs! {
     "FOLD" => "0", "PLACEOFF" => "0", "CODEPLACE" => "0", "CODE5" => "0", "EVAL_CHARS" => "20000", "EVAL_OUT" => "", "FF" => "128", "FFSTAT" => "0", "GRADCHECK" => "", "GROUND_D" => "20", "INPUT" => "", "LAMBDA" => "0.0", "LOAD" => "",
     "MAXLEN" => "36", "UNKNOWN" => "1", "JEPA" => "0", "JEPA_DIST" => "", "JEPA_SHUFFLE" => "0", "LYAP" => "", "RESUME" => "", "VOLUME" => "", "JEPA_RATIO" => "0.10", "WR" => "0", "DESTINY_T" => "0.01", "PAIRS" => "", "PERTURB" => "", "PERTURB_IN" => "", "ROWPROBE" => "", "GIT_COMMIT" => "", "ALPHA" => "0.15", "QUANT" => "8", "QUANT_GRAN" => "",
     "ALPHABET" => "", "QUANT_SCOPE" => "", "RATE" => "3e-4", "SAVE" => "", "SAY" => "", "SEED" => "11", "SOLVE" => "",
-    "LOWRANK" => "", "PRUNE" => "", "BLOCK" => "16", "ALLOCS" => "", "HALLUC" => "", "CONF" => "", "ZEROS" => "", "BOOTS" => "0", "CALIB_CHARS" => "4000", "SOLVE_TARGET" => "", "SOLVE_WORDS" => "20000", "SCHED" => "", "SCHED_END" => "0.1", "TOTAL" => "0", "SPACEWORD" => "1", "SPAN" => "12", "STEPS" => "0", "TIE" => "0", "TIEAVG" => "",
+    "LOWRANK" => "", "PRUNE" => "", "BLOCK" => "16", "ALLOCS" => "", "HALLUC" => "", "CONF" => "", "ZEROS" => "", "BOOTS" => "0", "CALIB_CHARS" => "4000", "SOLVE_TARGET" => "", "SOLVE_WORDS" => "20000", "SCHED" => "", "SCHED_END" => "0.1", "TOTAL" => "0", "SPACEWORD" => "1", "SPAN" => "12", "MIXSTEP" => "0.02", "ORDONLINE" => "0", "HALF" => "0", "ESCAPE" => "0", "EXCLMODE" => "0", "LIFTFILL" => "0", "STEPS" => "0", "TIE" => "0", "TIEAVG" => "",
     "HEADOUT" => "", "TOPN" => "0", "TRAIN_CHARS" => "4000000", "TRAIN_OUT" => "", "WINDOW" => "8", "TEMPERATURE" => "1.2", "BLOCKS" => "0",
     "SHARE" => "0", "CONV" => "0", "GATE" => "0", "LEAK" => "0", "CALLS" => "0", "SENS" => "0", "HISTO" => "0", "SHAPE" => "0", "BATCH" => "1", "AGREE" => "0",
     "MIX" => "0.8", "ORDERS" => "4", "SLOTSLOG" => "20", "CURVE" => "0", "MIXGATE" => "0", "MIXGATEWIN" => "1024", "MIXTABLE" => "", "MIXFORGET" => "0", "MIXRHO" => "0.999", "MIXU" => "0.2", "MIXONLINE" => "0", "MIXETA" => "0.2", "MIXALPHA" => "0.001",
@@ -819,9 +819,80 @@ fn code_of(symbol: usize) -> usize {
     31
 }
 
+/// **The lift, computed from the trained table instead of inherited from the file.** The same construction `code5` uses
+/// for its five bits: each of the four rows is the difference between the mean of the table's rows on one side of that
+/// coordinate and the mean on the other, which is the least squares coefficient of the coordinate as a regressor, and
+/// each row is then scaled to the table's own average row length so the price reads a code and not a scale. Nothing here
+/// is trained and nothing here is a number set by hand: it is the table's own rows, read through the point's coordinates.
+fn lift_from_table(w: &Weights, d: usize) -> Vec<f64> {
+    {
+        {
+        let rows = (w.embed.len() / d).max(1);
+        let bound = 6i64;
+        let side = bound + 1;
+        let half = bound / 2;
+        let coord = |s: usize, m: usize| -> f64 {
+            let a = ((s as i64 / side) - half) as f64;
+            let b = ((s as i64 % side) - half) as f64;
+            match m {
+                0 => a,
+                1 => b,
+                _ => a * a + a * b + b * b,
+            }
+        };
+        let mut lift = vec![0.0f64; d * 4];
+        let mut table_row = 0.0f64;
+        for s in 0..rows {
+            let norm: f64 = (0..d).map(|k| w.embed[s * d + k] * w.embed[s * d + k]).sum::<f64>().sqrt();
+            table_row += norm;
+        }
+        table_row /= rows as f64;
+        for m in 0..3 {
+            let mean: f64 = (0..rows).map(|s| coord(s, m)).sum::<f64>() / rows as f64;
+            let mut high = vec![0.0f64; d];
+            let mut low = vec![0.0f64; d];
+            let (mut nh, mut nl) = (0usize, 0usize);
+            for s in 0..rows {
+                if coord(s, m) >= mean {
+                    nh += 1;
+                    for k in 0..d {
+                        high[k] += w.embed[s * d + k];
+                    }
+                } else {
+                    nl += 1;
+                    for k in 0..d {
+                        low[k] += w.embed[s * d + k];
+                    }
+                }
+            }
+            let mut row: Vec<f64> = (0..d)
+                .map(|k| high[k] / nh.max(1) as f64 - low[k] / nl.max(1) as f64)
+                .collect();
+            // **The product is what is scaled, not the row.** The point's coordinates are not one, so a row of the table's
+            // own length times a coordinate of size six is six rows: the row is cut to the table's length divided by the
+            // coordinate's own root mean square over the alphabet, which is the factor `code5` gets for free from a bit.
+            let rms: f64 = ((0..rows).map(|s| { let c = coord(s, m); c * c }).sum::<f64>() / rows as f64).sqrt();
+            let norm: f64 = row.iter().map(|v| v * v).sum::<f64>().sqrt();
+            if norm > 0.0 && rms > 0.0 {
+                for v in row.iter_mut() {
+                    *v *= table_row / (norm * rms);
+                }
+            }
+            for k in 0..d {
+                lift[k * 4 + m] = row[k];
+            }
+        }
+        lift
+        }
+    }
+}
+
 fn row_of(w: &Weights, symbol: usize, place: usize, d: usize, max_len: usize, bound: i64) -> Vec<f64> {
     // **The two tables apart.** `PLACEOFF` keeps the character's row and drops the place's, and `CODEPLACE` takes the
     // character from the rule and keeps the place's row, so what each of the two tables buys is read on its own.
+    let filled = number("LIFTFILL") > 0;
+    let built = if filled { lift_from_table(w, d) } else { Vec::new() };
+    let lift: &[f64] = if filled { &built } else { &w.lift.data };
     if w.code_place {
         let side = bound + 1;
         let half = bound / 2;
@@ -830,7 +901,7 @@ fn row_of(w: &Weights, symbol: usize, place: usize, d: usize, max_len: usize, bo
         let point = [a, b, a * a + a * b + b * b, place as f64 * a];
         return (0..d)
             .map(|k| {
-                (0..4).map(|m| w.lift[k * 4 + m] * point[m]).sum::<f64>()
+                (0..4).map(|m| lift[k * 4 + m] * point[m]).sum::<f64>()
                     + w.pos[place.min(max_len - 1) * d + k]
             })
             .collect();
@@ -891,7 +962,7 @@ fn row_of(w: &Weights, symbol: usize, place: usize, d: usize, max_len: usize, bo
             .map(|k| {
                 w.embed[symbol * d + k]
                     + w.pos[place.min(max_len - 1) * d + k]
-                    + (0..4).map(|m| w.lift[k * 4 + m] * point[m]).sum::<f64>()
+                    + (0..4).map(|m| lift[k * 4 + m] * point[m]).sum::<f64>()
             })
             .collect();
     }
@@ -903,12 +974,12 @@ fn row_of(w: &Weights, symbol: usize, place: usize, d: usize, max_len: usize, bo
         let a = ((symbol as i64 / side) - half) as f64;
         let b = ((symbol as i64 % side) - half) as f64;
         let point = [a, b, a * a + a * b + b * b, place as f64 * a];
-        return (0..d).map(|k| (0..4).map(|m| w.lift[k * 4 + m] * point[m]).sum::<f64>()).collect();
+        return (0..d).map(|k| (0..4).map(|m| lift[k * 4 + m] * point[m]).sum::<f64>()).collect();
     }
     if w.turned {
         let point = turned_point(symbol, place, bound);
         (0..d)
-            .map(|k| (0..4).map(|m| w.lift[k * 4 + m] * point[m]).sum::<f64>())
+            .map(|k| (0..4).map(|m| lift[k * 4 + m] * point[m]).sum::<f64>())
             .collect()
     } else {
         (0..d).map(|k| w.embed[symbol * d + k] + w.pos[place.min(max_len - 1) * d + k]).collect()
@@ -1098,7 +1169,7 @@ struct Counts {
 impl Counts {
     fn build(stream: &[usize], orders: usize, alpha: f64, slots_log: usize, step: f64, alphabet: usize) -> Counts {
         let slots = 1usize << slots_log;
-        let mut tables: Vec<CountTable> = (0..=orders).map(|_| CountTable::new(slots)).collect();
+        let mut tables: Vec<CountTable> = (0..=orders).map(|_| CountTable::new(slots, false)).collect();
         let mut weights = vec![1.0f64; orders + 1];
         let mut hist: Vec<usize> = Vec::with_capacity(orders);
         let mut context = vec![0u64; orders + 1];
@@ -1455,7 +1526,7 @@ fn forward_mixed(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len
         let stream: Vec<usize> = words.iter().flat_map(|word| word.symbols.iter().copied()).collect();
         let mix = Mix {
             alpha: real("ALPHA"),
-            step: 0.02,
+            step: real("MIXSTEP"),
             slots_log: number("SLOTSLOG").max(10),
             lambda: lambda.abs(),
             alone: lambda < 0.0,
@@ -1535,6 +1606,11 @@ fn det(matrix: &[Vec<f64>]) -> f64 {
 struct CountTable {
     keys: Vec<u64>,
     vals: Vec<u32>,
+    /// **How many distinct symbols a context has seen.** `u` in the escape `u/(n+u)` is a fact about the context and not
+    /// about the cell, so it is kept beside the cells: a bump that finds the cell empty is a symbol the context had not
+    /// seen, and that is the only event that moves this number.
+    dkeys: Vec<u64>,
+    dvals: Vec<u32>,
     slots: usize,
 }
 
@@ -1542,8 +1618,15 @@ const COUNT_EMPTY: u64 = u64::MAX;
 const COUNT_GOLD: u64 = 0x9E37_79B9_7F4A_7C15;
 
 impl CountTable {
-    fn new(slots: usize) -> Self {
-        CountTable { keys: vec![COUNT_EMPTY; slots], vals: vec![0; slots], slots }
+    /// **The distinct map, only where the escape reads it.** It is a second table of the same size, so a run that does not
+    /// use `ESCAPE` does not pay for it: without the escape the two vectors stay empty and the memory is what it was.
+    fn new(slots: usize, distinct: bool) -> Self {
+        let (dkeys, dvals) = if distinct {
+            (vec![COUNT_EMPTY; slots], vec![0; slots])
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        CountTable { keys: vec![COUNT_EMPTY; slots], vals: vec![0; slots], dkeys, dvals, slots }
     }
 
     /// The slots that hold a key, which is what a sparse store would have to keep.
@@ -1566,6 +1649,45 @@ impl CountTable {
                 return self.vals[at];
             }
             if self.keys[at] == COUNT_EMPTY {
+                return 0;
+            }
+            at = (at + 1) & (self.slots - 1);
+        }
+    }
+
+    /// **The cell, and the context's distinct count when the cell was empty.** One call, so the two cannot drift.
+    #[inline]
+    fn bump_cell(&mut self, context: u64, cell: u64) {
+        let before = self.get(cell);
+        self.bump(cell);
+        if before == 0 && !self.dkeys.is_empty() {
+            let mut at = self.home(context);
+            loop {
+                if self.dkeys[at] == context {
+                    self.dvals[at] = self.dvals[at].saturating_add(1);
+                    return;
+                }
+                if self.dkeys[at] == COUNT_EMPTY {
+                    self.dkeys[at] = context;
+                    self.dvals[at] = 1;
+                    return;
+                }
+                at = (at + 1) & (self.slots - 1);
+            }
+        }
+    }
+
+    #[inline]
+    fn distinct(&self, context: u64) -> u32 {
+        if self.dkeys.is_empty() {
+            return 0;
+        }
+        let mut at = self.home(context);
+        loop {
+            if self.dkeys[at] == context {
+                return self.dvals[at];
+            }
+            if self.dkeys[at] == COUNT_EMPTY {
                 return 0;
             }
             at = (at + 1) & (self.slots - 1);
@@ -1677,11 +1799,19 @@ fn count_logprobs(stream: &[usize], orders: usize, alphabet: usize, mix: &Mix, l
     const GRID: usize = 11;
     let n = stream.len();
     let slots = 1usize << mix.slots_log;
-    let mut counts: Vec<CountTable> = (0..=orders).map(|_| CountTable::new(slots)).collect();
+    let mut counts: Vec<CountTable> = (0..=orders)
+        .map(|_| CountTable::new(slots, number("ESCAPE") > 0))
+        .collect();
     let mut weights = vec![1.0f64; orders + 1];
+    let escape_mode = number("ESCAPE");
+    let ord_eta = real("ORDONLINE");
+    let escape_c = escape_mode > 0;
     let mut hist: Vec<usize> = Vec::with_capacity(orders);
     let mut context = vec![0u64; orders + 1];
     let mut bits = 0.0f64;
+    let half_split = number("HALF") > 0;
+    let mut half_first = 0.0f64;
+    let mut half_second = 0.0f64;
     let mut curve_bits = [0.0f64; GRID];
     let mut oracle = 0.0f64;
     let mut gate_loss = [0.0f64; GRID];
@@ -1776,17 +1906,135 @@ fn count_logprobs(stream: &[usize], orders: usize, alphabet: usize, mix: &Mix, l
             totals[order] = counts[order].get(context[order]) as f64;
         }
         let norm: f64 = weights.iter().sum();
-        for a in 0..alphabet {
-            let mut p = 0.0f64;
-            for order in 0..=orders {
-                let seen = counts[order].get(context[order] ^ ((a as u64 + 1).wrapping_mul(COUNT_GOLD))) as f64;
-                let q = (seen + mix.alpha) / (totals[order] + mix.alpha * alphabet as f64);
-                if a == stream[at] {
-                    per_order[order] = q;
-                }
-                p += weights[order] * q;
+        let excl = number("EXCLMODE");
+        // **The ranks composed.** `EXCLMODE=2` keeps every rank's own probability and multiplies each lower rank by the
+        // chance the ranks above it left the symbol unaccounted for: `p_k` times the product of `1 - p_j` over the ranks
+        // above. It is a product across ranks, the shape the mixture itself has, and no rank's own number is changed. The
+        // product is over the alphabet and does not sum to the weight total, so the row is divided by its own total, which
+        // is what keeps it a distribution: the row is a distribution exactly when that total is the divisor.
+        let mut total_p = 0.0f64;
+        let mut chain_done = false;
+        if escape_mode == 2 {
+            // **One chain, not a mixture.** The top rank starts with all the mass. What it has seen takes `1 - u/(n+u)` of
+            // it in proportion to its counts; the escape `u/(n+u)` falls to the rank below, and the symbols this rank has
+            // seen are excluded there. The last rank's escape is spread evenly over the symbols no rank has seen. The rank
+            // weights do not enter: the share each rank gets is its own `u/(n+u)` and the evidence, not a constant.
+            for value in mixed.iter_mut() {
+                *value = 0.0;
             }
-            mixed[a] = (p / norm).max(1e-12);
+            let mut excluded = vec![false; alphabet];
+            let mut carry = 1.0f64;
+            for order in (0..=orders).rev() {
+                let n = totals[order];
+                if n <= 0.0 {
+                    continue;
+                }
+                let u = counts[order].distinct(context[order]) as f64;
+                let esc = if n + u > 0.0 { u / (n + u) } else { 1.0 };
+                let mut seen_here: Vec<(usize, f64)> = Vec::new();
+                let mut mass = 0.0f64;
+                for (a, skip) in excluded.iter().enumerate().take(alphabet) {
+                    if *skip {
+                        continue;
+                    }
+                    let seen = counts[order].get(context[order] ^ ((a as u64 + 1).wrapping_mul(COUNT_GOLD))) as f64;
+                    if seen > 0.0 {
+                        seen_here.push((a, seen));
+                        mass += seen;
+                    }
+                }
+                if mass > 0.0 {
+                    for &(a, seen) in seen_here.iter() {
+                        mixed[a] += carry * (1.0 - esc) * (seen / mass);
+                        excluded[a] = true;
+                    }
+                }
+                carry *= esc;
+            }
+            let left: Vec<usize> = (0..alphabet).filter(|a| !excluded[*a]).collect();
+            if !left.is_empty() {
+                for &a in left.iter() {
+                    mixed[a] += carry / left.len() as f64;
+                }
+            } else if carry > 0.0 {
+                for value in mixed.iter_mut() {
+                    *value += carry / alphabet as f64;
+                }
+            }
+            for order in 0..=orders {
+                let n = totals[order];
+                let u = counts[order].distinct(context[order]) as f64;
+                let seen = counts[order].get(context[order] ^ ((stream[at] as u64 + 1).wrapping_mul(COUNT_GOLD))) as f64;
+                per_order[order] = if n > 0.0 { seen / (n + u) } else { 1.0 / alphabet as f64 };
+            }
+            total_p = 1.0;
+            chain_done = true;
+        }
+        if !chain_done {
+        for (a, slot) in mixed.iter_mut().enumerate().take(alphabet) {
+            let mut p = 0.0f64;
+            if excl == 2 {
+                let mut carry = 1.0f64;
+                for order in (0..=orders).rev() {
+                    let seen = counts[order].get(context[order] ^ ((a as u64 + 1).wrapping_mul(COUNT_GOLD))) as f64;
+                    // **Method C, the escape as a ratio of two counts.** `u` is how many distinct symbols this context has
+                    // seen, `n` how many times it has been seen at all, and the escape is `u/(n+u)`: a share the context's
+                    // own history sets, not a constant. A symbol it has seen keeps `seen/(n+u)`; the escape mass is spread
+                    // over the symbols it has not seen, which is the only way the row stays a distribution.
+                    let q = if escape_c {
+                        let u = counts[order].distinct(context[order]) as f64;
+                        let n = totals[order];
+                        if n <= 0.0 {
+                            1.0 / alphabet as f64
+                        } else if seen > 0.0 {
+                            seen / (n + u)
+                        } else {
+                            let unseen = (alphabet as f64 - u).max(1.0);
+                            (u / (n + u)) / unseen
+                        }
+                    } else {
+                        (seen + mix.alpha) / (totals[order] + mix.alpha * alphabet as f64)
+                    };
+                    if a == stream[at] {
+                        per_order[order] = q;
+                    }
+                    p += weights[order] * q * carry;
+                    carry *= (1.0 - q).max(0.0);
+                }
+            } else {
+                for order in 0..=orders {
+                    let seen = counts[order].get(context[order] ^ ((a as u64 + 1).wrapping_mul(COUNT_GOLD))) as f64;
+                    // **Method C, the escape as a ratio of two counts.** `u` is how many distinct symbols this context has
+                    // seen, `n` how many times it has been seen at all, and the escape is `u/(n+u)`: a share the context's
+                    // own history sets, not a constant. A symbol it has seen keeps `seen/(n+u)`; the escape mass is spread
+                    // over the symbols it has not seen, which is the only way the row stays a distribution.
+                    let q = if escape_c {
+                        let u = counts[order].distinct(context[order]) as f64;
+                        let n = totals[order];
+                        if n <= 0.0 {
+                            1.0 / alphabet as f64
+                        } else if seen > 0.0 {
+                            seen / (n + u)
+                        } else {
+                            let unseen = (alphabet as f64 - u).max(1.0);
+                            (u / (n + u)) / unseen
+                        }
+                    } else {
+                        (seen + mix.alpha) / (totals[order] + mix.alpha * alphabet as f64)
+                    };
+                    if a == stream[at] {
+                        per_order[order] = q;
+                    }
+                    p += weights[order] * q;
+                }
+            }
+            *slot = p;
+            total_p += p;
+        }
+        }
+        let denom = if chain_done { 1.0 } else if excl == 2 { total_p.max(1e-300) } else { norm };
+        for a in 0..alphabet {
+            mixed[a] = (mixed[a] / denom).max(1e-12);
             // **The row this belongs to is the one before it**: `logits[at - 1]` predicts the symbol at `at`.
             if at >= 1 && at - 1 < logits.len() {
                 let slot = &mut logits[at - 1][a];
@@ -1798,6 +2046,17 @@ fn count_logprobs(stream: &[usize], orders: usize, alphabet: usize, mix: &Mix, l
             }
         }
         bits -= mixed[stream[at]].log2();
+        // **The two halves of one stream, priced apart.** The table is built during the walk, so a stream that repeats
+        // itself is the direct test of whether the count is learning as it goes: the second half is the same text as the
+        // first, and a table that updates must price it lower. One number over the whole stream cannot say that.
+        if half_split {
+            let cost = -mixed[stream[at]].log2();
+            if at < n / 2 {
+                half_first += cost;
+            } else {
+                half_second += cost;
+            }
+        }
         if mix.curve && at >= 1 {
             // `ln q = ln p_net + lambda * ln p_count`, over the eleven members of the family, and the best of them here.
             let top = znet.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
@@ -1963,9 +2222,28 @@ fn count_logprobs(stream: &[usize], orders: usize, alphabet: usize, mix: &Mix, l
             weights[order] *= 1.0 + mix.step * (per_order[order] / hit - 1.0);
             weights[order] = weights[order].max(1e-6);
         }
+        // **Detection and selection, on the rank weights.** Each rank's weight is multiplied by `1 + eta` when that rank
+        // has the symbol that came out, and left alone when it does not: a product, no gradient, no subtraction, and `eta`
+        // a named variable. The row is renormalized to the rank count each position so the product cannot run away over a
+        // million positions; the mixture divides by the weight sum, so that scale is not part of the number.
+        if ord_eta > 0.0 {
+            for order in 0..=orders {
+                let seen = counts[order].get(context[order] ^ ((stream[at] as u64 + 1).wrapping_mul(COUNT_GOLD)));
+                if seen > 0 {
+                    weights[order] *= 1.0 + ord_eta;
+                }
+            }
+            let sum: f64 = weights.iter().sum();
+            if sum > 0.0 {
+                let scale = (orders + 1) as f64 / sum;
+                for value in weights.iter_mut() {
+                    *value *= scale;
+                }
+            }
+        }
         for order in 0..=orders {
             counts[order].bump(context[order]);
-            counts[order].bump(context[order] ^ ((stream[at] as u64 + 1).wrapping_mul(COUNT_GOLD)));
+            counts[order].bump_cell(context[order], context[order] ^ ((stream[at] as u64 + 1).wrapping_mul(COUNT_GOLD)));
             if forget_on {
                 forget[order].bump(context[order], at);
                 forget[order].bump(context[order] ^ ((stream[at] as u64 + 1).wrapping_mul(COUNT_GOLD)), at);
@@ -1974,6 +2252,17 @@ fn count_logprobs(stream: &[usize], orders: usize, alphabet: usize, mix: &Mix, l
         hist.push(stream[at]);
         if hist.len() > orders {
             hist.remove(0);
+        }
+        if half_split && at + 1 == n {
+            let first_n = (n / 2).max(1) as f64;
+            let second_n = (n - n / 2).max(1) as f64;
+            println!(
+                "HALF|first {:.4}|second {:.4}|positions {} and {}|measured",
+                half_first / first_n,
+                half_second / second_n,
+                n / 2,
+                n - n / 2
+            );
         }
     }
     // **The row with no successor in the stream, which is the row a run that speaks samples from.** Every write above is to
@@ -3509,6 +3798,10 @@ fn ground() -> (Weights, Vec<char>, usize) {
                 std::process::exit(2);
             }
         }
+    } else if std::env::var("SAVE").map(|v| !v.is_empty()).unwrap_or(false) {
+        // **A walk that starts from nothing and is about to be written.** `SAVE` with no `LOAD` is a training run from the
+        // zero table, so the ground is not an error: it says so and hands the table back to be walked and saved.
+        eprintln!("FROMSCRATCH|no LOAD, the table starts at zero and SAVE will write it");
     } else {
         eprintln!("LOAD is not set: there is no walk to speak from");
         std::process::exit(2);
@@ -3524,7 +3817,7 @@ fn ground() -> (Weights, Vec<char>, usize) {
     w.code_place = std::env::var("CODEPLACE").map(|value| value != "0").unwrap_or(false);
     w.code5 = std::env::var("CODE5").map(|value| value != "0").unwrap_or(false);
     println!(
-        "POINT|input {}|placeoff {}|codeplace {}|code5 {}|bound {}|measured",
+        "POINT|input {}|placeoff {}|codeplace {}|code5 {}|liftfill {}|bound {}|measured",
         if w.turned {
             "point"
         } else if w.quad {
@@ -3537,6 +3830,7 @@ fn ground() -> (Weights, Vec<char>, usize) {
         w.place_off as u8,
         w.code_place as u8,
         w.code5 as u8,
+        number("LIFTFILL"),
         w.bound
     );
     (w, symbols, space)
@@ -3954,7 +4248,14 @@ fn conf() {
 fn halluc() {
     // **Which segmentation this run is read through, printed on every line it prints.** The words are the unit the model is
     // hierarchical over, so a number read under one segmentation and quoted against another is a number about two things.
-    let mode = if std::env::var("SPACEWORD").map(|value| value != "0").unwrap_or(true) { "SPACEWORD=1" } else { "SPACEWORD=0" };
+    // **Every switch the counter reads, on the line that reports the numbers it changed.** `ESCAPE` was read in four
+    // places and printed on none, so a run at `ESCAPE=1` and a run at `ESCAPE=0` were two different prices with nothing on
+    // the line saying which. A switch that is not on this line is a switch a reader has to take on trust.
+    let mode = format!(
+        "SPACEWORD={} ESCAPE={}",
+        u8::from(std::env::var("SPACEWORD").map(|value| value != "0").unwrap_or(true)),
+        number("ESCAPE")
+    );
     let (w, symbols, space) = ground();
     let d = number("GROUND_D");
     let max_len = number("MAXLEN");
@@ -5445,7 +5746,7 @@ fn main() {
     let store = w.store_bits();
     let cells_bits = cell_bits * live;
     println!(
-        "LOSS|H {mean:.4}|N {counted}|V {live}|V active {active}|cells {cells_bits} bits|scales {} bits|{cell_bits}V {}|{cell_bits}V active {}|L {:.1} bits|L active {:.1} bits|L per position {:.4}|L active per position {:.4}|mode SPACEWORD={}|commit {}|measured",
+        "LOSS|H {mean:.4}|N {counted}|V {live}|V active {active}|cells {cells_bits} bits|scales {} bits|{cell_bits}V {}|{cell_bits}V active {}|L {:.1} bits|L active {:.1} bits|L per position {:.4}|L active per position {:.4}|mode SPACEWORD={} ESCAPE={}|commit {}|measured",
         store.saturating_sub(cells_bits),
         cells_bits,
         cell_bits * active,
@@ -5454,6 +5755,7 @@ fn main() {
         mean + 8.0 * live as f64 / counted.max(1) as f64,
         mean + 8.0 * active as f64 / counted.max(1) as f64,
         if std::env::var("SPACEWORD").map(|value| value != "0").unwrap_or(true) { "1" } else { "0" },
+        number("ESCAPE"),
         std::env::var("GIT_COMMIT").unwrap_or_else(|_| "unset".to_string())
     );
 }
