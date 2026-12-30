@@ -510,6 +510,9 @@ struct Field {
 /// quantizer cut the field into except where the quantizer used one scale for the whole field.
 struct Packed {
     q: Vec<i8>,
+    /// **The width the quantizer cut the field into**, which is the row the product reads except for `w1`: that one is cut
+    /// into `ff` and read `d` at a time, so the scale of a cell is the scale of its group and not of its row.
+    width: usize,
     /// **The same levels four to three bytes** when the cell is six bits wide: `q` holds them a byte each, which is the
     /// width the eight-bit walk uses, and `six` holds them packed, which is the width a six-bit walk pays for.
     six: Vec<u8>,
@@ -631,19 +634,31 @@ impl Weights {
 
     /// **What the byte form holds.** The fields that carry one, the bytes those fields read and the bytes the same numbers
     /// take as floats, so the line says how much of the walk moved and how much of it moved at an eighth.
-    fn packed_size(&self) -> (usize, usize, usize) {
+    fn packed_size(&self) -> (usize, usize, usize, usize) {
         let mut fields = 0;
-        let mut bytes = 0;
-        let mut floats = 0;
+        let mut values = 0;
+        let mut scales = 0;
         for field in self.fields_ref() {
             if let Some(packed) = &field.packed {
                 fields += 1;
-                bytes += if packed.six.is_empty() { packed.q.len() } else { packed.six.len() };
-                bytes += packed.scale.len() * 8;
-                floats += field.data.len() * 8;
+                values += if packed.six.is_empty() { packed.q.len() } else { packed.six.len() };
+                scales += packed.scale.len() * 8;
             }
         }
-        (fields, bytes, floats)
+        (fields, values, scales, 0)
+    }
+
+    /// **The bits the store is charged**, which is the cells at their width and the scales at theirs: a store that holds a
+    /// row's step in eight bytes pays for the step, and a `V` that counts only the cells is a `V` for a store nobody built.
+    fn store_bits(&self) -> usize {
+        let mut bits = 0;
+        for field in self.fields_ref() {
+            if let Some(packed) = &field.packed {
+                bits += if packed.six.is_empty() { packed.q.len() * 8 } else { packed.six.len() * 8 };
+                bits += packed.scale.len() * 64;
+            }
+        }
+        bits
     }
 
     fn seeded(seed: u64, alphabet: usize, d: usize, max_len: usize) -> Weights {
@@ -924,7 +939,7 @@ fn quantize(field: &mut Field, steps: f64, width: usize, inn: usize, pack: bool)
         *slot = chunk_scale.get(row * inn / width).copied().unwrap_or(0.0);
     }
     let six = if steps <= 31.0 { packed_six(&q) } else { Vec::new() };
-    field.packed = Some(Packed { q, six, scale, inn });
+    field.packed = Some(Packed { q, six, width, scale, inn });
 }
 
 /// **A product over a whole block of positions.** `row_times` was one position against one matrix; this is every position of
@@ -936,7 +951,7 @@ fn row_times_block(w: &Field, x: &[f64], rows: usize, inn: usize, out: usize, y:
         // **A six-bit walk reads its cells packed.** The levels are the quantizer's own integers, so the number taken back
         // out is the number the field holds and the bytes it moves are three for four cells.
         Some(packed) if !packed.six.is_empty() => matvec(
-            &Six { cells: &packed.six, scale: &packed.scale, inn: packed.inn },
+            &Six { cells: &packed.six, scale: &packed.scale, inn: packed.inn, width: packed.width },
             x,
             rows,
             inn,
@@ -945,7 +960,7 @@ fn row_times_block(w: &Field, x: &[f64], rows: usize, inn: usize, out: usize, y:
             None,
         ),
         Some(packed) => matvec(
-            &Bytes { q: &packed.q, scale: &packed.scale, inn: packed.inn },
+            &Bytes { q: &packed.q, scale: &packed.scale, inn: packed.inn, width: packed.width },
             x,
             rows,
             inn,
@@ -3862,9 +3877,14 @@ fn main() {
             quantize(field, steps, width, inn, aligned && PACKED_FIELDS.contains(&index));
         }
         {
-            let (fields, bytes, floats) = w.packed_size();
+            let (fields, values, scales, _) = w.packed_size();
+            let packed_cells: usize = w.fields_ref().iter().filter(|f| f.packed.is_some()).map(|f| f.data.len()).sum();
+            let loose_cells: usize = w.fields_ref().iter().filter(|f| f.packed.is_none()).map(|f| f.data.len()).sum();
             println!(
-                "PACK|fields {fields}|bytes {bytes}|the same numbers as floats {floats}|a byte a weight and a scale a row|measured"
+                "PACK|fields {fields}|packed cells {packed_cells}|values {values} bytes|scales {scales} bytes|packed store {} bytes|loose cells {loose_cells}|loose {} bytes|whole store {} bytes|a scale a row at eight bytes|measured",
+                values + scales,
+                loose_cells * 8,
+                values + scales + loose_cells * 8
             );
         }
         let (quantized, counted) = price(&w, &eval_words, d, alphabet, max_len);
@@ -4146,7 +4166,7 @@ fn main() {
     // **The cell the price was read through.** A number read from a byte and a number read from eight bytes are two
     // different claims about the same bits, so the line says which one it is: the fields that carry a byte form, and the
     // width they are read at.
-    let (packed_fields, _, _) = w.packed_size();
+    let (packed_fields, _, _, _) = w.packed_size();
     let width = if packed_fields == 0 {
         64
     } else if w.fields_ref().iter().any(|field| field.packed.as_ref().is_some_and(|p| !p.six.is_empty())) {
@@ -4198,12 +4218,17 @@ fn main() {
     } else {
         8
     };
+    // **The scales are part of the store.** A row's step held in eight bytes is paid for beside the cells, so `V` is the
+    // cells at their width plus the scales at theirs; a `V` that counts the cells alone is a store nobody built.
+    let store = w.store_bits();
+    let cells_bits = cell_bits * live;
     println!(
-        "LOSS|H {mean:.4}|N {counted}|V {live}|V active {active}|{cell_bits}V {}|{cell_bits}V active {}|L {:.1} bits|L active {:.1} bits|L per position {:.4}|L active per position {:.4}|measured",
-        cell_bits * live,
+        "LOSS|H {mean:.4}|N {counted}|V {live}|V active {active}|cells {cells_bits} bits|scales {} bits|{cell_bits}V {}|{cell_bits}V active {}|L {:.1} bits|L active {:.1} bits|L per position {:.4}|L active per position {:.4}|measured",
+        store.saturating_sub(cells_bits),
+        cells_bits,
         cell_bits * active,
-        mean * counted as f64 + 8.0 * live as f64,
-        mean * counted as f64 + 8.0 * active as f64,
+        mean * counted as f64 + cells_bits as f64,
+        mean * counted as f64 + (cell_bits * active) as f64 + store.saturating_sub(cells_bits) as f64,
         mean + 8.0 * live as f64 / counted.max(1) as f64,
         mean + 8.0 * active as f64 / counted.max(1) as f64
     );
