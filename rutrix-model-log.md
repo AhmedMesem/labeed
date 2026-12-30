@@ -1,5 +1,15 @@
 # Rutrix model line: the measurement log
 
+**Two things a reader needs before the numbers below.** First, the model binary that produced every
+number in this log up to 31 December 2026 (`src/bin/rutrix.rs`, with `geom`, `eisen`, `omega`, `state`
+and `bpe` beside it) is deleted from the tree in the unification commit: those numbers are no longer
+reproducible from the tree, and the code is recoverable from history at `88cea42`. Second, the count
+table as it stands is sparse and pays twelve bytes for every occupied cell, so its memory tracks the
+number of contexts the text actually holds and not the state space of any encoding laid over it. A
+matrix state stored in the same sparse table therefore costs what the exact context table costs, which
+is why the two arms of the 31 December encoding comparison read the same `V` and why the encoding showed
+no gain there. A fixed-size dense state is a different question and is measured separately.
+
 One running log. Every experiment on the line, oldest to newest, with the exact rule, the printed
 number and the verdict. New experiments are appended here; this file is not replaced.
 
