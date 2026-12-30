@@ -39,7 +39,7 @@ fn row_times_t_into(w: &[f64], dy: &[f64], inn: usize, out: usize, y: &mut [f64]
     matvec_t(&Floats(w), dy, 1, inn, out, y);
 }
 
-use rutrix::compute::{Bytes, Floats, Six, matvec, matvec_t};
+use rutrix::compute::{Bytes, Floats, Six, matvec, matvec_t, outer_add};
 /// **The keys this run reads, written once.** A key is declared with the value it falls back to, and that declaration is
 /// the registration: the table is built from the same line that names the default, so a key cannot be added to the run and
 /// left out of the list, and `number` or `real` meeting an undeclared key stops instead of reading a fallback nobody wrote
@@ -1740,38 +1740,55 @@ fn price_and_grads(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_l
     // **The backward's two rows, allocated once for the walk.** `pre` and `hidden` are the forward's own numbers for this
     // position, recomputed from the residual it kept, and `dh` and `dpre` are the two rows the walk back needs. Four rows
     // beside the loop instead of four `Vec`s for every position of the text.
-    let mut dh = vec![0.0f64; ff];
-    let mut dpre = vec![0.0f64; ff];
-    for i in 0..flat.len() {
-        if position[i] + 1 != words[word_of[i]].symbols.len() {
-            continue;
+    // **The words' last characters as one block, which is the shape the forward already reads them in.** The forward prices
+    // the feed-forward over every word's last character in one product of `[W][d]` against `w1`; the backward walked the same
+    // positions one at a time, so every product it took was a call of one row - 24 calls for a step of eight words where the
+    // shape allows three. The rows are gathered here, the products are one call each, and the two weight gradients are one
+    // `outer_add` each. Nothing is reordered: a row's sum does not depend on the rows beside it, and `outer_add` accumulates
+    // over the rows in the order the loop did.
+    let last: Vec<usize> = (0..flat.len())
+        .filter(|i| position[*i] + 1 == words[word_of[*i]].symbols.len())
+        .collect();
+    if !last.is_empty() {
+        let rows = last.len();
+        let mut residual_block = vec![0.0f64; rows * d];
+        let mut dout_block = vec![0.0f64; rows * d];
+        for (row, i) in last.iter().enumerate() {
+            residual_block[row * d..(row + 1) * d].copy_from_slice(&residual[*i]);
+            dout_block[row * d..(row + 1) * d].copy_from_slice(&dout[*i]);
         }
-        row_times_into(&w.w1, &residual[i], d, ff, &mut pre);
-        for (value, b) in pre.iter_mut().zip(w.c1.iter()) {
-            *value += b;
-        }
-        for (slot, value) in hidden.iter_mut().zip(pre.iter()) {
-            *slot = gelu(*value);
-        }
-        for (a, delta) in dout[i].iter().enumerate() {
-            for k in 0..ff {
-                grads.w2[a * ff + k] += delta * hidden[k];
+        let mut pre_block = vec![0.0f64; rows * ff];
+        note_product(rows, d, ff);
+        matvec(&Floats(&w.w1), &residual_block, rows, d, ff, &mut pre_block, Some(&w.c1));
+        let hidden_block: Vec<f64> = pre_block.iter().map(|value| gelu(*value)).collect();
+        note_product(rows, d, ff);
+        outer_add(&mut grads.w2, &dout_block, &hidden_block, rows, ff, d);
+        for row in 0..rows {
+            for (a, delta) in dout_block[row * d..(row + 1) * d].iter().enumerate() {
+                grads.c2[a] += delta;
             }
-            grads.c2[a] += delta;
         }
-        row_times_t_into(&w.w2, &dout[i], ff, d, &mut dh);
-        for ((slot, row), value) in dpre.iter_mut().zip(dh.iter()).zip(pre.iter()) {
+        let mut dh_block = vec![0.0f64; rows * ff];
+        note_product(rows, ff, d);
+        matvec_t(&Floats(&w.w2), &dout_block, rows, ff, d, &mut dh_block);
+        let mut dpre_block = vec![0.0f64; rows * ff];
+        for ((slot, row), value) in dpre_block.iter_mut().zip(dh_block.iter()).zip(pre_block.iter()) {
             *slot = *row * gelu_back(*value);
         }
-        for (a, delta) in dpre.iter().enumerate() {
-            for k in 0..d {
-                grads.w1[a * d + k] += delta * residual[i][k];
+        note_product(rows, d, ff);
+        outer_add(&mut grads.w1, &dpre_block, &residual_block, rows, d, ff);
+        for row in 0..rows {
+            for (a, delta) in dpre_block[row * ff..(row + 1) * ff].iter().enumerate() {
+                grads.c1[a] += delta;
             }
-            grads.c1[a] += delta;
         }
-        row_times_t_into(&w.w1, &dpre, d, ff, &mut work_row);
-        for k in 0..d {
-            dres[i][k] += work_row[k];
+        let mut dres_block = vec![0.0f64; rows * d];
+        note_product(rows, ff, d);
+        matvec_t(&Floats(&w.w1), &dpre_block, rows, d, ff, &mut dres_block);
+        for (row, i) in last.iter().enumerate() {
+            for k in 0..d {
+                dres[*i][k] += dres_block[row * d + k];
+            }
         }
     }
     // Inside each word. **The gradient of a query, a key and a value is collected per position first**, because with the
