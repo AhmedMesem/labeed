@@ -8,7 +8,8 @@
 //!    the one that would have caught `2.5291` printed under a total of `2.5315`.
 //! 3. **Names** — a label carrying two different values in one file. A review list and not a failure: two rows for two
 //!    models is legitimate, and a label that reads as one number is not.
-//! 4. **Counts** — the thirty-two entries, the sections past them, and the three tables of §22.
+//! 4. **Counts** — the entry sections of §22, the sections past them, and the three tables. The printed `entries` is the
+//!    table's length and not the count: the count is the rows whose class is not `C`, and rule 14 of the law file says so.
 //!
 //! It reads the file named on the command line and exits non-zero when checks 1 or 2 find something. **It never
 //! writes**, and it has no dependency.
@@ -460,41 +461,65 @@ fn check_column_sums(lines: &[&str]) -> (usize, Vec<RowFail>) {
 /// The counts the rule text cites, printed rather than written down: a number in prose is a
 /// number without a ground, and the ground here is this command.
 fn count_origin_tables(lines: &[&str]) -> (usize, usize, usize) {
-    let measured = lines
-        .iter()
-        .filter(|l| l.starts_with('|') && l.contains("**measured"))
-        .count();
+    let mut measured = 0usize;
     let mut tables = 0usize;
     let mut rows_in = 0usize;
     let mut in_table = false;
-    let mut has_origin = false;
-    let mut pending = 0usize;
+    // The origin column is tracked from the right, because a cell may carry a
+    // literal pipe (`I(Y;B|A)`) and a split on `|` then shifts every cell after it.
+    let mut origin_from_right: Option<usize> = None;
+    let mut header_len = 0usize;
     for line in lines {
         if line.starts_with('|') {
             let body = line.trim_matches('|');
             if body.trim_start().starts_with("---") {
                 continue;
             }
+            let cells: Vec<&str> = body.split('|').collect();
             if !in_table {
                 in_table = true;
-                has_origin = line.to_ascii_lowercase().contains("origin");
-                pending = 0;
+                header_len = cells.len();
+                origin_from_right = cells
+                    .iter()
+                    .position(|c| c.to_ascii_lowercase().contains("origin"))
+                    .map(|col| cells.len() - 1 - col);
                 continue;
             }
-            if has_origin {
-                pending += 1;
+            if let Some(back) = origin_from_right {
+                rows_in += 1;
+                let idx = cells.len().checked_sub(1 + back);
+                // A pipe inside the origin cell itself (`PACK|`) splits that cell
+                // and pushes its tail past the column; when the origin is the last
+                // column, every cell from the index on belongs to it.
+                let hit = match idx {
+                    Some(i) if i < cells.len() => {
+                        if back == 0 {
+                            // The origin cell starts at the header's last column and
+                            // any pipe inside it pushes its tail further right.
+                            let start = i.min(header_len.saturating_sub(1));
+                            cells[start..]
+                                .iter()
+                                .any(|c| c.trim_start().starts_with("**measured"))
+                        } else {
+                            cells[i].trim_start().starts_with("**measured")
+                        }
+                    }
+                    _ => false,
+                };
+                if hit {
+                    measured += 1;
+                }
             }
         } else if in_table {
-            if has_origin {
+            if origin_from_right.is_some() {
                 tables += 1;
-                rows_in += pending;
             }
             in_table = false;
+            origin_from_right = None;
         }
     }
-    if in_table && has_origin {
+    if in_table && origin_from_right.is_some() {
         tables += 1;
-        rows_in += pending;
     }
     (measured, tables, rows_in)
 }
@@ -937,6 +962,45 @@ mod tests {
         assert_eq!(measured, 1);
         assert_eq!(tables, 1, "only the table with an origin column counts");
         assert_eq!(rows, 2, "its header is not a row");
+    }
+
+    /// The word `measured` in a cell that is not the origin column is prose, not an origin.
+    #[test]
+    fn a_measured_word_outside_the_origin_column_is_not_counted() {
+        let text = "| constant | how it is measured | origin |\n| --- | --- | --- |\n| `N` | `measured` on the slice | **read** — sha `d622e07a` |\n| `d` | a shape | **measured** — a run |\n";
+        let lines: Vec<&str> = text.lines().collect();
+        let (measured, tables, rows) = count_origin_tables(&lines);
+        assert_eq!(measured, 1, "only the origin cell counts");
+        assert_eq!(tables, 1);
+        assert_eq!(rows, 2);
+    }
+
+    /// A cell carrying a literal pipe shifts every cell after it, and the origin
+    /// column is the one that must not shift.
+    #[test]
+    fn a_pipe_inside_a_cell_does_not_move_the_origin_column() {
+        let text = "| constant | value | measured? | origin |\n| --- | --- | --- | --- |\n\
+| `I(Y;B|A)` | `0.2047` | measured | **measured** — §16.3 |\n\
+| `d` | `20` | measured | **choice** |\n";
+        let lines: Vec<&str> = text.lines().collect();
+        let (measured, tables, rows) = count_origin_tables(&lines);
+        assert_eq!(measured, 1, "the shifted row still has its origin in the last cell");
+        assert_eq!(tables, 1);
+        assert_eq!(rows, 2);
+    }
+
+    /// A pipe inside the origin cell itself splits that cell, and its tail lands
+    /// past the column. The origin is still the origin.
+    #[test]
+    fn a_pipe_inside_the_origin_cell_does_not_lose_the_row() {
+        let text = "| constant | value | origin |\n| --- | --- | --- |\n\
+| `V` | `20,596` | **measured** — the shipped file, `PACK|` on `65e7da24` |\n\
+| `d` | `20` | **choice** |\n";
+        let lines: Vec<&str> = text.lines().collect();
+        let (measured, tables, rows) = count_origin_tables(&lines);
+        assert_eq!(measured, 1);
+        assert_eq!(tables, 1);
+        assert_eq!(rows, 2);
     }
 
     /// A number struck in one section and still working in another: the defect that cost two rounds.
