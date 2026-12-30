@@ -1008,18 +1008,25 @@ fn forward(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len: usiz
         // and the weights read below are that row's own weights.
         let mut scores = vec![f64::NEG_INFINITY; l * l];
         let mut tops = vec![0.0f64; l];
+        let mut dotted = 0usize;
         for t in 0..l {
             let from = if window > 0 { t.saturating_sub(window - 1) } else { 0 };
             for j in from..=t {
                 scores[t * l + j] = dot_seq(&q[t * d..t * d + d], &k[j * d..j * d + d]) / root;
+                dotted += 1;
             }
             tops[t] = scores[t * l + from..t * l + t + 1]
                 .iter()
                 .cloned()
                 .fold(f64::NEG_INFINITY, f64::max);
         }
+        // **The scores are work and the counter counts them.** One dot product for every position against every key the
+        // window keeps: `d` numbers a pair, and the number of pairs is `dotted`. Without this the counter saw only the
+        // matrix products, and an arm that widens the window looked free.
+        note_product(dotted, d, 1);
         softmax_block(&mut scores, l);
         let mut mixed = vec![0.0f64; l * d];
+        let mut summed = 0usize;
         for t in 0..l {
             let from = if window > 0 { t.saturating_sub(window - 1) } else { 0 };
             let a = top_only(&scores[t * l + from..t * l + t + 1], topn);
@@ -1029,8 +1036,11 @@ fn forward(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len: usiz
                 for c in 0..d {
                     mixed[t * d + c] += weight * value[c];
                 }
+                summed += 1;
             }
         }
+        // **The mix is work too**: one weighted row added for every weight the softmax kept, `d` numbers each.
+        note_product(summed, d, 1);
         let mut projected = vec![0.0f64; l * d];
         row_times_block(&w.wo1, &mixed, l, d, d, &mut projected);
         for t in 0..l {
@@ -1136,11 +1146,13 @@ fn forward(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len: usiz
         // at most `span`, so the block is one word's row and the row is the one a slice-wide block would hold.
         let mut scores = vec![0.0f64; span() + 1];
         let mut mixed = vec![0.0f64; count * d];
+        let mut pairs = 0usize;
         for wi in 1..count {
             let from = wi.saturating_sub(span());
             let len = wi - from;
             for (offset, j) in (from..wi).enumerate() {
                 scores[offset] = dot_seq(&qc[wi * d..wi * d + d], &kc[j * d..j * d + d]) / root;
+                pairs += 1;
             }
             let top = scores[..len].iter().cloned().fold(f64::NEG_INFINITY, f64::max);
             let weights = softmax(&scores[..len]);
@@ -1152,6 +1164,10 @@ fn forward(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len: usiz
                 }
             }
         }
+        // **The word level's attention is work and the counter counts it.** One dot product and one weighted row for every
+        // word a word can see, `d` numbers each: this is the part that grows with the span and was invisible before.
+        note_product(pairs, d, 1);
+        note_product(pairs, d, 1);
         let mut carried = vec![0.0f64; count * d];
         row_times_block(o2(w), &mixed, count, d, d, &mut carried);
         for wi in 0..count {
