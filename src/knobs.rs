@@ -24,3 +24,11 @@ pub fn real(name: &str, fallback: f64) -> f64 {
         .and_then(|value| value.parse().ok())
         .unwrap_or(fallback)
 }
+
+/// **A switch from the environment, read by value.** Empty and `0` are off, anything else is on. The reader exists because
+/// the other spelling - `env::var("X").is_ok()` - is `true` for `X=0`, so a key that says off turned the path on: `HALLUC=0`
+/// built the whole hallucination pass and held 1.35 GB while it said `0`. `tests/contradictions.rs` refuses that spelling
+/// anywhere under `src/`.
+pub fn flag(name: &str) -> bool {
+    std::env::var(name).map(|value| !value.is_empty() && value != "0").unwrap_or(false)
+}
