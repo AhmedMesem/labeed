@@ -68,7 +68,7 @@ knobs! {
     "LOWRANK" => "", "PRUNE" => "", "BLOCK" => "16", "ALLOCS" => "", "HALLUC" => "", "CONF" => "", "ZEROS" => "", "BOOTS" => "0", "CALIB_CHARS" => "4000", "SOLVE_TARGET" => "", "SOLVE_WORDS" => "20000", "SCHED" => "", "SCHED_END" => "0.1", "TOTAL" => "0", "SPACEWORD" => "0", "SPAN" => "12", "STEPS" => "0", "TIE" => "0", "TIEAVG" => "",
     "HEADOUT" => "", "TOPN" => "0", "TRAIN_CHARS" => "4000000", "TRAIN_OUT" => "", "WINDOW" => "8", "TEMPERATURE" => "1.2", "BLOCKS" => "0",
     "SHARE" => "0", "CONV" => "0", "GATE" => "0", "LEAK" => "0", "CALLS" => "0", "SENS" => "0", "HISTO" => "0", "SHAPE" => "0", "BATCH" => "1", "AGREE" => "0",
-    "MIX" => "0.8", "ORDERS" => "4", "SLOTSLOG" => "20", "CURVE" => "0", "MIXGATE" => "0", "MIXGATEWIN" => "1024", "MIXTABLE" => "", "MIXFORGET" => "0", "MIXRHO" => "0.999", "MIXU" => "0.2",
+    "MIX" => "0.8", "ORDERS" => "4", "SLOTSLOG" => "20", "CURVE" => "0", "MIXGATE" => "0", "MIXGATEWIN" => "1024", "MIXTABLE" => "", "MIXFORGET" => "0", "MIXRHO" => "0.999", "MIXU" => "0.2", "MIXONLINE" => "0", "MIXETA" => "0.2", "MIXALPHA" => "0.001",
 }
 
 /// **A count from the environment, or the value its declaration names.**
@@ -1579,7 +1579,17 @@ fn count_logprobs(stream: &[usize], orders: usize, alphabet: usize, mix: &Mix, l
         .unwrap_or_default();
     // **The third expert**, priced beside the model and not folded into it: the same contexts at the same orders with
     // every count multiplied by `rho` each position. `MIXFORGET=0` reads none of it.
-    let forget_on = number("MIXFORGET") > 0;
+    // **The weight learned as the stream goes.** Six weights on six values of `u`, combined by probability, updated by
+    // the realized bits and then shared, which is the fixed-share rule: the loss update alone cannot recover an expert
+    // that was wrong for a while, and the share update is what lets it.
+    const ONLINE_US: [f64; 6] = [0.0, 0.1, 0.2, 0.3, 0.5, 0.8];
+    let online_on = number("MIXONLINE") > 0;
+    let online_eta = real("MIXETA");
+    let online_alpha = real("MIXALPHA");
+    let mut online_w = [1.0f64 / 6.0; 6];
+    let mut online_bits = 0.0f64;
+    let mut online_pick = [0usize; 6];
+    let forget_on = number("MIXFORGET") > 0 || online_on;
     let forget_rho = real("MIXRHO");
     let forget_u = real("MIXU");
     let mut forget: Vec<Forgetting> = if forget_on {
@@ -1706,22 +1716,55 @@ fn count_logprobs(stream: &[usize], orders: usize, alphabet: usize, mix: &Mix, l
                     }
                     *slot = (p / norm.max(1e-12)).max(1e-12);
                 }
-                let mut hi = f64::NEG_INFINITY;
-                let mut sum = 0.0f64;
-                let mut own = 0.0f64;
-                for a in 0..alphabet {
-                    let lq = lnet[a] - lz + mix.lambda * mixed[a].ln() + forget_u * forget_p[a].ln();
-                    if lq > hi {
-                        hi = lq;
+                // **The six weights priced at this position**, each its own distribution, so the mixture of them is a
+                // distribution and the bits are its bits and not an average of bits.
+                let mut pk = [0.0f64; 6];
+                for (m, u) in ONLINE_US.iter().enumerate() {
+                    let u = if online_on { *u } else { forget_u };
+                    let mut hi = f64::NEG_INFINITY;
+                    let mut sum = 0.0f64;
+                    let mut own = 0.0f64;
+                    for a in 0..alphabet {
+                        let lq = lnet[a] - lz + mix.lambda * mixed[a].ln() + u * forget_p[a].ln();
+                        if lq > hi {
+                            hi = lq;
+                        }
+                        if a == target {
+                            own = lq;
+                        }
                     }
-                    if a == target {
-                        own = lq;
+                    for a in 0..alphabet {
+                        sum += (lnet[a] - lz + mix.lambda * mixed[a].ln() + u * forget_p[a].ln() - hi).exp();
+                    }
+                    let here = -(own - hi - sum.ln()) / std::f64::consts::LN_2;
+                    pk[m] = 2f64.powf(-here);
+                    if m == 0 && !online_on {
+                        forget_bits += here;
+                    }
+                    if !online_on {
+                        break;
                     }
                 }
-                for a in 0..alphabet {
-                    sum += (lnet[a] - lz + mix.lambda * mixed[a].ln() + forget_u * forget_p[a].ln() - hi).exp();
+                if online_on {
+                    let mut pm = 0.0f64;
+                    for m in 0..6 {
+                        pm += online_w[m] * pk[m];
+                    }
+                    online_bits -= pm.max(1e-30).log2();
+                    let mut z = 0.0f64;
+                    for m in 0..6 {
+                        online_w[m] *= (-online_eta * -pk[m].log2()).exp();
+                        z += online_w[m];
+                    }
+                    let mut best = 0;
+                    for m in 0..6 {
+                        online_w[m] = (1.0 - online_alpha) * (online_w[m] / z) + online_alpha / 6.0;
+                        if online_w[m] > online_w[best] {
+                            best = m;
+                        }
+                    }
+                    online_pick[best] += 1;
                 }
-                forget_bits += -(own - hi - sum.ln()) / std::f64::consts::LN_2;
             }
             // **The gate: which weight was better over the recent past, chosen before this position's symbol is
             // priced.** Its state is the eleven exponentially weighted losses and nothing else, so it stores no
@@ -1910,6 +1953,18 @@ fn count_logprobs(stream: &[usize], orders: usize, alphabet: usize, mix: &Mix, l
             "GATEAPPLY|table from MIXTABLE|bits per position {:.4}|chosen {}|positions {}|measured",
             applied_bits / priced,
             shares.join(","),
+            n - 1
+        );
+    }
+    if mix.curve && online_on {
+        let priced = n.saturating_sub(1).max(1) as f64;
+        let share: Vec<String> = online_pick.iter().map(|k| format!("{:.3}", *k as f64 / priced)).collect();
+        println!(
+            "ONLINE|eta {}|alpha {}|bits per position {:.4}|picked {}|positions {}|measured",
+            online_eta,
+            online_alpha,
+            online_bits / priced,
+            share.join(","),
             n - 1
         );
     }
