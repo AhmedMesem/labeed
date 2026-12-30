@@ -67,7 +67,7 @@ knobs! {
     "ALPHABET" => "", "QUANT_SCOPE" => "", "RATE" => "3e-4", "SAVE" => "", "SAY" => "", "SEED" => "11", "SOLVE" => "",
     "LOWRANK" => "", "PRUNE" => "", "BLOCK" => "16", "ALLOCS" => "", "HALLUC" => "", "CONF" => "", "ZEROS" => "", "BOOTS" => "0", "CALIB_CHARS" => "4000", "SOLVE_TARGET" => "", "SOLVE_WORDS" => "20000", "SCHED" => "", "SCHED_END" => "0.1", "TOTAL" => "0", "SPACEWORD" => "0", "SPAN" => "12", "STEPS" => "0", "TIE" => "0", "TIEAVG" => "",
     "HEADOUT" => "", "TOPN" => "0", "TRAIN_CHARS" => "4000000", "TRAIN_OUT" => "", "WINDOW" => "8", "TEMPERATURE" => "1.2", "BLOCKS" => "0",
-    "SHARE" => "0", "CONV" => "0", "GATE" => "0", "LEAK" => "0", "CALLS" => "0", "HISTO" => "0", "BATCH" => "1", "AGREE" => "0",
+    "SHARE" => "0", "CONV" => "0", "GATE" => "0", "LEAK" => "0", "CALLS" => "0", "SENS" => "0", "HISTO" => "0", "BATCH" => "1", "AGREE" => "0",
 }
 
 /// **A count from the environment, or the value its declaration names.**
@@ -650,19 +650,33 @@ impl Weights {
 
     /// **What the byte form holds.** The fields that carry one, the bytes those fields read and the bytes the same numbers
     /// take as floats, so the line says how much of the walk moved and how much of it moved at an eighth.
-    fn packed_size(&self) -> (usize, usize, usize) {
+    /// **What the byte form holds.** The fields that carry one, the bytes those fields read and the bytes the same numbers
+    /// take as floats, so the line says how much of the walk moved and how much of it moved at an eighth.
+    fn packed_size(&self) -> (usize, usize, usize, usize) {
         let mut fields = 0;
-        let mut bytes = 0;
-        let mut floats = 0;
+        let mut values = 0;
+        let mut scales = 0;
         for field in self.fields_ref() {
             if let Some(packed) = &field.packed {
                 fields += 1;
-                bytes += if packed.six.is_empty() { packed.q.len() } else { packed.six.len() };
-                bytes += packed.scale.len() * 8;
-                floats += field.data.len() * 8;
+                values += if packed.six.is_empty() { packed.q.len() } else { packed.six.len() };
+                scales += packed.scale.len() * 8;
             }
         }
-        (fields, bytes, floats)
+        (fields, values, scales, 0)
+    }
+
+    /// **The bits the store is charged**, which is the cells at their width and the scales at theirs: a store that holds a
+    /// row's step in eight bytes pays for the step, and a `V` that counts only the cells is a `V` for a store nobody built.
+    fn store_bits(&self) -> usize {
+        let mut bits = 0;
+        for field in self.fields_ref() {
+            if let Some(packed) = &field.packed {
+                bits += if packed.six.is_empty() { packed.q.len() * 8 } else { packed.six.len() * 8 };
+                bits += packed.scale.len() * 64;
+            }
+        }
+        bits
     }
 
     fn seeded(seed: u64, alphabet: usize, d: usize, max_len: usize) -> Weights {
@@ -3971,9 +3985,14 @@ fn main() {
             quantize(field, steps, width, inn, PACKED_FIELDS.contains(&index));
         }
         {
-            let (fields, bytes, floats) = w.packed_size();
+            let (fields, values, scales, _) = w.packed_size();
+            let packed_cells: usize = w.fields_ref().iter().filter(|f| f.packed.is_some()).map(|f| f.data.len()).sum();
+            let loose_cells: usize = w.fields_ref().iter().filter(|f| f.packed.is_none()).map(|f| f.data.len()).sum();
             println!(
-                "PACK|fields {fields}|bytes {bytes}|the same numbers as floats {floats}|a byte a weight and a scale a row|measured"
+                "PACK|fields {fields}|packed cells {packed_cells}|values {values} bytes|scales {scales} bytes|packed store {} bytes|loose cells {loose_cells}|loose {} bytes|whole store {} bytes|a scale a row at eight bytes|measured",
+                values + scales,
+                loose_cells * 8,
+                values + scales + loose_cells * 8
             );
         }
         let (quantized, counted) = price(&w, &eval_words, d, alphabet, max_len);
@@ -4242,6 +4261,40 @@ fn main() {
             (each_stats - each_grads).abs()
         );
     }
+    if number("SENS") > 0 {
+        // **What each field is being asked to do.** The gradient of the price with respect to a field, averaged over its
+        // cells, is how hard that field is being pulled at the walk it is at: a field nobody pulls at is a field a level can
+        // be taken from. The slice is short because the pass builds every gradient.
+        let short: Vec<Word> = eval_words[..eval_words.len().min(64)].to_vec();
+        let (_, _, grads) = price_and_grads(&w, &short, d, alphabet, max_len);
+        let mut means: Vec<(usize, f64)> = grads
+            .fields()
+            .iter()
+            .enumerate()
+            .map(|(index, field)| {
+                let total: f64 = field.iter().map(|value| value.abs()).sum();
+                (index, total / field.len().max(1) as f64)
+            })
+            .collect();
+        let named = [
+            "embed", "lift", "pos", "wq1", "wk1", "wv1", "wo1", "wc", "w1", "c1", "w2", "c2", "wq2", "wk2", "wv2",
+            "wo2", "head", "pred", "chan", "convq", "convk", "convv", "gate",
+        ];
+        means.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        let top = means.first().map(|pair| pair.1).unwrap_or(0.0);
+        let low = means.last().map(|pair| pair.1).unwrap_or(0.0);
+        for (index, value) in &means {
+            println!(
+                "SENS|{}|mean absolute gradient {value:.9}|over the top {:.2}|measured",
+                named.get(*index).copied().unwrap_or("?"),
+                if *value > 0.0 { top / *value } else { f64::INFINITY }
+            );
+        }
+        println!(
+            "SENS|top over bottom {:.2}|the fields ranked by how hard they are pulled|measured",
+            if low > 0.0 { top / low } else { f64::INFINITY }
+        );
+    }
     if number("HISTO") > 0 {
         let (weights, rows, pi, entropy, per_row, one_sigma, _) = histogram(&w, d, number("FF").max(1));
         let n = eval_words.iter().map(|word| word.symbols.len()).sum::<usize>().max(1) as f64;
@@ -4274,7 +4327,7 @@ fn main() {
     // **The cell the price was read through.** A number read from a byte and a number read from eight bytes are two
     // different claims about the same bits, so the line says which one it is: the fields that carry a byte form, and the
     // width they are read at.
-    let (packed_fields, _, _) = w.packed_size();
+    let (packed_fields, _, _, _) = w.packed_size();
     let width = if packed_fields == 0 {
         64
     } else if w.fields_ref().iter().any(|field| field.packed.as_ref().is_some_and(|p| !p.six.is_empty())) {
@@ -4355,12 +4408,17 @@ fn main() {
     } else {
         8
     };
+    // **The scales are part of the store.** A row's step held in eight bytes is paid for beside the cells, so `V` is the
+    // cells at their width plus the scales at theirs; a `V` that counts the cells alone is a store nobody built.
+    let store = w.store_bits();
+    let cells_bits = cell_bits * live;
     println!(
-        "LOSS|H {mean:.4}|N {counted}|V {live}|V active {active}|{cell_bits}V {}|{cell_bits}V active {}|L {:.1} bits|L active {:.1} bits|L per position {:.4}|L active per position {:.4}|measured",
-        cell_bits * live,
+        "LOSS|H {mean:.4}|N {counted}|V {live}|V active {active}|cells {cells_bits} bits|scales {} bits|{cell_bits}V {}|{cell_bits}V active {}|L {:.1} bits|L active {:.1} bits|L per position {:.4}|L active per position {:.4}|measured",
+        store.saturating_sub(cells_bits),
+        cells_bits,
         cell_bits * active,
-        mean * counted as f64 + 8.0 * live as f64,
-        mean * counted as f64 + 8.0 * active as f64,
+        mean * counted as f64 + cells_bits as f64,
+        mean * counted as f64 + (cell_bits * active) as f64 + store.saturating_sub(cells_bits) as f64,
         mean + 8.0 * live as f64 / counted.max(1) as f64,
         mean + 8.0 * active as f64 / counted.max(1) as f64
     );
