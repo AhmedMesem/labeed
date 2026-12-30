@@ -68,7 +68,7 @@ fn value_of(key: &str) -> Option<&'static str> {
         // The paths the test sets itself, and the keys that need a saved walk or a file the suite does not carry: `LOAD`,
         // `SAVE`, `SOLVE`, `SOLVE_WORDS`, `SOLVE_TARGET`, `PROBE`, `PAIRS`, `TRAIN_OUT` and `EVAL_OUT` are read by the
         // commands that need one, and running them here would be a run of a different command than the one below.
-        "CORPUS" | "EVAL" | "LOAD" | "SAVE" | "SOLVE" | "SOLVE_WORDS" | "SOLVE_TARGET" | "ROWPROBE" | "GIT_COMMIT" | "PAIRS"
+        "CORPUS" | "EVAL" | "LOAD" | "SAVE" | "SOLVE" | "SOLVE_WORDS" | "SOLVE_TARGET" | "ROWPROBE" | "GIT_COMMIT" | "ALPHA" | "PAIRS"
         | "TRAIN_OUT" | "EVAL_OUT" | "RESUME" | "HALLUC" | "CONF" | "ZEROS" | "PLACEOFF" | "CODEPLACE"
         | "CODE5" => return None,
         // A declaration is a path, so the gate writes one before it sets the key: `a`, `b` and the space, and the corpus's
