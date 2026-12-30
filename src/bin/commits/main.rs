@@ -138,6 +138,12 @@ fn git(args: &[&str]) -> Option<String> {
     Some(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
+/// **The command as its own binary.** This check was a module of the model binary; the model binary is gone, so the
+/// command the workflow runs stands alone.
+fn main() {
+    run();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1,11 +1,11 @@
 # rutrix
 
-A model in the integers: the Eisenstein ring, the state a byte is folded into, the lattice and
-the gate circuit, and the corpus the measurements run on.
+A model in the integers: two levels, the characters inside a word and the words between each other,
+and a count table mixed into its logits.
 
-The model is `src/bin/rutrix.rs`: the encoder, the attention and the matrix, the softmax, and the runs
-the log's numbers come from; `src/bin/hier.rs` is the block it grew, one tensor read as a 2D
-slice, a 3D contraction, a 4D composition and a 5D one. `src/lib.rs` is the crate root and holds its
+The model is `src/bin/hier.rs`: the encoder, the attention and the matrix, the softmax, the count
+mixture, and the runs the log's numbers come from, with one tensor read as a 2D slice, a 3D
+contraction, a 4D composition and a 5D one. `src/lib.rs` is the crate root and holds its
 documentation and nothing else. The crate is the model work that used to live in `sigha-app/Sigha`
 as `crates/rutrix`, moved out with its history; the commits are the ones that touched that path,
 not a fresh copy.
