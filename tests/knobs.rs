@@ -117,6 +117,8 @@ fn value_of(key: &str) -> Option<&'static str> {
         "HISTO" => "1",
         "BATCH" => "4",
         "AGREE" => "1",
+        // The shape of each field: one number a field, and it reads nothing the walk needs.
+        "SHAPE" => "1",
         // The count mixed into the logit: a weight, four orders, a table of a million slots, and the curve off.
         "MIX" => "0.8",
         "ORDERS" => "4",
