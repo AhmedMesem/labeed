@@ -368,15 +368,21 @@ pub fn backoff_price(
             .map(|rank| 8 + 12 * ranks[rank].len())
             .sum::<usize>();
     let per = eval_bits / eval_counted.max(1) as f64;
+    // **Two prices and not one.** `train bits a symbol` is `F_plugin`, measured on the fitting positions the walk
+    // counted, and `bits a symbol` is `per`, the held-out figure the price is judged on. They are printed together
+    // because the gap between them is the difference between a table that generalises and one that memorised, and a
+    // line carrying `per` alone cannot show it. `cells` and `cells seen once` are printed for the same reason: a cell
+    // seen once is a memorised context and not a rank's gain.
+    let train_per = train_bits / counted.max(1) as f64;
     let positions_of_corpus = train.len();
     let j = per * positions_of_corpus as f64 + 8.0 * table_bytes as f64;
     println!(
-        "TABLE|order {order}|cells {cells}|cells seen once {once}|table bytes {table_bytes}|bits a symbol {per:.4}|J {j:.0} on {positions_of_corpus} positions of the corpus|{}|measured",
+        "TABLE|order {order}|cells {cells}|cells seen once {once}|table bytes {table_bytes}|train bits a symbol {train_per:.4}|bits a symbol {per:.4}|J {j:.0} on {positions_of_corpus} positions of the corpus|{}|measured",
         per_rank.join("|")
     );
     (
         weights,
-        train_bits / counted.max(1) as f64,
+        train_per,
         per,
         eval_counted,
         steps,
