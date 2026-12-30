@@ -4620,6 +4620,14 @@ fn main() {
     // says what each took; the counters are zeroed here so the reading before the walk is not in the numbers.
     rutrix::compute::timing_reset();
     let mut at = cursor_offset;
+    // **The walk's own count, beside the one step the `CALLS` line prices.** That line takes `words[..window]`, the first
+    // window of the slice, and the slice it takes is not the slice a step walks: `at` moves, and a step's positions are the
+    // words it landed on. So the price of a step was read off the corpus's opening, and it moved with the length of the
+    // first sixteen words rather than with the shape. The two counters below are the walk's: `WORK` is every multiply-add
+    // the steps took since it was zeroed here, and the positions are the ones those steps carried, so their ratio is the
+    // price a step actually paid and not the price of the window it was measured on.
+    reset_calls();
+    let mut train_positions: usize = 0;
     let began = std::time::Instant::now();
     for step in 0..steps {
         if wr > 0 && step > 0 && step % wr == 0 {
@@ -4636,6 +4644,14 @@ fn main() {
             COUNTING_ALLOCATIONS.store(true, Ordering::Relaxed);
         }
         let (_, _, mut grads) = price_and_grads(&w, slice, d, alphabet, max_len);
+        train_positions += slice.iter().map(|word| word.symbols.len()).sum::<usize>();
+        if step + 1 == steps && calls_on() {
+            let work = WORK.load(Ordering::Relaxed);
+            println!(
+                "TRAINCOST|steps {steps}|positions {train_positions}|macs {work}|macs per position {:.0}|every step the walk took and the positions it took them on, not the first window|measured",
+                work as f64 / train_positions.max(1) as f64
+            );
+        }
         if counting {
             COUNTING_ALLOCATIONS.store(false, Ordering::Relaxed);
             println!(
