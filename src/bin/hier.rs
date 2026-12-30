@@ -77,6 +77,13 @@ fn number(name: &str) -> usize {
     rutrix::knobs::number(name, fallback.parse().expect("a count's declared fallback is a count"))
 }
 
+/// **A switch, read by value.** A key that is set and set to `0` is off: existence is not a value. `HALLUC=0` used to
+/// build the whole hallucination pass, call `forward` over the whole text and hold 1.35 GB, and it said `0` while it did it.
+/// The declared default of every key read here is empty, so empty and `0` are both off and anything else is on.
+fn on(name: &str) -> bool {
+    std::env::var(name).map(|value| !value.is_empty() && value != "0").unwrap_or(false)
+}
+
 /// **A real from the environment, or the value its declaration names**, on the same rule as `number`.
 fn real(name: &str) -> f64 {
     let fallback = declared_default(name);
@@ -356,7 +363,7 @@ static ZERO_SMALL: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsi
 static ZERO_ALL: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 fn counting_zeros() -> bool {
-    *COUNTING.get_or_init(|| std::env::var("ZEROS").is_ok())
+    *COUNTING.get_or_init(|| on("ZEROS"))
 }
 
 /// **How many of the feed-forward's units carry nothing.** A unit whose output is exactly zero is a multiply nobody has to
@@ -4287,7 +4294,7 @@ fn halluc() {
     configs.push(("nuc_T1.0_p0.9".to_string(), Draw { temperature: 1.0, topp: 0.9, ..Draw::plain() }));
     configs.push(("nuc_T0.8_p0.9".to_string(), Draw { temperature: 0.8, topp: 0.9, ..Draw::plain() }));
     configs.push(("nuc_T1.2_p0.9".to_string(), Draw { temperature: 1.2, topp: 0.9, ..Draw::plain() }));
-    if std::env::var("ROWPROBE").is_ok() {
+    if on("ROWPROBE") {
         // **What the model says right after `th`.** The gap in bits between `h` and the space is the whole question of
         // whether `the` can ever be said.
         let codes: Vec<usize> = "she said t".chars().map(|c| symbols.iter().position(|s| *s == c).unwrap_or(alphabet - 1)).collect();
@@ -4913,7 +4920,7 @@ fn main() {
         if w.both { "the table and the point at 1 + e" } else if w.quad { "the point at 1 + e" } else if w.turned { "the turned point" } else { "the learned table" },
         w.bound
     );
-    if std::env::var("GRADCHECK").is_ok() {
+    if on("GRADCHECK") {
         // Every weight against the price a finite difference finds, on a stream small enough to walk twice.
         // Long enough to pass the span, so the word level's window is exercised and not only its first words.
         let mut small: Vec<usize> = Vec::new();
@@ -5022,12 +5029,12 @@ fn main() {
     let eval_at: Vec<usize> = std::env::var("EVAL_AT")
         .map(|text| text.split(',').filter_map(|part| part.trim().parse().ok()).collect())
         .unwrap_or_default();
-    if std::env::var("VOLUME").is_ok() {
+    if on("VOLUME") {
         let small: Vec<Word> = eval_words[..eval_words.len().min(400)].to_vec();
         let (n, raw, normalised, cosine) = volume(&w, &small, d, alphabet, max_len);
         println!("VOLUME|n {n}|d {d}|sqrt det {raw:.6e}|normalised {normalised:.6e}|mean cosine {cosine:.6}|measured");
     }
-    if std::env::var("LYAP").is_ok() {
+    if on("LYAP") {
         // **What the state depends on.** The question is whether the state at one position feeds the next. The forward is a
         // function of the input rows, so the answer is structural, and a finite difference can only measure the paths that
         // exist: the state at a position against the input rows it reads. A zero here would be a state nothing moves; a
@@ -5159,7 +5166,7 @@ fn main() {
                         if fold > 1 { "symmetric" } else { "exact" }
                     );
                 }
-                if std::env::var("TIEAVG").is_ok() {
+                if on("TIEAVG") {
                     let head = w.head.clone();
                     for (e, h) in w.embed.iter_mut().zip(head.iter()) {
                         let mean = 0.5 * (*e + *h);
@@ -5302,7 +5309,7 @@ fn main() {
         }
         let end = (at + window).min(words.len());
         let slice = &words[at..end];
-        let counting = step == 0 && std::env::var("ALLOCS").is_ok();
+        let counting = step == 0 && on("ALLOCS");
         if counting {
             ALLOCATIONS.store(0, Ordering::Relaxed);
             TOTAL_BYTES.store(0, Ordering::Relaxed);
@@ -5450,13 +5457,13 @@ fn main() {
             );
         }
     }
-    if std::env::var("HALLUC").is_ok() {
+    if on("HALLUC") {
         halluc();
     }
-    if std::env::var("CONF").is_ok() {
+    if on("CONF") {
         conf();
     }
-    if std::env::var("ZEROS").is_ok() {
+    if on("ZEROS") {
         zeros();
     }
     if let Ok(text) = std::env::var("SOLVE") {
@@ -5498,8 +5505,12 @@ fn main() {
             Err(reason) => eprintln!("SAVE|{path}: {reason}"),
         }
     }
-    if let Ok(path) = std::env::var("ROWPROBE") {
-        probe(&w, &symbols, d, alphabet, max_len, &path);
+    // **The probe's destination, read by value like every other key.** Presence meant on here, so `ROWPROBE=0` wrote the
+    // probe to a file named `0` and returned before the price: a key set to `0` ending the run early is the same fault as
+    // a key set to `0` starting a pass. Empty is off, and `0` is off with it.
+    let rowprobe = std::env::var("ROWPROBE").unwrap_or_default();
+    if !rowprobe.is_empty() && rowprobe != "0" {
+        probe(&w, &symbols, d, alphabet, max_len, &rowprobe);
         return;
     }
     if jepa_mode() > 0 {

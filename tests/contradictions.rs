@@ -17,6 +17,9 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+/// The file the switches are declared and read in.
+const SOURCE: &str = "src/bin/hier.rs";
+
 /// The learning text: short, and with spaces in it, because `SPACEWORD` is one of the switches and a text of one letter
 /// has no words to segment.
 const TRAIN: &str = "the cat sat on the mat the cat sat on the mat the dog ran to the cat and the cat ran to the mat";
@@ -307,5 +310,48 @@ fn a_switch_printed_in_the_mode_line_changes_the_run() {
             timed_out(&without_mode(&other)),
             "`{key}` is printed in the mode line and `{key}={flipped}` changes no number in the run"
         );
+    }
+}
+
+/// **6. A switch is a value, not a presence.** `std::env::var("HALLUC").is_ok()` is `true` for `HALLUC=0`, so the key read
+/// `0` and ran the whole pass behind it: `HALLUC=0` built the hallucination run, called `forward` over the whole text and
+/// held 1.35 GB. Three keys had that shape and all three were found by eye, not by a line. This is the line.
+///
+/// The read is found on the source because the fault is a shape and not a number: a check that ran the keys would have to
+/// know, for each one, what a run at `0` is supposed to look like, and the answer for a flag is "the same as unset", which
+/// is the second half of this test.
+#[test]
+fn no_switch_is_read_by_existence() {
+    let source = std::fs::read_to_string(SOURCE).expect("the two-level run's source");
+    let mut found: Vec<String> = Vec::new();
+    for (at, _) in source.match_indices("std::env::var(\"") {
+        let after = &source[at + "std::env::var(\"".len()..];
+        let Some(close) = after.find('"') else { continue };
+        let key = &after[..close];
+        let tail = &after[close..];
+        let end = tail.len().min(48);
+        for shape in [".is_ok()", ".is_some()", ".is_err()"] {
+            if tail[..end].contains(shape) {
+                found.push(format!("{key}: std::env::var(\"{key}\"){shape}"));
+            }
+        }
+    }
+    for (at, _) in source.match_indices("std::env::var_os(") {
+        let line = source[..at].lines().count() + 1;
+        found.push(format!("line {line}: std::env::var_os("));
+    }
+    found.sort();
+    found.dedup();
+    assert!(found.is_empty(), "these switches are read by existence and a key set to `0` is off:\n{found:#?}");
+}
+
+/// **The same rule, run.** Every key read by existence was a flag whose declared default is empty, so setting it to `0` has
+/// to be the same run as leaving it unset. This is what the source check above is protecting.
+#[test]
+fn a_flag_set_to_zero_is_the_same_run_as_unset() {
+    let dir = dir("rutrix-contradictions-flags");
+    let plain = timed_out(&run(&dir, &[]));
+    for key in ["HALLUC", "CONF", "ZEROS", "ROWPROBE", "GRADCHECK", "VOLUME", "LYAP", "TIEAVG", "ALLOCS"] {
+        assert_eq!(plain, timed_out(&run(&dir, &[(key, "0")])), "`{key}=0` is not the same run as `{key}` unset");
     }
 }

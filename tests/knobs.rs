@@ -35,10 +35,12 @@ fn declared() -> BTreeSet<String> {
     names
 }
 
-/// The keys the file actually reads: `number("X"`, `real("X"`, `env::var("X")` and `required("X")`, and nothing else.
+/// The keys the file actually reads: `number("X"`, `real("X"`, `env::var("X")`, `required("X")` and `on("X")`, and nothing
+/// else. `on` is the switch read by value - a key set to `0` is off - and it is a read like any other: a key that moves
+/// from `env::var(..).is_ok()` to `on(..)` must still be declared, or the list stops naming what the run reads.
 fn read(source: &str) -> BTreeSet<String> {
     let mut names = BTreeSet::new();
-    for pattern in ["number(\"", "real(\"", "env::var(\"", "required(\""] {
+    for pattern in ["number(\"", "real(\"", "env::var(\"", "required(\"", "on(\""] {
         let mut rest = source;
         while let Some(at) = rest.find(pattern) {
             let after = &rest[at + pattern.len()..];
