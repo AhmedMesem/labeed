@@ -170,6 +170,18 @@ pub fn dot(a: &[f64], b: &[f64]) -> f64 {
         // SAFETY: `avx2()` answered that this machine has the instruction set.
         return unsafe { avx2_dot(a, b) };
     }
+    scalar_dot(a, b)
+}
+
+/// **`dot` without the lanes, in the order the lanes add.** The four-wide body fills four partial sums and the total is
+/// `(0 + 1) + (2 + 3)`; the numbers the body could not take four at a time are then added to that total one by one, which is
+/// what the lane arm does with them.
+///
+/// **The tail used to go into the lanes instead**, one per lane by position, and the total was taken after it. That is a
+/// different association, and at a width that is not a multiple of four it can be a different last bit: the plain loops were
+/// not the same number as the lanes, so they were not the reference the lanes were read against. Every width the model uses
+/// - 20, 128 and 140 - is a multiple of four, so no number this repository has printed came from the tail of either arm.
+fn scalar_dot(a: &[f64], b: &[f64]) -> f64 {
     let n = a.len().min(b.len());
     let mut p = [0.0f64; 4];
     let mut i = 0;
@@ -180,11 +192,12 @@ pub fn dot(a: &[f64], b: &[f64]) -> f64 {
         p[3] += a[i + 3] * b[i + 3];
         i += 4;
     }
+    let mut total = (p[0] + p[1]) + (p[2] + p[3]);
     while i < n {
-        p[0] += a[i] * b[i];
+        total += a[i] * b[i];
         i += 1;
     }
-    (p[0] + p[1]) + (p[2] + p[3])
+    total
 }
 
 /// `y[k] += a * x[k]`.
@@ -440,6 +453,28 @@ fn widened(q: i8, scale: f64) -> f64 {
     f64::from(q) * scale
 }
 
+/// **`Bytes::dot` without the lanes, in the order the lanes add**: the four-wide body fills four partial sums, the total is
+/// `(0 + 1) + (2 + 3)`, and the bytes the body could not take four at a time are widened and added to that total one by one.
+/// The tail used to go into the lanes instead, which is the same different association `scalar_dot` had.
+fn scalar_bytes_dot(q: &[i8], scale: f64, x: &[f64]) -> f64 {
+    let n = q.len().min(x.len());
+    let mut p = [0.0f64; 4];
+    let mut i = 0;
+    while i + 4 <= n {
+        p[0] += widened(q[i], scale) * x[i];
+        p[1] += widened(q[i + 1], scale) * x[i + 1];
+        p[2] += widened(q[i + 2], scale) * x[i + 2];
+        p[3] += widened(q[i + 3], scale) * x[i + 3];
+        i += 4;
+    }
+    let mut total = (p[0] + p[1]) + (p[2] + p[3]);
+    while i < n {
+        total += widened(q[i], scale) * x[i];
+        i += 1;
+    }
+    total
+}
+
 impl Repr for Bytes<'_> {
     fn dot(&self, row: usize, inn: usize, x: &[f64]) -> f64 {
         let scale = self.scale[row];
@@ -449,21 +484,7 @@ impl Repr for Bytes<'_> {
             // SAFETY: `avx2()` answered that this machine has the instruction set, and `q` is one row of `inn` bytes.
             return unsafe { avx2_bytes_dot(q, scale, x) };
         }
-        let n = q.len().min(x.len());
-        let mut p = [0.0f64; 4];
-        let mut i = 0;
-        while i + 4 <= n {
-            p[0] += widened(q[i], scale) * x[i];
-            p[1] += widened(q[i + 1], scale) * x[i + 1];
-            p[2] += widened(q[i + 2], scale) * x[i + 2];
-            p[3] += widened(q[i + 3], scale) * x[i + 3];
-            i += 4;
-        }
-        while i < n {
-            p[0] += widened(q[i], scale) * x[i];
-            i += 1;
-        }
-        (p[0] + p[1]) + (p[2] + p[3])
+        scalar_bytes_dot(q, scale, x)
     }
 
     fn dots4(&self, rows: [usize; 4], inn: usize, x: &[f64], out: &mut [f64; 4]) {
@@ -943,5 +964,96 @@ mod tests {
         matvec_t(&w, &[1.0, 2.0], 2, 0, 2, &mut dx);
         let mut dw: [f64; 0] = [];
         outer_add(&mut dw, &[1.0], &[], 1, 0, 1);
+    }
+    /// **The plain loops and the lanes are the same number at every width.** The lanes are the arm the price runs and the
+    /// plain loops are what they are read against, so the two have to agree bit for bit, and they have to agree where the
+    /// tail is: a width that is not a multiple of four is the case the two associations used to differ on, and the fix is the
+    /// plain loops taking the lanes' order - the four-wide body, the total as `(0 + 1) + (2 + 3)`, then the tail added to
+    /// that total. Every remainder from one to three is here, both arms' bodies at the three widths the model uses, and the
+    /// byte arm the same way.
+    ///
+    /// A machine without the lanes has nothing to compare against and returns here: the number of tests that ran is not
+    /// evidence.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn the_plain_loops_are_the_same_number_as_the_lanes_at_every_width() {
+        use super::{avx2, avx2_bytes_dot, avx2_dot, scalar_bytes_dot, scalar_dot};
+        if !avx2() {
+            return;
+        }
+        // 4 and 8 have no tail, 21, 22 and 23 are the three remainders, and 20, 128 and 140 are `D`, `FF` and `V`.
+        for n in [4usize, 8, 20, 21, 22, 23, 128, 140] {
+            let w: Vec<f64> = (0..n).map(|i| (i as f64 - 31.5) / 7.0).collect();
+            let x: Vec<f64> = (0..n).map(|i| (i as f64 + 1.0) / 3.0).collect();
+            // SAFETY: `avx2()` answered that the lanes are on this machine, and `w` and `x` are both `n` numbers.
+            let lanes = unsafe { avx2_dot(&w, &x) };
+            assert_eq!(
+                scalar_dot(&w, &x).to_bits(),
+                lanes.to_bits(),
+                "the plain loops and the lanes at width {n}"
+            );
+
+            let q: Vec<i8> = (0..n).map(|i| ((i as i32 * 7) % 61 - 30) as i8).collect();
+            let scale = 0.02;
+            // SAFETY: `avx2()` answered that the lanes are on this machine, and `q` and `x` are both `n` long.
+            let lane_bytes = unsafe { avx2_bytes_dot(&q, scale, &x) };
+            assert_eq!(
+                scalar_bytes_dot(&q, scale, &x).to_bits(),
+                lane_bytes.to_bits(),
+                "the plain byte loops and the lanes at width {n}"
+            );
+        }
+    }
+
+    /// **Where the tail goes, on numbers that show it.** A lane holding `1e16` and a lane holding `-1e16` are added
+    /// together before anything else in the lane arm, so they cancel to zero and the tail term of `1.0` is then added to a
+    /// total of zero, which is `1.0`. The other order puts that `1.0` into the lane that holds `1e16` first, where it is
+    /// below the last bit of that number and rounds away, and the answer is `0`. So the two associations are not the same
+    /// number here, and this case says which one the plain loops take - without it, equality on smooth inputs says nothing,
+    /// because both orders round the same way on numbers that never lose a bit.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn the_tail_is_added_after_the_lanes_are_combined() {
+        use super::{avx2, avx2_bytes_dot, avx2_dot, scalar_bytes_dot, scalar_dot};
+        if !avx2() {
+            return;
+        }
+        // A body of five fours and a tail of two: the last two numbers are the ones the body could not take.
+        let n = 22;
+        let mut w = vec![0.0f64; n];
+        let mut x = vec![0.0f64; n];
+        w[0] = 1e16;
+        w[1] = -1e16;
+        w[20] = 1.0;
+        x[0] = 1.0;
+        x[1] = 1.0;
+        x[20] = 1.0;
+        // SAFETY: `avx2()` answered that the lanes are on this machine, and `w` and `x` are both `n` numbers.
+        let lanes = unsafe { avx2_dot(&w, &x) };
+        assert_eq!(lanes, 1.0, "the lanes combine before the tail is added, so the tail survives");
+        assert_eq!(
+            scalar_dot(&w, &x).to_bits(),
+            lanes.to_bits(),
+            "the plain loops put the tail in the same place as the lanes"
+        );
+
+        // The byte arm, the same shape: the scale carries the size and the last column carries the small factor.
+        let mut q = vec![0i8; n];
+        let mut xb = vec![0.0f64; n];
+        q[0] = 1;
+        q[1] = -1;
+        q[20] = 1;
+        xb[0] = 1.0;
+        xb[1] = 1.0;
+        xb[20] = 1e-16;
+        let scale = 1e16;
+        // SAFETY: `avx2()` answered that the lanes are on this machine, and `q` and `xb` are both `n` long.
+        let lane_bytes = unsafe { avx2_bytes_dot(&q, scale, &xb) };
+        assert_ne!(lane_bytes, 0.0, "the tail survives the lanes being combined first");
+        assert_eq!(
+            scalar_bytes_dot(&q, scale, &xb).to_bits(),
+            lane_bytes.to_bits(),
+            "the plain byte loops put the tail in the same place as the lanes"
+        );
     }
 }
