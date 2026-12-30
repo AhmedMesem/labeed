@@ -166,11 +166,19 @@ fn check_arithmetic(c: &[char]) -> (usize, Vec<(usize, String, f64, f64)>) {
         } else {
             a / b
         };
-        if percent || (stated - 100.0 * value).abs() <= (100.0 * value).abs().mul_add(0.005, 0.51) {
+        // **A percentage is read as one only when the direct reading does not hold.** The rescue used to be tried on
+        // a slack of `+0.51`, and any result below about `0.005` satisfies that slack on its own: a ratio of two
+        // small counts was multiplied by a hundred and then reported as wrong.
+        let tolerance = |v: f64| v.abs() * 0.005;
+        let read_as_percent = percent
+            || ((value - stated).abs() > tolerance(value)
+                && (100.0 * value - stated).abs() <= tolerance(100.0 * value));
+        if read_as_percent {
             value *= 100.0;
         }
-        let tolerance = (value.abs() * 0.005).max(0.051);
-        if (value - stated).abs() > tolerance {
+        // **No floor on the tolerance.** It was `max(|value| * 0.005, 0.051)`, which let an identity whose result is
+        // small pass while wrong by up to `0.05` - the size of the numbers this file argues in.
+        if (value - stated).abs() > tolerance(value) {
             let line = c[..i].iter().filter(|ch| **ch == '\n').count() + 1;
             let snippet: String = c[i..e].iter().collect();
             fails.push((line, snippet, value, stated));
@@ -853,6 +861,26 @@ mod tests {
         let (checked, fails) = check_arithmetic(&chars);
         assert_eq!(checked, 2);
         assert!(fails.is_empty(), "{fails:?}");
+    }
+
+    #[test]
+    fn a_small_ratio_is_not_multiplied_by_a_hundred() {
+        // 1,620 / 1,192,559 = 0.0013584, and the rescue on the `+0.51` slack used to read it as 0.1358.
+        let text = "`1,620 / 1,192,559 = 0.00136` a position";
+        let chars: Vec<char> = text.chars().collect();
+        let (checked, fails) = check_arithmetic(&chars);
+        assert_eq!(checked, 1);
+        assert!(fails.is_empty(), "{fails:?}");
+    }
+
+    #[test]
+    fn a_small_identity_wrong_by_five_hundredths_fails() {
+        // The tolerance floor of 0.051 used to pass this one.
+        let text = "`1,620 / 1,192,559 = 0.05` a position";
+        let chars: Vec<char> = text.chars().collect();
+        let (checked, fails) = check_arithmetic(&chars);
+        assert_eq!(checked, 1);
+        assert_eq!(fails.len(), 1, "{fails:?}");
     }
 
     #[test]
