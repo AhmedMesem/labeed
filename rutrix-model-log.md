@@ -4352,3 +4352,29 @@ Mean **−0.0124** bits a position against the best fixed weight, and **−0.013
 **What follows.** A gate is not a way to close 0.2899. It is a saving of 0.001 to 0.02 bits a position whose price is tens of bits, and the part that transfers is the slope, not the number: support and the table's entropy are properties of the text, and a table learned on one text reads the same slope on another. The gate's parameters are priced and small; the distance left is dominated by the selection the oracle has and no causal gate can have.
 
 `ORIGIN: src/bin/hier.rs::count_logprobs, MIXGATE=1/2 (commit d365776), 3/4 and 5/6 on the patch that follows.`
+
+## 152 - an expert that forgets: 0.0144 bits a position over five texts, and the first reading of one text was wrong
+
+**The idea.** The count table stores the whole stream and has no way to forget, so an estimate mixes every era the text has been through. The expert here is the same contexts at the same orders with every count multiplied by `rho` each position, applied at the read through the number of steps since it was last touched: one multiply a lookup and no pass over the table. A position is priced `p ∝ p_net · p_count^0.8 · p_forget^u`, with `u = 0.2` learned on `book_train` and then fixed, and `rho = 0.999`.
+
+**The controls.** `rho = 1.0` at `u = 0` reads **1.9542**, the binary mixture exactly, and `rho = 1.0` at `u = 0.2` reads **1.9745**, which is λ=1.0 in entry 151's curve. Two checks, both exact.
+
+**The first reading was wrong.** The first measurement was made on `book_eval` alone, read 0.0055, and was written up as an expert that does not pay. One text is not a result. The same expert at the same weight on the five texts:
+
+| text | `u = 0` | `u = 0.2` | Δ |
+| --- | --- | --- | --- |
+| Moby Dick (`book_eval`) | 1.9542 | **1.9487** | 0.0055 |
+| Anna Karenina | 1.7418 | **1.7307** | 0.0111 |
+| War and Peace | 1.7894 | **1.7782** | 0.0112 |
+| Wealth of Nations | 1.5334 | **1.5054** | 0.0280 |
+| Descent of Man | 1.7580 | **1.7416** | 0.0164 |
+
+Mean **0.0144** bits a position, and every one of the five is positive. The best weight for each text on its own (0.2 to 0.5) is a ceiling and not the result; the result is the column at the weight the training text gave.
+
+**The cost.** `V_B` is two numbers, `rho` and `u`, **16 bits**. `T_B` is 145 reads a position with one multiply each, the same reads the plain table already makes, and `T_couple` is 84 operations. At `c = 2.1e-5` that is **0.0048** a position, so the inequality reads 0.0144 against 0.0048, **3.0×**. Reading the context totals inside the alphabet loop instead of once a position makes it 280 reads and 0.0077, **1.9×**; the hoist is what the patch carries.
+
+**The pattern.** The gain rises with how far the text moves: Wealth of Nations reads 0.0463 at its own best weight against Moby Dick's 0.0055. A table that never forgets mixes every era of a text that changes subject every page, and forgetting is what puts the weight back on the recent one.
+
+**What follows.** Adopted as a measurement key, `MIXFORGET=0` by default, with `u` fixed at the value the training text gave. The weight that wins moves with the text, 0.2 to 0.5, and that is the next axis to price.
+
+`ORIGIN: src/bin/hier.rs::count_logprobs, MIXFORGET/MIXRHO/MIXU.`
