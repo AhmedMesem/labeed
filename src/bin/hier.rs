@@ -95,7 +95,14 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 /// or only moved the same calls somewhere else. `CALLS=1` zeroes the counters before the price and prints them after it.
 static PRODUCT_CALLS: AtomicUsize = AtomicUsize::new(0);
 static PRODUCT_ROWS: AtomicUsize = AtomicUsize::new(0);
+/// **The two numbers a product's cost is made of besides its rows.** One call costs `rows * inn * out` multiply-adds, and
+/// `inn` is not one number in this tree - it is `d` for a projection and `ff` for the feed-forward - so an average `inn`
+/// with an average `out` is what lets a reader check the `macs per position` line against the shape it was read at.
+static PRODUCT_INN: AtomicUsize = AtomicUsize::new(0);
+static PRODUCT_OUT: AtomicUsize = AtomicUsize::new(0);
 static KERNEL_CALLS: AtomicUsize = AtomicUsize::new(0);
+/// **The multiply-adds themselves**, `rows * inn * out` added up over every product. This is the number the line prints as
+/// `macs per position`, and it is the one a `J` is built on.
 static WORK: AtomicUsize = AtomicUsize::new(0);
 
 /// **Whether the counters are being kept.** An `AtomicUsize` add in the middle of a twenty-long product is a cost the timed
@@ -112,6 +119,8 @@ fn note_product(rows: usize, inn: usize, out: usize) {
     }
     PRODUCT_CALLS.fetch_add(1, Ordering::Relaxed);
     PRODUCT_ROWS.fetch_add(rows, Ordering::Relaxed);
+    PRODUCT_INN.fetch_add(inn, Ordering::Relaxed);
+    PRODUCT_OUT.fetch_add(out, Ordering::Relaxed);
     KERNEL_CALLS.fetch_add(1, Ordering::Relaxed);
     WORK.fetch_add(rows.saturating_mul(inn).saturating_mul(out), Ordering::Relaxed);
 }
@@ -129,6 +138,8 @@ fn note_kernel(len: usize) {
 fn reset_calls() {
     PRODUCT_CALLS.store(0, Ordering::Relaxed);
     PRODUCT_ROWS.store(0, Ordering::Relaxed);
+    PRODUCT_INN.store(0, Ordering::Relaxed);
+    PRODUCT_OUT.store(0, Ordering::Relaxed);
     KERNEL_CALLS.store(0, Ordering::Relaxed);
     WORK.store(0, Ordering::Relaxed);
 }
@@ -139,11 +150,16 @@ fn print_calls(positions: usize, seconds: f64) {
     let at = positions.max(1) as f64;
     let calls = PRODUCT_CALLS.load(Ordering::Relaxed);
     let rows = PRODUCT_ROWS.load(Ordering::Relaxed);
+    let inn = PRODUCT_INN.load(Ordering::Relaxed);
+    let out = PRODUCT_OUT.load(Ordering::Relaxed);
     let kernels = KERNEL_CALLS.load(Ordering::Relaxed);
     let work = WORK.load(Ordering::Relaxed);
+    let each = calls.max(1) as f64;
     println!(
-        "CALLS|positions {positions}|products {calls}|rows per product {:.3}|kernel calls {kernels}|calls per position {:.3}|products per position {:.0}|seconds per position {:.9}|the per-position work before and after the blocks|measured",
-        rows as f64 / calls.max(1) as f64,
+        "CALLS|positions {positions}|product calls {calls}|rows per call {:.3}|inn per call {:.3}|out per call {:.3}|kernel calls {kernels}|calls per position {:.3}|macs per position {:.0}|seconds per position {:.9}|one call costs rows * inn * out, and macs per position is that added up over the pass|measured",
+        rows as f64 / each,
+        inn as f64 / each,
+        out as f64 / each,
         kernels as f64 / at,
         work as f64 / at,
         seconds / at
