@@ -10,7 +10,8 @@ use std::process::Command;
 
 const SOURCE: &str = "src/bin/hier.rs";
 
-/// The alphabet the gate hands `ALPHABET`, written before the loop because a declaration is a path and a path has to exist.
+/// The alphabet the gate hands `ALPHABET_FILE`, written before the loop because a declaration is a path and a path
+/// has to exist.
 const DECLARED: &str = "/tmp/rutrix-knobs-alphabet.txt";
 
 /// **The table the macro builds, read out of the source.** The binary is the only place the declarations exist, so this
@@ -76,7 +77,7 @@ fn value_of(key: &str) -> Option<&'static str> {
         | "CODE5" => return None,
         // A declaration is a path, so the gate writes one before it sets the key: `a`, `b` and the space, and the corpus's
         // own `c` and `d` fall to the unknown class, which is the path this key exists to exercise.
-        "ALPHABET" => DECLARED,
+        "ALPHABET_FILE" => DECLARED,
         "ATTN" | "CHARMASK" | "GRADCHECK" | "PERTURB" | "TIE" | "TIEAVG" | "TOPN" => "1",
         "PERTURB_IN" => "0.001",
         "BLOCKS" => "4",
