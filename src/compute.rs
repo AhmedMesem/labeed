@@ -728,6 +728,81 @@ pub fn timing_report() {
     println!("TIME|the five together|{total} ns|measured");
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// The six-bit arm.
+// ---------------------------------------------------------------------------------------------------------------
+
+/// **The weights as six bits a cell, four cells to three bytes.** A level is `level + 32` in `0..63`, so four of them are
+/// twenty-four bits and the cells read three bytes for four numbers where the byte arm reads four. The level is the
+/// quantizer's own integer and the scale is the row's own, so `level * scale` is the number the field holds, bit for bit.
+///
+/// The unpacking is a shift and a mask a cell and no `unsafe`: the three bytes of a group are read into one word and the
+/// four cells are cut out of it in the open, so the arm has nothing to promise and nothing to check.
+pub struct Six<'a> {
+    pub cells: &'a [u8],
+    pub scale: &'a [f64],
+    pub inn: usize,
+}
+
+/// The four levels of one group of cells, widened and signed.
+#[inline]
+fn four_of(cells: &[u8], group: usize) -> [f64; 4] {
+    let at = group * 3;
+    let word = (u32::from(cells[at]) << 16) | (u32::from(cells[at + 1]) << 8) | u32::from(cells[at + 2]);
+    [
+        f64::from((word >> 18) & 63) - 32.0,
+        f64::from((word >> 12) & 63) - 32.0,
+        f64::from((word >> 6) & 63) - 32.0,
+        f64::from(word & 63) - 32.0,
+    ]
+}
+
+impl Six<'_> {
+    /// The level at one cell, read out of the group that holds it.
+    #[inline]
+    fn level(&self, cell: usize) -> f64 {
+        four_of(self.cells, cell / 4)[cell % 4]
+    }
+}
+
+impl Repr for Six<'_> {
+    fn dot(&self, row: usize, inn: usize, x: &[f64]) -> f64 {
+        let scale = self.scale[row];
+        let base = row * inn;
+        let n = inn.min(x.len());
+        let mut p = [0.0f64; 4];
+        let mut i = 0;
+        while i + 4 <= n && (base + i) % 4 == 0 {
+            let four = four_of(self.cells, (base + i) / 4);
+            p[0] += (four[0] * scale) * x[i];
+            p[1] += (four[1] * scale) * x[i + 1];
+            p[2] += (four[2] * scale) * x[i + 2];
+            p[3] += (four[3] * scale) * x[i + 3];
+            i += 4;
+        }
+        while i < n {
+            p[0] += (self.level(base + i) * scale) * x[i];
+            i += 1;
+        }
+        (p[0] + p[1]) + (p[2] + p[3])
+    }
+
+    fn dots4(&self, rows: [usize; 4], inn: usize, x: &[f64], out: &mut [f64; 4]) {
+        for (j, row) in rows.iter().enumerate() {
+            out[j] = self.dot(*row, inn, x);
+        }
+    }
+
+    fn axpy(&self, row: usize, inn: usize, a: f64, y: &mut [f64]) {
+        let scale = self.scale[row];
+        let base = row * inn;
+        let n = y.len().min(inn);
+        for (k, slot) in y[..n].iter_mut().enumerate() {
+            *slot += a * (self.level(base + k) * scale);
+        }
+    }
+}
+
 // The five operations.
 // ---------------------------------------------------------------------------------------------------------------
 
