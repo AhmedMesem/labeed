@@ -39,9 +39,10 @@ use std::sync::OnceLock;
 pub fn threads() -> usize {
     static COUNT: OnceLock<usize> = OnceLock::new();
     *COUNT.get_or_init(|| {
-        if let Ok(text) = std::env::var("RUTRIX_THREADS")
-            && let Ok(count) = text.parse::<usize>()
-        {
+        // The value is parsed first, so the key is a number and not a presence: `RUTRIX_THREADS=0` reads as one thread
+        // through `count.max(1)` and a key that does not parse falls back to the machine's own count.
+        let named = std::env::var("RUTRIX_THREADS").ok().and_then(|text| text.parse::<usize>().ok());
+        if let Some(count) = named {
             return count.max(1);
         }
         std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).max(1)
