@@ -127,6 +127,8 @@ fn value_of(key: &str) -> Option<&'static str> {
         // The gate that reads the recent record of the eleven weights, and the window it averages over.
         "MIXGATE" => "1",
         "MIXGATEWIN" => "64",
+        // The table a learned gate is read from: eleven weights, or thirty-three when it is crossed with an edge.
+        "MIXTABLE" => "0.8,0.8,0.8,0.8,0.8,0.8,0.8,0.8,0.8,0.8,0.8",
         "FFSTAT" => "1",
         "HEADOUT" => "",
         "SCHED" => "cos",
