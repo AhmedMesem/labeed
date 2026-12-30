@@ -67,7 +67,7 @@ fn crc32(bytes: &[u8]) -> u32 {
 }
 
 /// One series of `n` numbers, the coefficient that made it, and the two laws' code lengths.
-fn one(seed: u64, shape: &str, n: usize, sigma: f64, v: f64) -> (f64, f64) {
+fn one(seed: u64, shape: &str, n: usize, sigma: f64, v: f64) -> (f64, f64, bool) {
     let mut rng = Rng::seeded(seed);
     let mut eps = vec![0.0f64; n];
     for e in eps.iter_mut() {
@@ -111,7 +111,9 @@ fn one(seed: u64, shape: &str, n: usize, sigma: f64, v: f64) -> (f64, f64) {
         squares += r * r;
     }
     let count = t_len.saturating_sub(1).max(1) as f64;
-    let s2 = (squares / count).max(1e-300);
+    let raw = squares / count;
+    let floored = raw < 1e-300;
+    let s2 = raw.max(1e-300);
     let nll_c = 0.5 * ((std::f64::consts::TAU * s2).ln() * t_len as f64 + squares / s2);
 
     // The moving law: eleven filters, each with its own assumed step, and the best of them is the law's price.
@@ -140,30 +142,34 @@ fn one(seed: u64, shape: &str, n: usize, sigma: f64, v: f64) -> (f64, f64) {
     let log_t = (t_len as f64).log2();
     let j_c = nll_c / std::f64::consts::LN_2 + 0.5 * log_t;
     let j_rw = nll_rw / std::f64::consts::LN_2 + 1.0 * log_t;
-    (j_c, j_rw)
+    (j_c, j_rw, floored)
 }
 
 fn text(shape: &str, n: usize, sigma: &str, v: &str) -> String {
     format!("{shape}|{n}|{sigma}|{v}")
 }
 
-fn cell(shape: &str, n: usize, sigma_text: &str, sigma: f64, v_text: &str, v: f64) -> (f64, u32) {
+fn cell(shape: &str, n: usize, sigma_text: &str, sigma: f64, v_text: &str, v: f64) -> (f64, u32, usize) {
     cell_seeds(shape, n, sigma_text, sigma, v_text, v, 100)
 }
 
-fn cell_seeds(shape: &str, n: usize, sigma_text: &str, sigma: f64, v_text: &str, v: f64, seeds: u64) -> (f64, u32) {
+fn cell_seeds(shape: &str, n: usize, sigma_text: &str, sigma: f64, v_text: &str, v: f64, seeds: u64) -> (f64, u32, usize) {
     let key = text(shape, n, sigma_text, v_text);
     let seed = crc32(key.as_bytes());
     let mut right = 0usize;
+    let mut floored = 0usize;
     for k in 0..seeds {
-        let (j_c, j_rw) = one(seed as u64 ^ (k.wrapping_mul(GOLD)), shape, n, sigma, v);
+        let (j_c, j_rw, floor) = one(seed as u64 ^ (k.wrapping_mul(GOLD)), shape, n, sigma, v);
+        if floor {
+            floored += 1;
+        }
         let verdict = j_rw < j_c;
         let truth = v > 0.0;
         if verdict == truth {
             right += 1;
         }
     }
-    (right as f64 / seeds as f64, seed)
+    (right as f64 / seeds as f64, seed, floored)
 }
 
 fn main() {
@@ -175,8 +181,8 @@ fn main() {
         for n in [1000usize, 10000] {
             for (si, st) in sigmas.iter().enumerate() {
                 for (vi, vt) in vs.iter().enumerate() {
-                    let (m, seed) = cell(shape, n, st, sig[si], vt, vv[vi]);
-                    println!("CELL|{shape}|{n}|{st}|{vt}|match {m:.6}|seeds 100|seed {seed}|measured");
+                    let (m, seed, floored) = cell(shape, n, st, sig[si], vt, vv[vi]);
+                    println!("CELL|{shape}|{n}|{st}|{vt}|match {m:.6}|seeds 100|s2 floor {floored}|seed {seed}|measured");
                 }
             }
         }
@@ -185,8 +191,8 @@ fn main() {
     // error, which is most of the distance between a match of one and a match of nine tenths; a thousand brings it to
     // about 1.4 and separates the two by three times the error.
     for (n, v_text, v) in [(10000usize, "0.003", 0.003f64), (10000, "0.01", 0.01), (30000, "0.001", 0.001), (30000, "0.003", 0.003)] {
-        let (m, seed) = cell_seeds("rw", n, "0.1", 0.1, v_text, v, 1000);
-        println!("DEEP|rw|{n}|0.1|{v_text}|match {m:.6}|seeds 1000|seed {seed}|measured");
+        let (m, seed, floored) = cell_seeds("rw", n, "0.1", 0.1, v_text, v, 1000);
+        println!("DEEP|rw|{n}|0.1|{v_text}|match {m:.6}|seeds 1000|s2 floor {floored}|seed {seed}|measured");
     }
     // The boundary table: the smallest v whose match is at least 0.9, straight-line in log v between the two points that
     // straddle it, and never between zero and the first non-zero v.
@@ -196,7 +202,7 @@ fn main() {
                 let mut below: Option<(f64, f64)> = None;
                 let mut edge = None;
                 for (vi, vt) in vs.iter().enumerate() {
-                    let (m, _) = cell(shape, n, st, sig[si], vt, vv[vi]);
+                    let (m, _, _) = cell(shape, n, st, sig[si], vt, vv[vi]);
                     if m >= 0.9 {
                         edge = Some(match below {
                             None => vv[vi],
