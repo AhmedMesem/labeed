@@ -156,7 +156,7 @@ fn print_calls(what: &str, positions: usize, seconds: f64) {
     let work = WORK.load(Ordering::Relaxed);
     let each = calls.max(1) as f64;
     println!(
-        "CALLS|{what}|positions {positions}|product calls {calls}|rows per call {:.3}|inn per call {:.3}|out per call {:.3}|kernel calls {kernels}|calls per position {:.3}|macs per position {:.0}|seconds per position {:.9}|one call costs rows * inn * out, and macs per position is that added up over the pass|measured",
+        "CALLS|{what}|positions {positions}|product calls {calls}|rows per call {:.3}|inn per call {:.3}|out per call {:.3}|kernel calls {kernels}|calls per position {:.3}|macs {work}|macs per position {:.0}|seconds per position {:.9}|one call costs rows * inn * out, macs is that added up over the run, and macs per position is macs over the positions|measured",
         rows as f64 / each,
         inn as f64 / each,
         out as f64 / each,
