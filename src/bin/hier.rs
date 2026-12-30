@@ -68,7 +68,7 @@ knobs! {
     "LOWRANK" => "", "PRUNE" => "", "BLOCK" => "16", "ALLOCS" => "", "HALLUC" => "", "CONF" => "", "ZEROS" => "", "BOOTS" => "0", "CALIB_CHARS" => "4000", "SOLVE_TARGET" => "", "SOLVE_WORDS" => "20000", "SCHED" => "", "SCHED_END" => "0.1", "TOTAL" => "0", "SPACEWORD" => "0", "SPAN" => "12", "STEPS" => "0", "TIE" => "0", "TIEAVG" => "",
     "HEADOUT" => "", "TOPN" => "0", "TRAIN_CHARS" => "4000000", "TRAIN_OUT" => "", "WINDOW" => "8", "TEMPERATURE" => "1.2", "BLOCKS" => "0",
     "SHARE" => "0", "CONV" => "0", "GATE" => "0", "LEAK" => "0", "CALLS" => "0", "SENS" => "0", "HISTO" => "0", "SHAPE" => "0", "BATCH" => "1", "AGREE" => "0",
-    "MIX" => "0.8", "ORDERS" => "4", "SLOTSLOG" => "20", "CURVE" => "0",
+    "MIX" => "0.8", "ORDERS" => "4", "SLOTSLOG" => "20", "CURVE" => "0", "MIXGATE" => "0", "MIXGATEWIN" => "1024",
 }
 
 /// **A count from the environment, or the value its declaration names.**
@@ -1330,6 +1330,8 @@ fn forward(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len: usiz
             lambda: lambda.abs(),
             alone: lambda < 0.0,
             curve: number("CURVE") > 0,
+            gate: number("MIXGATE"),
+            gate_window: number("MIXGATEWIN").max(16),
         };
         count_logprobs(&stream, number("ORDERS").max(1), alphabet, &mix, &mut logits);
     }
@@ -1466,6 +1468,8 @@ struct Mix {
     lambda: f64,
     alone: bool,
     curve: bool,
+    gate: usize,
+    gate_window: usize,
 }
 
 /// **The count's log-probability at every position, walked from the stream itself.** Orders 0 to `orders`, each smoothed on
@@ -1490,6 +1494,17 @@ fn count_logprobs(stream: &[usize], orders: usize, alphabet: usize, mix: &Mix, l
     let mut bits = 0.0f64;
     let mut curve_bits = [0.0f64; GRID];
     let mut oracle = 0.0f64;
+    let mut gate_loss = [0.0f64; GRID];
+    let mut gate_here = [0.0f64; GRID];
+    let mut gate_bits = 0.0f64;
+    let mut gate_chosen = [0usize; GRID];
+    let gate_alpha = 1.0 / mix.gate_window as f64;
+    // **The ceiling a context-aware gate could reach at best.** Positions are put in eleven bins by the log2 of the
+    // count the highest order holds for the context, and each bin is priced at its own best weight. The best weight
+    // is chosen on the same slice it is priced on, so this number is an upper bound with the slice's answer in it and
+    // not a gate: it says how much of the oracle's distance is a function of the context at all.
+    let mut ceil_bits = [[0.0f64; GRID]; GRID];
+    let mut ceil_count = [0usize; GRID];
     let mut mixed = vec![0.0f64; alphabet];
     let mut per_order = vec![0.0f64; orders + 1];
     let mut totals = vec![0.0f64; orders + 1];
@@ -1564,11 +1579,36 @@ fn count_logprobs(stream: &[usize], orders: usize, alphabet: usize, mix: &Mix, l
                 let own = lnet[target] - lz + lam * mixed[target].ln();
                 let here = -(own - hi - sum.ln()) / std::f64::consts::LN_2;
                 *slot += here;
+                gate_here[k] = here;
                 if here < best {
                     best = here;
                 }
             }
             oracle += best;
+            // **The gate: which weight was better over the recent past, chosen before this position's symbol is
+            // priced.** Its state is the eleven exponentially weighted losses and nothing else, so it stores no
+            // parameters of its own; the window is the only number it is set with. The losses it reads are the
+            // realized ones, which are known after the position and not before it.
+            if mix.gate == 1 {
+                let mut k_star = 0;
+                for k in 1..GRID {
+                    if gate_loss[k] < gate_loss[k_star] {
+                        k_star = k;
+                    }
+                }
+                gate_bits += gate_here[k_star];
+                gate_chosen[k_star] += 1;
+                for k in 0..GRID {
+                    gate_loss[k] += gate_alpha * (gate_here[k] - gate_loss[k]);
+                }
+            }
+            if mix.gate == 2 {
+                let bin = ((totals[orders] + 1.0).log2().floor() as usize).min(GRID - 1);
+                for k in 0..GRID {
+                    ceil_bits[bin][k] += gate_here[k];
+                }
+                ceil_count[bin] += 1;
+            }
         }
         // The weights move after the position was priced, which is the order `refmix` takes them in.
         let hit = mixed[stream[at]];
@@ -1599,6 +1639,40 @@ fn count_logprobs(stream: &[usize], orders: usize, alphabet: usize, mix: &Mix, l
         let line: Vec<String> = curve_bits.iter().map(|b| format!("{:.4}", b / priced)).collect();
         println!("MIXCURVE|lambda 0..1 by 0.1|bits per position {}|measured", line.join(","));
         println!("ORACLE|geometric family|bits per position {:.4}|positions {}|measured", oracle / priced, n - 1);
+    }
+    if mix.curve && mix.gate == 2 {
+        let priced = n.saturating_sub(1).max(1) as f64;
+        let mut total = 0.0f64;
+        let mut line = Vec::new();
+        for b in 0..GRID {
+            if ceil_count[b] == 0 {
+                continue;
+            }
+            let mut best = 0;
+            for k in 1..GRID {
+                if ceil_bits[b][k] < ceil_bits[b][best] {
+                    best = k;
+                }
+            }
+            total += ceil_bits[b][best];
+            line.push(format!("bin {b} {} positions at lambda {:.1}", ceil_count[b], best as f64 / (GRID - 1) as f64));
+        }
+        println!(
+            "GATECEIL|bins by log2 count support|bits per position {:.4}|{}|measured",
+            total / priced,
+            line.join(", ")
+        );
+    }
+    if mix.curve && mix.gate == 1 {
+        let priced = n.saturating_sub(1).max(1) as f64;
+        let shares: Vec<String> = gate_chosen.iter().map(|c| format!("{:.3}", *c as f64 / priced)).collect();
+        println!(
+            "GATE|rule leader|window {}|bits per position {:.4}|chosen {}|positions {}|measured",
+            mix.gate_window,
+            gate_bits / priced,
+            shares.join(","),
+            n - 1
+        );
     }
     bits / n.max(1) as f64
 }
