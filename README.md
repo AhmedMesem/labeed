@@ -4,7 +4,7 @@ A model in the integers: the Eisenstein ring, the state a byte is folded into, t
 the gate circuit, and the corpus the measurements run on.
 
 The model is `src/bin/rutrix.rs`: the encoder, the attention and the matrix, the softmax, and the runs
-the log's numbers come from; `src/bin/block/mod.rs` is the block it grew, one tensor read as a 2D
+the log's numbers come from; `src/bin/hier.rs` is the block it grew, one tensor read as a 2D
 slice, a 3D contraction, a 4D composition and a 5D one. `src/lib.rs` is the crate root and holds its
 documentation and nothing else. The crate is the model work that used to live in `sigha-app/Sigha`
 as `crates/rutrix`, moved out with its history; the commits are the ones that touched that path,
