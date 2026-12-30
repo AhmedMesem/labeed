@@ -204,6 +204,9 @@ fn header_of<'a>(lines: &'a [&'a str], i: usize) -> Option<&'a str> {
     if top < i { Some(lines[top]) } else { None }
 }
 
+/// One row whose terms do not add to its total: line, snippet, the sum, the stated total.
+type RowFail = (usize, String, f64, f64);
+
 /// What one table cell contributes to a sum: a unit or a word after the figure means no term,
 /// a parenthesised breakdown means the leading figure, and a cell of `+` terms means all of them.
 fn cell_terms(cell: &str) -> Vec<f64> {
@@ -241,9 +244,10 @@ fn cell_terms(cell: &str) -> Vec<f64> {
     Vec::new()
 }
 
-fn check_sums(lines: &[&str]) -> (usize, Vec<(usize, String, f64, f64)>) {
+fn check_sums(lines: &[&str]) -> (usize, Vec<RowFail>, Vec<RowFail>) {
     let mut checked = 0;
     let mut fails = Vec::new();
+    let mut review = Vec::new();
     for (i, cells) in rows(lines) {
         if cells.len() < 4 {
             continue;
@@ -257,9 +261,6 @@ fn check_sums(lines: &[&str]) -> (usize, Vec<(usize, String, f64, f64)>) {
         };
         let lower = header.to_ascii_lowercase();
         let named = lower.contains("total") || lower.contains("sum") || header.contains('J');
-        if !named {
-            continue;
-        }
         let last_terms = cell_terms(last);
         if last_terms.len() != 1 {
             continue;
@@ -276,10 +277,15 @@ fn check_sums(lines: &[&str]) -> (usize, Vec<(usize, String, f64, f64)>) {
         let sum: f64 = terms.iter().sum();
         let tolerance = (total.abs() * 0.0005).max(0.0012);
         if (sum - total).abs() > tolerance {
-            fails.push((i + 1, lines[i].trim().chars().take(110).collect(), sum, total));
+            let snippet: String = lines[i].trim().chars().take(110).collect();
+            if named {
+                fails.push((i + 1, snippet, sum, total));
+            } else {
+                review.push((i + 1, snippet, sum, total));
+            }
         }
     }
-    (checked, fails)
+    (checked, fails, review)
 }
 
 fn check_names(lines: &[&str]) -> BTreeMap<String, Vec<(usize, f64)>> {
@@ -446,11 +452,18 @@ fn main() -> ExitCode {
         bad += 1;
     }
 
-    let (checked, fails) = check_sums(&lines);
-    println!("sums: {checked} total rows checked, {} failed", fails.len());
+    let (checked, fails, review) = check_sums(&lines);
+    println!(
+        "sums: {checked} row(s) with a total checked, {} failed, {} to review",
+        fails.len(),
+        review.len()
+    );
     for (line, snippet, sum, total) in &fails {
         println!("  line {line}: terms sum to {sum}, total says {total}  [{snippet}]");
         bad += 1;
+    }
+    for (line, snippet, sum, total) in &review {
+        println!("  review line {line}: terms sum to {sum}, bold cell says {total}  [{snippet}]");
     }
 
     let (checked, fails) = check_prose_sums(&lines);
@@ -506,7 +519,7 @@ mod tests {
     #[test]
     fn a_total_that_does_not_add_up_is_a_failure() {
         let lines: Vec<&str> = BROKEN.lines().collect();
-        let (checked, fails) = check_sums(&lines);
+        let (checked, fails, _) = check_sums(&lines);
         assert_eq!(checked, 1);
         assert_eq!(fails.len(), 1);
         assert_eq!(fails[0].0, 3);
@@ -517,7 +530,7 @@ mod tests {
     fn a_total_that_does_add_up_passes() {
         let good = BROKEN.replace("2.5300", "2.5315");
         let lines: Vec<&str> = good.lines().collect();
-        let (checked, fails) = check_sums(&lines);
+        let (checked, fails, _) = check_sums(&lines);
         assert_eq!(checked, 1);
         assert!(fails.is_empty(), "{fails:?}");
     }
