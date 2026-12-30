@@ -68,7 +68,7 @@ knobs! {
     "LOWRANK" => "", "PRUNE" => "", "BLOCK" => "16", "ALLOCS" => "", "HALLUC" => "", "CONF" => "", "ZEROS" => "", "BOOTS" => "0", "CALIB_CHARS" => "4000", "SOLVE_TARGET" => "", "SOLVE_WORDS" => "20000", "SCHED" => "", "SCHED_END" => "0.1", "TOTAL" => "0", "SPACEWORD" => "0", "SPAN" => "12", "STEPS" => "0", "TIE" => "0", "TIEAVG" => "",
     "HEADOUT" => "", "TOPN" => "0", "TRAIN_CHARS" => "4000000", "TRAIN_OUT" => "", "WINDOW" => "8", "TEMPERATURE" => "1.2", "BLOCKS" => "0",
     "SHARE" => "0", "CONV" => "0", "GATE" => "0", "LEAK" => "0", "CALLS" => "0", "SENS" => "0", "HISTO" => "0", "SHAPE" => "0", "BATCH" => "1", "AGREE" => "0",
-    "MIX" => "0.8", "ORDERS" => "4", "SLOTSLOG" => "20", "CURVE" => "0", "MIXGATE" => "0", "MIXGATEWIN" => "1024", "MIXTABLE" => "",
+    "MIX" => "0.8", "ORDERS" => "4", "SLOTSLOG" => "20", "CURVE" => "0", "MIXGATE" => "0", "MIXGATEWIN" => "1024", "MIXTABLE" => "", "MIXFORGET" => "0", "MIXRHO" => "0.999", "MIXU" => "0.2",
 }
 
 /// **A count from the environment, or the value its declaration names.**
@@ -1460,6 +1460,66 @@ impl CountTable {
     }
 }
 
+/// **A count table that forgets.** Every count is multiplied by `rho` each position, applied at the read through the
+/// number of steps since it was last touched, so a lookup costs one multiply and no pass over the table. The contexts
+/// and the orders are the ones the plain table holds; what changes is that an estimate is the distribution of the
+/// recent past and not of the whole stream.
+struct Forgetting {
+    keys: Vec<u64>,
+    vals: Vec<f64>,
+    stamps: Vec<u32>,
+    mask: usize,
+    lnrho: f64,
+}
+
+impl Forgetting {
+    fn new(slots: usize, rho: f64) -> Forgetting {
+        Forgetting { keys: vec![u64::MAX; slots], vals: vec![0.0; slots], stamps: vec![0; slots], mask: slots - 1, lnrho: rho.ln() }
+    }
+
+    fn home(&self, key: u64) -> usize {
+        let mut h = key.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        h ^= h >> 29;
+        (h as usize) & self.mask
+    }
+
+    /// **The count, decayed to now.** One multiply, because the steps since the last touch are the whole decay.
+    fn get(&self, key: u64, at: usize) -> f64 {
+        let mut slot = self.home(key);
+        loop {
+            let k = self.keys[slot];
+            if k == u64::MAX {
+                return 0.0;
+            }
+            if k == key {
+                let step = at.saturating_sub(self.stamps[slot] as usize) as f64;
+                return self.vals[slot] * (self.lnrho * step).exp();
+            }
+            slot = (slot + 1) & self.mask;
+        }
+    }
+
+    fn bump(&mut self, key: u64, at: usize) {
+        let mut slot = self.home(key);
+        loop {
+            let k = self.keys[slot];
+            if k == u64::MAX {
+                self.keys[slot] = key;
+                self.vals[slot] = 1.0;
+                self.stamps[slot] = at as u32;
+                return;
+            }
+            if k == key {
+                let step = at.saturating_sub(self.stamps[slot] as usize) as f64;
+                self.vals[slot] = self.vals[slot] * (self.lnrho * step).exp() + 1.0;
+                self.stamps[slot] = at as u32;
+                return;
+            }
+            slot = (slot + 1) & self.mask;
+        }
+    }
+}
+
 /// What the mixture is set with.
 struct Mix {
     alpha: f64,
@@ -1517,6 +1577,19 @@ fn count_logprobs(stream: &[usize], orders: usize, alphabet: usize, mix: &Mix, l
                 .collect()
         })
         .unwrap_or_default();
+    // **The third expert**, priced beside the model and not folded into it: the same contexts at the same orders with
+    // every count multiplied by `rho` each position. `MIXFORGET=0` reads none of it.
+    let forget_on = number("MIXFORGET") > 0;
+    let forget_rho = real("MIXRHO");
+    let forget_u = real("MIXU");
+    let mut forget: Vec<Forgetting> = if forget_on {
+        (0..=orders).map(|_| Forgetting::new(slots, forget_rho)).collect()
+    } else {
+        Vec::new()
+    };
+    let mut forget_totals = vec![0.0f64; orders + 1];
+    let mut forget_p = vec![0.0f64; alphabet];
+    let mut forget_bits = 0.0f64;
     let mut applied_bits = 0.0f64;
     let mut applied_chosen = [0usize; GRID];
     // **Two axes, not one.** The same support bin, crossed with how far the count table's recent loss sits below the
@@ -1618,6 +1691,38 @@ fn count_logprobs(stream: &[usize], orders: usize, alphabet: usize, mix: &Mix, l
                 }
             }
             oracle += best;
+            if forget_on {
+                // **The totals once a position**, not once a symbol: five reads, and the 140 that follow are the
+                // symbols alone. Reading them inside the alphabet loop is what took the cost from 3.0x to 1.9x.
+                for order in 0..=orders {
+                    forget_totals[order] = forget[order].get(context[order], at);
+                }
+                for (a, slot) in forget_p.iter_mut().enumerate() {
+                    let mut p = 0.0f64;
+                    for order in 0..=orders {
+                        let seen = forget[order].get(context[order] ^ ((a as u64 + 1).wrapping_mul(COUNT_GOLD)), at);
+                        let q = (seen + mix.alpha) / (forget_totals[order] + mix.alpha * alphabet as f64);
+                        p += weights[order] * q;
+                    }
+                    *slot = (p / norm.max(1e-12)).max(1e-12);
+                }
+                let mut hi = f64::NEG_INFINITY;
+                let mut sum = 0.0f64;
+                let mut own = 0.0f64;
+                for a in 0..alphabet {
+                    let lq = lnet[a] - lz + mix.lambda * mixed[a].ln() + forget_u * forget_p[a].ln();
+                    if lq > hi {
+                        hi = lq;
+                    }
+                    if a == target {
+                        own = lq;
+                    }
+                }
+                for a in 0..alphabet {
+                    sum += (lnet[a] - lz + mix.lambda * mixed[a].ln() + forget_u * forget_p[a].ln() - hi).exp();
+                }
+                forget_bits += -(own - hi - sum.ln()) / std::f64::consts::LN_2;
+            }
             // **The gate: which weight was better over the recent past, chosen before this position's symbol is
             // priced.** Its state is the eleven exponentially weighted losses and nothing else, so it stores no
             // parameters of its own; the window is the only number it is set with. The losses it reads are the
@@ -1688,6 +1793,10 @@ fn count_logprobs(stream: &[usize], orders: usize, alphabet: usize, mix: &Mix, l
         for order in 0..=orders {
             counts[order].bump(context[order]);
             counts[order].bump(context[order] ^ ((stream[at] as u64 + 1).wrapping_mul(COUNT_GOLD)));
+            if forget_on {
+                forget[order].bump(context[order], at);
+                forget[order].bump(context[order] ^ ((stream[at] as u64 + 1).wrapping_mul(COUNT_GOLD)), at);
+            }
         }
         hist.push(stream[at]);
         if hist.len() > orders {
@@ -1801,6 +1910,16 @@ fn count_logprobs(stream: &[usize], orders: usize, alphabet: usize, mix: &Mix, l
             "GATEAPPLY|table from MIXTABLE|bits per position {:.4}|chosen {}|positions {}|measured",
             applied_bits / priced,
             shares.join(","),
+            n - 1
+        );
+    }
+    if mix.curve && forget_on {
+        let priced = n.saturating_sub(1).max(1) as f64;
+        println!(
+            "FORGET|rho {}|u {}|bits per position {:.4}|positions {}|measured",
+            forget_rho,
+            forget_u,
+            forget_bits / priced,
             n - 1
         );
     }
