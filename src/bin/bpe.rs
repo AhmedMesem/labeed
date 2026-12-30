@@ -102,8 +102,8 @@ fn price(train: &[u32], eval: &[u32], order: usize, alphabet: usize) -> (f64, us
 }
 
 fn main() {
-    let corpus_path = std::env::var("CORPUS").unwrap_or_else(|_| "corpus/train.txt".to_string());
-    let eval_path = std::env::var("EVAL").unwrap_or_else(|_| "corpus/eval.txt".to_string());
+    let corpus_path = rutrix::knobs::path_of("CORPUS", "corpus/train.txt");
+    let eval_path = rutrix::knobs::path_of("EVAL", "corpus/eval.txt");
     let train_chars: usize = std::env::var("TRAIN_CHARS").ok().and_then(|v| v.parse().ok()).unwrap_or(200_000);
     let eval_chars: usize = std::env::var("EVAL_CHARS").ok().and_then(|v| v.parse().ok()).unwrap_or(12_800);
     let merges: usize = std::env::var("MERGES").ok().and_then(|v| v.parse().ok()).unwrap_or(2_000);
