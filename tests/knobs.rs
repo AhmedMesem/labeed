@@ -143,6 +143,10 @@ fn value_of(key: &str) -> Option<&'static str> {
         "SCHED_END" => "0.1",
         "TOTAL" => "0",
         "SPACEWORD" => "1",
+        // **The six the chain added, at the defaults the run declares.** Their on-paths need a ground this suite does not
+        // build - `EXCLMODE` acts through the rank weights and needs `MIX=-1`, `LIFTFILL` needs a point-encoded walk - so
+        // what is exercised here is that the key is read and the run comes back zero, not the path behind it.
+        "MIXSTEP" | "ORDONLINE" | "HALF" | "ESCAPE" | "EXCLMODE" | "LIFTFILL" => "0",
         "LOWRANK" => "2",
         "PRUNE" => "0.25",
         "BLOCK" => "4",
