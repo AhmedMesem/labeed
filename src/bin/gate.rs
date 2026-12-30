@@ -350,7 +350,9 @@ fn main() {
     let rho = given("RHO").unwrap_or(0.475);
     let floor = real("FLOOR", 0.0);
 
-    if let Ok(path) = std::env::var("CHANGES") {
+    let changes = rutrix::knobs::path_of("CHANGES", "");
+    if !changes.is_empty() {
+        let path = changes.clone();
         let Some(n) = n else {
             println!("GATE|worst -|limit -|verdict no-number|dominant none|assumed");
             return;
