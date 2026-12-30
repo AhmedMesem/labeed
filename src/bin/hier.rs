@@ -146,7 +146,7 @@ fn reset_calls() {
 
 /// **What one position costs in calls.** The calls into the compute layer divided by the positions the price read, the rows
 /// each call was given, the products a position costs and the seconds it costs - the last one printed here and nowhere else.
-fn print_calls(positions: usize, seconds: f64) {
+fn print_calls(what: &str, positions: usize, seconds: f64) {
     let at = positions.max(1) as f64;
     let calls = PRODUCT_CALLS.load(Ordering::Relaxed);
     let rows = PRODUCT_ROWS.load(Ordering::Relaxed);
@@ -156,7 +156,7 @@ fn print_calls(positions: usize, seconds: f64) {
     let work = WORK.load(Ordering::Relaxed);
     let each = calls.max(1) as f64;
     println!(
-        "CALLS|positions {positions}|product calls {calls}|rows per call {:.3}|inn per call {:.3}|out per call {:.3}|kernel calls {kernels}|calls per position {:.3}|macs per position {:.0}|seconds per position {:.9}|one call costs rows * inn * out, and macs per position is that added up over the pass|measured",
+        "CALLS|{what}|positions {positions}|product calls {calls}|rows per call {:.3}|inn per call {:.3}|out per call {:.3}|kernel calls {kernels}|calls per position {:.3}|macs per position {:.0}|seconds per position {:.9}|one call costs rows * inn * out, and macs per position is that added up over the pass|measured",
         rows as f64 / each,
         inn as f64 / each,
         out as f64 / each,
@@ -3977,7 +3977,17 @@ fn main() {
     }
     let (_bits, counted, mean, spread) = price_stats(&w, &eval_words, d, alphabet, max_len);
     if number("CALLS") > 0 {
-        print_calls(counted, price_began.elapsed().as_secs_f64());
+        print_calls("one eval pass", counted, price_began.elapsed().as_secs_f64());
+        // **A training step, and not the eval pass.** `J` is built on what a step costs, and a step is the forward, the
+        // gradient of every weight and the gradient of the input - `price_and_grads` and not `price_stats`. The slice is the
+        // first one the step loop would read, `WINDOW` words of it, so the number moves with `WINDOW` as it should.
+        let take = window.min(words.len());
+        if take > 0 {
+            reset_calls();
+            let step_began = std::time::Instant::now();
+            let (_, counted_step, _) = price_and_grads(&w, &words[..take], d, alphabet, max_len);
+            print_calls("one training step", counted_step, step_began.elapsed().as_secs_f64());
+        }
     }
     let live: usize = w.fields().iter().map(|field| field.len()).sum();
     // The dormant fields - the predictor and the channel - are in the file but not in the forward, so L is printed both
