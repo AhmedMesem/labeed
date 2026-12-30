@@ -28,7 +28,7 @@ fn lattice_bound(n: usize) -> i64 {
 }
 
 fn main() {
-    let corpus_path = std::env::var("CORPUS").unwrap_or_else(|_| "corpus/train.txt".to_string());
+    let corpus_path = rutrix::knobs::path_of("CORPUS", "corpus/train.txt");
     let pairs_path = std::env::var("PAIRS").unwrap_or_else(|_| "data/probe-pairs.tsv".to_string());
     let take = number("TRAIN_CHARS", 0);
     let text: String = std::fs::read_to_string(&corpus_path).unwrap_or_else(|e| {

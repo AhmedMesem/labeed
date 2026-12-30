@@ -13,7 +13,7 @@
 //! 5. A switch the mode line prints as on changes the run when it is flipped: a switch that prints `1` and changes no
 //!    number is the worst of the five, because the line that reports it is the only evidence there is.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -342,6 +342,15 @@ fn no_switch_is_read_by_existence() {
             let line = source[..at].lines().count();
             found.push(format!("{file}:{line} var_os"));
         }
+        // **The same fault spelled `if let Ok(path)`.** A path key read that way is on when it is present, so `LOAD=0` reads
+        // a file named `0` and `ROWPROBE=0` wrote a probe and returned before the price. Presence is not a value here either.
+        for (at, _) in source.match_indices("if let Ok(") {
+            let line = source[..at].lines().count();
+            let end = (at + 120).min(source.len());
+            if source[at..end].contains("std::env::var(") {
+                found.push(format!("{file}:{line} if let Ok(env::var(..))"));
+            }
+        }
     }
     found.sort();
     found.dedup();
@@ -362,6 +371,67 @@ fn sources(dir: &Path, out: &mut Vec<String>) {
             out.push(path.to_string_lossy().into_owned());
         }
     }
+}
+
+/// **8. One key, one fallback.** `CORPUS` defaulted to `corpus/train.txt` in four readers and to the empty string in two, so
+/// a run that named no corpus read the real file where the price is taken and nothing at all in the pass that prints the
+/// mixture. One key with two answers is a contradiction even when both lines are green, because neither line can see the
+/// other. A path is read through `path_of`, which is the only place a fallback for a path is written.
+#[test]
+fn a_key_has_one_fallback() {
+    let mut files: Vec<String> = Vec::new();
+    sources(Path::new("src"), &mut files);
+    let mut fallbacks: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut where_at: BTreeMap<(String, String), String> = BTreeMap::new();
+    let mut note = |key: &str, fallback: &str, file: &str, line: usize| {
+        fallbacks.entry(key.to_string()).or_default().insert(fallback.to_string());
+        where_at.entry((key.to_string(), fallback.to_string())).or_insert_with(|| format!("{file}:{line}"));
+    };
+    for file in &files {
+        let source = std::fs::read_to_string(file).expect("a source file");
+        for (at, _) in source.match_indices("path_of(\"") {
+            let line = source[..at].lines().count();
+            let rest = &source[at + "path_of(\"".len()..];
+            let Some(key_end) = rest.find('"') else { continue };
+            let key = &rest[..key_end];
+            let after = &rest[key_end + 1..];
+            let Some(open) = after.find('\"') else { continue };
+            let tail = &after[open + 1..];
+            let Some(close) = tail.find('"') else { continue };
+            note(key, &tail[..close], file, line);
+        }
+        for (at, _) in source.match_indices("std::env::var(\"") {
+            let line = source[..at].lines().count();
+            let rest = &source[at + "std::env::var(\"".len()..];
+            let Some(key_end) = rest.find('"') else { continue };
+            let key = &rest[..key_end];
+            let tail = &rest[key_end + 1..];
+            let end = tail.len().min(80);
+            if tail[..end].contains("unwrap_or_default()") {
+                note(key, "", file, line);
+            } else if let Some(open) = tail[..end].find("unwrap_or_else(|_| \"") {
+                let after = &tail[open + "unwrap_or_else(|_| \"".len()..];
+                if let Some(close) = after.find('"') {
+                    note(key, &after[..close], file, line);
+                }
+            }
+        }
+    }
+    // **`ALPHABET` is two keys wearing one name**, and it is not fixed here because the fix is a rename and a rename is a
+    // decision: in `hier` it is a path to a file whose first line is the symbols, and in `ledger` it is a name that
+    // `Alphabet::named` resolves (`latin`). One of the two has to move to its own key. Until it does this check names it
+    // instead of passing it - and it still fails if a third fallback is added beside the two.
+    const PENDING: [&str; 1] = ["ALPHABET"];
+    let mut split: Vec<String> = Vec::new();
+    for (key, seen) in fallbacks.iter().filter(|(_, seen)| seen.len() > 1) {
+        let places: Vec<String> = seen.iter().filter_map(|f| where_at.get(&(key.clone(), f.clone())).cloned()).collect();
+        if PENDING.contains(&key.as_str()) {
+            assert_eq!(seen.len(), 2, "{key} has a third fallback: {seen:?} at {places:?}");
+            continue;
+        }
+        split.push(format!("{key}: {seen:?} at {places:?}"));
+    }
+    assert!(split.is_empty(), "these keys are read with more than one fallback:\n{split:#?}");
 }
 
 /// **The same rule, run.** Every key read by existence was a flag whose declared default is empty, so setting it to `0` has
