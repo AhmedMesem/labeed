@@ -3,6 +3,14 @@
 One running log. Every experiment on the line, oldest to newest, with the exact rule, the printed
 number and the verdict. New experiments are appended here; this file is not replaced.
 
+**The segmentation, and which reading a number was measured under.** Every number in this log before
+30 December 2026 was read under `SPACEWORD=0`, the older reading in which a space was a word of its own
+and 91.8 per cent of the corpus's words came out one character long. The base is `SPACEWORD=1` now, where
+the space belongs to the word in front of it and that share is 29.0 per cent. `H` is bits a character in
+both readings and the unit does not move, but the value does, because the word is the unit the model is
+hierarchical over and cutting the same symbols into different words changes the context a position is read
+with. A number quoted from above the line this paragraph draws is a number about the older segmentation.
+
 ## Current state
 
 - **Best representation so far:** the epsilon weight on the list, **4458 of 10098 = 0.4415** (ties 10).

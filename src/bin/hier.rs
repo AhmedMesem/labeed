@@ -63,9 +63,9 @@ macro_rules! knobs {
 knobs! {
     "CHARMASK" => "0", "CORPUS" => "", "CUT" => "", "D" => "16", "EVAL" => "", "EVAL_AT" => "",
     "FOLD" => "0", "PLACEOFF" => "0", "CODEPLACE" => "0", "CODE5" => "0", "EVAL_CHARS" => "20000", "EVAL_OUT" => "", "FF" => "128", "FFSTAT" => "0", "GRADCHECK" => "", "GROUND_D" => "20", "INPUT" => "", "LAMBDA" => "0.0", "LOAD" => "",
-    "MAXLEN" => "36", "UNKNOWN" => "1", "JEPA" => "0", "JEPA_DIST" => "", "JEPA_SHUFFLE" => "0", "LYAP" => "", "RESUME" => "", "VOLUME" => "", "JEPA_RATIO" => "0.10", "WR" => "0", "DESTINY_T" => "0.01", "PAIRS" => "", "PERTURB" => "", "PERTURB_IN" => "", "PROBE" => "", "QUANT" => "8", "QUANT_GRAN" => "",
+    "MAXLEN" => "36", "UNKNOWN" => "1", "JEPA" => "0", "JEPA_DIST" => "", "JEPA_SHUFFLE" => "0", "LYAP" => "", "RESUME" => "", "VOLUME" => "", "JEPA_RATIO" => "0.10", "WR" => "0", "DESTINY_T" => "0.01", "PAIRS" => "", "PERTURB" => "", "PERTURB_IN" => "", "ROWPROBE" => "", "GIT_COMMIT" => "", "QUANT" => "8", "QUANT_GRAN" => "",
     "ALPHABET" => "", "QUANT_SCOPE" => "", "RATE" => "3e-4", "SAVE" => "", "SAY" => "", "SEED" => "11", "SOLVE" => "",
-    "LOWRANK" => "", "PRUNE" => "", "BLOCK" => "16", "ALLOCS" => "", "HALLUC" => "", "CONF" => "", "ZEROS" => "", "BOOTS" => "0", "CALIB_CHARS" => "4000", "SOLVE_TARGET" => "", "SOLVE_WORDS" => "20000", "SCHED" => "", "SCHED_END" => "0.1", "TOTAL" => "0", "SPACEWORD" => "0", "SPAN" => "12", "STEPS" => "0", "TIE" => "0", "TIEAVG" => "",
+    "LOWRANK" => "", "PRUNE" => "", "BLOCK" => "16", "ALLOCS" => "", "HALLUC" => "", "CONF" => "", "ZEROS" => "", "BOOTS" => "0", "CALIB_CHARS" => "4000", "SOLVE_TARGET" => "", "SOLVE_WORDS" => "20000", "SCHED" => "", "SCHED_END" => "0.1", "TOTAL" => "0", "SPACEWORD" => "1", "SPAN" => "12", "STEPS" => "0", "TIE" => "0", "TIEAVG" => "",
     "HEADOUT" => "", "TOPN" => "0", "TRAIN_CHARS" => "4000000", "TRAIN_OUT" => "", "WINDOW" => "8", "TEMPERATURE" => "1.2", "BLOCKS" => "0",
     "SHARE" => "0", "CONV" => "0", "GATE" => "0", "LEAK" => "0", "CALLS" => "0", "SENS" => "0", "HISTO" => "0", "SHAPE" => "0", "BATCH" => "1", "AGREE" => "0",
     "MIX" => "0.8", "ORDERS" => "4", "SLOTSLOG" => "20", "CURVE" => "0", "MIXGATE" => "0", "MIXGATEWIN" => "1024", "MIXTABLE" => "", "MIXFORGET" => "0", "MIXRHO" => "0.999", "MIXU" => "0.2", "MIXONLINE" => "0", "MIXETA" => "0.2", "MIXALPHA" => "0.001",
@@ -701,11 +701,14 @@ struct Word {
 /// **The stream as words.** A run of non-space symbols is a word; a run of spaces is one space symbol, so a gap of any width
 /// is one boundary and the model reads the same shape whether the text was written with one space or four.
 fn segment(codes: &[usize], space: usize, max_len: usize) -> Vec<Word> {
-    // **A space that belongs to the word in front of it.** With `SPACEWORD=1` the run of characters that ends at a space is
-    // one word and the space is its last symbol, so the words a position is read once per halve and `f = W/P` halves with
-    // them. The symbols are the same symbols in the same order, and a space with no word in front of it - the text's first
-    // character, or a run of spaces - keeps a word of its own rather than being dropped, because the price is counted on it.
-    let merge = std::env::var("SPACEWORD").map(|value| value == "1").unwrap_or(false);
+    // **A space that belongs to the word in front of it, and this is the base and not a switch.** The run of characters
+    // that ends at a space is one word and the space is its last symbol, so the words a position is read once per halve and
+    // `f = W/P` halves with them. The symbols are the same symbols in the same order, and a space with no word in front of
+    // it - the text's first character, or a run of spaces - keeps a word of its own rather than being dropped, because the
+    // price is counted on it. **`SPACEWORD=0` is the older reading and it is not the default:** it made every space a word
+    // of its own, which left 91.8 per cent of the corpus's words one character long against 29.0 per cent here, and every
+    // number measured under it is marked where it is quoted.
+    let merge = std::env::var("SPACEWORD").map(|value| value != "0").unwrap_or(true);
     let mut words: Vec<Word> = Vec::new();
     let mut at = 0usize;
     while at < codes.len() {
@@ -3695,6 +3698,9 @@ fn agent() {
 struct Draw {
     temperature: f64,
     topk: usize,
+    /// **Nucleus: the smallest set of symbols whose probability reaches this share.** `0` is off, so every arm that does
+    /// not name it keeps the plain sampler it was measured with.
+    topp: f64,
     repen: f64,
     block: usize,
     repeat: usize,
@@ -3702,7 +3708,7 @@ struct Draw {
 
 impl Draw {
     fn plain() -> Draw {
-        Draw { temperature: 1.0, topk: 0, repen: 1.0, block: 0, repeat: 1 }
+        Draw { temperature: 1.0, topk: 0, topp: 0.0, repen: 1.0, block: 0, repeat: 1 }
     }
 
     /// **The distribution one position is drawn from**, from its row of logits and the symbols already said. The order is
@@ -3717,6 +3723,22 @@ impl Draw {
         }
         let high = logits.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
         let mut probs: Vec<f64> = logits.iter().map(|value| (value - high).exp()).collect();
+        if self.topp > 0.0 && self.topp < 1.0 {
+            // The nucleus: sort by probability, keep the shortest prefix that reaches `topp`, and drop the tail.
+            let mut order: Vec<usize> = (0..probs.len()).collect();
+            order.sort_by(|a, b| probs[*b].partial_cmp(&probs[*a]).expect("no NaN in a softmax"));
+            let mass: f64 = probs.iter().sum();
+            let mut kept = 0.0f64;
+            for (place, &at) in order.iter().enumerate() {
+                if kept / mass >= self.topp {
+                    for &cut in &order[place..] {
+                        probs[cut] = 0.0;
+                    }
+                    break;
+                }
+                kept += probs[at];
+            }
+        }
         if self.topk > 0 && self.topk < probs.len() {
             let mut order: Vec<usize> = (0..probs.len()).collect();
             order.sort_by(|a, b| probs[*b].partial_cmp(&probs[*a]).expect("no NaN in a softmax"));
@@ -3887,6 +3909,9 @@ fn conf() {
 }
 
 fn halluc() {
+    // **Which segmentation this run is read through, printed on every line it prints.** The words are the unit the model is
+    // hierarchical over, so a number read under one segmentation and quoted against another is a number about two things.
+    let mode = if std::env::var("SPACEWORD").map(|value| value != "0").unwrap_or(true) { "SPACEWORD=1" } else { "SPACEWORD=0" };
     let (w, symbols, space) = ground();
     let d = number("GROUND_D");
     let max_len = number("MAXLEN");
@@ -3915,6 +3940,25 @@ fn halluc() {
     let (rows, _) = forward(&w, &eval_words, d, alphabet, max_len);
 
     let mut configs: Vec<(String, Draw)> = vec![("base".to_string(), Draw::plain())];
+    configs.push(("nuc_T1.0_p0.9".to_string(), Draw { temperature: 1.0, topp: 0.9, ..Draw::plain() }));
+    configs.push(("nuc_T0.8_p0.9".to_string(), Draw { temperature: 0.8, topp: 0.9, ..Draw::plain() }));
+    configs.push(("nuc_T1.2_p0.9".to_string(), Draw { temperature: 1.2, topp: 0.9, ..Draw::plain() }));
+    if std::env::var("ROWPROBE").is_ok() {
+        // **What the model says right after `th`.** The gap in bits between `h` and the space is the whole question of
+        // whether `the` can ever be said.
+        let codes: Vec<usize> = "she said t".chars().map(|c| symbols.iter().position(|s| *s == c).unwrap_or(alphabet - 1)).collect();
+        let words = segment(&codes, space, max_len);
+        let (rows, _) = forward(&w, &words, d, alphabet, max_len);
+        let row = &rows[rows.len() - 1];
+        let high = row.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+        let total: f64 = row.iter().map(|v| (v - high).exp()).sum();
+        let mut ranked: Vec<(usize, f64)> = (0..alphabet)
+            .map(|a| (a, -(((row[a] - high).exp()) / total).log2()))
+            .collect();
+        ranked.sort_by(|x, y| x.1.partial_cmp(&y.1).unwrap());
+        let line: Vec<String> = ranked.iter().take(6).map(|(a, b)| format!("'{}' {b:.3}", symbols[*a])).collect();
+        println!("PROBE|after 'she said t'|mode {mode}|top six by bits {}|measured", line.join(" · "));
+    }
     for temperature in [0.5, 0.8, 1.2] {
         configs.push((format!("temp{temperature}"), Draw { temperature, ..Draw::plain() }));
     }
@@ -3950,6 +3994,42 @@ fn halluc() {
             .iter()
             .map(|prompt| spoken(&speaking, seed, draw, prompt, count))
             .collect();
+        for run in &runs {
+            let n = run.len();
+            let mut longest = 0usize;
+            for len in (4..n / 2).rev() {
+                let mut hit = false;
+                for i in 0..n - len {
+                    if run[i..i + len] == run[n - len..] {
+                        hit = true;
+                        break;
+                    }
+                }
+                if hit {
+                    longest = len;
+                    break;
+                }
+            }
+            let mut seen = std::collections::HashSet::new();
+            let (mut rep, mut tot) = (0.0f64, 0.0f64);
+            for i in 2..n {
+                tot += 1.0;
+                if !seen.insert((run[i - 2], run[i - 1], run[i])) {
+                    rep += 1.0;
+                }
+            }
+            let words: Vec<Word> = segment(run, space, max_len);
+            let (bits, cnt) = price(&w, &words, d, alphabet, max_len);
+            // **The divisor is `cnt` and not `n`.** `price` counts a position for every symbol that has a successor, so the
+            // last one is priced by nothing, and a line that prints `n` beside a number divided by `cnt` cannot be read back.
+            let per_char = if cnt > 0 { bits / cnt as f64 } else { 0.0 };
+            let chars_per_token = if words.is_empty() { 0.0 } else { n as f64 / words.len() as f64 };
+            println!(
+                "SPEAK|{label}|mode {mode}|bits per char {per_char:.4}|chars per token {chars_per_token:.2}|priced positions {cnt}|symbols {n}|longest repeat {longest}|repeated 3-gram share {:.3}|measured",
+                if tot > 0.0 { rep / tot } else { 0.0 }
+            );
+            println!("RAW|{label}|{}", run.iter().map(|c| symbols[*c]).collect::<String>());
+        }
         let mut tv = 0.0f64;
         let mut pairs = 0.0f64;
         let mut agree = 0.0f64;
@@ -5063,7 +5143,7 @@ fn main() {
             Err(reason) => eprintln!("SAVE|{path}: {reason}"),
         }
     }
-    if let Ok(path) = std::env::var("PROBE") {
+    if let Ok(path) = std::env::var("ROWPROBE") {
         probe(&w, &symbols, d, alphabet, max_len, &path);
         return;
     }
@@ -5311,14 +5391,16 @@ fn main() {
     let store = w.store_bits();
     let cells_bits = cell_bits * live;
     println!(
-        "LOSS|H {mean:.4}|N {counted}|V {live}|V active {active}|cells {cells_bits} bits|scales {} bits|{cell_bits}V {}|{cell_bits}V active {}|L {:.1} bits|L active {:.1} bits|L per position {:.4}|L active per position {:.4}|measured",
+        "LOSS|H {mean:.4}|N {counted}|V {live}|V active {active}|cells {cells_bits} bits|scales {} bits|{cell_bits}V {}|{cell_bits}V active {}|L {:.1} bits|L active {:.1} bits|L per position {:.4}|L active per position {:.4}|mode SPACEWORD={}|commit {}|measured",
         store.saturating_sub(cells_bits),
         cells_bits,
         cell_bits * active,
         mean * counted as f64 + cells_bits as f64,
         mean * counted as f64 + (cell_bits * active) as f64 + store.saturating_sub(cells_bits) as f64,
         mean + 8.0 * live as f64 / counted.max(1) as f64,
-        mean + 8.0 * active as f64 / counted.max(1) as f64
+        mean + 8.0 * active as f64 / counted.max(1) as f64,
+        if std::env::var("SPACEWORD").map(|value| value != "0").unwrap_or(true) { "1" } else { "0" },
+        std::env::var("GIT_COMMIT").unwrap_or_else(|_| "unset".to_string())
     );
 }
 
@@ -5626,3 +5708,4 @@ fn unk() {
         cells as f64 * 16.0 / positions.max(1) as f64
     );
 }
+
