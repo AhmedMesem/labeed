@@ -124,6 +124,9 @@ fn value_of(key: &str) -> Option<&'static str> {
         "ORDERS" => "4",
         "SLOTSLOG" => "20",
         "CURVE" => "1",
+        // The gate that reads the recent record of the eleven weights, and the window it averages over.
+        "MIXGATE" => "1",
+        "MIXGATEWIN" => "64",
         "FFSTAT" => "1",
         "HEADOUT" => "",
         "SCHED" => "cos",
