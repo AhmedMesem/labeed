@@ -1846,6 +1846,45 @@ fn count_logprobs(stream: &[usize], orders: usize, alphabet: usize, mix: &Mix, l
             hist.remove(0);
         }
     }
+    // **The row with no successor in the stream, which is the row a run that speaks samples from.** Every write above is to
+    // `logits[at - 1]` for a symbol at `at` that the stream knows, so the last row is never touched - and `Voice::speak`
+    // reads `logits.last()` and nothing else, so the mix reached `forward` and stopped one position short of the reader.
+    // The context here is the whole history, the counts and the weights are the state the last position left, and the term
+    // is added the same way it is added above. **The price never reads this row:** `price` counts `0..len - 1` and the loss
+    // prices a position only when it has a successor, so no measured number moves and only the generation path sees it.
+    if n >= 1 && n - 1 < logits.len() && (mix.lambda != 0.0 || mix.alone) {
+        for order in 1..=orders {
+            if hist.len() < order {
+                context[order] = u64::MAX - order as u64;
+                continue;
+            }
+            let mut h = 0xcbf2_9ce4_8422_2325u64 ^ order as u64;
+            for &symbol in hist[hist.len() - order..].iter() {
+                h ^= symbol as u64 + 0x100;
+                h = h.wrapping_mul(0x1000_0000_01b3);
+            }
+            context[order] = h;
+        }
+        for order in 0..=orders {
+            totals[order] = counts[order].get(context[order]) as f64;
+        }
+        let norm: f64 = weights.iter().sum();
+        let row = n - 1;
+        for (a, slot) in logits[row].iter_mut().enumerate().take(alphabet) {
+            let mut p = 0.0f64;
+            for order in 0..=orders {
+                let seen = counts[order].get(context[order] ^ ((a as u64 + 1).wrapping_mul(COUNT_GOLD))) as f64;
+                let q = (seen + mix.alpha) / (totals[order] + mix.alpha * alphabet as f64);
+                p += weights[order] * q;
+            }
+            let p_mix = (p / norm).max(1e-12);
+            if mix.alone {
+                *slot = p_mix.ln();
+            } else {
+                *slot += mix.lambda * p_mix.ln();
+            }
+        }
+    }
     let held: Vec<usize> = counts.iter().map(|table| table.occupied()).collect();
     let sparse = held.iter().sum::<usize>() * 12;
     println!(
