@@ -95,7 +95,14 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 /// or only moved the same calls somewhere else. `CALLS=1` zeroes the counters before the price and prints them after it.
 static PRODUCT_CALLS: AtomicUsize = AtomicUsize::new(0);
 static PRODUCT_ROWS: AtomicUsize = AtomicUsize::new(0);
+/// **The two numbers a product's cost is made of besides its rows.** One call costs `rows * inn * out` multiply-adds, and
+/// `inn` is not one number in this tree - it is `d` for a projection and `ff` for the feed-forward - so an average `inn`
+/// with an average `out` is what lets a reader check the `macs per position` line against the shape it was read at.
+static PRODUCT_INN: AtomicUsize = AtomicUsize::new(0);
+static PRODUCT_OUT: AtomicUsize = AtomicUsize::new(0);
 static KERNEL_CALLS: AtomicUsize = AtomicUsize::new(0);
+/// **The multiply-adds themselves**, `rows * inn * out` added up over every product. This is the number the line prints as
+/// `macs per position`, and it is the one a `J` is built on.
 static WORK: AtomicUsize = AtomicUsize::new(0);
 
 /// **Whether the counters are being kept.** An `AtomicUsize` add in the middle of a twenty-long product is a cost the timed
@@ -112,6 +119,8 @@ fn note_product(rows: usize, inn: usize, out: usize) {
     }
     PRODUCT_CALLS.fetch_add(1, Ordering::Relaxed);
     PRODUCT_ROWS.fetch_add(rows, Ordering::Relaxed);
+    PRODUCT_INN.fetch_add(inn, Ordering::Relaxed);
+    PRODUCT_OUT.fetch_add(out, Ordering::Relaxed);
     KERNEL_CALLS.fetch_add(1, Ordering::Relaxed);
     WORK.fetch_add(rows.saturating_mul(inn).saturating_mul(out), Ordering::Relaxed);
 }
@@ -129,21 +138,28 @@ fn note_kernel(len: usize) {
 fn reset_calls() {
     PRODUCT_CALLS.store(0, Ordering::Relaxed);
     PRODUCT_ROWS.store(0, Ordering::Relaxed);
+    PRODUCT_INN.store(0, Ordering::Relaxed);
+    PRODUCT_OUT.store(0, Ordering::Relaxed);
     KERNEL_CALLS.store(0, Ordering::Relaxed);
     WORK.store(0, Ordering::Relaxed);
 }
 
 /// **What one position costs in calls.** The calls into the compute layer divided by the positions the price read, the rows
 /// each call was given, the products a position costs and the seconds it costs - the last one printed here and nowhere else.
-fn print_calls(positions: usize, seconds: f64) {
+fn print_calls(what: &str, positions: usize, seconds: f64) {
     let at = positions.max(1) as f64;
     let calls = PRODUCT_CALLS.load(Ordering::Relaxed);
     let rows = PRODUCT_ROWS.load(Ordering::Relaxed);
+    let inn = PRODUCT_INN.load(Ordering::Relaxed);
+    let out = PRODUCT_OUT.load(Ordering::Relaxed);
     let kernels = KERNEL_CALLS.load(Ordering::Relaxed);
     let work = WORK.load(Ordering::Relaxed);
+    let each = calls.max(1) as f64;
     println!(
-        "CALLS|positions {positions}|products {calls}|rows per product {:.3}|kernel calls {kernels}|calls per position {:.3}|products per position {:.0}|seconds per position {:.9}|the per-position work before and after the blocks|measured",
-        rows as f64 / calls.max(1) as f64,
+        "CALLS|{what}|positions {positions}|product calls {calls}|rows per call {:.3}|inn per call {:.3}|out per call {:.3}|kernel calls {kernels}|calls per position {:.3}|macs {work}|macs per position {:.0}|seconds per position {:.9}|one call costs rows * inn * out, macs is that added up over the run, and macs per position is macs over the positions|measured",
+        rows as f64 / each,
+        inn as f64 / each,
+        out as f64 / each,
         kernels as f64 / at,
         work as f64 / at,
         seconds / at
@@ -4153,7 +4169,17 @@ fn main() {
     }
     let (_bits, counted, mean, spread) = price_stats(&w, &eval_words, d, alphabet, max_len);
     if number("CALLS") > 0 {
-        print_calls(counted, price_began.elapsed().as_secs_f64());
+        print_calls("one eval pass", counted, price_began.elapsed().as_secs_f64());
+        // **A training step, and not the eval pass.** `J` is built on what a step costs, and a step is the forward, the
+        // gradient of every weight and the gradient of the input - `price_and_grads` and not `price_stats`. The slice is the
+        // first one the step loop would read, `WINDOW` words of it, so the number moves with `WINDOW` as it should.
+        let take = window.min(words.len());
+        if take > 0 {
+            reset_calls();
+            let step_began = std::time::Instant::now();
+            let (_, counted_step, _) = price_and_grads(&w, &words[..take], d, alphabet, max_len);
+            print_calls("one training step", counted_step, step_began.elapsed().as_secs_f64());
+        }
     }
     let live: usize = w.fields().iter().map(|field| field.len()).sum();
     // The dormant fields - the predictor and the channel - are in the file but not in the forward, so L is printed both
