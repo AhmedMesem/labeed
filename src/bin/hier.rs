@@ -631,7 +631,11 @@ impl Weights {
     fn fields(&self) -> Vec<&Vec<f64>> {
         vec![
             &self.embed.data, &self.lift.data, &self.pos.data, &self.wq1.data, &self.wk1.data, &self.wv1.data, &self.wo1.data, &self.wc.data,
-            &self.w1.data, &self.c1.data, &self.w2.data, &self.c2.data,
+            // **The second and third layer's own biases, in the list that is written and read.** They are sized zero unless
+            // `LAYERS` is above one, so the file at one layer is the same file it was; above one they were carried by the
+            // struct, counted by the packer and missing from the save, so the walk was written at one row width and read
+            // at another and the run panicked instead of saying so.
+            &self.w1.data, &self.c1.data, &self.w2.data, &self.c2.data, &self.w1b.data, &self.w2b.data, &self.c1b.data, &self.c2b.data,
             &self.wq2.data, &self.wk2.data, &self.wv2.data, &self.wo2.data, &self.head.data, &self.pred.data, &self.chan.data, &self.convq.data,
             &self.convk.data, &self.convv.data, &self.gate.data,
         ]
@@ -640,7 +644,8 @@ impl Weights {
     fn fields_mut(&mut self) -> Vec<&mut Vec<f64>> {
         vec![
             &mut self.embed.data, &mut self.lift.data, &mut self.pos.data, &mut self.wq1.data, &mut self.wk1.data, &mut self.wv1.data, &mut self.wo1.data, &mut self.wc.data,
-            &mut self.w1.data, &mut self.c1.data, &mut self.w2.data, &mut self.c2.data,
+            &mut self.w1.data, &mut self.c1.data, &mut self.w2.data, &mut self.c2.data, &mut self.w1b.data, &mut self.w2b.data,
+            &mut self.c1b.data, &mut self.c2b.data,
             &mut self.wq2.data, &mut self.wk2.data, &mut self.wv2.data, &mut self.wo2.data, &mut self.head.data, &mut self.pred.data, &mut self.chan.data,
             &mut self.convq.data, &mut self.convk.data, &mut self.convv.data, &mut self.gate.data,
         ]
