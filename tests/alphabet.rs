@@ -32,7 +32,7 @@ fn run(dir: &std::path::Path, text: &str, alphabet: Option<&std::path::Path>) ->
         .env("TRAIN_CHARS", "64")
         .env("EVAL_CHARS", "8");
     if let Some(path) = alphabet {
-        command.env("ALPHABET", path);
+        command.env("ALPHABET_FILE", path);
     }
     let out = command.output().expect("the binary runs");
     Run {
