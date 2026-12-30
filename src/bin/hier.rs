@@ -63,7 +63,7 @@ macro_rules! knobs {
 knobs! {
     "CHARMASK" => "0", "CORPUS" => "", "CUT" => "", "D" => "16", "EVAL" => "", "EVAL_AT" => "",
     "FOLD" => "0", "PLACEOFF" => "0", "CODEPLACE" => "0", "CODE5" => "0", "EVAL_CHARS" => "20000", "EVAL_OUT" => "", "FF" => "128", "FFSTAT" => "0", "GRADCHECK" => "", "GROUND_D" => "20", "INPUT" => "", "LAMBDA" => "0.0", "LOAD" => "",
-    "MAXLEN" => "36", "UNKNOWN" => "1", "JEPA" => "0", "JEPA_DIST" => "", "JEPA_SHUFFLE" => "0", "LYAP" => "", "RESUME" => "", "VOLUME" => "", "JEPA_RATIO" => "0.10", "WR" => "0", "DESTINY_T" => "0.01", "PAIRS" => "", "PERTURB" => "", "PERTURB_IN" => "", "ROWPROBE" => "", "GIT_COMMIT" => "", "QUANT" => "8", "QUANT_GRAN" => "",
+    "MAXLEN" => "36", "UNKNOWN" => "1", "JEPA" => "0", "JEPA_DIST" => "", "JEPA_SHUFFLE" => "0", "LYAP" => "", "RESUME" => "", "VOLUME" => "", "JEPA_RATIO" => "0.10", "WR" => "0", "DESTINY_T" => "0.01", "PAIRS" => "", "PERTURB" => "", "PERTURB_IN" => "", "ROWPROBE" => "", "GIT_COMMIT" => "", "ALPHA" => "0.15", "QUANT" => "8", "QUANT_GRAN" => "",
     "ALPHABET" => "", "QUANT_SCOPE" => "", "RATE" => "3e-4", "SAVE" => "", "SAY" => "", "SEED" => "11", "SOLVE" => "",
     "LOWRANK" => "", "PRUNE" => "", "BLOCK" => "16", "ALLOCS" => "", "HALLUC" => "", "CONF" => "", "ZEROS" => "", "BOOTS" => "0", "CALIB_CHARS" => "4000", "SOLVE_TARGET" => "", "SOLVE_WORDS" => "20000", "SCHED" => "", "SCHED_END" => "0.1", "TOTAL" => "0", "SPACEWORD" => "1", "SPAN" => "12", "STEPS" => "0", "TIE" => "0", "TIEAVG" => "",
     "HEADOUT" => "", "TOPN" => "0", "TRAIN_CHARS" => "4000000", "TRAIN_OUT" => "", "WINDOW" => "8", "TEMPERATURE" => "1.2", "BLOCKS" => "0",
@@ -1450,7 +1450,7 @@ fn forward_mixed(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len
     if mix_on && (lambda != 0.0 || number("CURVE") > 0) {
         let stream: Vec<usize> = words.iter().flat_map(|word| word.symbols.iter().copied()).collect();
         let mix = Mix {
-            alpha: 0.15,
+            alpha: real("ALPHA"),
             step: 0.02,
             slots_log: number("SLOTSLOG").max(10),
             lambda: lambda.abs(),
@@ -3488,6 +3488,9 @@ fn ground() -> (Weights, Vec<char>, usize) {
         match load_weights(&state_path, &mut w, symbols.len(), d, max_len) {
             Ok(()) => println!("LOAD|{state_path}|the walk read back|measured"),
             Err(reason) => {
+                // **On stdout as well as on stderr.** A harness that reads the run's output and not its error stream sees
+                // an empty run and no reason; a refusal is a result and it belongs on the line the run prints.
+                println!("LOAD|{state_path}|refused|{reason}|measured");
                 eprintln!("LOAD|{state_path}: {reason}");
                 std::process::exit(2);
             }
@@ -3508,7 +3511,7 @@ fn corpus_counts(symbols: &[char]) -> Counts {
     let alphabet = symbols.len();
     let codes: Vec<usize> = text.chars().map(|c| symbols.iter().position(|s| *s == c).unwrap_or(alphabet - 1)).collect();
     let orders = number("ORDERS").max(1);
-    let counts = Counts::build(&codes, orders, 0.15, number("SLOTSLOG").max(10), 0.02, alphabet);
+    let counts = Counts::build(&codes, orders, real("ALPHA"), number("SLOTSLOG").max(10), 0.02, alphabet);
     println!(
         "MIXLINE|MIX {}|orders {orders}|the table walked once from {path} over {} symbols|occupied {}|measured",
         real("MIX"),
@@ -3979,7 +3982,7 @@ fn halluc() {
     configs.push(("temp1.2repeat4repen1.2".to_string(), Draw { temperature: 1.2, repeat: 4, repen: 1.2, ..Draw::plain() }));
 
     let orders = number("ORDERS").max(1);
-    let counts = Counts::build(&train_codes, orders, 0.15, number("SLOTSLOG").max(10), 0.02, alphabet);
+    let counts = Counts::build(&train_codes, orders, real("ALPHA"), number("SLOTSLOG").max(10), 0.02, alphabet);
     println!(
         "MIXLINE|MIX {}|orders {orders}|the table walked once from {} over {} symbols|occupied {}|measured",
         real("MIX"),
