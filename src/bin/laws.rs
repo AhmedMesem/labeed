@@ -138,6 +138,25 @@ fn check_arithmetic(c: &[char]) -> (usize, Vec<(usize, String, f64, f64)>) {
             percent = true;
             e += 1;
         }
+        // A number followed by a prefixed unit (`6.888 pW`) is a scaled number and not a wrong one.
+        let mut t = e;
+        let mut ws = 0;
+        while t < c.len() && c[t].is_whitespace() && ws < 4 {
+            t += 1;
+            ws += 1;
+        }
+        let mut run = 0;
+        let mut first = ' ';
+        while t + run < c.len() && (c[t + run].is_ascii_alphabetic() || c[t + run] == 'µ') {
+            if run == 0 {
+                first = c[t + run];
+            }
+            run += 1;
+        }
+        if run >= 2 && matches!(first, 'p' | 'n' | 'u' | 'm' | 'k' | 'M' | 'G' | 'T') {
+            i = e;
+            continue;
+        }
         checked += 1;
         let mut value = if matches!(op, '*' | 'x' | '×') {
             a * b
@@ -185,6 +204,43 @@ fn header_of<'a>(lines: &'a [&'a str], i: usize) -> Option<&'a str> {
     if top < i { Some(lines[top]) } else { None }
 }
 
+/// What one table cell contributes to a sum: a unit or a word after the figure means no term,
+/// a parenthesised breakdown means the leading figure, and a cell of `+` terms means all of them.
+fn cell_terms(cell: &str) -> Vec<f64> {
+    let t: String = cell.replace(['*', '`', ' '], "");
+    if t.is_empty() {
+        return Vec::new();
+    }
+    let c: Vec<char> = t.chars().collect();
+    if let Some((v, end)) = scan_number(&c, 0)
+        && end < c.len()
+        && c[end] == '('
+    {
+        return vec![v];
+    }
+    if t.contains('+') {
+        let mut vals = Vec::new();
+        for part in t.split('+') {
+            if part.is_empty() {
+                continue;
+            }
+            let pc: Vec<char> = part.chars().collect();
+            match scan_number(&pc, 0) {
+                Some((v, _)) => vals.push(v),
+                None => return Vec::new(),
+            }
+        }
+        return vals;
+    }
+    if let Some((v, end)) = scan_number(&c, 0) {
+        let rest: String = c[end..].iter().collect();
+        if rest.is_empty() || rest.starts_with('(') {
+            return vec![v];
+        }
+    }
+    Vec::new()
+}
+
 fn check_sums(lines: &[&str]) -> (usize, Vec<(usize, String, f64, f64)>) {
     let mut checked = 0;
     let mut fails = Vec::new();
@@ -200,17 +256,19 @@ fn check_sums(lines: &[&str]) -> (usize, Vec<(usize, String, f64, f64)>) {
             continue;
         };
         let lower = header.to_ascii_lowercase();
-        let named = lower.contains("total") || lower.contains("sum") || header.split('|').any(|c| c.trim().trim_matches('`') == "J");
+        let named = lower.contains("total") || lower.contains("sum") || header.contains('J');
         if !named {
             continue;
         }
-        let Some(total) = first_number(last) else {
+        let last_terms = cell_terms(last);
+        if last_terms.len() != 1 {
             continue;
-        };
-        let terms: Vec<f64> = cells[1..cells.len() - 1]
-            .iter()
-            .filter_map(|c| first_number(c))
-            .collect();
+        }
+        let total = last_terms[0];
+        let mut terms: Vec<f64> = Vec::new();
+        for cell in &cells[1..cells.len() - 1] {
+            terms.extend(cell_terms(cell));
+        }
         if terms.len() < 2 {
             continue;
         }
@@ -499,6 +557,23 @@ mod tests {
         assert_eq!(checked, 1);
         assert_eq!(flags.len(), 1);
         assert_eq!(flags[0].0, 1);
+    }
+
+    #[test]
+    fn a_number_with_a_prefixed_unit_is_not_checked() {
+        let line = "**And one convention gives more than a time.** `2.4e9 * 2.87e-21 = 6.888 pW` a core at `2.4` GHz.";
+        let chars: Vec<char> = line.chars().collect();
+        let (checked, fails) = check_arithmetic(&chars);
+        assert_eq!(checked, 0);
+        assert!(fails.is_empty());
+    }
+
+    #[test]
+    fn a_cell_that_carries_a_unit_is_not_a_term() {
+        assert!(cell_terms("0.99 s").is_empty());
+        assert_eq!(cell_terms("`0.1084` (0.1060 + 0.0024)"), vec![0.1084]);
+        assert_eq!(cell_terms("0.1084 + 0.3307"), vec![0.1084, 0.3307]);
+        assert_eq!(cell_terms("**`1.9010`**"), vec![1.9010]);
     }
 
     #[test]
