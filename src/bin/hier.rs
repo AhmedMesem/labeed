@@ -1014,7 +1014,11 @@ fn row_times_block(w: &Field, x: &[f64], rows: usize, inn: usize, out: usize, y:
 /// the same two additions, so the block holds the rows the per-position call held.
 fn rows_of_block(w: &Weights, symbols: &[usize], d: usize, max_len: usize) -> Vec<f64> {
     let mut block = vec![0.0f64; symbols.len() * d];
-    if w.both || w.quad || w.turned {
+    // **The three switches of the row builder are on the same branch as the three of the input.** `row_of` is where
+    // `PLACEOFF`, `CODEPLACE` and `CODE5` are read, and this branch was taken only when `INPUT` named one of its three
+    // modes, so a run that set any of the other three fell through to the table's own rows and the key did nothing. The
+    // branch is the union now: a run with all six off takes the same fast path it took before.
+    if w.both || w.quad || w.turned || w.place_off || w.code_place || w.code5 {
         for (t, symbol) in symbols.iter().enumerate() {
             block[t * d..t * d + d].copy_from_slice(&row_of(w, *symbol, t, d, max_len, w.bound));
         }
@@ -3499,6 +3503,32 @@ fn ground() -> (Weights, Vec<char>, usize) {
         eprintln!("LOAD is not set: there is no walk to speak from");
         std::process::exit(2);
     }
+    // **The four switches the price reads, set where the walk is built.** `main()` sets them on its own `Weights` after the
+    // dispatch that returns to every command that speaks, so `talk`, `agent` and `destiny` ran with all four off: the point
+    // encoding, the place row, the rule's character and the five-bit code were never on in any run that spoke. The read is
+    // by value and not by existence, so `PLACEOFF=0` is off and the declared default means what it says.
+    w.turned = std::env::var("INPUT").map(|value| value == "point").unwrap_or(false);
+    w.quad = std::env::var("INPUT").map(|value| value == "quad").unwrap_or(false);
+    w.both = std::env::var("INPUT").map(|value| value == "both").unwrap_or(false);
+    w.place_off = std::env::var("PLACEOFF").map(|value| value != "0").unwrap_or(false);
+    w.code_place = std::env::var("CODEPLACE").map(|value| value != "0").unwrap_or(false);
+    w.code5 = std::env::var("CODE5").map(|value| value != "0").unwrap_or(false);
+    println!(
+        "POINT|input {}|placeoff {}|codeplace {}|code5 {}|bound {}|measured",
+        if w.turned {
+            "point"
+        } else if w.quad {
+            "quad"
+        } else if w.both {
+            "both"
+        } else {
+            "symbol"
+        },
+        w.place_off as u8,
+        w.code_place as u8,
+        w.code5 as u8,
+        w.bound
+    );
     (w, symbols, space)
 }
 
