@@ -408,7 +408,9 @@ fn main() {
     };
     let answer = answer(&change, n, c, rho, here);
     let verdict = judged(&change, &answer, here, given("WINDOW"));
-    let measured = if std::env::var("ASSUMED").is_ok() { "assumed" } else { "measured" };
+    // **A key set to `0` is off here too.** `ASSUMED=0` used to label the line `assumed`, which is the one thing a reader
+    // checks this word for: whether the floor was measured or assumed.
+    let measured = if rutrix::knobs::flag("ASSUMED") { "assumed" } else { "measured" };
     println!(
         "GATE|worst {:.2}|limit {:.2}|verdict {verdict}|dominant {}|floor {here:.4}|{measured}",
         answer.worst, answer.limit, answer.dominant

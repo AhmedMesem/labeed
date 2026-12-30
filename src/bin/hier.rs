@@ -81,7 +81,7 @@ fn number(name: &str) -> usize {
 /// build the whole hallucination pass, call `forward` over the whole text and hold 1.35 GB, and it said `0` while it did it.
 /// The declared default of every key read here is empty, so empty and `0` are both off and anything else is on.
 fn on(name: &str) -> bool {
-    std::env::var(name).map(|value| !value.is_empty() && value != "0").unwrap_or(false)
+    rutrix::knobs::flag(name)
 }
 
 /// **A real from the environment, or the value its declaration names**, on the same rule as `number`.

@@ -276,7 +276,7 @@ pub fn backoff_price(
         .ok()
         .and_then(|value| value.parse().ok())
         .unwrap_or(order);
-    let clean: Option<std::collections::HashSet<u64>> = if std::env::var("CLEAN").is_ok() {
+    let clean: Option<std::collections::HashSet<u64>> = if rutrix::knobs::flag("CLEAN") {
         let mut seen = std::collections::HashSet::new();
         if train.len() >= clean_order {
             for start in 0..=train.len() - clean_order {
