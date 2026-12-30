@@ -4378,3 +4378,29 @@ Mean **0.0144** bits a position, and every one of the five is positive. The best
 **What follows.** Adopted as a measurement key, `MIXFORGET=0` by default, with `u` fixed at the value the training text gave. The weight that wins moves with the text, 0.2 to 0.5, and that is the next axis to price.
 
 `ORIGIN: src/bin/hier.rs::count_logprobs, MIXFORGET/MIXRHO/MIXU.`
+
+## 153 - the weight learned as the stream goes: 0.0066 bits a position over five texts, at 32 bits
+
+**The design, written before the first number.** Six experts on six values of the forgetting weight, `u ∈ {0, 0.1, 0.2, 0.3, 0.5, 0.8}`. Each is its own distribution `p ∝ p_net · p_count^0.8 · p_forget^u`, the prediction is the weighted mixture of the six probabilities, and after each position the weights take the loss update and then the share update, which is the fixed-share rule: the loss update alone cannot recover an expert that was wrong for a while. Four pairs of (learning rate, share rate) were run side by side in the same pass: `(0.05, 1e-4)`, `(0.2, 1e-4)`, `(0.05, 1e-3)`, `(0.2, 1e-3)`.
+
+**Measured on the five texts**, 1,192,559 positions each, the same checkpoint and the same count path:
+
+| text | `u = 0.2` fixed | `u = 0.5` fixed | best fixed | **learned** | Δ against best fixed | Δ against 0.2 |
+| --- | --- | --- | --- | --- | --- | --- |
+| Moby Dick (`book_eval`) | 1.9487 | 1.9576 | 1.9487 | **1.9412** | 0.0075 | 0.0075 |
+| Anna Karenina | 1.7307 | 1.7325 | 1.7289 | **1.7236** | 0.0053 | 0.0071 |
+| War and Peace | 1.7782 | 1.7792 | 1.7762 | **1.7704** | 0.0058 | 0.0078 |
+| Wealth of Nations | 1.5054 | 1.4871 | 1.4871 | **1.4799** | 0.0072 | 0.0255 |
+| Descent of Man | 1.7416 | 1.7358 | 1.7358 | **1.7288** | 0.0070 | 0.0128 |
+
+Mean **0.0066** against the best fixed weight and **0.0121** against 0.2, and every one of the five is positive.
+
+**The learning rate is not a choice made after the result.** `(0.2, 1e-3)` is the best of the four on all five texts, and the two directions hold on all five: `α = 1e-3` beats `1e-4`, and `η = 0.2` beats `0.05`.
+
+**The gain is not the weight being right for the text.** It beats the best fixed weight even on the two texts whose own best weight is 0.5, so what it is buying is the movement with the position and not a better constant.
+
+**The cost.** `V_B` is eight numbers, the six weights and the two rates: **32 bits**. `T_B` is about 24 operations a position, six exponentials for the weights, six products for the mixture and six for the update, so `c·T_B` = 0.0005 bits a position at `c = 2.1e-5`. Against a gain of 0.0066 that is **13×**, and **J falls by about 7,300 bits** on a slice of 1.19M positions.
+
+**A different axis from the thirty-three numbers of entry 151.** That table chooses the weight on the count table, `λ`; this one chooses the weight on the forgetting table, `u`. They are two axes and not one, and putting them together is a third measurement, not an inference from these two.
+
+`ORIGIN: src/bin/hier.rs::count_logprobs, MIXONLINE/MIXETA/MIXALPHA.`

@@ -133,6 +133,10 @@ fn value_of(key: &str) -> Option<&'static str> {
         "MIXFORGET" => "1",
         "MIXRHO" => "0.999",
         "MIXU" => "0.2",
+        // The weight learned as the stream goes: the switch, the learning rate and the share rate.
+        "MIXONLINE" => "1",
+        "MIXETA" => "0.2",
+        "MIXALPHA" => "0.001",
         "FFSTAT" => "1",
         "HEADOUT" => "",
         "SCHED" => "cos",
