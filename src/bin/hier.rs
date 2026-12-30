@@ -1597,7 +1597,7 @@ fn count_logprobs(stream: &[usize], orders: usize, alphabet: usize, mix: &Mix, l
     if mix.curve {
         let priced = n.saturating_sub(1).max(1) as f64;
         let line: Vec<String> = curve_bits.iter().map(|b| format!("{:.4}", b / priced)).collect();
-        println!("CURVE|lambda 0..1 by 0.1|bits per position {}|measured", line.join(","));
+        println!("MIXCURVE|lambda 0..1 by 0.1|bits per position {}|measured", line.join(","));
         println!("ORACLE|geometric family|bits per position {:.4}|positions {}|measured", oracle / priced, n - 1);
     }
     bits / n.max(1) as f64
