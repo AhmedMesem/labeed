@@ -642,6 +642,48 @@ fn block_rows(lines: &[&str], from: &str, to: Option<&str>) -> Option<usize> {
     Some(bars.saturating_sub(1))
 }
 
+/// A number the file says it struck, and every other line that still carries it.
+fn check_struck(lines: &[&str]) -> Vec<(String, usize, Vec<usize>)> {
+    let mut struck: Vec<(String, usize)> = Vec::new();
+    for (i, line) in lines.iter().enumerate() {
+        let lower = line.to_ascii_lowercase();
+        if !(lower.contains("struck") || lower.contains("withdrawn")) {
+            continue;
+        }
+        let Some(at_word) = lower.find("struck").or_else(|| lower.find("withdrawn")) else {
+            continue;
+        };
+        let mut cursor = 0usize;
+        for token in line.split('`').skip(1).step_by(2) {
+            let here = line[cursor..].find(token).map(|k| cursor + k).unwrap_or(cursor);
+            cursor = here + token.len();
+            // Only the number the sentence is striking, and only a number long enough to be a figure.
+            let near = here.saturating_sub(60) <= at_word && at_word <= here + token.len() + 60;
+            if near && pure_number(token).is_some() && token.len() >= 6 {
+                struck.push((token.to_string(), i + 1));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for (num, at) in struck {
+        let mut elsewhere: Vec<usize> = Vec::new();
+        for (j, line) in lines.iter().enumerate() {
+            if j + 1 == at {
+                continue;
+            }
+            if line.contains(&format!("`{num}`")) {
+                elsewhere.push(j + 1);
+            }
+        }
+        if !elsewhere.is_empty() && elsewhere.len() <= 4 {
+            out.push((num, at, elsewhere));
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
 fn main() -> ExitCode {
     let mut args = env::args().skip(1);
     let Some(path) = args.next() else {
@@ -708,6 +750,13 @@ fn main() -> ExitCode {
     for (line, total, snippet) in &fails {
         println!("  line {line}: no subset of the line adds to J={total}  [{snippet}]");
         bad += 1;
+    }
+
+    let struck = check_struck(&lines);
+    println!("struck: {} number(s) still carried elsewhere (review)", struck.len());
+    for (num, at, elsewhere) in &struck {
+        let list: Vec<String> = elsewhere.iter().map(|l| format!("line {l}")).collect();
+        println!("  {num} struck at line {at}, still at {}", list.join(", "));
     }
 
     let names = check_names(&lines);
@@ -888,6 +937,25 @@ mod tests {
         assert_eq!(measured, 1);
         assert_eq!(tables, 1, "only the table with an origin column counts");
         assert_eq!(rows, 2, "its header is not a row");
+    }
+
+    /// A number struck in one section and still working in another: the defect that cost two rounds.
+    #[test]
+    fn a_struck_number_still_carried_elsewhere_is_listed() {
+        let text = "**`0.0827` is struck.**\n\nprose\n\n**and the ratio was `0.0827` here.**\n";
+        let lines: Vec<&str> = text.lines().collect();
+        let struck = check_struck(&lines);
+        assert_eq!(struck.len(), 1);
+        assert_eq!(struck[0].0, "0.0827");
+        assert_eq!(struck[0].1, 1);
+        assert_eq!(struck[0].2, vec![5]);
+    }
+
+    #[test]
+    fn a_number_that_is_not_struck_is_not_listed() {
+        let text = "**`0.0827` is the figure.**\n\n**and `0.0827` again.**\n";
+        let lines: Vec<&str> = text.lines().collect();
+        assert!(check_struck(&lines).is_empty());
     }
 
     #[test]
