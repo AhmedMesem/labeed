@@ -14,13 +14,9 @@ use std::path::Path;
 /// picked has nothing to measure, and a `const ASSUMED` that nothing reads is a list the compiler warns about; so the
 /// label is written here, once, with the file and the name. A constant added anywhere in the tree and named neither in
 /// its file's lists nor here fails the test below.
-const REGISTRY: [&str; 22] = [
-    "src/bin/coverage/mod.rs::BASE",
-    "src/bin/commits/mod.rs::LABELS",
-    "src/bin/eisen.rs::SLOTS",
-    "src/bin/eisen.rs::ROWS",
-    "src/bin/eisen.rs::SCALE",
-    "src/bin/eisen.rs::READ_SHIFT",
+const REGISTRY: [&str; 14] = [
+    "src/bin/coverage/main.rs::BASE",
+    "src/bin/commits/main.rs::LABELS",
     "src/compute.rs::HANDOFF",
     // The five names the five clocks are indexed by: a list of names, not a quantity the run reads.
     "src/compute.rs::SLOTS",
@@ -31,10 +27,6 @@ const REGISTRY: [&str; 22] = [
     "src/bin/hier.rs::COUNT_GOLD",
     "src/bin/hier.rs::KEPT_CONTEXT",
     "src/bin/hier.rs::SPAN",
-    "src/bin/state.rs::RATE",
-    "src/bin/state.rs::STEPS",
-    "src/bin/state.rs::SAMPLE",
-    "src/bin/state.rs::SMOOTH",
     // The count table's empty mark and its hash multiplier: a format and a spread, not a quantity a run reads.
     "src/bin/refmix.rs::EMPTY",
     "src/bin/refmix.rs::GOLD",

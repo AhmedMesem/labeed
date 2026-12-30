@@ -78,7 +78,7 @@ jobs:
             echo "no base commit to compare against, so there is no range to check"
             exit 0
           fi
-          RANGE="$BASE..$TIP" cargo run --locked --bin rutrix -- commits
+          RANGE="$BASE..$TIP" cargo run --locked --bin commits
 
       - name: a fresh clone builds every target
         run: cargo build --all-targets --locked
