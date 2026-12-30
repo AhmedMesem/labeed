@@ -4275,3 +4275,21 @@ Same file, same text, same block count, and the price nearly doubles. Nothing ab
 **What follows for every number in this log.** An old number stays as history: it records what a tree read. It is not a reference another tree can be compared against. When an arm is judged, the arm and its baseline are read on one tree, and the tree is named with the number - the commit, or the merge base, not only the seed and the step count.
 
 **The guarantee we do have, and the one we do not.** We do have it inside one run: both sides of a comparison read the same tree by construction, and that is why `ΔH` is the number a verdict rests on. We do not have it across runs on different trees. Two numbers from two trees can differ by more than an arm is worth, and nothing in the file tells a reader which cause they are looking at. So a cross-tree difference is not evidence about an arm until both sides are re-read on one tree; before that it is two readings of two models that happen to share a seed.
+
+## 148 - a distance merged into a word is closed by its own price
+
+**The rule.** `SPACEWORD` folds the space into the word that follows it: the word is cut at the space and the space is a character of it, so the number of words halves and the share of positions at which the word level is read halves with it. The saving is in `V` and it is counted before the arm is run: 10,308 cells do not move, `f` goes from 0.370 to 0.187, and the weights term falls by **0.0462** bits a position.
+
+**The example, measured.** Words `420,885` to `212,324`; `f` `0.370` to `0.187`; the cell count unchanged at `10,308`. The arm costs **+0.3766** bits per position, which is **8.1 times** the saving it was bought with. The verdict is a refusal, and it is the shape of refusal this log records: a saving in the price that costs more in `H` than it returns.
+
+**What follows.** The arm is closed here and not queued. A fold that changes where a word ends changes what the model can see, and the price of a word level read half as often is not a discount on a model that reads words worse.
+
+## 149 - a gain read at the end of a run is a reading of the overfitting
+
+**The rule.** Two numbers read at the end of a walk are not a comparison of two arms; they are a comparison of two arms at whatever point each of them stopped helping. A model that overfits has a best point before the end of its run, and an arm that regularises the walk will look better at the end than it is at the best point. So an arm is priced **at the optimum**, and where the optimum is not known, at three points on the curve with the curve reported.
+
+**The example, measured.** On one slice and one run: the training half falls from **2.3341** at 160,000 steps to **2.2918** at 400,000, while the held-out half rises from **2.4578** to **2.4932**. That is overfitting, not an optimiser that has not converged, and the baseline `2.4932` this log has quoted all night is **0.0354** above the best point measured.
+
+`ca4` read against it: **-0.0776** at 400,000 steps and **-0.0015** at 160,000 (`2.4563` against `2.4578`). 98 per cent of the arm's gain was resistance to the overfitting the baseline was carrying, and the arm's number at the optimum is inside the noise of the ground.
+
+**What follows for every number in this log.** A step count is part of a number, not context around it. A `ΔH` quoted without the point it was read at cannot be compared with another `ΔH`, and an arm whose gain shrinks by two orders of magnitude between two points on one run has not won anything at the point that matters.
