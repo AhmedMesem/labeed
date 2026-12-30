@@ -39,7 +39,7 @@ fn row_times_t_into(w: &[f64], dy: &[f64], inn: usize, out: usize, y: &mut [f64]
     matvec_t(&Floats(w), dy, 1, inn, out, y);
 }
 
-use rutrix::compute::{Bytes, Floats, matvec, matvec_t};
+use rutrix::compute::{Bytes, Floats, Six, matvec, matvec_t};
 /// **The keys this run reads, written once.** A key is declared with the value it falls back to, and that declaration is
 /// the registration: the table is built from the same line that names the default, so a key cannot be added to the run and
 /// left out of the list, and `number` or `real` meeting an undeclared key stops instead of reading a fallback nobody wrote
@@ -510,8 +510,25 @@ struct Field {
 /// quantizer cut the field into except where the quantizer used one scale for the whole field.
 struct Packed {
     q: Vec<i8>,
+    /// **The same levels four to three bytes** when the cell is six bits wide: `q` holds them a byte each, which is the
+    /// width the eight-bit walk uses, and `six` holds them packed, which is the width a six-bit walk pays for.
+    six: Vec<u8>,
     scale: Vec<f64>,
     inn: usize,
+}
+
+/// **Four levels in three bytes.** A six-bit level is `level + 32` in `0..63`, and four of them are twenty-four bits:
+/// `b0 = u0<<2 | u1>>4`, `b1 = (u1&15)<<4 | u2>>2`, `b2 = (u2&3)<<6 | u3`.
+fn packed_six(levels: &[i8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(levels.len() * 3 / 4 + 3);
+    for group in levels.chunks(4) {
+        let u = |at: usize| group.get(at).map_or(32u8, |value| (*value as i32 + 32) as u8);
+        let (a, b, c, d) = (u(0), u(1), u(2), u(3));
+        out.push((a << 2) | (b >> 4));
+        out.push(((b & 15) << 4) | (c >> 2));
+        out.push(((c & 3) << 6) | d);
+    }
+    out
 }
 
 impl Field {
@@ -621,7 +638,8 @@ impl Weights {
         for field in self.fields_ref() {
             if let Some(packed) = &field.packed {
                 fields += 1;
-                bytes += packed.q.len() + packed.scale.len() * 8;
+                bytes += if packed.six.is_empty() { packed.q.len() } else { packed.six.len() };
+                bytes += packed.scale.len() * 8;
                 floats += field.data.len() * 8;
             }
         }
@@ -905,7 +923,8 @@ fn quantize(field: &mut Field, steps: f64, width: usize, inn: usize, pack: bool)
     for (row, slot) in scale.iter_mut().enumerate() {
         *slot = chunk_scale.get(row * inn / width).copied().unwrap_or(0.0);
     }
-    field.packed = Some(Packed { q, scale, inn });
+    let six = if steps <= 31.0 { packed_six(&q) } else { Vec::new() };
+    field.packed = Some(Packed { q, six, scale, inn });
 }
 
 /// **A product over a whole block of positions.** `row_times` was one position against one matrix; this is every position of
@@ -914,6 +933,17 @@ fn quantize(field: &mut Field, steps: f64, width: usize, inn: usize, pack: bool)
 fn row_times_block(w: &Field, x: &[f64], rows: usize, inn: usize, out: usize, y: &mut [f64]) {
     note_product(rows, inn, out);
     match &w.packed {
+        // **A six-bit walk reads its cells packed.** The levels are the quantizer's own integers, so the number taken back
+        // out is the number the field holds and the bytes it moves are three for four cells.
+        Some(packed) if !packed.six.is_empty() => matvec(
+            &Six { cells: &packed.six, scale: &packed.scale, inn: packed.inn },
+            x,
+            rows,
+            inn,
+            out,
+            y,
+            None,
+        ),
         Some(packed) => matvec(
             &Bytes { q: &packed.q, scale: &packed.scale, inn: packed.inn },
             x,
@@ -4039,7 +4069,14 @@ fn main() {
     // different claims about the same bits, so the line says which one it is: the fields that carry a byte form, and the
     // width they are read at.
     let (packed_fields, _, _) = w.packed_size();
-    let cells = if packed_fields > 0 { "8 bits" } else { "8 bytes" };
+    let width = if packed_fields == 0 {
+        64
+    } else if w.fields_ref().iter().any(|field| field.packed.as_ref().is_some_and(|p| !p.six.is_empty())) {
+        6
+    } else {
+        8
+    };
+    let cells = if width == 64 { "8 bytes".to_string() } else { format!("{width} bits") };
     println!(
         "HIERPRICE|bits per symbol {:.4}|spread {spread:.4}|points {counted}|positions {counted}|cells {cells} in {packed_fields} fields|seconds {:.3}|the price after the walk|measured",
         mean,
