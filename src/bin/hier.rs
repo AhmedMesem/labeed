@@ -4112,10 +4112,18 @@ fn main() {
             error * std::f64::consts::SQRT_2
         );
     }
+    // **The bits a cell costs, taken from the store and not assumed.** A six-bit walk holds six bits a cell, so `8V` was
+    // counting a byte for a cell the walk does not pay a byte for; the width comes from the packed form and the line prints
+    // the number the store is actually charged.
+    let cell_bits = if w.fields_ref().iter().any(|field| field.packed.as_ref().is_some_and(|p| !p.six.is_empty())) {
+        6
+    } else {
+        8
+    };
     println!(
-        "LOSS|H {mean:.4}|N {counted}|V {live}|V active {active}|8V {}|8V active {}|L {:.1} bits|L active {:.1} bits|L per position {:.4}|L active per position {:.4}|measured",
-        8 * live,
-        8 * active,
+        "LOSS|H {mean:.4}|N {counted}|V {live}|V active {active}|{cell_bits}V {}|{cell_bits}V active {}|L {:.1} bits|L active {:.1} bits|L per position {:.4}|L active per position {:.4}|measured",
+        cell_bits * live,
+        cell_bits * active,
         mean * counted as f64 + 8.0 * live as f64,
         mean * counted as f64 + 8.0 * active as f64,
         mean + 8.0 * live as f64 / counted.max(1) as f64,
