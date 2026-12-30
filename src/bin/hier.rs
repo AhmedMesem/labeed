@@ -949,11 +949,10 @@ fn quantize(field: &mut Field, steps: f64, width: usize, inn: usize, pack: bool)
         field.packed = None;
         return;
     }
-    let rows = field.data.len() / inn;
-    let mut scale = vec![0.0f64; rows];
-    for (row, slot) in scale.iter_mut().enumerate() {
-        *slot = chunk_scale.get(row * inn / width).copied().unwrap_or(0.0);
-    }
+    // **One step a group, and the reader takes the group of the cell it is on.** The list is the quantizer's own, so a
+    // product row that spans more than one group reads each cell with the step that cell was snapped to; when a row is a
+    // group the two lists are the same list and the read is the read it always was.
+    let scale = chunk_scale;
     let six = if steps <= 31.0 { packed_six(&q) } else { Vec::new() };
     field.packed = Some(Packed { q, six, width, scale, inn });
 }
@@ -3905,8 +3904,7 @@ fn main() {
             // group, so a group that is not a row would hand a row of the product the wrong step; `w1` is cut into `ff` and
             // read `d` at a time and stays floats, and a field quantized as one group has one step for every row.
             let inn = packed_inn(index, d, hidden);
-            let aligned = width == 0 || width == inn;
-            quantize(field, steps, width, inn, aligned && PACKED_FIELDS.contains(&index));
+            quantize(field, steps, width, inn, PACKED_FIELDS.contains(&index));
         }
         {
             let (fields, values, scales, _) = w.packed_size();

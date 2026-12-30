@@ -469,20 +469,20 @@ fn widened(q: i8, scale: f64) -> f64 {
 /// **`Bytes::dot` without the lanes, in the order the lanes add**: the four-wide body fills four partial sums, the total is
 /// `(0 + 1) + (2 + 3)`, and the bytes the body could not take four at a time are widened and added to that total one by one.
 /// The tail used to go into the lanes instead, which is the same different association `scalar_dot` had.
-fn scalar_bytes_dot(q: &[i8], scale: f64, x: &[f64]) -> f64 {
+fn scalar_bytes_dot(q: &[i8], scales: &[f64], base: usize, width: usize, x: &[f64]) -> f64 {
     let n = q.len().min(x.len());
     let mut p = [0.0f64; 4];
     let mut i = 0;
     while i + 4 <= n {
-        p[0] += widened(q[i], scale) * x[i];
-        p[1] += widened(q[i + 1], scale) * x[i + 1];
-        p[2] += widened(q[i + 2], scale) * x[i + 2];
-        p[3] += widened(q[i + 3], scale) * x[i + 3];
+        p[0] += widened(q[i], scales[(base + i) / width]) * x[i];
+        p[1] += widened(q[i + 1], scales[(base + i + 1) / width]) * x[i + 1];
+        p[2] += widened(q[i + 2], scales[(base + i + 2) / width]) * x[i + 2];
+        p[3] += widened(q[i + 3], scales[(base + i + 3) / width]) * x[i + 3];
         i += 4;
     }
     let mut total = (p[0] + p[1]) + (p[2] + p[3]);
     while i < n {
-        total += widened(q[i], scale) * x[i];
+        total += widened(q[i], scales[(base + i) / width]) * x[i];
         i += 1;
     }
     total
@@ -491,14 +491,16 @@ fn scalar_bytes_dot(q: &[i8], scale: f64, x: &[f64]) -> f64 {
 impl Repr for Bytes<'_> {
     fn dot(&self, row: usize, inn: usize, x: &[f64]) -> f64 {
         let q = &self.q[row * inn..row * inn + inn];
-        let same = self.width == inn;
-        let scale = self.scale[row];
+        // **The one-scale-a-row kernel is the read only when a row is a group.** A row that spans groups has no single
+        // scale to hand it, so it takes the cell-by-cell read below, which looks each cell own group up.
         #[cfg(target_arch = "x86_64")]
-        if same && avx2() {
-            // SAFETY: `avx2()` answered that this machine has the instruction set, and `q` is one row of `inn` bytes.
-            return unsafe { avx2_bytes_dot(q, scale, x) };
+        if self.width == inn && avx2() {
+            // SAFETY: `avx2()` answered that the machine has the instruction set, and `q` is one row of `inn` bytes.
+            return unsafe { avx2_bytes_dot(q, self.scale[row], x) };
         }
-        scalar_bytes_dot(q, scale, x)
+        // **A row that crosses a group boundary takes each cell's own group scale**, which is the scale the quantizer wrote
+        // that cell with. One scale for the whole row is only right when the row is a group.
+        scalar_bytes_dot(q, self.scale, row * inn, self.width, x)
     }
 
     fn dots4(&self, rows: [usize; 4], inn: usize, x: &[f64], out: &mut [f64; 4]) {
@@ -530,7 +532,9 @@ impl Repr for Bytes<'_> {
         // `inn` and reads at another reads the wrong rows without ever leaving the array.
         debug_assert_eq!(self.inn, inn, "the byte arm was packed at one row width and is read at another");
         #[cfg(target_arch = "x86_64")]
-        if avx2() {
+        // **A row that spans more than one group cannot take the four-row kernel**, which widens a whole row by one scale;
+        // it goes back through the row-by-row read, which takes each cell's own group.
+        if self.width == inn && avx2() {
             // SAFETY: the caller's promise, which is this method's: every row ends inside `self.q`, `x` holds a row, and
             // `self.scale` holds the scale of every row in `rows` - it is one an output row, built beside `q` in `pack`.
             unsafe {
@@ -1183,7 +1187,7 @@ mod tests {
             // SAFETY: `avx2()` answered that the lanes are on this machine, and `q` and `x` are both `n` long.
             let lane_bytes = unsafe { avx2_bytes_dot(&q, scale, &x) };
             assert_eq!(
-                scalar_bytes_dot(&q, scale, &x).to_bits(),
+                scalar_bytes_dot(&q, &vec![scale; n], 0, 1, &x).to_bits(),
                 lane_bytes.to_bits(),
                 "the plain byte loops and the lanes at width {n}"
             );
@@ -1236,9 +1240,46 @@ mod tests {
         let lane_bytes = unsafe { avx2_bytes_dot(&q, scale, &xb) };
         assert_ne!(lane_bytes, 0.0, "the tail survives the lanes being combined first");
         assert_eq!(
-            scalar_bytes_dot(&q, scale, &xb).to_bits(),
+            scalar_bytes_dot(&q, &vec![scale; n], 0, 1, &xb).to_bits(),
             lane_bytes.to_bits(),
             "the plain byte loops put the tail in the same place as the lanes"
         );
+    }
+
+    /// **A row that spans more than one group reads each cell with that cell's own group step.** The quantizer cuts a field
+    /// into groups of `width` numbers and snaps every cell with its group's step; the product reads the field in rows of
+    /// `inn`, which need not be the group. When the two are not the same, a row straddles a boundary, and reading the whole
+    /// row with one step hands the cells past the boundary another group's number. This test is that row: `width` 8 into
+    /// rows of 3, so every row but the first crosses, and the byte read has to be the float read of the same cells.
+    #[test]
+    fn a_row_that_spans_groups_reads_each_cell_with_its_own_step() {
+        use super::{Bytes, Floats, Repr};
+        let cells = 24usize;
+        let width = 8usize;
+        let inn = 3usize;
+        let q: Vec<i8> = (0..cells).map(|i| ((i as i32 * 37) % 251 - 125) as i8).collect();
+        // One step a group, deliberately unequal, so a row read with the wrong step lands on another number.
+        let scale: Vec<f64> = (0..cells / width).map(|g| 0.001 * (g as f64 + 1.0)).collect();
+        let floats: Vec<f64> = (0..cells).map(|i| f64::from(q[i]) * scale[i / width]).collect();
+        let x: Vec<f64> = (0..inn).map(|i| (i as f64 + 1.0) / 5.0).collect();
+        let bytes = Bytes { q: &q, scale: &scale, inn, width };
+        let plain = Floats(&floats);
+        for row in 0..cells / inn {
+            assert_eq!(
+                bytes.dot(row, inn, &x).to_bits(),
+                plain.dot(row, inn, &x).to_bits(),
+                "row {row} of a field cut into groups of {width} and read {inn} at a time"
+            );
+        }
+        let mut four = [0.0f64; 4];
+        let rows = [0usize, 2, 5, 7];
+        bytes.dots4(rows, inn, &x, &mut four);
+        for (j, row) in rows.iter().enumerate() {
+            assert_eq!(
+                four[j].to_bits(),
+                plain.dot(*row, inn, &x).to_bits(),
+                "row {row} read beside three others"
+            );
+        }
     }
 }
