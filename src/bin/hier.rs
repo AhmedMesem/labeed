@@ -67,7 +67,7 @@ knobs! {
     "ALPHABET" => "", "QUANT_SCOPE" => "", "RATE" => "3e-4", "SAVE" => "", "SAY" => "", "SEED" => "11", "SOLVE" => "",
     "LOWRANK" => "", "PRUNE" => "", "BLOCK" => "16", "ALLOCS" => "", "HALLUC" => "", "CONF" => "", "ZEROS" => "", "BOOTS" => "0", "CALIB_CHARS" => "4000", "SOLVE_TARGET" => "", "SOLVE_WORDS" => "20000", "SCHED" => "", "SCHED_END" => "0.1", "TOTAL" => "0", "SPACEWORD" => "0", "SPAN" => "12", "STEPS" => "0", "TIE" => "0", "TIEAVG" => "",
     "HEADOUT" => "", "TOPN" => "0", "TRAIN_CHARS" => "4000000", "TRAIN_OUT" => "", "WINDOW" => "8", "TEMPERATURE" => "1.2", "BLOCKS" => "0",
-    "SHARE" => "0", "CONV" => "0", "GATE" => "0", "LEAK" => "0", "CALLS" => "0", "SENS" => "0", "HISTO" => "0", "BATCH" => "1", "AGREE" => "0",
+    "SHARE" => "0", "CONV" => "0", "GATE" => "0", "LEAK" => "0", "CALLS" => "0", "SENS" => "0", "HISTO" => "0", "SHAPE" => "0", "BATCH" => "1", "AGREE" => "0",
     "MIX" => "0.8", "ORDERS" => "4", "SLOTSLOG" => "20", "CURVE" => "0",
 }
 
@@ -4519,6 +4519,37 @@ fn main() {
             "SENS|top over bottom {:.2}|the fields ranked by how hard they are pulled|measured",
             if low > 0.0 { top / low } else { f64::INFINITY }
         );
+    }
+    if number("SHAPE") > 0 {
+        // **The shape of each field on its own.** A length in `L = log2(k*sigma/delta)` is a price of the shape the numbers
+        // are assumed to have: 4.133 for a normal, 2.332 for a Laplace. One `k` for the whole model is only right if the
+        // fields have one shape, and the fields differ in size and in what trains them, so each is measured apart.
+        // The limits were written down before the first number came out: 2.5 to 4.0 reads as a normal, above 5.0 as a
+        // Laplace, and between 4.0 and 5.0 is not read at all.
+        let names = [
+            "embed", "lift", "pos", "wq1", "wk1", "wv1", "wo1", "wc", "w1", "c1", "w2", "c2", "wq2", "wk2", "wv2",
+            "wo2", "head", "pred", "chan", "convq", "convk", "convv", "gate",
+        ];
+        for (index, field) in w.fields_ref().iter().enumerate() {
+            let values = &field.data;
+            let n = values.len();
+            if n < 4 {
+                continue;
+            }
+            let nf = n as f64;
+            let mean = values.iter().sum::<f64>() / nf;
+            let var = values.iter().map(|v| (v - mean) * (v - mean)).sum::<f64>() / nf;
+            let sd = var.sqrt();
+            if sd <= 0.0 {
+                println!("SHAPE|{}|cells {n}|flat|measured", names.get(index).copied().unwrap_or("?"));
+                continue;
+            }
+            let m4 = values.iter().map(|v| ((v - mean) / sd).powi(4)).sum::<f64>() / nf;
+            println!(
+                "SHAPE|{}|cells {n}|mean {mean:.6e}|sd {sd:.6e}|kurtosis {m4:.4}|measured",
+                names.get(index).copied().unwrap_or("?")
+            );
+        }
     }
     if number("HISTO") > 0 {
         let (weights, rows, pi, entropy, per_row, one_sigma, _) = histogram(&w, d, number("FF").max(1));
