@@ -67,7 +67,7 @@ knobs! {
     "ALPHABET" => "", "QUANT_SCOPE" => "", "RATE" => "3e-4", "SAVE" => "", "SAY" => "", "SEED" => "11", "SOLVE" => "",
     "LOWRANK" => "", "PRUNE" => "", "BLOCK" => "16", "ALLOCS" => "", "HALLUC" => "", "CONF" => "", "ZEROS" => "", "BOOTS" => "0", "CALIB_CHARS" => "4000", "SOLVE_TARGET" => "", "SOLVE_WORDS" => "20000", "SPAN" => "12", "STEPS" => "0", "TIE" => "0", "TIEAVG" => "",
     "TOPN" => "0", "TRAIN_CHARS" => "4000000", "TRAIN_OUT" => "", "WINDOW" => "8", "TEMPERATURE" => "1.2", "BLOCKS" => "0",
-    "SHARE" => "0", "CONV" => "0", "GATE" => "0", "LEAK" => "0", "CALLS" => "0", "HISTO" => "0", "BATCH" => "1", "AGREE" => "0",
+    "SHARE" => "0", "CONV" => "0", "GATE" => "0", "LEAK" => "0", "CALLS" => "0", "SENS" => "0", "HISTO" => "0", "BATCH" => "1", "AGREE" => "0",
 }
 
 /// **A count from the environment, or the value its declaration names.**
@@ -4142,6 +4142,40 @@ fn main() {
         println!(
             "AGREE|price_stats {each_stats:.9}|price_and_grads {each_grads:.9}|difference per position {:.3e}|positions {counted_stats} {counted_grads}|the two passes on the same words|measured",
             (each_stats - each_grads).abs()
+        );
+    }
+    if number("SENS") > 0 {
+        // **What each field is being asked to do.** The gradient of the price with respect to a field, averaged over its
+        // cells, is how hard that field is being pulled at the walk it is at: a field nobody pulls at is a field a level can
+        // be taken from. The slice is short because the pass builds every gradient.
+        let short: Vec<Word> = eval_words[..eval_words.len().min(64)].to_vec();
+        let (_, _, grads) = price_and_grads(&w, &short, d, alphabet, max_len);
+        let mut means: Vec<(usize, f64)> = grads
+            .fields()
+            .iter()
+            .enumerate()
+            .map(|(index, field)| {
+                let total: f64 = field.iter().map(|value| value.abs()).sum();
+                (index, total / field.len().max(1) as f64)
+            })
+            .collect();
+        let named = [
+            "embed", "lift", "pos", "wq1", "wk1", "wv1", "wo1", "wc", "w1", "c1", "w2", "c2", "wq2", "wk2", "wv2",
+            "wo2", "head", "pred", "chan", "convq", "convk", "convv", "gate",
+        ];
+        means.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        let top = means.first().map(|pair| pair.1).unwrap_or(0.0);
+        let low = means.last().map(|pair| pair.1).unwrap_or(0.0);
+        for (index, value) in &means {
+            println!(
+                "SENS|{}|mean absolute gradient {value:.9}|over the top {:.2}|measured",
+                named.get(*index).copied().unwrap_or("?"),
+                if *value > 0.0 { top / *value } else { f64::INFINITY }
+            );
+        }
+        println!(
+            "SENS|top over bottom {:.2}|the fields ranked by how hard they are pulled|measured",
+            if low > 0.0 { top / low } else { f64::INFINITY }
         );
     }
     if number("HISTO") > 0 {
