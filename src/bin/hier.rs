@@ -3055,6 +3055,16 @@ fn load_weights(path: &str, w: &mut Weights, alphabet: usize, d: usize, max_len:
     if legacy {
         println!("LOAD|legacy|{path}|no header");
     }
+    // **The length the file is, beside the length the header claims.** The check above refuses a file that is neither the
+    // shape's length nor the legacy one, but a file that is the right length for a shape built at a different `FF` passes
+    // that check and is read across shapes. Printing both numbers is what makes the third answer - the bytes on disk -
+    // comparable to them without reading this function.
+    println!(
+        "LOADSIZE|fields {}|values {}|expected {expected_len}|actual {}|measured",
+        w.fields().len(),
+        w.fields().iter().map(|field| field.len()).sum::<usize>(),
+        bytes.len()
+    );
     let mut at = 24usize;
     // **A field added after a file was written reads as zeros.** The channel and the predictor are at the end of the list, so
     // a walk saved before they existed is the same walk with those two at zero - which is what the run they came from had.
@@ -4528,9 +4538,12 @@ fn main() {
     );
     w.turned = std::env::var("INPUT").map(|v| v == "point").unwrap_or(false);    w.quad = std::env::var("INPUT").map(|v| v == "quad").unwrap_or(false);
     w.both = std::env::var("INPUT").map(|v| v == "both").unwrap_or(false);
-    w.place_off = std::env::var("PLACEOFF").is_ok();
-    w.code_place = std::env::var("CODEPLACE").is_ok();
-    w.code5 = std::env::var("CODE5").is_ok();
+    // **The same three switches, read the same way the speaking path reads them.** `is_ok()` is a read by existence, so
+    // `PLACEOFF=0` turned the switch on here and off in `ground()`: one key, two meanings, and the mode line said on in
+    // both. A switch is read by value or it is not a switch.
+    w.place_off = std::env::var("PLACEOFF").map(|value| value != "0").unwrap_or(false);
+    w.code_place = std::env::var("CODEPLACE").map(|value| value != "0").unwrap_or(false);
+    w.code5 = std::env::var("CODE5").map(|value| value != "0").unwrap_or(false);
     w.bound = {
         let area = alphabet as f64 * 3f64.sqrt() / 2.0;
         let radius = (area / std::f64::consts::PI).sqrt();
@@ -4906,6 +4919,24 @@ fn main() {
             cut / counted.max(1) as f64
         );
     }
+    // **The store, printed on every run and not only on a quantized one.** `V` here is the sum of the fields' own lengths,
+    // which is the number `CONFIG` prints and the number `LOADSIZE` writes into the file. A field the struct carries and
+    // the packer does not count used to be a contradiction three lines apart with no line to see it on: `PACK` said
+    // `fields 9` where the file carried 23, and the difference was a panic at a second layer and a `V` that never grew.
+    let pack = |w: &Weights| {
+        let (packed_fields, values, scales, _) = w.packed_size();
+        let packed_cells: usize = w.fields_ref().iter().filter(|f| f.packed.is_some()).map(|f| f.data.len()).sum();
+        let loose_cells: usize = w.fields_ref().iter().filter(|f| f.packed.is_none()).map(|f| f.data.len()).sum();
+        println!(
+            "PACK|fields {}|packed fields {packed_fields}|V {}|packed cells {packed_cells}|values {values} bytes|scales {scales} bytes|packed store {} bytes|loose cells {loose_cells}|loose {} bytes|whole store {} bytes|a scale a row at eight bytes|measured",
+            w.fields_ref().len(),
+            packed_cells + loose_cells,
+            values + scales,
+            loose_cells * 8,
+            values + scales + loose_cells * 8
+        );
+    };
+    pack(&w);
     if number("QUANT") > 0 && number("STEPS") == 0 {
         let bits: u32 = number("QUANT") as u32;
         let per_row = std::env::var("QUANT_GRAN").map(|v| v == "row").unwrap_or(true);
@@ -4932,17 +4963,7 @@ fn main() {
             let inn = packed_inn(index, d, hidden);
             quantize(field, steps, width, inn, PACKED_FIELDS.contains(&index));
         }
-        {
-            let (fields, values, scales, _) = w.packed_size();
-            let packed_cells: usize = w.fields_ref().iter().filter(|f| f.packed.is_some()).map(|f| f.data.len()).sum();
-            let loose_cells: usize = w.fields_ref().iter().filter(|f| f.packed.is_none()).map(|f| f.data.len()).sum();
-            println!(
-                "PACK|fields {fields}|packed cells {packed_cells}|values {values} bytes|scales {scales} bytes|packed store {} bytes|loose cells {loose_cells}|loose {} bytes|whole store {} bytes|a scale a row at eight bytes|measured",
-                values + scales,
-                loose_cells * 8,
-                values + scales + loose_cells * 8
-            );
-        }
+        pack(&w);
         let (quantized, counted) = price(&w, &eval_words, d, alphabet, max_len);
         println!(
             "QUANT|bits {bits}|gran {}|scope {scope}|bits per symbol {:.4}|positions {counted}|measured",
