@@ -129,6 +129,10 @@ fn value_of(key: &str) -> Option<&'static str> {
         "MIXGATEWIN" => "64",
         // The table a learned gate is read from: eleven weights, or thirty-three when it is crossed with an edge.
         "MIXTABLE" => "0.8,0.8,0.8,0.8,0.8,0.8,0.8,0.8,0.8,0.8,0.8",
+        // The expert that forgets: the switch, the decay it is set with, and the weight it is mixed at.
+        "MIXFORGET" => "1",
+        "MIXRHO" => "0.999",
+        "MIXU" => "0.2",
         "FFSTAT" => "1",
         "HEADOUT" => "",
         "SCHED" => "cos",
