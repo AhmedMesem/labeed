@@ -5,7 +5,7 @@
 //! The inputs are made here and not read from a file, so the suite needs nothing on disk and no environment.
 
 use rutrix::compute::{
-    Bytes, Floats, NormGrads, NormStep, Repr, axpy, dot, matvec, matvec_t, norm_backward, norm_forward, outer_add, pieces_of,
+    Bytes, Floats, Six, NormGrads, NormStep, Repr, axpy, dot, matvec, matvec_t, norm_backward, norm_forward, outer_add, pieces_of,
     softmax,
 };
 
@@ -438,4 +438,53 @@ fn the_four_row_read_is_the_single_read_at_every_width() {
             );
         }
     }
+}
+
+#[test]
+fn a_six_bit_arm_reads_the_levels_the_quantizer_wrote() {
+    // Four levels to three bytes is a packing and not an arithmetic: the number read back has to be the number the field
+    // holds, so the arm is compared with the float arm on the field a six-bit quantizer writes, as bits.
+    let rows = 8usize;
+    let inn = 20usize;
+    let w = sparks(rows * inn, 89);
+    let x = sparks(inn, 97);
+    let steps = 31.0f64;
+    let mut levels = vec![0i8; rows * inn];
+    let mut scale = vec![0.0f64; rows];
+    let mut back = vec![0.0f64; rows * inn];
+    for row in 0..rows {
+        let high = w[row * inn..row * inn + inn].iter().fold(0.0f64, |most, value| most.max(value.abs()));
+        let step = high / steps;
+        scale[row] = step;
+        for k in 0..inn {
+            let level = (w[row * inn + k] / step).round().clamp(-steps, steps);
+            levels[row * inn + k] = level as i8;
+            back[row * inn + k] = level * step;
+        }
+    }
+    let mut cells = Vec::new();
+    for group in levels.chunks(4) {
+        let u = |at: usize| group.get(at).map_or(32u8, |value| (*value as i32 + 32) as u8);
+        let (a, b, c, d) = (u(0), u(1), u(2), u(3));
+        cells.push((a << 2) | (b >> 4));
+        cells.push(((b & 15) << 4) | (c >> 2));
+        cells.push(((c & 3) << 6) | d);
+    }
+    let floats = Floats(&back);
+    let six = Six { cells: &cells, scale: &scale, inn };
+    for row in 0..rows {
+        assert_eq!(
+            six.dot(row, inn, &x).to_bits(),
+            floats.dot(row, inn, &x).to_bits(),
+            "row {row} is not the number the float arm holds"
+        );
+    }
+    let mut yb = vec![0.25f64; inn];
+    let mut yf = vec![0.25f64; inn];
+    six.axpy(3, inn, 0.7, &mut yb);
+    floats.axpy(3, inn, 0.7, &mut yf);
+    for k in 0..inn {
+        assert_eq!(yb[k].to_bits(), yf[k].to_bits(), "axpy column {k} moved");
+    }
+    assert_eq!(cells.len(), rows * inn * 3 / 4, "four levels are three bytes");
 }
