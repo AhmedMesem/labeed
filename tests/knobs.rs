@@ -117,6 +117,11 @@ fn value_of(key: &str) -> Option<&'static str> {
         "HISTO" => "1",
         "BATCH" => "4",
         "AGREE" => "1",
+        // The count mixed into the logit: a weight, four orders, a table of a million slots, and the curve off.
+        "MIX" => "0.8",
+        "ORDERS" => "4",
+        "SLOTSLOG" => "20",
+        "CURVE" => "1",
         "FFSTAT" => "1",
         "HEADOUT" => "",
         "SCHED" => "cos",
