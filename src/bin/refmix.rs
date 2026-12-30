@@ -13,8 +13,14 @@
 //! EVAL=/downloads/moby-squeezed.txt EVAL_CHARS=1192560 ORDERS=6 WARM=0 cargo run --release --bin refmix
 //! ```
 
+/// **The table's size, and the one value here no run has picked.** `1 << 22` is 4,194,304 slots, which is 4,194,304
+/// keys of eight bytes and the same number of counts of four: 50 MB a table, times one per order. **The run that decides
+/// it is the engine's memory ceiling** (`todo-01M9Q0M2ZTF6RHQJPP4E7BTM6M`), and until that run the number is an
+/// assumption and not a measurement.
 const SLOTS: usize = 1 << 22;
+/// **The empty slot's mark**, and not a quantity: a key of all ones is a slot nothing has written.
 const EMPTY: u64 = u64::MAX;
+/// **The hash's multiplier**, and not a quantity: the odd constant that spreads a key over the table.
 const GOLD: u64 = 0x9E37_79B9_7F4A_7C15;
 
 /// One open-addressed table of counts: a key is either a context's own total or one context-and-symbol count, told
