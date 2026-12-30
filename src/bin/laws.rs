@@ -288,6 +288,217 @@ fn check_sums(lines: &[&str]) -> (usize, Vec<RowFail>, Vec<RowFail>) {
     (checked, fails, review)
 }
 
+/// A cell that is a number and nothing else: no unit, no word, no breakdown.
+fn pure_number(cell: &str) -> Option<f64> {
+    let t: String = cell.replace(['*', '`', ' '], "");
+    if t.is_empty() {
+        return None;
+    }
+    let c: Vec<char> = t.chars().collect();
+    match scan_number(&c, 0) {
+        Some((v, end)) if end == c.len() => Some(v),
+        _ => None,
+    }
+}
+
+/// Every number a cell could be read as. A cell that carries a breakdown offers all of them, so a
+/// column is not called broken because one of its cells is written two ways.
+fn cell_candidates(cell: &str) -> Vec<f64> {
+    let terms = cell_terms(cell);
+    if !terms.is_empty() {
+        return terms;
+    }
+    let t: String = cell.replace(['*', '`', ' '], "");
+    numbers_in(&t)
+}
+
+/// Every number in a string, read greedily and with no operator guard: a cell that says
+/// "15,748 MACs, 0.3307 bits" offers both, and the column check picks the one that adds.
+fn numbers_in(s: &str) -> Vec<f64> {
+    let c: Vec<char> = s.chars().collect();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < c.len() {
+        let starts = c[i].is_ascii_digit()
+            || (c[i] == '-' && i + 1 < c.len() && c[i + 1].is_ascii_digit());
+        if starts && let Some((v, j)) = scan_number(&c, i) {
+            out.push(v);
+            i = j;
+            continue;
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Does some reading of the cells add to the total? A column is a failure only when none does.
+fn some_choice_sums(cells: &[Vec<f64>], total: f64) -> bool {
+    fn walk(cells: &[Vec<f64>], i: usize, sum: f64, total: f64, tol: f64) -> bool {
+        if i == cells.len() {
+            return (sum - total).abs() <= tol;
+        }
+        for v in &cells[i] {
+            if walk(cells, i + 1, sum + v, total, tol) {
+                return true;
+            }
+        }
+        false
+    }
+    let tol = (total.abs() * 0.0005).max(0.0012);
+    walk(cells, 0, 0.0, total, tol)
+}
+
+/// Rows offered as a sum with no header to say so: every cell a pure number and the total bold.
+/// This is the case a header-driven check cannot see, and it is the one that cost a round.
+fn check_pure_sums(lines: &[&str]) -> (usize, Vec<RowFail>, Vec<RowFail>) {
+    let mut checked = 0usize;
+    let mut fails = Vec::new();
+    let mut review = Vec::new();
+    for (i, cells) in rows(lines) {
+        if cells.len() < 3 {
+            continue;
+        }
+        let Some(last) = cells.last() else { continue };
+        if !last.contains("**") {
+            continue;
+        }
+        let mut vals = Vec::new();
+        let mut one_each = true;
+        for cell in &cells[1..] {
+            let t = cell_terms(cell);
+            if t.len() != 1 {
+                one_each = false;
+                break;
+            }
+            vals.push(t[0]);
+        }
+        if !one_each || vals.len() < 3 {
+            continue;
+        }
+        let total = *vals.last().unwrap();
+        let sum: f64 = vals[..vals.len() - 1].iter().sum();
+        checked += 1;
+        let tolerance = (total.abs() * 0.0005).max(0.0012);
+        if (sum - total).abs() > tolerance {
+            let snippet: String = lines[i].trim().chars().take(110).collect();
+            let named = header_of(lines, i).is_some_and(|h| {
+                let lower = h.to_ascii_lowercase();
+                lower.contains("total") || lower.contains("sum") || h.contains('J')
+            });
+            if named {
+                fails.push((i + 1, snippet, sum, total));
+            } else {
+                review.push((i + 1, snippet, sum, total));
+            }
+        }
+    }
+    (checked, fails, review)
+}
+
+fn flush_table(
+    table: &mut Vec<(usize, Vec<String>)>,
+    checked: &mut usize,
+    fails: &mut Vec<RowFail>,
+    lines: &[&str],
+) {
+    if table.len() >= 3 {
+        let (li, total_row) = table.last().unwrap().clone();
+        let name = clean(&total_row[0]).to_ascii_lowercase();
+        let names_total = name.contains("sum") || name.contains("total") || name == "j";
+        if names_total {
+            for col in 1..total_row.len() {
+                let Some(total) = pure_number(&total_row[col]) else { continue };
+                let mut cells: Vec<Vec<f64>> = Vec::new();
+                for (_, r) in &table[1..table.len() - 1] {
+                    if col >= r.len() {
+                        cells.clear();
+                        break;
+                    }
+                    let cand = cell_candidates(&r[col]);
+                    if cand.is_empty() {
+                        cells.clear();
+                        break;
+                    }
+                    cells.push(cand);
+                }
+                if cells.len() < 2 {
+                    continue;
+                }
+                *checked += 1;
+                if !some_choice_sums(&cells, total) {
+                    let lead: f64 = cells.iter().map(|c| c[0]).sum();
+                    let snippet: String = lines[li].trim().chars().take(110).collect();
+                    fails.push((li + 1, snippet, lead, total));
+                }
+            }
+        }
+    }
+    table.clear();
+}
+
+/// A column of a table whose last row names a total: the cells above it add to it, under some
+/// reading of each cell. §14.2 is the case: its totals run down the column, not across the row.
+fn check_column_sums(lines: &[&str]) -> (usize, Vec<RowFail>) {
+    let mut checked = 0usize;
+    let mut fails = Vec::new();
+    let mut table: Vec<(usize, Vec<String>)> = Vec::new();
+    for (i, line) in lines.iter().enumerate() {
+        if line.starts_with('|') {
+            let body = line.trim_matches('|');
+            if body.trim_start().starts_with("---") {
+                continue;
+            }
+            table.push((i, body.split('|').map(|c| c.to_string()).collect()));
+        } else {
+            flush_table(&mut table, &mut checked, &mut fails, lines);
+        }
+    }
+    flush_table(&mut table, &mut checked, &mut fails, lines);
+    (checked, fails)
+}
+
+/// The counts the rule text cites, printed rather than written down: a number in prose is a
+/// number without a ground, and the ground here is this command.
+fn count_origin_tables(lines: &[&str]) -> (usize, usize, usize) {
+    let measured = lines
+        .iter()
+        .filter(|l| l.starts_with('|') && l.contains("**measured"))
+        .count();
+    let mut tables = 0usize;
+    let mut rows_in = 0usize;
+    let mut in_table = false;
+    let mut has_origin = false;
+    let mut pending = 0usize;
+    for line in lines {
+        if line.starts_with('|') {
+            let body = line.trim_matches('|');
+            if body.trim_start().starts_with("---") {
+                continue;
+            }
+            if !in_table {
+                in_table = true;
+                has_origin = line.to_ascii_lowercase().contains("origin");
+                pending = 0;
+                continue;
+            }
+            if has_origin {
+                pending += 1;
+            }
+        } else if in_table {
+            if has_origin {
+                tables += 1;
+                rows_in += pending;
+            }
+            in_table = false;
+        }
+    }
+    if in_table && has_origin {
+        tables += 1;
+        rows_in += pending;
+    }
+    (measured, tables, rows_in)
+}
+
 fn check_names(lines: &[&str]) -> BTreeMap<String, Vec<(usize, f64)>> {
     let mut seen: BTreeMap<(usize, String), Vec<(usize, f64)>> = BTreeMap::new();
     let mut table = 0usize;
@@ -466,6 +677,32 @@ fn main() -> ExitCode {
         println!("  review line {line}: terms sum to {sum}, bold cell says {total}  [{snippet}]");
     }
 
+    let (checked, fails, review) = check_pure_sums(&lines);
+    println!(
+        "sums of pure numbers: {checked} row(s) checked, {} failed, {} to review",
+        fails.len(),
+        review.len()
+    );
+    for (line, snippet, sum, total) in &fails {
+        println!("  line {line}: terms sum to {sum}, bold total says {total}  [{snippet}]");
+        bad += 1;
+    }
+    for (line, snippet, sum, total) in &review {
+        println!("  review line {line}: terms sum to {sum}, bold cell says {total}  [{snippet}]");
+    }
+
+    let (checked, fails) = check_column_sums(&lines);
+    println!("column sums: {checked} column(s) checked, {} failed", fails.len());
+    for (line, snippet, sum, total) in &fails {
+        println!("  line {line}: column sums to {sum}, total says {total}  [{snippet}]");
+        bad += 1;
+    }
+
+    let (measured, origin_tables, origin_rows) = count_origin_tables(&lines);
+    println!(
+        "origin: {measured} row(s) carry **measured, {origin_rows} row(s) in {origin_tables} table(s) with an origin column"
+    );
+
     let (checked, fails) = check_prose_sums(&lines);
     println!("prose sums: {checked} line(s) with J= and 3+ numbers, {} failed", fails.len());
     for (line, total, snippet) in &fails {
@@ -587,6 +824,70 @@ mod tests {
         assert_eq!(cell_terms("`0.1084` (0.1060 + 0.0024)"), vec![0.1084]);
         assert_eq!(cell_terms("0.1084 + 0.3307"), vec![0.1084, 0.3307]);
         assert_eq!(cell_terms("**`1.9010`**"), vec![1.9010]);
+    }
+
+    /// A row of numbers with no header saying it is a sum: a check driven by the header cannot see
+    /// it, and a table whose header does not name a total must not fail the build over one.
+    const BARE: &str = "| a | b | c | d |\n\
+| --- | --- | --- | --- |\n\
+| x | 1.0 | 2.0 | **4.0** |\n";
+
+    #[test]
+    fn a_bare_row_that_does_not_add_is_reviewed_and_not_failed() {
+        let lines: Vec<&str> = BARE.lines().collect();
+        let (checked, fails, review) = check_pure_sums(&lines);
+        assert_eq!(checked, 1);
+        assert!(fails.is_empty(), "a header that does not name a total must not fail");
+        assert_eq!(review.len(), 1);
+        assert_eq!(review[0].2, 3.0);
+        assert_eq!(review[0].3, 4.0);
+    }
+
+    #[test]
+    fn a_bare_row_that_adds_passes() {
+        let text = "| a | b | c | d |\n| --- | --- | --- | --- |\n| x | 1.0 | 3.0 | **4.0** |\n";
+        let lines: Vec<&str> = text.lines().collect();
+        let (checked, fails, review) = check_pure_sums(&lines);
+        assert_eq!(checked, 1);
+        assert!(fails.is_empty() && review.is_empty());
+    }
+
+    /// §14.2: the totals run down the column, and one of the cells writes its figure twice.
+    const COLUMNS: &str = "| term | what it is | the network alone | the mixture |\n\
+| --- | --- | --- | --- |\n\
+| `H` | bits | 2.3756 | **1.9542** |\n\
+| `V` | bytes | 0.1382 | **0.1382** |\n\
+| `T` | a rate | 0.1075 | **0.1099** — the network's `0.1075` plus `0.0024` |\n\
+| `B` | passes | `15,748` MACs, `0.3307` bits | **`0.3307`** |\n\
+| **`J`** | **the sum** | **2.9520** | **2.5330** |\n";
+
+    #[test]
+    fn a_column_total_that_adds_under_a_unit_reading_passes() {
+        let lines: Vec<&str> = COLUMNS.lines().collect();
+        let (checked, fails) = check_column_sums(&lines);
+        assert_eq!(checked, 2, "both totals are checked");
+        assert!(fails.is_empty(), "a column that adds under some reading is not broken: {fails:?}");
+    }
+
+    #[test]
+    fn a_column_total_that_adds_under_no_reading_is_a_failure() {
+        let text = COLUMNS.replace("**2.5330**", "**2.5100**");
+        let lines: Vec<&str> = text.lines().collect();
+        let (checked, fails) = check_column_sums(&lines);
+        assert_eq!(checked, 2);
+        assert_eq!(fails.len(), 1);
+        assert_eq!(fails[0].3, 2.51);
+    }
+
+    #[test]
+    fn the_counts_a_rule_cites_are_printed_and_not_written() {
+        let text = "| constant | value | origin |\n| --- | --- | --- |\n| `N` | `1` | **measured** — a run |\n\
+| `d` | `20` | **choice** |\n\nprose\n\n| a | b |\n| --- | --- |\n| 1 | 2 |\n";
+        let lines: Vec<&str> = text.lines().collect();
+        let (measured, tables, rows) = count_origin_tables(&lines);
+        assert_eq!(measured, 1);
+        assert_eq!(tables, 1, "only the table with an origin column counts");
+        assert_eq!(rows, 2, "its header is not a row");
     }
 
     #[test]
