@@ -68,7 +68,7 @@ knobs! {
     "LOWRANK" => "", "PRUNE" => "", "BLOCK" => "16", "ALLOCS" => "", "HALLUC" => "", "CONF" => "", "ZEROS" => "", "BOOTS" => "0", "CALIB_CHARS" => "4000", "SOLVE_TARGET" => "", "SOLVE_WORDS" => "20000", "SCHED" => "", "SCHED_END" => "0.1", "TOTAL" => "0", "SPACEWORD" => "0", "SPAN" => "12", "STEPS" => "0", "TIE" => "0", "TIEAVG" => "",
     "HEADOUT" => "", "TOPN" => "0", "TRAIN_CHARS" => "4000000", "TRAIN_OUT" => "", "WINDOW" => "8", "TEMPERATURE" => "1.2", "BLOCKS" => "0",
     "SHARE" => "0", "CONV" => "0", "GATE" => "0", "LEAK" => "0", "CALLS" => "0", "SENS" => "0", "HISTO" => "0", "SHAPE" => "0", "BATCH" => "1", "AGREE" => "0",
-    "MIX" => "0.8", "ORDERS" => "4", "SLOTSLOG" => "20", "CURVE" => "0", "MIXGATE" => "0", "MIXGATEWIN" => "1024",
+    "MIX" => "0.8", "ORDERS" => "4", "SLOTSLOG" => "20", "CURVE" => "0", "MIXGATE" => "0", "MIXGATEWIN" => "1024", "MIXTABLE" => "",
 }
 
 /// **A count from the environment, or the value its declaration names.**
@@ -1499,12 +1499,45 @@ fn count_logprobs(stream: &[usize], orders: usize, alphabet: usize, mix: &Mix, l
     let mut gate_bits = 0.0f64;
     let mut gate_chosen = [0usize; GRID];
     let gate_alpha = 1.0 / mix.gate_window as f64;
-    // **The ceiling a context-aware gate could reach at best.** Positions are put in eleven bins by the log2 of the
+    // **The ceiling a context-aware gate could reach at best.** Positions are put in `GRID` bins by the log2 of the
     // count the highest order holds for the context, and each bin is priced at its own best weight. The best weight
     // is chosen on the same slice it is priced on, so this number is an upper bound with the slice's answer in it and
     // not a gate: it says how much of the oracle's distance is a function of the context at all.
     let mut ceil_bits = [[0.0f64; GRID]; GRID];
     let mut ceil_count = [0usize; GRID];
+    // **A table learned on one stream and read on another.** `MIXGATE=3` learns it, `MIXGATE=4` reads it: eleven
+    // weights, one for each bin of the same support, so its whole cost is eleven numbers.
+    let gate_table: Vec<usize> = std::env::var("MIXTABLE")
+        .ok()
+        .map(|value| {
+            value
+                .split(',')
+                .filter_map(|part| part.trim().parse::<f64>().ok())
+                .map(|lam| ((lam * (GRID - 1) as f64).round() as usize).min(GRID - 1))
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut applied_bits = 0.0f64;
+    let mut applied_chosen = [0usize; GRID];
+    // **Two axes, not one.** The same support bin, crossed with how far the count table's recent loss sits below the
+    // network's: three buckets of that edge, so the table is `GRID` x 3 and its whole cost is thirty-three numbers.
+    const EDGES: usize = 3;
+    let mut cell_bits = [[[0.0f64; GRID]; EDGES]; GRID];
+    let mut cell_count = [[0usize; EDGES]; GRID];
+    let mut edge = 0.0f64;
+    let edge_alpha = 1.0 / mix.gate_window as f64;
+    let mut cell_bits_used = 0.0f64;
+    let mut cell_chosen = [0usize; GRID];
+    let gate_cells: Vec<usize> = std::env::var("MIXTABLE")
+        .ok()
+        .map(|value| {
+            value
+                .split(',')
+                .filter_map(|part| part.trim().parse::<f64>().ok())
+                .map(|lam| ((lam * (GRID - 1) as f64).round() as usize).min(GRID - 1))
+                .collect()
+        })
+        .unwrap_or_default();
     let mut mixed = vec![0.0f64; alphabet];
     let mut per_order = vec![0.0f64; orders + 1];
     let mut totals = vec![0.0f64; orders + 1];
@@ -1602,12 +1635,48 @@ fn count_logprobs(stream: &[usize], orders: usize, alphabet: usize, mix: &Mix, l
                     gate_loss[k] += gate_alpha * (gate_here[k] - gate_loss[k]);
                 }
             }
-            if mix.gate == 2 {
+            if mix.gate == 2 || mix.gate == 3 {
                 let bin = ((totals[orders] + 1.0).log2().floor() as usize).min(GRID - 1);
                 for k in 0..GRID {
                     ceil_bits[bin][k] += gate_here[k];
                 }
                 ceil_count[bin] += 1;
+            }
+            if mix.gate == 5 || mix.gate == 6 {
+                let support = ((totals[orders] + 1.0).log2().floor() as usize).min(GRID - 1);
+                let bucket = if edge < 1.0 {
+                    0
+                } else if edge < 2.0 {
+                    1
+                } else {
+                    2
+                };
+                if mix.gate == 5 {
+                    for k in 0..GRID {
+                        cell_bits[support][bucket][k] += gate_here[k];
+                        ceil_bits[support][k] += gate_here[k];
+                    }
+                    cell_count[support][bucket] += 1;
+                    ceil_count[support] += 1;
+                } else if let Some(&k) = gate_cells.get(support * EDGES + bucket) {
+                    cell_bits_used += gate_here[k];
+                    cell_chosen[k] += 1;
+                }
+            }
+            if mix.gate == 4 {
+                let bin = ((totals[orders] + 1.0).log2().floor() as usize).min(GRID - 1);
+                if let Some(&k) = gate_table.get(bin) {
+                    applied_bits += gate_here[k];
+                    applied_chosen[k] += 1;
+                }
+            }
+            if mix.gate >= 5 {
+                let mut entropy = 0.0f64;
+                for &p in mixed.iter() {
+                    entropy -= p * p.log2();
+                }
+                edge = entropy;
+                let _ = edge_alpha;
             }
         }
         // The weights move after the position was priced, which is the order `refmix` takes them in.
@@ -1640,7 +1709,7 @@ fn count_logprobs(stream: &[usize], orders: usize, alphabet: usize, mix: &Mix, l
         println!("MIXCURVE|lambda 0..1 by 0.1|bits per position {}|measured", line.join(","));
         println!("ORACLE|geometric family|bits per position {:.4}|positions {}|measured", oracle / priced, n - 1);
     }
-    if mix.curve && mix.gate == 2 {
+    if mix.curve && (mix.gate == 2 || mix.gate == 3) {
         let priced = n.saturating_sub(1).max(1) as f64;
         let mut total = 0.0f64;
         let mut line = Vec::new();
@@ -1661,6 +1730,78 @@ fn count_logprobs(stream: &[usize], orders: usize, alphabet: usize, mix: &Mix, l
             "GATECEIL|bins by log2 count support|bits per position {:.4}|{}|measured",
             total / priced,
             line.join(", ")
+        );
+        if mix.gate == 3 {
+            let table: Vec<String> = (0..GRID)
+                .map(|b| {
+                    let mut best = 0;
+                    for k in 1..GRID {
+                        if ceil_bits[b][k] < ceil_bits[b][best] {
+                            best = k;
+                        }
+                    }
+                    format!("{:.1}", best as f64 / (GRID - 1) as f64)
+                })
+                .collect();
+            println!(
+                "GATETABLE|learned on this stream|bits per position {:.4}|table {}|positions {}|measured",
+                total / priced,
+                table.join(","),
+                n - 1
+            );
+        }
+    }
+    if mix.curve && mix.gate == 5 {
+        let priced = n.saturating_sub(1).max(1) as f64;
+        let mut table = Vec::new();
+        let mut total = 0.0f64;
+        for b in 0..GRID {
+            for e in 0..EDGES {
+                let mut best = 0;
+                if cell_count[b][e] < 2000 {
+                    // **A cell with too little of the stream behind it falls back to its own support bin**, so a
+                    // bucket that almost never happens is not given a weight from a handful of positions.
+                    for k in 1..GRID {
+                        if ceil_bits[b][k] < ceil_bits[b][best] {
+                            best = k;
+                        }
+                    }
+                } else {
+                    for k in 1..GRID {
+                        if cell_bits[b][e][k] < cell_bits[b][e][best] {
+                            best = k;
+                        }
+                    }
+                }
+                total += cell_bits[b][e][best];
+                table.push(format!("{:.1}", best as f64 / (GRID - 1) as f64));
+            }
+        }
+        println!(
+            "GATETABLE2|learned on this stream|bits per position {:.4}|table {}|positions {}|measured",
+            total / priced,
+            table.join(","),
+            n - 1
+        );
+    }
+    if mix.curve && mix.gate == 6 {
+        let priced = n.saturating_sub(1).max(1) as f64;
+        let shares: Vec<String> = cell_chosen.iter().map(|c| format!("{:.3}", *c as f64 / priced)).collect();
+        println!(
+            "GATEAPPLY2|table from MIXTABLE|bits per position {:.4}|chosen {}|positions {}|measured",
+            cell_bits_used / priced,
+            shares.join(","),
+            n - 1
+        );
+    }
+    if mix.curve && mix.gate == 4 {
+        let priced = n.saturating_sub(1).max(1) as f64;
+        let shares: Vec<String> = applied_chosen.iter().map(|c| format!("{:.3}", *c as f64 / priced)).collect();
+        println!(
+            "GATEAPPLY|table from MIXTABLE|bits per position {:.4}|chosen {}|positions {}|measured",
+            applied_bits / priced,
+            shares.join(","),
+            n - 1
         );
     }
     if mix.curve && mix.gate == 1 {
