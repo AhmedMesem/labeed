@@ -617,6 +617,9 @@ unsafe fn avx2_bytes_dots4(
 /// **The five calls a step is made of, in the order the report prints them.** A slot's time is its own body, and one slot can
 /// sit inside another - `matvec` calls `dot` for the rows a group of four did not take - so the shares are read as a tree and
 /// not as a partition: the total at the end is what the five add up to, not what a step cost.
+///
+/// **It is five names and not a number**, so nothing in it is measured and nothing in it is assumed: the labels the suite
+/// asks of every constant are about quantities, and this one is the list the quantities are indexed by.
 const SLOTS: [&str; 5] = ["matvec", "matvec_t", "outer_add", "dot", "softmax"];
 
 static NANOS: [std::sync::atomic::AtomicU64; 5] = [
