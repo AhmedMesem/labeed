@@ -243,7 +243,7 @@ fn a_byte_arm_reads_the_numbers_the_float_arm_holds() {
         }
     }
     let floats = Floats(&back);
-    let bytes = Bytes { q: &q, scale: &scale, inn, width: inn };
+    let bytes = Bytes { q: &q, scale: &scale, inn };
     for row in 0..rows {
         assert_eq!(
             bytes.dot(row, inn, &x).to_bits(),
@@ -293,7 +293,7 @@ fn a_byte_arm_reads_every_width_the_tail_can_land_on() {
                 back[row * inn + k] = level * step;
             }
         }
-        let bytes = Bytes { q: &q, scale: &scale, inn, width: inn };
+        let bytes = Bytes { q: &q, scale: &scale, inn };
         let floats = Floats(&back);
         let mut from_bytes = vec![0.0f64; out];
         let mut from_floats = vec![0.0f64; out];
@@ -471,7 +471,7 @@ fn a_six_bit_arm_reads_the_levels_the_quantizer_wrote() {
         cells.push(((c & 3) << 6) | d);
     }
     let floats = Floats(&back);
-    let six = Six { cells: &cells, scale: &scale, inn, width: inn };
+    let six = Six { cells: &cells, scale: &scale, inn };
     for row in 0..rows {
         assert_eq!(
             six.dot(row, inn, &x).to_bits(),

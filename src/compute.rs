@@ -455,9 +455,6 @@ pub struct Bytes<'a> {
     pub q: &'a [i8],
     pub scale: &'a [f64],
     pub inn: usize,
-    /// **The group the scale belongs to.** The quantizer cuts a field into groups of `width` numbers, and a product reads it
-    /// in rows of `inn`; a cell's scale is its group's, which is its row's when the two are the same width.
-    pub width: usize,
 }
 
 /// One byte read as the number the quantizer wrote.
@@ -490,11 +487,10 @@ fn scalar_bytes_dot(q: &[i8], scale: f64, x: &[f64]) -> f64 {
 
 impl Repr for Bytes<'_> {
     fn dot(&self, row: usize, inn: usize, x: &[f64]) -> f64 {
-        let q = &self.q[row * inn..row * inn + inn];
-        let same = self.width == inn;
         let scale = self.scale[row];
+        let q = &self.q[row * inn..row * inn + inn];
         #[cfg(target_arch = "x86_64")]
-        if same && avx2() {
+        if avx2() {
             // SAFETY: `avx2()` answered that this machine has the instruction set, and `q` is one row of `inn` bytes.
             return unsafe { avx2_bytes_dot(q, scale, x) };
         }
@@ -505,8 +501,7 @@ impl Repr for Bytes<'_> {
         #[cfg(target_arch = "x86_64")]
         {
             let top = rows[0].max(rows[1]).max(rows[2]).max(rows[3]);
-            let inside = self.width == inn
-                && x.len() >= inn
+            let inside = x.len() >= inn
                 && top
                     .checked_mul(inn)
                     .and_then(|base| base.checked_add(inn))
@@ -542,10 +537,10 @@ impl Repr for Bytes<'_> {
     }
 
     fn axpy(&self, row: usize, inn: usize, a: f64, y: &mut [f64]) {
+        let scale = self.scale[row];
         let q = &self.q[row * inn..row * inn + inn];
         let n = y.len().min(q.len());
         for (k, slot) in y[..n].iter_mut().enumerate() {
-            let scale = if self.width == inn { self.scale[row] } else { self.scale[(row * inn + k) / self.width] };
             *slot += a * widened(q[k], scale);
         }
     }
@@ -747,8 +742,6 @@ pub struct Six<'a> {
     pub cells: &'a [u8],
     pub scale: &'a [f64],
     pub inn: usize,
-    /// The group the scale belongs to, as `Bytes` carries it.
-    pub width: usize,
 }
 
 /// The four levels of one group of cells, widened and signed.
@@ -774,21 +767,21 @@ impl Six<'_> {
 
 impl Repr for Six<'_> {
     fn dot(&self, row: usize, inn: usize, x: &[f64]) -> f64 {
+        let scale = self.scale[row];
         let base = row * inn;
         let n = inn.min(x.len());
-        let at = |k: usize| if self.width == inn { self.scale[row] } else { self.scale[(base + k) / self.width] };
         let mut p = [0.0f64; 4];
         let mut i = 0;
         while i + 4 <= n && (base + i) % 4 == 0 {
             let four = four_of(self.cells, (base + i) / 4);
-            p[0] += (four[0] * at(i)) * x[i];
-            p[1] += (four[1] * at(i + 1)) * x[i + 1];
-            p[2] += (four[2] * at(i + 2)) * x[i + 2];
-            p[3] += (four[3] * at(i + 3)) * x[i + 3];
+            p[0] += (four[0] * scale) * x[i];
+            p[1] += (four[1] * scale) * x[i + 1];
+            p[2] += (four[2] * scale) * x[i + 2];
+            p[3] += (four[3] * scale) * x[i + 3];
             i += 4;
         }
         while i < n {
-            p[0] += (self.level(base + i) * at(i)) * x[i];
+            p[0] += (self.level(base + i) * scale) * x[i];
             i += 1;
         }
         (p[0] + p[1]) + (p[2] + p[3])
@@ -801,10 +794,10 @@ impl Repr for Six<'_> {
     }
 
     fn axpy(&self, row: usize, inn: usize, a: f64, y: &mut [f64]) {
+        let scale = self.scale[row];
         let base = row * inn;
         let n = y.len().min(inn);
         for (k, slot) in y[..n].iter_mut().enumerate() {
-            let scale = if self.width == inn { self.scale[row] } else { self.scale[(base + k) / self.width] };
             *slot += a * (self.level(base + k) * scale);
         }
     }
