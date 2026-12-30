@@ -1697,14 +1697,14 @@ fn count_logprobs(stream: &[usize], orders: usize, alphabet: usize, mix: &Mix, l
                 for order in 0..=orders {
                     forget_totals[order] = forget[order].get(context[order], at);
                 }
-                for a in 0..alphabet {
+                for (a, slot) in forget_p.iter_mut().enumerate() {
                     let mut p = 0.0f64;
                     for order in 0..=orders {
                         let seen = forget[order].get(context[order] ^ ((a as u64 + 1).wrapping_mul(COUNT_GOLD)), at);
                         let q = (seen + mix.alpha) / (forget_totals[order] + mix.alpha * alphabet as f64);
                         p += weights[order] * q;
                     }
-                    forget_p[a] = (p / norm.max(1e-12)).max(1e-12);
+                    *slot = (p / norm.max(1e-12)).max(1e-12);
                 }
                 let mut hi = f64::NEG_INFINITY;
                 let mut sum = 0.0f64;
