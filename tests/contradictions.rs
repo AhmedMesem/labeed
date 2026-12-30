@@ -17,9 +17,6 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// The file the switches are declared and read in.
-const SOURCE: &str = "src/bin/hier.rs";
-
 /// The learning text: short, and with spaces in it, because `SPACEWORD` is one of the switches and a text of one letter
 /// has no words to segment.
 const TRAIN: &str = "the cat sat on the mat the cat sat on the mat the dog ran to the cat and the cat ran to the mat";
@@ -322,27 +319,49 @@ fn a_switch_printed_in_the_mode_line_changes_the_run() {
 /// is the second half of this test.
 #[test]
 fn no_switch_is_read_by_existence() {
-    let source = std::fs::read_to_string(SOURCE).expect("the two-level run's source");
+    let mut files: Vec<String> = Vec::new();
+    sources(Path::new("src"), &mut files);
+    assert!(files.len() > 5, "the tree was not walked: {files:?}");
     let mut found: Vec<String> = Vec::new();
-    for (at, _) in source.match_indices("std::env::var(\"") {
-        let after = &source[at + "std::env::var(\"".len()..];
-        let Some(close) = after.find('"') else { continue };
-        let key = &after[..close];
-        let tail = &after[close..];
-        let end = tail.len().min(48);
-        for shape in [".is_ok()", ".is_some()", ".is_err()"] {
-            if tail[..end].contains(shape) {
-                found.push(format!("{key}: std::env::var(\"{key}\"){shape}"));
+    for file in &files {
+        let source = std::fs::read_to_string(file).expect("a source file");
+        for (at, _) in source.match_indices("std::env::var(\"") {
+            let line = source[..at].lines().count();
+            let after = &source[at + "std::env::var(\"".len()..];
+            let Some(close) = after.find('"') else { continue };
+            let key = &after[..close];
+            let tail = &after[close..];
+            let end = tail.len().min(48);
+            for shape in [".is_ok()", ".is_some()", ".is_err()"] {
+                if tail[..end].contains(shape) {
+                    found.push(format!("{file}:{line} {key}{shape}"));
+                }
             }
         }
-    }
-    for (at, _) in source.match_indices("std::env::var_os(") {
-        let line = source[..at].lines().count() + 1;
-        found.push(format!("line {line}: std::env::var_os("));
+        for (at, _) in source.match_indices("std::env::var_os(") {
+            let line = source[..at].lines().count();
+            found.push(format!("{file}:{line} var_os"));
+        }
     }
     found.sort();
     found.dedup();
     assert!(found.is_empty(), "these switches are read by existence and a key set to `0` is off:\n{found:#?}");
+}
+
+/// Every `.rs` file under a directory, in a fixed order so a failure prints the same list twice.
+fn sources(dir: &Path, out: &mut Vec<String>) {
+    let mut entries: Vec<_> = std::fs::read_dir(dir)
+        .unwrap_or_else(|_| panic!("the directory {dir:?}"))
+        .map(|entry| entry.expect("a directory entry").path())
+        .collect();
+    entries.sort();
+    for path in entries {
+        if path.is_dir() {
+            sources(&path, out);
+        } else if path.extension().is_some_and(|extension| extension == "rs") {
+            out.push(path.to_string_lossy().into_owned());
+        }
+    }
 }
 
 /// **The same rule, run.** Every key read by existence was a flag whose declared default is empty, so setting it to `0` has
