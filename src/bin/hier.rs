@@ -67,7 +67,7 @@ knobs! {
     "ALPHABET" => "", "QUANT_SCOPE" => "", "RATE" => "3e-4", "SAVE" => "", "SAY" => "", "SEED" => "11", "SOLVE" => "",
     "LOWRANK" => "", "PRUNE" => "", "BLOCK" => "16", "ALLOCS" => "", "HALLUC" => "", "CONF" => "", "ZEROS" => "", "BOOTS" => "0", "CALIB_CHARS" => "4000", "SOLVE_TARGET" => "", "SOLVE_WORDS" => "20000", "SPAN" => "12", "STEPS" => "0", "TIE" => "0", "TIEAVG" => "",
     "TOPN" => "0", "TRAIN_CHARS" => "4000000", "TRAIN_OUT" => "", "WINDOW" => "8", "TEMPERATURE" => "1.2", "BLOCKS" => "0",
-    "SHARE" => "0", "CONV" => "0", "GATE" => "0", "LEAK" => "0", "CALLS" => "0", "BATCH" => "1", "AGREE" => "0",
+    "SHARE" => "0", "CONV" => "0", "GATE" => "0", "LEAK" => "0", "CALLS" => "0", "HISTO" => "0", "BATCH" => "1", "AGREE" => "0",
 }
 
 /// **A count from the environment, or the value its declaration names.**
@@ -2026,6 +2026,73 @@ fn prune_blocks(field: &mut [f64], block: usize, share: f64) -> usize {
         }
     }
     drop
+}
+
+
+/// **What the weights look like as numbers.** The prior a store pays for is decided by how the numbers sit on their grid,
+/// and the grid is a row's own largest number over its levels: this reads every field of the walk back as rows and prints
+/// the share of the weights that a six-bit grid cannot tell from zero, the length of the code a row's own `sigma` gives it,
+/// and the same length taken at the entropy of the levels it actually lands on. Nothing here changes the model.
+fn histogram(w: &Weights, d: usize, ff: usize) -> (usize, usize, f64, f64, f64, f64, f64) {
+    let mut weights = 0usize;
+    let mut rows = 0usize;
+    let mut near = 0usize;
+    let mut flat = 0.0f64;
+    let mut per_row = 0.0f64;
+    let mut one_sigma = 0.0f64;
+    let mut levels = vec![0usize; 64];
+    for (index, field) in w.fields_ref().iter().enumerate() {
+        let inn = if PACKED_FIELDS.contains(&index) { packed_inn(index, d, ff) } else { d };
+        let inn = if inn == 0 { field.len().max(1) } else { inn };
+        for row in field.chunks(inn) {
+            if row.is_empty() {
+                continue;
+            }
+            rows += 1;
+            let count = row.len() as f64;
+            let high = row.iter().fold(0.0f64, |most, value| most.max(value.abs()));
+            let mean = row.iter().sum::<f64>() / count;
+            let spread = (row.iter().map(|value| (value - mean) * (value - mean)).sum::<f64>() / count).sqrt();
+            let step = if high > 0.0 { high / 31.0 } else { 0.0 };
+            for value in row {
+                weights += 1;
+                if step > 0.0 && value.abs() < 0.5 * step {
+                    near += 1;
+                }
+                if step > 0.0 {
+                    let level = ((value / step).round().clamp(-31.0, 31.0) + 32.0) as usize;
+                    levels[level.min(63)] += 1;
+                }
+            }
+            if step > 0.0 && spread > 0.0 {
+                flat += count * 6.0;
+                per_row += count * (4.133 * spread / step).log2();
+            }
+        }
+    }
+    // The same weights under one `sigma` for the whole walk, which is the arm where a row is not its own group.
+    let all: Vec<f64> = w.fields_ref().iter().flat_map(|field| field.iter().cloned()).collect();
+    if !all.is_empty() {
+        let count = all.len() as f64;
+        let mean = all.iter().sum::<f64>() / count;
+        let spread = (all.iter().map(|value| (value - mean) * (value - mean)).sum::<f64>() / count).sqrt();
+        let high = all.iter().fold(0.0f64, |most, value| most.max(value.abs()));
+        if high > 0.0 && spread > 0.0 {
+            one_sigma = count * (4.133 * spread / (high / 31.0)).log2();
+        }
+    }
+    let total = levels.iter().sum::<usize>().max(1) as f64;
+    let entropy: f64 = levels
+        .iter()
+        .filter(|count| **count > 0)
+        .map(|count| {
+            let p = *count as f64 / total;
+            -(*count as f64) * p.log2()
+        })
+        .sum();
+    let pi = near as f64 / weights.max(1) as f64;
+    let _ = flat;
+    (weights, rows, pi, entropy, per_row, one_sigma, 0.0)
 }
 
 fn price_stats(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len: usize) -> (f64, usize, f64, f64) {
@@ -4055,6 +4122,17 @@ fn main() {
         println!(
             "AGREE|price_stats {each_stats:.9}|price_and_grads {each_grads:.9}|difference per position {:.3e}|positions {counted_stats} {counted_grads}|the two passes on the same words|measured",
             (each_stats - each_grads).abs()
+        );
+    }
+    if number("HISTO") > 0 {
+        let (weights, rows, pi, entropy, per_row, one_sigma, _) = histogram(&w, d, number("FF").max(1));
+        let n = eval_words.iter().map(|word| word.symbols.len()).sum::<usize>().max(1) as f64;
+        println!(
+            "HISTO|weights {weights}|rows {rows}|pi {pi:.4}|six-bit flat {} bits|six-bit entropy {entropy:.1} bits|per-row code {per_row:.1} bits|one-sigma code {one_sigma:.1} bits|V per-row {:.4}|V entropy {:.4}|V one-sigma {:.4}|the weights as numbers on their grid|measured",
+            weights * 6,
+            per_row / n,
+            entropy / n,
+            one_sigma / n
         );
     }
     let (_bits, counted, mean, spread) = price_stats(&w, &eval_words, d, alphabet, max_len);
