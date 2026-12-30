@@ -128,7 +128,7 @@ fn one(seed: u64, shape: &str, n: usize, sigma: f64, v: f64) -> (f64, f64) {
             let e = y[t] - x * h;
             let k = p * h / s;
             x += k * e;
-            p = (1.0 - k * h) * p;
+            p *= 1.0 - k * h;
             ll += -0.5 * ((std::f64::consts::TAU * s).ln() + e * e / s);
         }
         if ll > best {
