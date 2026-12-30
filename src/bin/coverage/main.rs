@@ -108,8 +108,8 @@ fn coverage_line(size: usize, rank: usize, covered: usize, counted: usize, secon
 }
 
 pub fn run() {
-    let corpus_path = crate::model::required("CORPUS");
-    let eval_path = crate::model::required("EVAL");
+    let corpus_path = rutrix::model::required("CORPUS");
+    let eval_path = rutrix::model::required("EVAL");
     let corpus = std::fs::read(&corpus_path).unwrap_or_else(|error| {
         eprintln!("the learning text {corpus_path}: {error}");
         std::process::exit(2);
@@ -128,9 +128,9 @@ pub fn run() {
     };
     println!(
         "SETTINGS|corpus {corpus_path} sha {} {} bytes|eval {eval_path} sha {} {} bytes|ranks 1 to {max_rank}|sizes {sizes:?}|no training|measured",
-        crate::model::sha256(&corpus),
+        rutrix::model::sha256(&corpus),
         corpus.len(),
-        crate::model::sha256(&eval),
+        rutrix::model::sha256(&eval),
         eval.len()
     );
     let alphabet = alphabet_of(&corpus);
@@ -151,6 +151,12 @@ pub fn run() {
             println!("{}", coverage_line(take, rank, covered, counted, began.elapsed().as_secs_f64()));
         }
     }
+}
+
+/// **The command as its own binary.** This check was a module of the model binary; the model binary is gone, so the
+/// command the workflow runs stands alone.
+fn main() {
+    run();
 }
 
 #[cfg(test)]
