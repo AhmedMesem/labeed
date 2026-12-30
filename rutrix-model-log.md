@@ -4293,3 +4293,20 @@ Same file, same text, same block count, and the price nearly doubles. Nothing ab
 `ca4` read against it: **-0.0776** at 400,000 steps and **-0.0015** at 160,000 (`2.4563` against `2.4578`). 98 per cent of the arm's gain was resistance to the overfitting the baseline was carrying, and the arm's number at the optimum is inside the noise of the ground.
 
 **What follows for every number in this log.** A step count is part of a number, not context around it. A `ΔH` quoted without the point it was read at cannot be compared with another `ΔH`, and an arm whose gain shrinks by two orders of magnitude between two points on one run has not won anything at the point that matters.
+
+## 150 - the arm that resisted the overfitting, closed at the optimum
+
+**The rule.** An arm that regularises a walk is indistinguishable from an arm that improves a model when both are read at the end of a run, because the end of the run is where the baseline is worst. The two are separated at the optimum and nowhere else.
+
+**The example, measured.** `CHARACROSS = 4` on the ground the decision is read on, at the best point of each side:
+
+| seed | `ca4` | base | `ΔH` |
+| --- | --- | --- | --- |
+| 11 | 2.4563 | 2.4578 | -0.0016 (0.85 sigma) |
+| 12 | 2.4882 | 2.4781 | +0.0101 (5.6 sigma) |
+
+At 400,000 steps the same arm read **-0.0776** on seed 11. At the optimum it is **zero on one seed and a loss on the other**. 98 per cent of the gain was resistance to the overfitting the baseline was carrying, and what is left is noise on one seed and damage on the other.
+
+**The second reading, which is the quieter one.** The end-of-run comparison hid the noise as well. The spread between the two seeds is **0.0037** at 400,000 steps and **0.0203** at the optimum, **5.5 times larger**. A difference that looked decisive at the end of a run was, at the point that matters, a difference in how fast the two seeds learned. A measurement that shrinks the noise is not a sharper measurement; it is one that has moved the disagreement somewhere the comparison cannot see it.
+
+**What follows.** An arm is priced at the optimum, on two seeds, with both spreads reported. One seed is not a decision, and a step count at the end of a run is not a point.
