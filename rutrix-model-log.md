@@ -4310,3 +4310,45 @@ At 400,000 steps the same arm read **-0.0776** on seed 11. At the optimum it is 
 **The second reading, which is the quieter one.** The end-of-run comparison hid the noise as well. The spread between the two seeds is **0.0037** at 400,000 steps and **0.0203** at the optimum, **5.5 times larger**. A difference that looked decisive at the end of a run was, at the point that matters, a difference in how fast the two seeds learned. A measurement that shrinks the noise is not a sharper measurement; it is one that has moved the disagreement somewhere the comparison cannot see it.
 
 **What follows.** An arm is priced at the optimum, on two seeds, with both spreads reported. One seed is not a decision, and a step count at the end of a run is not a point.
+
+## 151 - a gate over the weight: 0.0011 from the record, 0.0151 from the ceiling, and the slope inside it
+
+**The distance.** The count path prices a position at `p ∝ p_net · p_count^λ`. On `book_eval` (1,192,559 positions, `w16ck`, `QUANT=6 ORDERS=4 SLOTSLOG=20`) a fixed λ=0.8 reads **1.9542**, the best fixed λ (0.75) **1.9539**, and the per-position oracle over the eleven weights **1.6651**. The **0.2899** between the best fixed weight and the oracle is the distance §16.6 names as the one a gate would have to earn.
+
+**The oracle is not a target.** It takes the minimum over λ of each position's *realized* bits, so it reads the symbol it is pricing. `E[min] ≤ min E`, and the difference is a selection bonus no causal gate can have even with the true distribution in hand. Part of the 0.2899 is unreachable by construction, and a gate is priced against what is left.
+
+**A gate that reads only the record** (`MIXGATE=1`). At every position it takes the weight whose exponentially weighted realized bits are lowest over a window, prices the position at that weight, and folds the realized bits in afterwards: the decision is made before the symbol is used, and the state is eleven numbers derived from the stream, not stored parameters. Window 256 reads **1.9530**, window 4096 **1.9528**. That is **0.0011 to 0.0014** below the best fixed weight, **0.4 to 0.5 per cent** of the distance. The chosen weight sits at 0.8 for 68 per cent of the positions and 0.7 for 24 per cent at window 4096: it tracks the fixed optimum and moves a little around it.
+
+**The ceiling, and it is leaky on purpose** (`MIXGATE=2`). Positions are put in eleven bins by the log2 of the count the highest order holds for the context, a past-only quantity, and each bin is priced at its own best weight chosen on the same slice. **1.9388**, which is **0.0151** below the best fixed weight, **5.2 per cent** of the distance, and an upper bound with the slice's answer in it rather than a gate.
+
+**The slope is the finding.** The highest-support bin (515,907 positions) reads its best weight at **0.6**, the middle bins at **0.8**, and the low-support bins (26k to 92k positions) at **1.0**. The less the count table has seen a context, the more of the prediction its weight should carry.
+
+**The same slope learned on the training text, and carried to four texts it never saw** (`MIXGATE=3/4`). The table is eleven weights on the same bins, learned on `book_train` (1,137,204 positions) alone, and its whole cost is eleven numbers: at four bits each, **44 bits**.
+
+| text | best fixed | the table | Δ |
+| --- | --- | --- | --- |
+| Moby Dick (`book_eval`) | 1.9539 | **1.9389** | −0.0150 |
+| Anna Karenina | 1.7411 | **1.7315** | −0.0096 |
+| War and Peace | 1.7893 | **1.7756** | −0.0137 |
+| Wealth of Nations | 1.5273 | 1.5375 | **+0.0102** |
+| Descent of Man | 1.7533 | **1.7515** | −0.0018 |
+
+Mean **−0.0060** bits a position over the five, so J falls by about **7,100 bits** on a slice of 1.19M positions against a price of 44. **Wealth of Nations loses 0.0102**: its own optimum is 0.9, and a table that pushes the high-support bins to 0.5 or 0.6 takes weight off the count table on the one text where the count table is the stronger of the two.
+
+**A second axis, priced** (`MIXGATE=5/6`). The same support bins crossed with three buckets of the count mixture's own entropy: **thirty-three numbers**, learned on `book_train` alone and read on the five texts.
+
+| text | best fixed | eleven numbers | **thirty-three numbers** | Δ against best fixed |
+| --- | --- | --- | --- | --- |
+| Moby Dick (`book_eval`) | 1.9539 | 1.9389 | **1.9349** | −0.0190 |
+| Anna Karenina | 1.7411 | 1.7315 | **1.7245** | −0.0166 |
+| War and Peace | 1.7893 | 1.7756 | **1.7693** | −0.0200 |
+| Wealth of Nations | 1.5273 | 1.5375 | **1.5288** | **−0.0015** |
+| Descent of Man | 1.7533 | 1.7515 | **1.7455** | −0.0078 |
+
+Mean **−0.0124** bits a position against the best fixed weight, and **−0.0135** against a fixed weight of 0.85, on all five. The price is 33 numbers at four bits each, **132 bits**, so J falls by about **14,700 bits** on a slice of 1.19M positions. **Wealth of Nations is still a loss, and smaller: 0.0102 became 0.0015.** The structure has more there than the table takes: the best weight per cell chosen on that slice reads **1.5123**, so 0.0165 of it is a transfer failure and not the axis.
+
+**The axis that failed.** The second axis was first the count's edge over the network, and it cannot be learned from the training text: on the text the net has memorized the edge is negative at almost every position, so the buckets above it hold no positions to learn from and the table degenerates. The axis that works is the count table's own entropy, a property of the table and not of the net, and it reads the same on a text the net has never seen.
+
+**What follows.** A gate is not a way to close 0.2899. It is a saving of 0.001 to 0.02 bits a position whose price is tens of bits, and the part that transfers is the slope, not the number: support and the table's entropy are properties of the text, and a table learned on one text reads the same slope on another. The gate's parameters are priced and small; the distance left is dominated by the selection the oracle has and no causal gate can have.
+
+`ORIGIN: src/bin/hier.rs::count_logprobs, MIXGATE=1/2 (commit d365776), 3/4 and 5/6 on the patch that follows.`
