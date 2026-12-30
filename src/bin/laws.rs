@@ -166,27 +166,26 @@ fn check_arithmetic(c: &[char]) -> (usize, Vec<(usize, String, f64, f64)>) {
         } else {
             a / b
         };
-        // **The tolerance is the precision the number was written with**, and not a ratio: `0.21` carries two
-        // places and so says it is right to half a unit in the second, `0.2085` carries four and says the same of
-        // the fourth. A ratio would fail `2,627/12,600 = 0.21` for being a correct rounding, and would pass a small
-        // number wrong by a tenth of its own size.
-        let tolerance = |stated: f64, decimals: usize| {
-            let half = 0.5 * 10f64.powi(-(decimals as i32));
-            // A hair, so a value sitting exactly on the half lands inside it rather than outside by a float step.
-            half.mul_add(1.000_001, 1e-12 * stated.abs().max(1.0))
-        };
-        let (places, exponent) = written_places(c, k, e);
+        // **The tolerance is half a unit in the last place the number was written to**, and not a ratio: `2,921,000`
+        // is written to the thousands and says it is right to `500`, `0.21` to the hundredths and says `0.005`. A
+        // ratio would fail `2,627/12,600 = 0.21` for being a correct rounding and would pass a small number wrong by
+        // a tenth of its own size.
+        let place = last_place(c, k, e);
+        // A hair, so a value sitting exactly on the half lands inside it rather than outside by a float step. It is
+        // relative: an absolute floor would be wider than the whole tolerance on a number like `4.3026e-12` and
+        // would pass a truncation of it.
+        let tolerance =
+            0.5 * 10f64.powi(place) * (1.0 + 1e-9) + 8.0 * f64::EPSILON * stated.abs();
         // **A percentage is read as one only when the direct reading does not hold.** The rescue used to be tried on
         // a slack of `+0.51`, and any result below about `0.005` satisfies that slack on its own: a ratio of two
         // small counts was multiplied by a hundred and then reported as wrong.
         let read_as_percent = percent
-            || ((value - stated).abs() > tolerance(stated, places) * 10f64.powi(exponent)
-                && (100.0 * value - stated).abs()
-                    <= tolerance(stated, places) * 10f64.powi(exponent));
+            || ((value - stated).abs() > tolerance
+                && (100.0 * value - stated).abs() <= tolerance);
         if read_as_percent {
             value *= 100.0;
         }
-        if (value - stated).abs() > tolerance(stated, places) * 10f64.powi(exponent) {
+        if (value - stated).abs() > tolerance {
             let line = c[..i].iter().filter(|ch| **ch == '\n').count() + 1;
             let snippet: String = c[i..e].iter().collect();
             fails.push((line, snippet, value, stated));
@@ -196,11 +195,14 @@ fn check_arithmetic(c: &[char]) -> (usize, Vec<(usize, String, f64, f64)>) {
     (checked, fails)
 }
 
-/// The decimals a number was written with, read off its own text: `0.21` is two, `0.2085` is four, an integer is
-/// none, and a number in exponent form takes the mantissa's, so `1.25e-3` is two.
-fn written_places(c: &[char], start: usize, end: usize) -> (usize, i32) {
+/// The place of the last significant digit a number was written with, as a power of ten: `2,921,000` is written to
+/// the thousands and reads `3`, `0.21` to the hundredths and reads `-2`, `58.5` to the tenths and reads `-1`. The
+/// trailing zeros of an integer are not significant, so a round figure says what it is rounded to; a number in
+/// exponent form carries its mantissa's places and its exponent's unit.
+fn last_place(c: &[char], start: usize, end: usize) -> i32 {
+    let mut digits: Vec<char> = Vec::new();
+    let mut integer_digits = 0usize;
     let mut after_point = false;
-    let mut count = 0;
     let mut exponent = 0i32;
     let mut at = start;
     while at < end {
@@ -215,20 +217,28 @@ fn written_places(c: &[char], start: usize, end: usize) -> (usize, i32) {
                     }
                     at += 1;
                 }
-                let mut digits = 0i32;
+                let mut value = 0i32;
                 while at < end && c[at].is_ascii_digit() {
-                    digits = digits * 10 + (c[at] as i32 - '0' as i32);
+                    value = value * 10 + (c[at] as i32 - '0' as i32);
                     at += 1;
                 }
-                exponent = sign * digits;
+                exponent = sign * value;
                 break;
             }
-            ch if ch.is_ascii_digit() && after_point => count += 1,
+            ch if ch.is_ascii_digit() => {
+                digits.push(ch);
+                if !after_point {
+                    integer_digits += 1;
+                }
+            }
             _ => {}
         }
         at += 1;
     }
-    (count, exponent)
+    let Some(last) = digits.iter().rposition(|ch| *ch != '0') else {
+        return 0;
+    };
+    exponent + integer_digits as i32 - 1 - last as i32
 }
 
 /// The rows of every table, as (line number, cells).
