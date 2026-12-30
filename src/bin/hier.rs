@@ -39,7 +39,7 @@ fn row_times_t_into(w: &[f64], dy: &[f64], inn: usize, out: usize, y: &mut [f64]
     matvec_t(&Floats(w), dy, 1, inn, out, y);
 }
 
-use rutrix::compute::{Bytes, Floats, matvec, matvec_t};
+use rutrix::compute::{Bytes, Floats, Six, matvec, matvec_t};
 /// **The keys this run reads, written once.** A key is declared with the value it falls back to, and that declaration is
 /// the registration: the table is built from the same line that names the default, so a key cannot be added to the run and
 /// left out of the list, and `number` or `real` meeting an undeclared key stops instead of reading a fallback nobody wrote
@@ -67,7 +67,7 @@ knobs! {
     "ALPHABET" => "", "QUANT_SCOPE" => "", "RATE" => "3e-4", "SAVE" => "", "SAY" => "", "SEED" => "11", "SOLVE" => "",
     "LOWRANK" => "", "PRUNE" => "", "BLOCK" => "16", "ALLOCS" => "", "HALLUC" => "", "CONF" => "", "ZEROS" => "", "BOOTS" => "0", "CALIB_CHARS" => "4000", "SOLVE_TARGET" => "", "SOLVE_WORDS" => "20000", "SPAN" => "12", "STEPS" => "0", "TIE" => "0", "TIEAVG" => "",
     "TOPN" => "0", "TRAIN_CHARS" => "4000000", "TRAIN_OUT" => "", "WINDOW" => "8", "TEMPERATURE" => "1.2", "BLOCKS" => "0",
-    "SHARE" => "0", "CONV" => "0", "GATE" => "0", "LEAK" => "0", "CALLS" => "0", "BATCH" => "1", "AGREE" => "0",
+    "SHARE" => "0", "CONV" => "0", "GATE" => "0", "LEAK" => "0", "CALLS" => "0", "HISTO" => "0", "BATCH" => "1", "AGREE" => "0",
 }
 
 /// **A count from the environment, or the value its declaration names.**
@@ -510,8 +510,25 @@ struct Field {
 /// quantizer cut the field into except where the quantizer used one scale for the whole field.
 struct Packed {
     q: Vec<i8>,
+    /// **The same levels four to three bytes** when the cell is six bits wide: `q` holds them a byte each, which is the
+    /// width the eight-bit walk uses, and `six` holds them packed, which is the width a six-bit walk pays for.
+    six: Vec<u8>,
     scale: Vec<f64>,
     inn: usize,
+}
+
+/// **Four levels in three bytes.** A six-bit level is `level + 32` in `0..63`, and four of them are twenty-four bits:
+/// `b0 = u0<<2 | u1>>4`, `b1 = (u1&15)<<4 | u2>>2`, `b2 = (u2&3)<<6 | u3`.
+fn packed_six(levels: &[i8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(levels.len() * 3 / 4 + 3);
+    for group in levels.chunks(4) {
+        let u = |at: usize| group.get(at).map_or(32u8, |value| (*value as i32 + 32) as u8);
+        let (a, b, c, d) = (u(0), u(1), u(2), u(3));
+        out.push((a << 2) | (b >> 4));
+        out.push(((b & 15) << 4) | (c >> 2));
+        out.push(((c & 3) << 6) | d);
+    }
+    out
 }
 
 impl Field {
@@ -621,7 +638,8 @@ impl Weights {
         for field in self.fields_ref() {
             if let Some(packed) = &field.packed {
                 fields += 1;
-                bytes += packed.q.len() + packed.scale.len() * 8;
+                bytes += if packed.six.is_empty() { packed.q.len() } else { packed.six.len() };
+                bytes += packed.scale.len() * 8;
                 floats += field.data.len() * 8;
             }
         }
@@ -905,7 +923,8 @@ fn quantize(field: &mut Field, steps: f64, width: usize, inn: usize, pack: bool)
     for (row, slot) in scale.iter_mut().enumerate() {
         *slot = chunk_scale.get(row * inn / width).copied().unwrap_or(0.0);
     }
-    field.packed = Some(Packed { q, scale, inn });
+    let six = if steps <= 31.0 { packed_six(&q) } else { Vec::new() };
+    field.packed = Some(Packed { q, six, scale, inn });
 }
 
 /// **A product over a whole block of positions.** `row_times` was one position against one matrix; this is every position of
@@ -914,6 +933,17 @@ fn quantize(field: &mut Field, steps: f64, width: usize, inn: usize, pack: bool)
 fn row_times_block(w: &Field, x: &[f64], rows: usize, inn: usize, out: usize, y: &mut [f64]) {
     note_product(rows, inn, out);
     match &w.packed {
+        // **A six-bit walk reads its cells packed.** The levels are the quantizer's own integers, so the number taken back
+        // out is the number the field holds and the bytes it moves are three for four cells.
+        Some(packed) if !packed.six.is_empty() => matvec(
+            &Six { cells: &packed.six, scale: &packed.scale, inn: packed.inn },
+            x,
+            rows,
+            inn,
+            out,
+            y,
+            None,
+        ),
         Some(packed) => matvec(
             &Bytes { q: &packed.q, scale: &packed.scale, inn: packed.inn },
             x,
@@ -2012,6 +2042,73 @@ fn prune_blocks(field: &mut [f64], block: usize, share: f64) -> usize {
         }
     }
     drop
+}
+
+
+/// **What the weights look like as numbers.** The prior a store pays for is decided by how the numbers sit on their grid,
+/// and the grid is a row's own largest number over its levels: this reads every field of the walk back as rows and prints
+/// the share of the weights that a six-bit grid cannot tell from zero, the length of the code a row's own `sigma` gives it,
+/// and the same length taken at the entropy of the levels it actually lands on. Nothing here changes the model.
+fn histogram(w: &Weights, d: usize, ff: usize) -> (usize, usize, f64, f64, f64, f64, f64) {
+    let mut weights = 0usize;
+    let mut rows = 0usize;
+    let mut near = 0usize;
+    let mut flat = 0.0f64;
+    let mut per_row = 0.0f64;
+    let mut one_sigma = 0.0f64;
+    let mut levels = vec![0usize; 64];
+    for (index, field) in w.fields_ref().iter().enumerate() {
+        let inn = if PACKED_FIELDS.contains(&index) { packed_inn(index, d, ff) } else { d };
+        let inn = if inn == 0 { field.len().max(1) } else { inn };
+        for row in field.chunks(inn) {
+            if row.is_empty() {
+                continue;
+            }
+            rows += 1;
+            let count = row.len() as f64;
+            let high = row.iter().fold(0.0f64, |most, value| most.max(value.abs()));
+            let mean = row.iter().sum::<f64>() / count;
+            let spread = (row.iter().map(|value| (value - mean) * (value - mean)).sum::<f64>() / count).sqrt();
+            let step = if high > 0.0 { high / 31.0 } else { 0.0 };
+            for value in row {
+                weights += 1;
+                if step > 0.0 && value.abs() < 0.5 * step {
+                    near += 1;
+                }
+                if step > 0.0 {
+                    let level = ((value / step).round().clamp(-31.0, 31.0) + 32.0) as usize;
+                    levels[level.min(63)] += 1;
+                }
+            }
+            if step > 0.0 && spread > 0.0 {
+                flat += count * 6.0;
+                per_row += count * (4.133 * spread / step).log2();
+            }
+        }
+    }
+    // The same weights under one `sigma` for the whole walk, which is the arm where a row is not its own group.
+    let all: Vec<f64> = w.fields_ref().iter().flat_map(|field| field.iter().cloned()).collect();
+    if !all.is_empty() {
+        let count = all.len() as f64;
+        let mean = all.iter().sum::<f64>() / count;
+        let spread = (all.iter().map(|value| (value - mean) * (value - mean)).sum::<f64>() / count).sqrt();
+        let high = all.iter().fold(0.0f64, |most, value| most.max(value.abs()));
+        if high > 0.0 && spread > 0.0 {
+            one_sigma = count * (4.133 * spread / (high / 31.0)).log2();
+        }
+    }
+    let total = levels.iter().sum::<usize>().max(1) as f64;
+    let entropy: f64 = levels
+        .iter()
+        .filter(|count| **count > 0)
+        .map(|count| {
+            let p = *count as f64 / total;
+            -(*count as f64) * p.log2()
+        })
+        .sum();
+    let pi = near as f64 / weights.max(1) as f64;
+    let _ = flat;
+    (weights, rows, pi, entropy, per_row, one_sigma, 0.0)
 }
 
 fn price_stats(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len: usize) -> (f64, usize, f64, f64) {
@@ -4043,6 +4140,17 @@ fn main() {
             (each_stats - each_grads).abs()
         );
     }
+    if number("HISTO") > 0 {
+        let (weights, rows, pi, entropy, per_row, one_sigma, _) = histogram(&w, d, number("FF").max(1));
+        let n = eval_words.iter().map(|word| word.symbols.len()).sum::<usize>().max(1) as f64;
+        println!(
+            "HISTO|weights {weights}|rows {rows}|pi {pi:.4}|six-bit flat {} bits|six-bit entropy {entropy:.1} bits|per-row code {per_row:.1} bits|one-sigma code {one_sigma:.1} bits|V per-row {:.4}|V entropy {:.4}|V one-sigma {:.4}|the weights as numbers on their grid|measured",
+            weights * 6,
+            per_row / n,
+            entropy / n,
+            one_sigma / n
+        );
+    }
     let (_bits, counted, mean, spread) = price_stats(&w, &eval_words, d, alphabet, max_len);
     if number("CALLS") > 0 {
         print_calls(counted, price_began.elapsed().as_secs_f64());
@@ -4055,7 +4163,14 @@ fn main() {
     // different claims about the same bits, so the line says which one it is: the fields that carry a byte form, and the
     // width they are read at.
     let (packed_fields, _, _) = w.packed_size();
-    let cells = if packed_fields > 0 { "8 bits" } else { "8 bytes" };
+    let width = if packed_fields == 0 {
+        64
+    } else if w.fields_ref().iter().any(|field| field.packed.as_ref().is_some_and(|p| !p.six.is_empty())) {
+        6
+    } else {
+        8
+    };
+    let cells = if width == 64 { "8 bytes".to_string() } else { format!("{width} bits") };
     println!(
         "HIERPRICE|bits per symbol {:.4}|spread {spread:.4}|points {counted}|positions {counted}|cells {cells} in {packed_fields} fields|seconds {:.3}|the price after the walk|measured",
         mean,
@@ -4091,10 +4206,18 @@ fn main() {
             error * std::f64::consts::SQRT_2
         );
     }
+    // **The bits a cell costs, taken from the store and not assumed.** A six-bit walk holds six bits a cell, so `8V` was
+    // counting a byte for a cell the walk does not pay a byte for; the width comes from the packed form and the line prints
+    // the number the store is actually charged.
+    let cell_bits = if w.fields_ref().iter().any(|field| field.packed.as_ref().is_some_and(|p| !p.six.is_empty())) {
+        6
+    } else {
+        8
+    };
     println!(
-        "LOSS|H {mean:.4}|N {counted}|V {live}|V active {active}|8V {}|8V active {}|L {:.1} bits|L active {:.1} bits|L per position {:.4}|L active per position {:.4}|measured",
-        8 * live,
-        8 * active,
+        "LOSS|H {mean:.4}|N {counted}|V {live}|V active {active}|{cell_bits}V {}|{cell_bits}V active {}|L {:.1} bits|L active {:.1} bits|L per position {:.4}|L active per position {:.4}|measured",
+        cell_bits * live,
+        cell_bits * active,
         mean * counted as f64 + 8.0 * live as f64,
         mean * counted as f64 + 8.0 * active as f64,
         mean + 8.0 * live as f64 / counted.max(1) as f64,
