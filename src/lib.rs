@@ -1,5 +1,5 @@
-//! The crate root. The model is one binary, `src/bin/rutrix.rs`: the encoder, the heart and the decoder, and the
-//! measurements whose numbers the log carries. Nothing else lives here.
+//! The crate root. The model is one binary, `src/bin/hier.rs`: the two levels, the characters inside a word and the words
+//! between each other, and the counter mixed into its logits. Nothing else lives here.
 
 pub mod model {
     /// **A path the run needs, and no default.** A default under `/tmp` is a file that is gone the next day, so a run that
