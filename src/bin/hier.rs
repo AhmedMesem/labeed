@@ -68,6 +68,7 @@ knobs! {
     "LOWRANK" => "", "PRUNE" => "", "BLOCK" => "16", "ALLOCS" => "", "HALLUC" => "", "CONF" => "", "ZEROS" => "", "BOOTS" => "0", "CALIB_CHARS" => "4000", "SOLVE_TARGET" => "", "SOLVE_WORDS" => "20000", "SCHED" => "", "SCHED_END" => "0.1", "TOTAL" => "0", "SPACEWORD" => "0", "SPAN" => "12", "STEPS" => "0", "TIE" => "0", "TIEAVG" => "",
     "HEADOUT" => "", "TOPN" => "0", "TRAIN_CHARS" => "4000000", "TRAIN_OUT" => "", "WINDOW" => "8", "TEMPERATURE" => "1.2", "BLOCKS" => "0",
     "SHARE" => "0", "CONV" => "0", "GATE" => "0", "LEAK" => "0", "CALLS" => "0", "SENS" => "0", "HISTO" => "0", "BATCH" => "1", "AGREE" => "0",
+    "MIX" => "0.0", "ORDERS" => "4", "SLOTSLOG" => "20", "CURVE" => "0",
 }
 
 /// **A count from the environment, or the value its declaration names.**
@@ -1316,7 +1317,22 @@ fn forward(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len: usiz
     // rows as there are positions: this is the widest block in the pass and the one the threads can be handed.
     let mut logits = vec![0.0f64; out.len() * alphabet];
     row_times_block(if tied() { &w.embed } else { &w.head }, &states, out.len(), d, alphabet, &mut logits);
-    let logits: Vec<Vec<f64>> = logits.chunks(alphabet.max(1)).map(|row| row.to_vec()).collect();
+    let mut logits: Vec<Vec<f64>> = logits.chunks(alphabet.max(1)).map(|row| row.to_vec()).collect();
+    // **The count, added in the logit.** `z = H·h + lambda·ln p`: the term carries no weight of the model, so nothing
+    // downstream of the logits changes and the gradient of the network's own parameters is the one it always was.
+    let lambda = std::env::var("MIX").ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0);
+    if lambda != 0.0 || number("CURVE") > 0 {
+        let stream: Vec<usize> = words.iter().flat_map(|word| word.symbols.iter().copied()).collect();
+        let mix = Mix {
+            alpha: 0.15,
+            step: 0.02,
+            slots_log: number("SLOTSLOG").max(10),
+            lambda: lambda.abs(),
+            alone: lambda < 0.0,
+            curve: number("CURVE") > 0,
+        };
+        count_logprobs(&stream, number("ORDERS").max(1), alphabet, &mix, &mut logits);
+    }
     let states: Vec<Vec<f64>> = states.chunks(d.max(1)).map(|row| row.to_vec()).collect();
     (logits, states)
 }
@@ -1376,6 +1392,215 @@ fn det(matrix: &[Vec<f64>]) -> f64 {
         out *= row[i];
     }
     out
+}
+
+
+// ---------------------------------------------------------------------------------------------------------------
+// The count, mixed into the logits.
+// ---------------------------------------------------------------------------------------------------------------
+
+/// One open-addressed table of counts: a key is either a context's own total or one context-and-symbol count.
+struct CountTable {
+    keys: Vec<u64>,
+    vals: Vec<u32>,
+    slots: usize,
+}
+
+const COUNT_EMPTY: u64 = u64::MAX;
+const COUNT_GOLD: u64 = 0x9E37_79B9_7F4A_7C15;
+
+impl CountTable {
+    fn new(slots: usize) -> Self {
+        CountTable { keys: vec![COUNT_EMPTY; slots], vals: vec![0; slots], slots }
+    }
+
+    /// The slots that hold a key, which is what a sparse store would have to keep.
+    fn occupied(&self) -> usize {
+        self.keys.iter().filter(|key| **key != COUNT_EMPTY).count()
+    }
+
+    #[inline]
+    fn home(&self, key: u64) -> usize {
+        let mut h = key.wrapping_mul(COUNT_GOLD);
+        h ^= h >> 31;
+        (h as usize) & (self.slots - 1)
+    }
+
+    #[inline]
+    fn get(&self, key: u64) -> u32 {
+        let mut at = self.home(key);
+        loop {
+            if self.keys[at] == key {
+                return self.vals[at];
+            }
+            if self.keys[at] == COUNT_EMPTY {
+                return 0;
+            }
+            at = (at + 1) & (self.slots - 1);
+        }
+    }
+
+    #[inline]
+    fn bump(&mut self, key: u64) {
+        let mut at = self.home(key);
+        loop {
+            if self.keys[at] == key {
+                self.vals[at] = self.vals[at].saturating_add(1);
+                return;
+            }
+            if self.keys[at] == COUNT_EMPTY {
+                self.keys[at] = key;
+                self.vals[at] = 1;
+                return;
+            }
+            at = (at + 1) & (self.slots - 1);
+        }
+    }
+}
+
+/// What the mixture is set with.
+struct Mix {
+    alpha: f64,
+    step: f64,
+    slots_log: usize,
+    lambda: f64,
+    alone: bool,
+    curve: bool,
+}
+
+/// **The count's log-probability at every position, walked from the stream itself.** Orders 0 to `orders`, each smoothed on
+/// its own, `(seen + alpha) / (total + alpha * alphabet)`, mixed in the probability domain with weights that learn online
+/// and are never stored. The term is added in the logit, `z += lambda * ln p`: it carries no weight of the model, so the
+/// gradient of the network's own parameters is the one it always was. A negative `lambda` is the count alone.
+///
+/// **The table is built from the prefix and never loaded**, which is what makes it free in `V`: the decoder walks the same
+/// stream and arrives at the same counts. Its size is a memory cost at run time, not a number in `J`.
+///
+/// `curve` prices the eleven members of the family this mixture belongs to, `p ∝ p_net · p_count^lambda`, and the best of
+/// them at each position: a ceiling for this family, and not for a linear mixture, which is a different set of
+/// distributions.
+fn count_logprobs(stream: &[usize], orders: usize, alphabet: usize, mix: &Mix, logits: &mut [Vec<f64>]) -> f64 {
+    const GRID: usize = 11;
+    let n = stream.len();
+    let slots = 1usize << mix.slots_log;
+    let mut counts: Vec<CountTable> = (0..=orders).map(|_| CountTable::new(slots)).collect();
+    let mut weights = vec![1.0f64; orders + 1];
+    let mut hist: Vec<usize> = Vec::with_capacity(orders);
+    let mut context = vec![0u64; orders + 1];
+    let mut bits = 0.0f64;
+    let mut curve_bits = [0.0f64; GRID];
+    let mut oracle = 0.0f64;
+    let mut mixed = vec![0.0f64; alphabet];
+    let mut per_order = vec![0.0f64; orders + 1];
+    let mut totals = vec![0.0f64; orders + 1];
+    let mut znet = vec![0.0f64; alphabet];
+    let mut lnet = vec![0.0f64; alphabet];
+    for at in 0..n {
+        for order in 1..=orders {
+            if hist.len() < order {
+                context[order] = u64::MAX - order as u64;
+                continue;
+            }
+            let mut h = 0xcbf2_9ce4_8422_2325u64 ^ order as u64;
+            for &symbol in hist[hist.len() - order..].iter() {
+                h ^= symbol as u64 + 0x100;
+                h = h.wrapping_mul(0x1000_0000_01b3);
+            }
+            context[order] = h;
+        }
+        if at >= 1 && at - 1 < logits.len() {
+            znet.copy_from_slice(&logits[at - 1][..alphabet]);
+        }
+        for order in 0..=orders {
+            totals[order] = counts[order].get(context[order]) as f64;
+        }
+        let norm: f64 = weights.iter().sum();
+        for a in 0..alphabet {
+            let mut p = 0.0f64;
+            for order in 0..=orders {
+                let seen = counts[order].get(context[order] ^ ((a as u64 + 1).wrapping_mul(COUNT_GOLD))) as f64;
+                let q = (seen + mix.alpha) / (totals[order] + mix.alpha * alphabet as f64);
+                if a == stream[at] {
+                    per_order[order] = q;
+                }
+                p += weights[order] * q;
+            }
+            mixed[a] = (p / norm).max(1e-12);
+            // **The row this belongs to is the one before it**: `logits[at - 1]` predicts the symbol at `at`.
+            if at >= 1 && at - 1 < logits.len() {
+                let slot = &mut logits[at - 1][a];
+                if mix.alone {
+                    *slot = mixed[a].ln();
+                } else {
+                    *slot += mix.lambda * mixed[a].ln();
+                }
+            }
+        }
+        bits -= mixed[stream[at]].log2();
+        if mix.curve && at >= 1 {
+            // `ln q = ln p_net + lambda * ln p_count`, over the eleven members of the family, and the best of them here.
+            let top = znet.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+            let mut z = 0.0f64;
+            for a in 0..alphabet {
+                lnet[a] = znet[a] - top;
+                z += lnet[a].exp();
+            }
+            let lz = z.ln();
+            let target = stream[at];
+            let mut best = f64::INFINITY;
+            for (k, slot) in curve_bits.iter_mut().enumerate() {
+                let lam = k as f64 / (GRID - 1) as f64;
+                let mut hi = f64::NEG_INFINITY;
+                for a in 0..alphabet {
+                    let lq = lnet[a] - lz + lam * mixed[a].ln();
+                    if lq > hi {
+                        hi = lq;
+                    }
+                }
+                let mut sum = 0.0f64;
+                for a in 0..alphabet {
+                    sum += (lnet[a] - lz + lam * mixed[a].ln() - hi).exp();
+                }
+                let own = lnet[target] - lz + lam * mixed[target].ln();
+                let here = -(own - hi - sum.ln()) / std::f64::consts::LN_2;
+                *slot += here;
+                if here < best {
+                    best = here;
+                }
+            }
+            oracle += best;
+        }
+        // The weights move after the position was priced, which is the order `refmix` takes them in.
+        let hit = mixed[stream[at]];
+        for order in 0..=orders {
+            weights[order] *= 1.0 + mix.step * (per_order[order] / hit - 1.0);
+            weights[order] = weights[order].max(1e-6);
+        }
+        for order in 0..=orders {
+            counts[order].bump(context[order]);
+            counts[order].bump(context[order] ^ ((stream[at] as u64 + 1).wrapping_mul(COUNT_GOLD)));
+        }
+        hist.push(stream[at]);
+        if hist.len() > orders {
+            hist.remove(0);
+        }
+    }
+    let held: Vec<usize> = counts.iter().map(|table| table.occupied()).collect();
+    let sparse = held.iter().sum::<usize>() * 12;
+    println!(
+        "COUNT|orders {orders}|slots 2^{}|occupied {}|sparse bytes {sparse}|reserved bytes {}|bits per position {:.4}|measured",
+        mix.slots_log,
+        held.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(","),
+        (orders + 1) * slots * 12,
+        bits / n.max(1) as f64
+    );
+    if mix.curve {
+        let priced = n.saturating_sub(1).max(1) as f64;
+        let line: Vec<String> = curve_bits.iter().map(|b| format!("{:.4}", b / priced)).collect();
+        println!("MIXCURVE|lambda 0..1 by 0.1|bits per position {}|measured", line.join(","));
+        println!("ORACLE|geometric family|bits per position {:.4}|positions {}|measured", oracle / priced, n - 1);
+    }
+    bits / n.max(1) as f64
 }
 
 /// **How much of the space the states actually fill.** `sqrt(det(XtX))` over the states of a slice is the volume they span,
