@@ -26,8 +26,8 @@ fn collatz_steps(index: usize) -> u64 {
 }
 
 fn main() {
-    let path = std::env::var("CORPUS").unwrap_or_else(|_| "corpus/train.txt".to_string());
-    let eval_path = std::env::var("EVAL").unwrap_or_else(|_| "corpus/eval.txt".to_string());
+    let path = rutrix::knobs::path_of("CORPUS", "corpus/train.txt");
+    let eval_path = rutrix::knobs::path_of("EVAL", "corpus/eval.txt");
     let take = number("TRAIN_CHARS", 0);
     let eval_take = number("EVAL_CHARS", 20000);
     let train: String = std::fs::read_to_string(&path).unwrap_or_else(|e| {

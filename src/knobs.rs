@@ -32,3 +32,14 @@ pub fn real(name: &str, fallback: f64) -> f64 {
 pub fn flag(name: &str) -> bool {
     std::env::var(name).map(|value| !value.is_empty() && value != "0").unwrap_or(false)
 }
+
+/// **A path from the environment, or the path the tree uses when it is not named.** One key has one fallback: `CORPUS`
+/// defaulted to `corpus/train.txt` in four readers and to the empty string in two, so a run that named no corpus read the
+/// real file in the price and nothing at all in the pass that prints the mixture - one key, two answers, and no line that
+/// compares them. Empty and `0` are not a path.
+pub fn path_of(name: &str, fallback: &str) -> String {
+    match std::env::var(name) {
+        Ok(value) if !value.is_empty() && value != "0" => value,
+        _ => fallback.to_string(),
+    }
+}

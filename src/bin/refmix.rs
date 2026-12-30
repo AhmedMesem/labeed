@@ -79,7 +79,7 @@ fn number(name: &str, fallback: usize) -> usize {
 }
 
 fn main() {
-    let path = std::env::var("EVAL").unwrap_or_default();
+    let path = rutrix::knobs::path_of("EVAL", "corpus/eval.txt");
     let take = number("EVAL_CHARS", 1_192_560);
     let orders = number("ORDERS", 6).max(1);
     let warm = number("WARM", 0);

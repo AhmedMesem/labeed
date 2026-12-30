@@ -375,7 +375,7 @@ fn zeros() {
     let d = number("GROUND_D");
     let max_len = number("MAXLEN");
     let alphabet = symbols.len();
-    let path = std::env::var("EVAL").unwrap_or_default();
+    let path = rutrix::knobs::path_of("EVAL", "corpus/eval.txt");
     let take = number("EVAL_CHARS");
     let text: String = std::fs::read_to_string(&path).unwrap_or_default().chars().take(take).collect();
     let codes: Vec<usize> = text
@@ -3779,9 +3779,21 @@ fn learning_slice(path: &str, take: usize) -> (String, Vec<char>) {
 }
 
 /// The text, the walk, and the alphabet the corpus carries: one place for the three commands that need all of it.
+/// **The three input switches, read once.** `INPUT` was compared three times in `ground()` and three times again in
+/// `main()`, and the two copies agreed - which is the shape `PLACEOFF` had before it disagreed: two readers, and a change
+/// to one is a change the other never hears about.
+fn set_input(w: &mut Weights) {
+    let input = std::env::var("INPUT").unwrap_or_default();
+    w.turned = input == "point";
+    w.quad = input == "quad";
+    w.both = input == "both";
+}
+
 fn ground() -> (Weights, Vec<char>, usize) {
-    let corpus_path = std::env::var("CORPUS").unwrap_or_else(|_| "corpus/train.txt".to_string());
-    let state_path = std::env::var("LOAD").unwrap_or_default();
+    let corpus_path = rutrix::knobs::path_of("CORPUS", "corpus/train.txt");
+    // **`LOAD` is a path and not a presence.** `LOAD=0` used to read a file named `0`, and an unreadable checkpoint is a
+    // walk that starts from zeros: a run that meant to continue one and quietly started fresh.
+    let state_path = rutrix::knobs::path_of("LOAD", "");
     let d = number("GROUND_D");
     let max_len = number("MAXLEN");
     let take = number("TRAIN_CHARS");
@@ -3805,7 +3817,7 @@ fn ground() -> (Weights, Vec<char>, usize) {
                 std::process::exit(2);
             }
         }
-    } else if std::env::var("SAVE").map(|v| !v.is_empty()).unwrap_or(false) {
+    } else if !rutrix::knobs::path_of("SAVE", "").is_empty() {
         // **A walk that starts from nothing and is about to be written.** `SAVE` with no `LOAD` is a training run from the
         // zero table, so the ground is not an error: it says so and hands the table back to be walked and saved.
         eprintln!("FROMSCRATCH|no LOAD, the table starts at zero and SAVE will write it");
@@ -3817,9 +3829,7 @@ fn ground() -> (Weights, Vec<char>, usize) {
     // dispatch that returns to every command that speaks, so `talk`, `agent` and `destiny` ran with all four off: the point
     // encoding, the place row, the rule's character and the five-bit code were never on in any run that spoke. The read is
     // by value and not by existence, so `PLACEOFF=0` is off and the declared default means what it says.
-    w.turned = std::env::var("INPUT").map(|value| value == "point").unwrap_or(false);
-    w.quad = std::env::var("INPUT").map(|value| value == "quad").unwrap_or(false);
-    w.both = std::env::var("INPUT").map(|value| value == "both").unwrap_or(false);
+    set_input(&mut w);
     w.place_off = std::env::var("PLACEOFF").map(|value| value != "0").unwrap_or(false);
     w.code_place = std::env::var("CODEPLACE").map(|value| value != "0").unwrap_or(false);
     w.code5 = std::env::var("CODE5").map(|value| value != "0").unwrap_or(false);
@@ -3847,7 +3857,7 @@ fn ground() -> (Weights, Vec<char>, usize) {
 /// the price reads and walks it once: a table built inside the generation loop is a table that has seen only the symbols it
 /// was meant to mix in, and a mixture of ten symbols is not a mixture of the corpus.
 fn corpus_counts(symbols: &[char]) -> Counts {
-    let path = std::env::var("CORPUS").unwrap_or_else(|_| "corpus/train.txt".to_string());
+    let path = rutrix::knobs::path_of("CORPUS", "corpus/train.txt");
     let (text, _) = learning_slice(&path, number("TRAIN_CHARS"));
     let alphabet = symbols.len();
     let codes: Vec<usize> = text.chars().map(|c| symbols.iter().position(|s| *s == c).unwrap_or(alphabet - 1)).collect();
@@ -4212,7 +4222,7 @@ fn conf() {
     let d = number("GROUND_D");
     let max_len = number("MAXLEN");
     let alphabet = symbols.len();
-    let path = std::env::var("EVAL").unwrap_or_default();
+    let path = rutrix::knobs::path_of("EVAL", "corpus/eval.txt");
     let take = number("EVAL_CHARS");
     let text: String = std::fs::read_to_string(&path).unwrap_or_default().chars().take(take).collect();
     let codes: Vec<usize> = text
@@ -4272,7 +4282,7 @@ fn halluc() {
     let prompts = ["the ", "in the ", "she said ", "and then ", "the world "];
     let code = |character: char| symbols.iter().position(|s| *s == character).unwrap_or(alphabet - 1);
 
-    let (train, _) = learning_slice(&std::env::var("CORPUS").unwrap_or_default(), number("TRAIN_CHARS"));
+    let (train, _) = learning_slice(&rutrix::knobs::path_of("CORPUS", "corpus/train.txt"), number("TRAIN_CHARS"));
     let train_codes: Vec<usize> = train.chars().map(code).collect();
     let mut sets: Vec<(usize, std::collections::HashSet<u64>)> = Vec::new();
     for n in [5usize, 10] {
@@ -4283,7 +4293,7 @@ fn halluc() {
         sets.push((n, seen));
     }
 
-    let eval_text = std::fs::read_to_string(std::env::var("EVAL").unwrap_or_default()).unwrap_or_default();
+    let eval_text = std::fs::read_to_string(rutrix::knobs::path_of("EVAL", "corpus/eval.txt")).unwrap_or_default();
     let take: usize = std::env::var("CALIB_CHARS").ok().and_then(|v| v.parse().ok()).unwrap_or(4000);
     let eval_text: String = eval_text.chars().take(take).collect();
     let eval_codes: Vec<usize> = eval_text.chars().map(code).collect();
@@ -4334,7 +4344,7 @@ fn halluc() {
     println!(
         "MIXLINE|MIX {}|orders {orders}|the table walked once from {} over {} symbols|occupied {}|measured",
         real("MIX"),
-        std::env::var("CORPUS").unwrap_or_default(),
+        rutrix::knobs::path_of("CORPUS", "corpus/train.txt"),
         train_codes.len(),
         counts.occupied().iter().map(|n| n.to_string()).collect::<Vec<_>>().join(",")
     );
@@ -4772,8 +4782,8 @@ fn main() {
     let rate = real("RATE");
     let seed = number("SEED") as u64;
     let window = number("WINDOW").max(2);
-    let corpus_path = std::env::var("CORPUS").unwrap_or_else(|_| "corpus/train.txt".to_string());
-    let eval_path = std::env::var("EVAL").unwrap_or_else(|_| "corpus/eval.txt".to_string());
+    let corpus_path = rutrix::knobs::path_of("CORPUS", "corpus/train.txt");
+    let eval_path = rutrix::knobs::path_of("EVAL", "corpus/eval.txt");
     // **The default is the slice every number in the log was measured on.** It was `0`, which reads the whole file, and the
     // file carries 150 symbols against the 120 of the 4,000,000-character slice: a run that named no `TRAIN_CHARS` priced a
     // different alphabet than the one the walk speaks, and two numbers that look comparable were not. `TRAIN_CHARS=0` still
@@ -4844,8 +4854,7 @@ fn main() {
         added_v = 3 * d * taps + if gated { d * d } else { 0 },
         removed_v = if share() { 4 * d * d } else { 0 },
     );
-    w.turned = std::env::var("INPUT").map(|v| v == "point").unwrap_or(false);    w.quad = std::env::var("INPUT").map(|v| v == "quad").unwrap_or(false);
-    w.both = std::env::var("INPUT").map(|v| v == "both").unwrap_or(false);
+    set_input(&mut w);
     // **The same three switches, read the same way the speaking path reads them.** `is_ok()` is a read by existence, so
     // `PLACEOFF=0` turned the switch on here and off in `ground()`: one key, two meanings, and the mode line said on in
     // both. A switch is read by value or it is not a switch.
@@ -4872,7 +4881,9 @@ fn main() {
     let mut held: Option<Weights> = None;
     let mut step_offset = 0usize;
     let mut cursor_offset = 0usize;
-    if let Ok(mut path) = std::env::var("RESUME") {
+    let resume = rutrix::knobs::path_of("RESUME", "");
+    if !resume.is_empty() {
+        let mut path = resume.clone();
         // **A path that names the optimiser's own file.** `SAVE` writes the walk and, beside it, the optimiser as
         // `<walk>.opt`; `RESUME` takes the walk's path and reads the second from it. A path that ends in `.opt` is
         // therefore the same request one file along, and it is read as one instead of being answered with a header that
@@ -5108,8 +5119,9 @@ fn main() {
     let steps_total = number("STEPS");
     // **A nudge is applied before the walk**, so two walks from one checkpoint can be started a hair apart and the
     // price they end at says how much the path amplifies a difference it was given.
-    if let Ok(text) = std::env::var("PERTURB_IN") {
-        let shift: f64 = text.parse().unwrap_or(0.0);
+    let perturb_in: f64 = std::env::var("PERTURB_IN").ok().and_then(|text| text.parse().ok()).unwrap_or(0.0);
+    if perturb_in != 0.0 {
+        let shift: f64 = perturb_in;
         for (index, field) in w.fields_mut().iter_mut().enumerate() {
             for (i, value) in field.iter_mut().enumerate() {
                 *value += shift * spark(seed, 77 + index as u64 * 4, i);
@@ -5123,10 +5135,11 @@ fn main() {
     }
     // **A checkpoint is read before the walk, not after it.** With the read in front of the loop the same `LOAD`
     // continues a run instead of overwriting its end, which is what a two-arm comparison from one starting state needs.
-    if let Ok(path) = std::env::var("LOAD") {
-        match load_weights(&path, &mut w, alphabet, d, max_len) {
+    let load_path = rutrix::knobs::path_of("LOAD", "");
+    if !load_path.is_empty() {
+        match load_weights(&load_path, &mut w, alphabet, d, max_len) {
             Ok(()) => {
-                println!("LOAD|{path}|the weights read back|measured");
+                println!("LOAD|{load_path}|the weights read back|measured");
                 // **The score reads the pair only through its product.** `score(t,j) = (row_t wq1) . (row_j wk1) =
                 // row_t M row_j` with `M = wq1 wk1^T`, so the two 20x20 matrices are one 20x20 matrix and 400 cells
                 // come off with the forward untouched. `FOLD=2` keeps only `M`'s symmetric part, which is what a form
@@ -5177,7 +5190,7 @@ fn main() {
                 }
             }
             Err(reason) => {
-                eprintln!("LOAD|{path}: {reason}");
+                eprintln!("LOAD|{load_path}: {reason}");
                 std::process::exit(2);
             }
         }
@@ -5192,9 +5205,8 @@ fn main() {
     // **The feed-forward with the smallest blocks of its two matrices dropped.** No training: the blocks are chosen by
     // their own length on a checkpoint and the price is read after they are gone, which is the curve a sparsity pattern
     // has to beat.
-    if let Ok(text) = std::env::var("PRUNE")
-        && let Ok(share) = text.parse::<f64>()
-    {
+    let prune = std::env::var("PRUNE").ok().and_then(|text| text.parse::<f64>().ok());
+    if let Some(share) = prune {
         let block: usize = std::env::var("BLOCK").ok().and_then(|v| v.parse().ok()).unwrap_or(16);
         let first = prune_blocks(&mut w.w1, block, share);
         let second = prune_blocks(&mut w.w2, block, share);
@@ -5210,8 +5222,8 @@ fn main() {
     // **The feed-forward read at a lower rank.** The checkpoint is truncated, not retrained: `w1` is `d` by `ff` and
     // `w2` is `ff` by `d`, and keeping the `r` strongest directions of each is the best a factorization of that rank can
     // do without a single training step.
-    if let Ok(text) = std::env::var("LOWRANK")
-        && let Ok(r) = text.parse::<usize>()
+    let lowrank = std::env::var("LOWRANK").ok().and_then(|text| text.parse::<usize>().ok());
+    if let Some(r) = lowrank
         && r > 0
     {
         let ff = number("FF").max(1);
@@ -5466,19 +5478,20 @@ fn main() {
     if on("ZEROS") {
         zeros();
     }
-    if let Ok(text) = std::env::var("SOLVE") {
+    let solve = std::env::var("SOLVE").ok().and_then(|text| text.parse::<f64>().ok());
+    if let Some(ridge) = solve {
         // The head is solved on a slice of the training words and the price is read on the held-out slice.
-        let ridge: f64 = text.parse().unwrap_or(0.0);
+
         let take = number("SOLVE_WORDS").min(words.len());
         let (count, seconds) = solve_head(&mut w, &words[..take], d, alphabet, max_len, ridge);
         println!(
             "SOLVE|ridge {ridge}|{count} states from {take} words of the training text|seconds {seconds:.3}|measured"
         );
     }
-    if let Ok(text) = std::env::var("PERTURB") {
+    let perturb = std::env::var("PERTURB").ok().and_then(|text| text.parse::<f64>().ok());
+    if let Some(shift) = perturb {
         // A state is read by the price or it is not. Every weight is shifted by the same amount and the slice is priced
         // again: a price that does not move is a price that is not reading the weights.
-        let shift: f64 = text.parse().unwrap_or(0.0);
         let (before, counted) = price(&w, &eval_words, d, alphabet, max_len);
         for (index, field) in w.fields_mut().iter_mut().enumerate() {
             for (i, value) in field.iter_mut().enumerate() {
@@ -5492,17 +5505,18 @@ fn main() {
             after / counted.max(1) as f64
         );
     }
-    if let Ok(path) = std::env::var("SAVE") {
-        match save_weights(&path, &mut w, alphabet, d, max_len) {
+    let save_path = rutrix::knobs::path_of("SAVE", "");
+    if !save_path.is_empty() {
+        match save_weights(&save_path, &mut w, alphabet, d, max_len) {
             Ok(()) => {
-                println!("SAVE|{path}|{} weights|measured", w.fields_mut().iter().map(|f| f.len()).sum::<usize>());
-                let opt = format!("{path}.opt");
+                println!("SAVE|{save_path}|{} weights|measured", w.fields_mut().iter().map(|f| f.len()).sum::<usize>());
+                let opt = format!("{save_path}.opt");
                 match save_opt(&opt, &first, &second, steps + step_offset, at) {
                     Ok(()) => println!("SAVE|{opt}|the optimiser at step {}|measured", steps + step_offset),
                     Err(reason) => eprintln!("SAVE|{opt}: {reason}"),
                 }
             }
-            Err(reason) => eprintln!("SAVE|{path}: {reason}"),
+            Err(reason) => eprintln!("SAVE|{save_path}: {reason}"),
         }
     }
     // **The probe's destination, read by value like every other key.** Presence meant on here, so `ROWPROBE=0` wrote the
@@ -6013,8 +6027,8 @@ mod jepa_tests {
 /// outside the alphabet is a position the model cannot get right except by falling to the unknown class, and the price is
 /// where that shows up.
 fn unk() {
-    let corpus_path = std::env::var("CORPUS").unwrap_or_else(|_| "corpus/train.txt".to_string());
-    let eval_path = std::env::var("EVAL").unwrap_or_else(|_| "corpus/eval.txt".to_string());
+    let corpus_path = rutrix::knobs::path_of("CORPUS", "corpus/train.txt");
+    let eval_path = rutrix::knobs::path_of("EVAL", "corpus/eval.txt");
     let train_chars = number("TRAIN_CHARS");
     let eval_chars = number("EVAL_CHARS");
     let max_len = number("MAXLEN");
