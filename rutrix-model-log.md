@@ -4445,3 +4445,79 @@ Mean **0.0066** against the best fixed weight and **0.0121** against 0.2, and ev
 **A different axis from the thirty-three numbers of entry 151.** That table chooses the weight on the count table, `λ`; this one chooses the weight on the forgetting table, `u`. They are two axes and not one, and putting them together is a third measurement, not an inference from these two.
 
 `ORIGIN: src/bin/hier.rs::count_logprobs, MIXONLINE/MIXETA/MIXALPHA.`
+
+## 154 - the model term is a capacity, not a byte count: `k` and `V` part company, and the depth argmin moves from two to three
+
+**The defect the user caught.** In one run the symbol `V` printed **6,680** on the `LOSS` line, where it was the cells,
+and **4,324** on the `J` line, where it was the bytes. Two numbers under one name in one run, which is the defect the
+whole night was spent closing. `V` now means **bytes** in every line, the cells are **`k`**, and a run fails rather than
+warns when a name takes two values: the `PROTOCOL|` line scans every `name value` pair across the lines a run prints and
+the binary asserts the conflict list is empty. The test `a_symbol_that_prints_two_values_in_one_run_is_a_conflict` feeds
+the scan the exact two lines that carried the defect and requires it to name `V`, and requires the same two lines with the
+cells named `k` to come back clean.
+
+**The change, by the user's decision.** `J = H·N + (k/2)·log2(N)`. The old form's `8V` and the new `(k/2)·log2(N)` are
+two estimates of the **same** term - what it costs to describe the model - so they are printed side by side and never
+added: adding them charges the model twice. `8V` is not removed from the output; the distance between the two estimates
+is the information, not the field. The compute term of entry 145, `c·(T + rho·B)`, is a different charge (what it costs to
+run the model, not to write it down) and is not in this term either way.
+
+Number, printed by the run (`book_eval`, `N = 1,192,559`, `ESCAPE=2`, `ORDERS=4`, `ckpt/bw4.bin`, `7ba4f3f`):
+
+```text
+J|H 2.1024|N 1192559|k 6680|log2N 20.1856|V 4324 bytes|V bits 34592|8V 34592.0 bits|V full 57952 bits|V full bytes 7244|cap 67420.0 bits|J 2574641.8 bits|J per position 2.158922|J store 2541813.8 bits|J store per position 2.131395|J delta 32828.0 bits|J formula H*N+(k/2)*log2N|measured
+PROTOCOL|lines 2|symbols 13|conflicts 0|names |one symbol one value|measured
+```
+
+| model term | bits | bits a position | `J` bits | `J` a position |
+| --- | --- | --- | --- | --- |
+| `8V` (storage, the old form) | 34,592 | 0.029004 | 2,541,813.8 | 2.131395 |
+| `(k/2)·log2 N`, `k = 6,680` (every cell) | 67,420.0 | 0.056535 | **2,574,641.8** | **2.158922** |
+| `(k/2)·log2 N`, `k = 5,880` (the cells the price reads) | 59,345.7 | 0.049763 | 2,566,567.5 | 2.152146 |
+
+**On this store the capacity is the stricter estimate, by 32,828 bits** - 0.02753 bits a position. The packed store carries
+a cell at **5.18 bits** (34,592 bits over 6,680 cells) and the capacity prices it at **10.09** (67,420 over 6,680), so the
+six-bit form had made the model look cheaper than the description it takes to write it down. The two estimates cross over
+by store shape: the sparse counter pays twelve bytes a cell, 96 bits, and there `8V` is the far larger number.
+
+**What is in `k`, by name.** `k` is every free parameter of the weight vector: **6,680 cells** = 3,760 cells the six-bit
+form carries (2,820 bytes) plus 2,920 cells held in the float form (23,360 bytes). Of those, **800 are dormant** - `pred`
+400 and `chan` 400 at `d = 20` - allocated and moved by the optimiser but not read by the price while `JEPA` and `LAMBDA`
+are off, which is why `k active` prints 5,880 beside `k`. The row above prices both, because a dormant cell is still a free
+parameter the description has to name.
+**Excluded, and why: the scales.** The packed store holds 188 steps, 1,504 bytes, and they are **not** in `k`. A step is
+`high / steps` with `high` the largest magnitude in its own group (`quantize`), so it is a function of the values it
+quantizes: given the cells it is already determined, and counting it as a free parameter would charge the same information
+twice. It is storage and not a parameter, so `V` carries it (1,504 of the 4,324 bytes) and `k` does not.
+Nothing else is stored: the store is cells plus scales, 4,324 bytes packed, 27,684 bytes whole.
+
+**The decision the new bound flips: entry 82's Law 5 argmin, depth two becomes depth three.** Law 5 chose the depth as the
+argmin of `J`, and it read depth two with the table as it stands because the table paid twelve bytes a cell. Re-read under
+the capacity, with entry 82's own printed numbers (table bits 330,432 / 5,219,936 / 36,908,096 / 327,581,344; data bits
+55,315,539 / 44,972,061 / 37,796,839 / 36,035,883 on the corpus's 23,900,000 characters, `log2 N = 24.511`) and the
+table's twelve bytes a cell as `k = table bits / 96`:
+
+| depth | `k` cells | `8V` | `(k/2)·log2 N` | `J` under `8V` | `J` under the capacity |
+| --- | --- | --- | --- | --- | --- |
+| 1 | 3,442 | 330,432 | 42,183 | 55,645,971 | 55,357,722 |
+| 2 | 54,374 | 5,219,936 | 666,371 | 50,191,997 | **45,638,432** |
+| 3 | 384,459 | 36,908,096 | 4,711,647 | 74,704,935 | **42,508,486** |
+| 4 | 3,412,306 | 327,581,344 | 41,818,671 | 363,617,227 | 77,854,554 |
+
+**The argmin moves from two to three**, and it moves for the reason the entry already gave in another form: the sparse
+table's bytes were what made depth three look like a choice. The same re-reading does **not** flip the order decision:
+`ORDERS` 4 -> 6 buys 0.0249 bits a position, 29,694 bits, and the counter's cells go from 1,439,148 to 8,926,800 bytes,
+which is 11,513,184 to 71,414,400 bits under `8V` and 1,210,421 to 7,508,045 under the capacity - it still loses, by
+6,267,929 bits instead of 59,871,521. The order decision stands; the depth decision does not.
+
+**The state law, as it stands after this change.** `beta`, the per-row mean of the argmax walk's step in the semigroup
+instrument, is a **diagnostic** and stays out of `J`: it falls as the data grows (0.003458 to 0.000543 at `k = 4` and
+0.000228 to 0.000055 at `k = 6` over five prefixes of `big_norm`, 1.2M to 9.07M), so it is a property of how much text was
+read and not a quantity the model's cost grows with. What remains of the law is the **bound**: a map on a finite state,
+with no forgetting, closes on a short orbit, so the memory a state carries is bounded by the structure of its orbit and not
+by the length of the stream - the argmax cycle saturates at 12 and 19 as `N` grows 1.81x and 2.68x. And `J` now carries the
+**capacity** bound in place of the storage bound alone, because the bytes of one encoding are not the length of the
+description: a store can be twice as large as its information or a sixth of it, which is exactly what the six-bit form
+demonstrated when it read 4,324 bytes where the description takes 67,420 bits.
+
+`ORIGIN: src/bin/hier.rs::price_stats (the J and PROTOCOL lines), the LOSS line's k, and protocol_scan.`
