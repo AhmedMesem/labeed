@@ -7,6 +7,11 @@
 //! disagree about what a byte is. A row whose three differences are zero is a key that is not in the shape path; it is
 //! printed and not dropped, because a key missing from the table reads as a key that moves nothing.
 //!
+//! **Anything generated is printed, not saved.** This tool had a `MATRIX.md` beside it for one evening: the table was
+//! written once, its `LAMBDA` row already disagreed with the tool's own, and it carried a section the tool did not print.
+//! A file that says it is a program's output and is not is worse than no file, because a reader checks neither. The
+//! matrix is a command, and the command is the only copy.
+//!
 //! **The probe runs in a child process.** `share`, `tied` and the JEPA mode are read once into a `OnceLock`, so a second
 //! walk in the same process answers with the first one's answer and every key behind a cached switch would print a zero
 //! it did not earn. `hier matrix` runs itself, `hier matrix shape`, once a key, and reads the one line it prints.
@@ -136,7 +141,7 @@ pub fn run(alphabet: usize) {
         base.k, base.active, base.v
     );
     println!();
-    println!("The line that built it, so the file is re-runnable: ");
+    println!("The line that built it, so the table is re-runnable: ");
     println!();
     println!("```");
     println!(
@@ -226,8 +231,14 @@ fn ladder(first: usize, d: usize, max_len: usize) {
             alphabets.push(alphabet);
         }
     }
-    if alphabets.len() < 2 {
-        return;
+    // **The ladder is the default and not an argument.** A section a reader has to know to ask for is a section that is
+    // not there: the file this used to live in printed these three rows and the tool printed none of them, which is how
+    // a document and its program start disagreeing. `95` is a text's symbols and `256` is a byte's, and both are priced
+    // against whatever the run's own alphabet is; an argument on the command line is still read and still deduplicated.
+    for alphabet in [95usize, 256] {
+        if !alphabets.contains(&alphabet) {
+            alphabets.push(alphabet);
+        }
     }
     let base = shape_of(alphabets[0], d, max_len);
     println!();
