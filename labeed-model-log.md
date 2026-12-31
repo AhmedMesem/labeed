@@ -4735,7 +4735,51 @@ a difference of definition.
 From here, a number quoted from this line says which definition it is on, and an arm comparison publishes
 `L_xz` beside `J` rather than instead of it.
 
-## 160 - the model term is 8V, the mix wins on two seeds, and the data line rises instead of falling
+## 160 - The counter's store is a hash of the key and not the key, and that is 30 of its 35 bits
+
+**Run line.** The reference line with `MIX=0.8`, `ORDERS=2` and `ORDERS=3`, `STEPS=0`, `LOAD=ckpt/C20.bin`, `COUNTDUMP=/tmp/k{2,3}.bin`, on `01e31e0`. Nothing trained and no seed drawn.
+
+**What is in the file.** `COUNTDUMP` writes twelve bytes an entry: an eight-byte key and a four-byte count. The key is **not** the matrix's state. `state_key` builds a value below `61^4 = 13,845,841`, and the table stores a hash of it mixed with `COUNT_GOLD = 0x9E3779B97F4A7C15`: 5,827 of the 6,387 entries at order 2 are above `2^24`, so no entry's key fits in three bytes. **The sixty-four bits of the hash are what the store pays for, and the count is six of its thirty-five.**
+
+**Measured, `xz -9` on each stream apart and together:**
+
+| | order 2 (6,387) | order 3 (38,105) |
+| --- | --- | --- |
+| keys | 181,312 bits (28.4 a entry) | 1,135,648 bits (29.8 a entry) |
+| counts | 40,384 bits (6.3 a entry) | 223,488 bits (5.9 a entry) |
+| counts, entropy | 36,277 bits (5.7 a entry) | 217,571 bits (5.7 a entry) |
+| both, `xz -9` | 220,928 bits (34.6 a entry) | 1,358,144 bits (35.6 a entry) |
+| **state as the key, counts entropy-coded** | **116,273 bits (18.2 a entry)** | **596,638 bits (15.7 a entry)** |
+
+The last row is the count of the description and not of a file: a set of `n` keys chosen from `61^4` costs `n*log2(61^4/n) + n*log2(e)`, and the counts cost their own entropy. A range coder over sorted keys approaches it.
+
+**The counter alone, from the `COUNT` line of the same runs:** `2.7567` bits a position at order 2 and `2.3111` at order 3. Against the network's `2.7031`, order 3 saves `(2.7031 - 2.3111) * 1,175,999 = 460,992` bits and costs `596,638`, so it loses `135,646` bits on this corpus and breaks even at `1,522,036` positions, `1.29x` the corpus - against `4.3x` when the store was priced as the twelve-byte dump.
+
+**What this does not say.** It does not say the counter wins: it says the price that decided against it was a price for a hash, and the real one is a third of it. The change it names - the state stored as the key, collisions resolved by probing on a state that is unique per context - is not in this commit.
+
+`ORIGIN: src/bin/hier.rs::state_key and CountTable::dump (the key the table builds and the twelve bytes it writes).`
+
+## 161 - `CONV=3` on two seeds: 0.0694 and 0.0865 bits a position, for 180 cells
+
+**Run line.** The reference line, from scratch, 20 epochs chained by `RESUME`, `STEPS=26541` an epoch, `SEED=11` and `SEED=22`, once with `CONV=3` and once with `CONV=0`. Everything else identical, on `01e31e0`.
+
+| epoch | seed 11 `CONV=3` | seed 11 `CONV=0` | seed 22 `CONV=3` | seed 22 `CONV=0` |
+| --- | --- | --- | --- | --- |
+| 1 | 3.0395 | 3.0803 | 3.0518 | 3.0863 |
+| 5 | 2.8690 | 2.9410 | 2.8633 | 2.9766 |
+| 10 | 2.8216 | 2.9015 | 2.8145 | 2.8942 |
+| 15 | 2.8030 | 2.8804 | 2.7869 | 2.8796 |
+| 20 | **2.7938** | **2.8632** | **2.7779** | **2.8644** |
+
+**The gap is 0.0694 on seed 11 and 0.0865 on seed 22** - and the seed ladder's own range at 20 epochs is 0.026, so the gap is 2.7 to 3.3 times the noise it has to clear. This is the first arm tonight that clears it on a second seed.
+
+**The price.** `CONFIG` reads `k 6780` with `CONV=3` and `k 6600` with `CONV=0`: the convolution is three matrices of `d*3` taps, 180 cells. At `(k/2)*log2(N)` that is 1,815 bits, and at `8V` it is 1,440. The gain is 81,614 bits on seed 11 and 101,724 on seed 22, so the arm pays for itself 45 to 71 times over: `+79,799` and `+99,909` bits of `J` on the capacity term, `+80,174` and `+100,284` on `8V`.
+
+**What this does not say.** It does not say the reference is 2.7031. The ladder says the protocol reaches 2.78 to 2.79 at 20 epochs and the checkpoint reads 2.7031, so the absolute number is still the open question of the seed ladder; what is measured here is a difference between two runs of one tree, and a difference does not inherit that.
+
+`ORIGIN: src/bin/hier.rs::convolve_flat (the taps CONV sizes), and the run line above.`
+
+## 162 - the model term is 8V, the mix wins on two seeds, and the data line rises instead of falling
 
 **The pricing changed and it is the user's.** `J = H*N + 8V`, with `V` the store in bytes and `8V` eight bits a cell;
 `(k/2)*log2(N)` stays printed beside it and never added. On the reference at `k 6780` the model term falls from 68,361
@@ -4772,7 +4816,7 @@ book corpus exists here. That is the honest state of it: a small win at order 2 
 
 `ORIGIN: src/bin/hier.rs::price_stats (the J line), CountTable, and the run lines above.`
 
-## 161 - the cells that save less than they cost, and there are almost none
+## 163 - the cells that save less than they cost, and there are almost none
 
 **Run line.** The reference line with `FROZENCOUNTER=1`, `LOAD=ckpt/C20.bin`, `ORDERS=2` at `MIX=0.2` and `ORDERS=3`
 at `MIX=0.5`, `COUNTCUT` at 5, 10.083, 20 and 30, on `01e31e0`. No training and no seed drawn.
@@ -4806,13 +4850,13 @@ a cell there is nothing left to cut - while the expensive term is `H*N`, so the 
 `k` saving is only realised when the dump skips zero entries - one line in `CountTable::dump`, left out so the number
 above is about the decision and not about the storage.
 
-**The number on this entry.** The executor wrote this as entry 163, and the `8V` repricing before it as 162. This tree
-carried neither: its log ended at 159, so the two are appended as 160 and 161 in the order they were written, and the
-text is otherwise unchanged.
+**The number on this entry.** The executor wrote this as entry 163, and it carries 163 here: the log now runs 160 (the
+counter's store), 161 (`CONV=3` on two seeds), 162 (the `8V` repricing), 163 (this entry) and 164 (the 28,046
+correction), so the executor's series and this tree's numbering read the same.
 
 `ORIGIN: src/bin/hier.rs::CountTable::prune, and the `FROZENCOUNTER` branch of `forward_mixed`.`
 
-## 162 - the 28,046 bits is the price of normalising every row, and the number it was measured against is the wrong quantiser
+## 164 - the 28,046 bits is the price of normalising every row, and the number it was measured against is the wrong quantiser
 
 **The record's two objects, as stated.** The table is the weight vector, `n = 11,108`; the 64 levels are the 6-bit
 quantisation alphabet; `H = 63,935` bits is 5.7558 bits a weight; and 35,889 is `n*log2(k*sigma/Delta)` with
@@ -4860,4 +4904,4 @@ the analysis that priced the table at 35,889 bits, not the objective and not the
 
 `ORIGIN: ckpt/C20.bin read directly, and src/bin/hier.rs::quantize (the step is per row).`
 
-**The number on this entry.** The executor wrote it as 164, after 160 to 163 in its own log. This tree carries 160 (the `8V` repricing) and 161 (the counter cut), so the correction is appended as 162; two entries of the executor's series, the counter's 64-bit hash and `CONV=3` on two seeds, are not in this tree and are named here rather than invented.
+**The number on this entry.** The executor wrote it as 164, after 160 to 163 in its own log, and 164 is the number it carries here: the two entries this tree was missing - the counter's 64-bit hash as 160 and `CONV=3` on two seeds as 161 - are in the log before it, so the executor's series and this log now read the same.
