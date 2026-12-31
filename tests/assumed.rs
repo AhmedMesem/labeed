@@ -14,7 +14,7 @@ use std::path::Path;
 /// picked has nothing to measure, and a `const ASSUMED` that nothing reads is a list the compiler warns about; so the
 /// label is written here, once, with the file and the name. A constant added anywhere in the tree and named neither in
 /// its file's lists nor here fails the test below.
-const REGISTRY: [&str; 31] = [
+const REGISTRY: [&str; 34] = [
     "src/bin/coverage/main.rs::BASE",
     "src/bin/commits/main.rs::LABELS",
     // The collector's fold table: a reading of what a character means, and not a quantity a run picked. What the run
@@ -45,6 +45,12 @@ const REGISTRY: [&str; 31] = [
     "src/bin/hier.rs::COUNT_EMPTY",
     "src/bin/hier.rs::COUNT_GOLD",
     "src/bin/hier.rs::KEPT_CONTEXT",
+    // How many symbols a command that speaks says when `SAY` is not set: a display length, not a quantity a run picked,
+    // and the two numbers are the two commands' own samples rather than two defaults for one read.
+    "src/bin/hier.rs::SAY_DEFAULT",
+    "src/bin/hier.rs::TALK_SAY",
+    // How much of the text `CUT` keeps, on the same rule.
+    "src/bin/hier.rs::CUT_DEFAULT",
     // The count table's empty mark and its hash multiplier: a format and a spread, not a quantity a run reads.
     "src/bin/refmix.rs::EMPTY",
     "src/bin/refmix.rs::GOLD",
