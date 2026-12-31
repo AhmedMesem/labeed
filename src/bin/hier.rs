@@ -62,7 +62,7 @@ macro_rules! knobs {
 
 knobs! {
     "CHARMASK" => "0", "CORPUS" => "", "CUT" => "", "D" => "16", "EVAL" => "", "EVAL_AT" => "",
-    "FOLD" => "0", "PLACEOFF" => "0", "CODEPLACE" => "0", "CODE5" => "0", "EVAL_CHARS" => "20000", "EVAL_OUT" => "", "FF" => "128", "FFSTAT" => "0", "GRADCHECK" => "", "GROUND_D" => "20", "INPUT" => "", "LAMBDA" => "0.0", "K" => "1", "PROFILE" => "0", "DIAG" => "0", "CLIP" => "0", "WARMUP" => "0", "CYCLE" => "0", "CYCLE_STARTS" => "1000", "CYCLE_SEED" => "0", "COUNTDUMP" => "", "PRICE_DUMP" => "", "ENTRY_BITS" => "26.0",
+    "FOLD" => "0", "PLACEOFF" => "0", "CODEPLACE" => "0", "CODE5" => "0", "EVAL_CHARS" => "20000", "EVAL_OUT" => "", "FF" => "128", "FFSTAT" => "0", "GRADCHECK" => "", "GROUND_D" => "20", "INPUT" => "", "LAMBDA" => "0.0", "K" => "1", "PROFILE" => "0", "DIAG" => "0", "CLIP" => "0", "WARMUP" => "0", "DECAY" => "0.01", "RELBIAS" => "0", "CYCLE" => "0", "CYCLE_STARTS" => "1000", "CYCLE_SEED" => "0", "COUNTDUMP" => "", "PRICE_DUMP" => "", "ENTRY_BITS" => "26.0",
     // **The key layer.** `KEYS_FILE` is where the store lives, `KEYS_SAVE` writes it back, and `KEYS_CAP` is the share of
     // the model's store the keys are allowed - a declared number, printed with `cap declared not measured` beside it.
     "KEYS_FILE" => "keys.bin", "KEYS_SAVE" => "0", "KEYS_CAP" => "5.0", "KEYS_MAX" => "0", "LOAD" => "",
@@ -435,6 +435,10 @@ struct Weights {
     convv: Field,
     /// **The gate on the attention's output.** `d` by `d`, zero cells when the arm is off.
     gate: Field,
+    /// **A learned bias on the distance between two positions.** `score(i,j) = q.k/sqrt(d) + b(i-j)`, and `b` has one
+    /// cell per distance the walk can see. Zero cells unless `RELBIAS` is on, so a run that does not ask for it writes
+    /// the same file it wrote before and prices the same numbers.
+    rel: Field,
 }
 
 /// **Whether the feed-forward's output is being counted.** A static read once, so the hot loop pays a branch and not an
@@ -703,6 +707,7 @@ impl Weights {
             convk: Field::new(vec![0.0; d * taps]),
             convv: Field::new(vec![0.0; d * taps]),
             gate: Field::new(vec![0.0; if gated { d * d } else { 0 }]),
+            rel: Field::new(vec![0.0; if number("RELBIAS") > 0 { number("SPAN") + 1 } else { 0 }]),
         }
     }
 
@@ -715,7 +720,7 @@ impl Weights {
             // at another and the run panicked instead of saying so.
             &self.w1.data, &self.c1.data, &self.w2.data, &self.c2.data, &self.w1b.data, &self.w2b.data, &self.c1b.data, &self.c2b.data,
             &self.wq2.data, &self.wk2.data, &self.wv2.data, &self.wo2.data, &self.head.data, &self.pred.data, &self.chan.data, &self.convq.data,
-            &self.convk.data, &self.convv.data, &self.gate.data,
+            &self.convk.data, &self.convv.data, &self.gate.data, &self.rel.data,
         ]
     }
 
@@ -725,7 +730,7 @@ impl Weights {
             &mut self.w1.data, &mut self.c1.data, &mut self.w2.data, &mut self.c2.data, &mut self.w1b.data, &mut self.w2b.data,
             &mut self.c1b.data, &mut self.c2b.data,
             &mut self.wq2.data, &mut self.wk2.data, &mut self.wv2.data, &mut self.wo2.data, &mut self.head.data, &mut self.pred.data, &mut self.chan.data,
-            &mut self.convq.data, &mut self.convk.data, &mut self.convv.data, &mut self.gate.data,
+            &mut self.convq.data, &mut self.convk.data, &mut self.convv.data, &mut self.gate.data, &mut self.rel.data,
         ]
     }
 
@@ -736,7 +741,7 @@ impl Weights {
             &mut self.embed, &mut self.lift, &mut self.pos, &mut self.wq1, &mut self.wk1, &mut self.wv1, &mut self.wo1,
             &mut self.wc, &mut self.w1, &mut self.c1, &mut self.w2, &mut self.c2, &mut self.w1b, &mut self.w2b, &mut self.c1b, &mut self.c2b, &mut self.wq2, &mut self.wk2,
             &mut self.wv2, &mut self.wo2, &mut self.head, &mut self.pred, &mut self.chan, &mut self.convq, &mut self.convk,
-            &mut self.convv, &mut self.gate,
+            &mut self.convv, &mut self.gate, &mut self.rel,
         ]
     }
 
@@ -745,7 +750,7 @@ impl Weights {
         vec![
             &self.embed, &self.lift, &self.pos, &self.wq1, &self.wk1, &self.wv1, &self.wo1, &self.wc, &self.w1,
             &self.c1, &self.w2, &self.c2, &self.w1b, &self.w2b, &self.c1b, &self.c2b, &self.wq2, &self.wk2, &self.wv2, &self.wo2, &self.head, &self.pred,
-            &self.chan, &self.convq, &self.convk, &self.convv, &self.gate,
+            &self.chan, &self.convq, &self.convk, &self.convv, &self.gate, &self.rel,
         ]
     }
 
@@ -1422,7 +1427,11 @@ fn forward_mixed(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len
         for t in 0..l {
             let from = if window > 0 { t.saturating_sub(window - 1) } else { 0 };
             for j in from..=t {
-                scores[t * l + j] = dot_seq(&q[t * d..t * d + d], &k[j * d..j * d + d]) / root;
+                let mut score = dot_seq(&q[t * d..t * d + d], &k[j * d..j * d + d]) / root;
+                if !w.rel.is_empty() {
+                    score += w.rel[(t - j).min(w.rel.len() - 1)];
+                }
+                scores[t * l + j] = score;
                 dotted += 1;
             }
             tops[t] = scores[t * l + from..t * l + t + 1]
@@ -1580,7 +1589,11 @@ fn forward_mixed(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len
             let from = wi.saturating_sub(span());
             let len = wi - from;
             for (offset, j) in (from..wi).enumerate() {
-                scores[offset] = dot_seq(&qc[wi * d..wi * d + d], &kc[j * d..j * d + d]) / root;
+                let mut score = dot_seq(&qc[wi * d..wi * d + d], &kc[j * d..j * d + d]) / root;
+                if !w.rel.is_empty() {
+                    score += w.rel[(wi - j).min(w.rel.len() - 1)];
+                }
+                scores[offset] = score;
                 pairs += 1;
             }
             let top = scores[..len].iter().cloned().fold(f64::NEG_INFINITY, f64::max);
@@ -2930,7 +2943,11 @@ fn price_and_grads(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_l
         let mut scores = Vec::with_capacity(t + 1 - from);
         for j in from..=t {
             let key = &keys[start[wi] + j];
-            scores.push(q.iter().zip(key.iter()).map(|(a, b)| a * b).sum::<f64>() / (d as f64).sqrt());
+            let mut score = q.iter().zip(key.iter()).map(|(a, b)| a * b).sum::<f64>() / (d as f64).sqrt();
+            if !w.rel.is_empty() {
+                score += w.rel[(t - j).min(w.rel.len() - 1)];
+            }
+            scores.push(score);
         }
         // **The training path prunes the same way the price does.** Without this the arm trains one function and
         // prints another whenever `TOPN` is above zero.
@@ -3001,9 +3018,13 @@ fn price_and_grads(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_l
         let q = &query_row;
         let from = wi.saturating_sub(span());
         let mut scores = Vec::new();
-        for previous in &commit[from..wi] {
+        for (offset, previous) in commit[from..wi].iter().enumerate() {
             row_times_into(k2(w), previous, d, d, &mut spare_row);
-            scores.push(q.iter().zip(spare_row.iter()).map(|(a, b)| a * b).sum::<f64>() / (d as f64).sqrt());
+            let mut score = q.iter().zip(spare_row.iter()).map(|(a, b)| a * b).sum::<f64>() / (d as f64).sqrt();
+            if !w.rel.is_empty() {
+                score += w.rel[(wi - (from + offset)).min(w.rel.len() - 1)];
+            }
+            scores.push(score);
         }
         let b = softmax(&scores);
         attn_note(1, scores.iter().cloned().fold(f64::NEG_INFINITY, f64::max), &b);
@@ -3149,6 +3170,9 @@ fn price_and_grads(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_l
             for offset in 0..beta[wi].len() {
                 let wj = from + offset;
                 let ds = beta[wi][offset] * (dbeta[offset] - dot);
+                if !w.rel.is_empty() {
+                    grads.rel[(wi - wj).min(w.rel.len() - 1)] += ds;
+                }
                 row_times_into(k2(w), &commit[wj], d, d, &mut carry_row);
                 for k in 0..d {
                     dq[k] += ds * carry_row[k] / (d as f64).sqrt();
@@ -3372,6 +3396,9 @@ fn price_and_grads(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_l
             let j = from + offset;
             let j_index = start[wi] + j;
             let ds = alpha[i][offset] * (slot - dot);
+            if !w.rel.is_empty() {
+                grads.rel[(t - j).min(w.rel.len() - 1)] += ds;
+            }
             let key = &keys[j_index];
             for k in 0..d {
                 dq[k] += ds * key[k] / (d as f64).sqrt();
@@ -6373,6 +6400,9 @@ fn main() {
     // a clip at `c` scales a step whose gradient is longer than `c` back to `c`, and the raw length is what `DIAG` prints.
     let clip = real("CLIP");
     let warmup = number("WARMUP");
+    // **The decay Adam's step carries.** `0.01` was written into the update; it is the one lever that bounds the weights
+    // without touching the derivative, because it is part of the update and not part of the function the derivative is of.
+    let decay = real("DECAY");
     let mut train_positions: usize = 0;
     let began = std::time::Instant::now();
     for step in 0..steps {
@@ -6510,7 +6540,7 @@ fn main() {
                 let seen = seen_now;
                 let mh = m[i] / (1.0 - 0.9f64.powi(seen));
                 let vh = v[i] / (1.0 - 0.999f64.powi(seen));
-                *value -= rate_now * (mh / (vh.sqrt() + 1e-8) + 0.01 * *value);
+                *value -= rate_now * (mh / (vh.sqrt() + 1e-8) + decay * *value);
             }
         }
         if eval_at.contains(&(step + 1)) {
