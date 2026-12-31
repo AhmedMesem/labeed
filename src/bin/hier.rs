@@ -5884,6 +5884,7 @@ pub fn corpus() {
 /// **The four boundaries are a measurement and not a choice**, so they are named as claims: the capacity lane
 /// priced a held-out that is in no arm's training text at each width and these are the points where `8·ΔV` stops
 /// paying for itself, `8·ΔV/ΔH` read at the measured `ΔH` and `ΔV`.
+#[allow(dead_code)]
 const CLAIMS: [&str; 4] = ["DEPTH_UNDER_2M", "DEPTH_UNDER_4M", "DEPTH_UNDER_17M", "DEPTH_ABOVE_17M"];
 
 const DEPTH_UNDER_2M: usize = 16;
