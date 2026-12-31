@@ -14,7 +14,7 @@ use std::path::Path;
 /// picked has nothing to measure, and a `const ASSUMED` that nothing reads is a list the compiler warns about; so the
 /// label is written here, once, with the file and the name. A constant added anywhere in the tree and named neither in
 /// its file's lists nor here fails the test below.
-const REGISTRY: [&str; 15] = [
+const REGISTRY: [&str; 18] = [
     "src/bin/coverage/main.rs::BASE",
     "src/bin/commits/main.rs::LABELS",
     "src/compute.rs::HANDOFF",
@@ -40,6 +40,15 @@ const REGISTRY: [&str; 15] = [
     // the shape of the entry and not a number a run picked - the run that would pick it is a measurement of the store's
     // real size, and the line prints the cost it is charged at so the shape is never read as a measurement.
     "src/bin/hier.rs::KEY_BITS",
+    // The bodies runner's three run parameters: the step, the stretch discarded before sampling, and the samples kept.
+    // The runner reads all three and prints none of them, and no run has picked them - the run that would is a
+    // convergence sweep per system, the step from the energy drift it prints against the tolerance, the transient from
+    // the point each orbit settles onto its attractor, and the sample count from the autocorrelation length of the
+    // series. Until that sweep exists they are not quantities a run picked, and `ASSUMED` in a binary that nothing
+    // reads is a list the compiler warns about, so they are named here.
+    "src/bin/bodies.rs::H",
+    "src/bin/bodies.rs::TRANSIENT",
+    "src/bin/bodies.rs::NSAMP",
 ];
 
 /// The names in a `const NAME: [&str; N] = [ ... ];` array of strings, or the empty set when the file has none.
