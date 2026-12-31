@@ -125,6 +125,16 @@ fn calls_on() -> bool {
 }
 
 /// One product: one call into `matvec` or `matvec_t`, `rows` rows, `inn * out` products a row.
+/// **The floor a log and a division are taken against.** `1e-12` was written at fifteen sites, so the number that says
+/// how small a probability may be before it is priced as zero was fifteen numbers in one binary. One name, one number:
+/// it is a floor against `ln 0` and not a model parameter, and nothing derives it because nothing can.
+const FLOOR: f64 = 1e-12;
+
+/// **The factor a Gaussian's entropy carries per level.** `L = log2(sigma/delta) + log2(sqrt(2*pi*e))`, so the number in
+/// front of `spread / step` is `sqrt(2*pi*e)` and not a measured constant: it is 4.13270, and the two sites that read it
+/// carried `4.133`, a rounding that put a hand-set digit in a price. Laplace's is `sqrt(2*e)` for the same reason.
+const GAUSS: f64 = 4.1327;
+
 /// **Where a step's seconds go.** `PROFILE=1` puts a clock on the boundaries of the step and prints the split at the end
 /// of the run. It reads the clock and nothing else: the walk's numbers are the same with it on, and what it measures is
 /// the code, not the model.
@@ -1104,7 +1114,7 @@ impl Counts {
                     }
                     p += weights[order] * q;
                 }
-                *slot = (p / norm).max(1e-12);
+                *slot = (p / norm).max(FLOOR);
             }
             let hit = mixed[stream[at]];
             for order in 0..=orders {
@@ -1153,7 +1163,7 @@ impl Counts {
                 let q = (seen + self.alpha) / (totals[order] + self.alpha * alphabet as f64);
                 p += self.weights[order] * q;
             }
-            *slot = (p / norm).max(1e-12);
+            *slot = (p / norm).max(FLOOR);
         }
         out
     }
@@ -2244,7 +2254,7 @@ fn count_logprobs(stream: &[usize], alphabet: usize, mix: &Mix, logits: &mut [Ve
         }
         let denom = if chain_done { 1.0 } else if excl == 2 { total_p.max(1e-300) } else { norm };
         for a in 0..alphabet {
-            mixed[a] = (mixed[a] / denom).max(1e-12);
+            mixed[a] = (mixed[a] / denom).max(FLOOR);
             // **The row this belongs to is the one before it**: `logits[at - 1]` predicts the symbol at `at`.
             if at >= 1 && at - 1 < logits.len() {
                 let slot = &mut logits[at - 1][a];
@@ -2313,7 +2323,7 @@ fn count_logprobs(stream: &[usize], alphabet: usize, mix: &Mix, logits: &mut [Ve
                         let q = (seen + mix.alpha) / (forget_totals[order] + mix.alpha * alphabet as f64);
                         p += weights[order] * q;
                     }
-                    *slot = (p / norm.max(1e-12)).max(1e-12);
+                    *slot = (p / norm.max(FLOOR)).max(FLOOR);
                 }
                 // **The six weights priced at this position**, each its own distribution, so the mixture of them is a
                 // distribution and the bits are its bits and not an average of bits.
@@ -2512,7 +2522,7 @@ fn count_logprobs(stream: &[usize], alphabet: usize, mix: &Mix, logits: &mut [Ve
                 let q = (seen + mix.alpha) / (totals[order] + mix.alpha * alphabet as f64);
                 p += weights[order] * q;
             }
-            let p_mix = (p / norm).max(1e-12);
+            let p_mix = (p / norm).max(FLOOR);
             if mix.alone {
                 *slot = p_mix.ln();
             } else {
@@ -2693,7 +2703,7 @@ fn volume(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len: usize
         }
     }
     let raw = det(&gram).max(0.0).sqrt();
-    let norms: Vec<f64> = (0..d).map(|a| gram[a][a].sqrt().max(1e-12)).collect();
+    let norms: Vec<f64> = (0..d).map(|a| gram[a][a].sqrt().max(FLOOR)).collect();
     let mut corr = gram.clone();
     for a in 0..d {
         for b in 0..d {
@@ -2708,7 +2718,7 @@ fn volume(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len: usize
             let dot: f64 = (0..d).map(|k| states[i][k] * states[j][k]).sum();
             let left: f64 = (0..d).map(|k| states[i][k] * states[i][k]).sum::<f64>().sqrt();
             let right: f64 = (0..d).map(|k| states[j][k] * states[j][k]).sum::<f64>().sqrt();
-            total += dot / (left * right).max(1e-12);
+            total += dot / (left * right).max(FLOOR);
             pairs += 1.0;
         }
     }
@@ -3664,7 +3674,7 @@ fn histogram(w: &Weights, d: usize, ff: usize) -> (usize, usize, f64, f64, f64, 
             }
             if step > 0.0 && spread > 0.0 {
                 flat += count * 6.0;
-                per_row += count * (4.133 * spread / step).log2();
+                per_row += count * (GAUSS * spread / step).log2();
             }
         }
     }
@@ -3676,7 +3686,7 @@ fn histogram(w: &Weights, d: usize, ff: usize) -> (usize, usize, f64, f64, f64, 
         let spread = (all.iter().map(|value| (value - mean) * (value - mean)).sum::<f64>() / count).sqrt();
         let high = all.iter().fold(0.0f64, |most, value| most.max(value.abs()));
         if high > 0.0 && spread > 0.0 {
-            one_sigma = count * (4.133 * spread / (high / 31.0)).log2();
+            one_sigma = count * (GAUSS * spread / (high / 31.0)).log2();
         }
     }
     let total = levels.iter().sum::<usize>().max(1) as f64;
@@ -4027,7 +4037,7 @@ fn key_layer(train: &[usize], eval: &[usize], orders: usize, alphabet: usize, co
                         if labeed::pack::matches(packed, length, alphabet, &stream[at..at + length]) {
                             let mut saved = 0.0f64;
                             for j in 0..length {
-                                let q = q_of(context, stream[at + j]).max(1e-12);
+                                let q = q_of(context, stream[at + j]).max(FLOOR);
                                 saved += -q.log2();
                             }
                             let entry = paid.entry((context, packed)).or_insert((0, 0.0));
@@ -4654,8 +4664,8 @@ fn probe(w: &Weights, symbols: &[char], d: usize, alphabet: usize, max_len: usiz
         let dot: f64 = a.iter().zip(b.iter()).map(|(x, y)| x * y).sum();
         let na: f64 = a.iter().map(|x| x * x).sum::<f64>().sqrt();
         let nb: f64 = b.iter().map(|x| x * x).sum::<f64>().sqrt();
-        let cos = dot / (na * nb).max(1e-12);
-        let kl: f64 = pa.iter().zip(pb.iter()).map(|(x, y)| if *x > 0.0 { x * (x / y.max(1e-12)).ln() } else { 0.0 }).sum();
+        let cos = dot / (na * nb).max(FLOOR);
+        let kl: f64 = pa.iter().zip(pb.iter()).map(|(x, y)| if *x > 0.0 { x * (x / y.max(FLOOR)).ln() } else { 0.0 }).sum();
         if fields[2] == "synonym" {
             synonym.push((cos, kl));
             shared[0] += usize::from(fields[3] == "1");
@@ -4676,7 +4686,7 @@ fn probe(w: &Weights, symbols: &[char], d: usize, alphabet: usize, max_len: usiz
     for a in &antonym {
         for b in &synonym {
             let (x, y) = (score(a), score(b));
-            wins += if x > y { 1.0 } else if (x - y).abs() < 1e-12 { 0.5 } else { 0.0 };
+            wins += if x > y { 1.0 } else if (x - y).abs() < FLOOR { 0.5 } else { 0.0 };
         }
     }
     let auc = wins / (antonym.len() * synonym.len()) as f64;
@@ -4748,7 +4758,7 @@ fn solve_head(w: &mut Weights, words: &[Word], d: usize, alphabet: usize, max_le
         }
         augmented.swap(column, pivot);
         let scale = augmented[column][column];
-        if scale.abs() < 1e-12 {
+        if scale.abs() < FLOOR {
             continue;
         }
         for value in augmented[column].iter_mut() {
@@ -5354,7 +5364,7 @@ fn conf() {
         let exps: Vec<f64> = row.iter().map(|value| (value - high).exp()).collect();
         let total: f64 = exps.iter().sum();
         let best = exps.iter().cloned().fold(0.0f64, f64::max) / total;
-        bits -= (exps[flat[at + 1]] / total).max(1e-12).log2();
+        bits -= (exps[flat[at + 1]] / total).max(FLOOR).log2();
         bins[((best * 10.0) as usize).min(9)] += 1;
         for (slot, threshold) in [0.9, 0.95, 0.99].iter().enumerate() {
             if best > *threshold {
@@ -5565,7 +5575,7 @@ fn halluc() {
                 .iter()
                 .enumerate()
                 .fold((0usize, f64::NEG_INFINITY), |(bi, bp), (i, p)| if *p > bp { (i, *p) } else { (bi, bp) });
-            bits -= probs[target].max(1e-12).log2();
+            bits -= probs[target].max(FLOOR).log2();
             let hit = if best == target { 1.0 } else { 0.0 };
             right += hit;
             total_confidence += best_p;
@@ -5574,7 +5584,7 @@ fn halluc() {
             accuracy[bin] += hit;
             counted[bin] += 1.0;
             positions += 1.0;
-            kept.push((best_p, hit, -probs[target].max(1e-12).log2()));
+            kept.push((best_p, hit, -probs[target].max(FLOOR).log2()));
             // **The row the sampler actually scores with**: the drawing temperature is part of the distribution it reports,
             // so the scaling is fitted on top of it and not on the model's raw logits.
             scaled.push((rows[at].iter().map(|v| v / draw.temperature).collect::<Vec<f64>>(), target));
@@ -5694,7 +5704,7 @@ fn halluc() {
                     let exps: Vec<f64> = row.iter().map(|v| (a * v - high).exp()).collect();
                     let total: f64 = exps.iter().sum();
                     let p = exps[*target] / total;
-                    bits -= p.max(1e-12).log2();
+                    bits -= p.max(FLOOR).log2();
                     let (best, best_p) = exps.iter().enumerate().fold((0usize, f64::NEG_INFINITY), |(bi, bp), (i, v)| if *v > bp { (i, *v) } else { (bi, bp) });
                     let hit = if best == *target { 1.0 } else { 0.0 };
                     right += hit;
