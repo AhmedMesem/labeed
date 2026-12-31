@@ -106,6 +106,8 @@ fn value_of(key: &str) -> Option<&'static str> {
         "KEYS_MAX" => "10",
         "KEYS_SPAN" => "3",
         "KEYS_SPLIT" => "1",
+        "KEYS_M" => "2",
+        "KEYS_APPLY" => "1",
         "CYCLE_STARTS" => "20",
         "CYCLE_SEED" => "1",
         "FROZENCOUNTER" => "1",
