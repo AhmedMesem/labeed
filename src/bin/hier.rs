@@ -3872,7 +3872,7 @@ fn key_layer(train: &[usize], eval: &[usize], orders: usize, alphabet: usize, co
     // **How long a span may be, and it is a choice.** `KEYS_SPAN=1` is the version that returns one symbol, `3` is the
     // longest span the packed key can hold. The cap is printed with the line as a choice and not a measurement, because
     // three was picked for what fits in the key and not for what the held-out prefers.
-    let span_cap = number("KEYS_SPAN").max(1).min(3);
+    let span_cap = number("KEYS_SPAN").clamp(1, 3);
     let mut rows: std::collections::HashMap<u64, std::collections::HashMap<usize, u32>> = std::collections::HashMap::new();
     let mut totals: std::collections::HashMap<u64, u32> = std::collections::HashMap::new();
     let mut hist: Vec<usize> = Vec::with_capacity(orders);
@@ -6856,7 +6856,7 @@ fn main() {
             let report = key_layer(&train, &eval_stream, number("ORDERS").max(1), alphabet, &corpus_sha);
             let key_bits = key_cost(1, alphabet) as usize;
             let span_symbol_bits = (alphabet as f64).log2();
-            let span_cap = number("KEYS_SPAN").max(1).min(3);
+            let span_cap = number("KEYS_SPAN").clamp(1, 3);
             // **The store is the keys' own cost, and a span's key is not a symbol's.** The admission rule prices a key at
             // `KEY_BITS + length*log2(A)` and this line charged every admitted key 41 bits, so a three-symbol span was
             // priced at two symbols' worth less than the rule that admitted it. The sum below is the rule, per key.
