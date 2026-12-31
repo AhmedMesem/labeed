@@ -68,7 +68,7 @@ knobs! {
     "KEYS_FILE" => "keys.bin", "KEYS_SAVE" => "0", "KEYS_CAP" => "5.0", "KEYS_MAX" => "0", "LOAD" => "",
     "MAXLEN" => "36", "UNKNOWN" => "1", "JEPA" => "0", "JEPA_DIST" => "", "JEPA_SHUFFLE" => "0", "LYAP" => "", "RESUME" => "", "VOLUME" => "", "JEPA_RATIO" => "0.10", "WR" => "0", "DESTINY_T" => "0.01", "PAIRS" => "", "PERTURB" => "", "PERTURB_IN" => "", "ROWPROBE" => "", "GIT_COMMIT" => "", "ALPHA" => "0.15", "QUANT" => "8", "QUANT_GRAN" => "",
     "ALPHABET_FILE" => "", "QUANT_SCOPE" => "", "RATE" => "3e-4", "SAVE" => "", "SAY" => "", "SEED" => "11", "SOLVE" => "",
-    "LOWRANK" => "", "PRUNE" => "", "BLOCK" => "16", "ALLOCS" => "", "HALLUC" => "", "CONF" => "", "ZEROS" => "", "BOOTS" => "0", "CALIB_CHARS" => "4000", "SOLVE_TARGET" => "", "SOLVE_WORDS" => "20000", "SCHED" => "", "SCHED_END" => "0.1", "TOTAL" => "0", "SPACEWORD" => "1", "SPAN" => "12", "PRICE_WORDS" => "0", "WEIGHTPRICE" => "", "WEIGHTWINDOW" => "0", "LAYERS" => "1", "MIXSTEP" => "0.02", "ORDONLINE" => "0", "HALF" => "0", "ESCAPE" => "0", "EXCLMODE" => "0", "LIFTFILL" => "0", "STEPS" => "0", "TIE" => "0", "TIEAVG" => "",
+    "LOWRANK" => "", "PRUNE" => "", "BLOCK" => "16", "ALLOCS" => "", "HALLUC" => "", "CONF" => "", "ZEROS" => "", "BOOTS" => "0", "CALIB_CHARS" => "4000", "SOLVE_TARGET" => "", "SOLVE_WORDS" => "20000", "SCHED" => "", "SCHED_END" => "0.1", "TOTAL" => "0", "SPACEWORD" => "1", "SPAN" => "12", "PRICE_WORDS" => "0", "WEIGHTPRICE" => "", "WEIGHTWINDOW" => "0", "LAMBDAWORD" => "0", "LAMBDANORM" => "0", "FROZENCOUNTER" => "0", "LAYERS" => "1", "MIXSTEP" => "0.02", "ORDONLINE" => "0", "HALF" => "0", "ESCAPE" => "0", "EXCLMODE" => "0", "LIFTFILL" => "0", "STEPS" => "0", "TIE" => "0", "TIEAVG" => "",
     "HEADOUT" => "", "TOPN" => "0", "TRAIN_CHARS" => "4000000", "TRAIN_OUT" => "", "WINDOW" => "8", "TEMPERATURE" => "1.2", "BLOCKS" => "0",
     "SHARE" => "0", "CONV" => "0", "GATE" => "0", "LEAK" => "0", "CALLS" => "0", "SENS" => "0", "HISTO" => "0", "SHAPE" => "0", "BATCH" => "1", "AGREE" => "0",
     "LAMORDERS" => "", "PRECISE" => "0", "MATP" => "61", "MATSPEC" => "2,4,1,0,3,2,1,-1,-1,1,-1,13,54,18,15", "MIX" => "0.8", "ORDERS" => "4", "SLOTSLOG" => "20", "CURVE" => "0", "MIXGATE" => "0", "MIXGATEWIN" => "1024", "MIXTABLE" => "", "MIXFORGET" => "0", "MIXRHO" => "0.999", "MIXU" => "0.2", "MIXONLINE" => "0", "MIXETA" => "0.2", "MIXALPHA" => "0.001",
@@ -1549,16 +1549,37 @@ fn forward_mixed(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len
     if lambda > 0.0 {
         let gain = 1.0 - lambda;
         let mut carry = vec![0.0f64; d];
+        // **The state the channel carries, and what it is carried from.** `LAMBDAWORD=0` reads the character's own row and
+        // moves at every position; `LAMBDAWORD=1` moves once a word, from the state that word ended on, so the carry is a
+        // word's worth of context instead of a character's.
+        let per_word = number("LAMBDAWORD") > 0;
+        let mut word_state = vec![0.0f64; d];
         for i in 0..out.len() {
-            for a in 0..d {
-                let mut moved = 0.0;
-                for k in 0..d {
-                    moved += w.chan[a * d + k] * rows_flat[i][k];
-                }
-                carry[a] = lambda * carry[a] + gain * moved;
+            let wi = word_of[i];
+            let last = i + 1 == out.len() || word_of[i + 1] != wi;
+            for c in 0..d {
+                word_state[c] = states[i * d + c];
             }
             for c in 0..d {
                 states[i * d + c] += carry[c];
+            }
+            if !per_word || last {
+                // **A state with a length, not a shift with a size.** A word's state added whole is a bias the head has to
+                // undo; scaled to unit length it is a direction, and the channel's own weights say how far to go.
+                if number("LAMBDANORM") > 0 {
+                    let norm = word_state.iter().map(|v| v * v).sum::<f64>().sqrt().max(1e-9);
+                    for c in 0..d {
+                        word_state[c] /= norm;
+                    }
+                }
+                for a in 0..d {
+                    let mut moved = 0.0;
+                    for k in 0..d {
+                        let source = if per_word { word_state[k] } else { rows_flat[i][k] };
+                        moved += w.chan[a * d + k] * source;
+                    }
+                    carry[a] = lambda * carry[a] + gain * moved;
+                }
             }
         }
     }
@@ -1580,7 +1601,19 @@ fn forward_mixed(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len
             hist: Vec::with_capacity(orders),
             context: vec![0u64; orders + 1],
         };
-        count_logprobs(&stream, alphabet, &mix, &mut logits, &mut state, true, true);
+        // **The same rule here as in the weighted price.** `FROZENCOUNTER=1` counts the training stream once and then reads
+        // the held-out without counting it, so a counter alone can be priced the way a network alone is.
+        if number("FROZENCOUNTER") > 0 {
+            if let Ok(guard) = TRAIN_STREAM.lock()
+                && let Some(train) = guard.as_ref()
+            {
+                let mut dummy: Vec<Vec<f64>> = vec![vec![0.0f64; alphabet]; train.len().max(1)];
+                count_logprobs(train, alphabet, &mix, &mut dummy, &mut state, false, true);
+            }
+            COUNTER_FROZEN.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        count_logprobs(&stream, alphabet, &mix, &mut logits, &mut state, true, !number("FROZENCOUNTER").eq(&1));
+        COUNTER_FROZEN.store(false, std::sync::atomic::Ordering::Relaxed);
     }
     let states: Vec<Vec<f64>> = states.chunks(d.max(1)).map(|row| row.to_vec()).collect();
     (logits, states)
@@ -1931,6 +1964,15 @@ struct Mix {
 /// `curve` prices the eleven members of the family this mixture belongs to, `p ∝ p_net · p_count^lambda`, and the best of
 /// them at each position: a ceiling for this family, and not for a linear mixture, which is a different set of
 /// distributions.
+/// **A counter that stops learning.** With this set, `count_logprobs` reads a stream and prices it without counting it, so
+/// a table built on the training text can be read on the held-out: that is the comparison the network was always in, and
+/// the in-slice counter was not.
+static COUNTER_FROZEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The training stream in symbols, put here by the run once the alphabet is known, so a frozen counter can be built where
+/// the price is read.
+static TRAIN_STREAM: std::sync::Mutex<Option<Vec<usize>>> = std::sync::Mutex::new(None);
+
 /// **The mixture's state, in one place.** The tables, the rank weights and the two pieces of history are what a walk over
 /// a stream carries: the tables are built as the walk goes, one `bump` per position after that position was priced, so the
 /// state and the walk order are the same thing. Extracting it changes no number; it is what lets a walk over windows carry
@@ -2443,7 +2485,7 @@ fn count_logprobs(stream: &[usize], alphabet: usize, mix: &Mix, logits: &mut [Ve
         // owns and counts every symbol but its last: the next window starts one symbol back, prices that position with the
         // state as it stands, and counts it. One price and one count per position, in the order the single call had them.
         for order in 0..=orders {
-            if bump_last || at + 1 < n {
+            if !COUNTER_FROZEN.load(std::sync::atomic::Ordering::Relaxed) && (bump_last || at + 1 < n) {
                 counts[order].bump(context[order]);
                 counts[order].bump_cell(context[order], context[order] ^ ((stream[at] as u64 + 1).wrapping_mul(COUNT_GOLD)));
             }
@@ -3395,7 +3437,28 @@ fn price_weighted(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_le
         context: vec![0u64; orders + 1],
     };
     let stream: Vec<usize> = words.iter().flat_map(|word| word.symbols.iter().cloned()).collect();
+    // **Which text the counter is allowed to have read.** Unfrozen it counts the stream it prices - the held-out itself -
+    // and that is a ceiling on memorisation, not a model. `FROZENCOUNTER=1` counts the training stream once, then reads the
+    // held-out without counting it, which is the same rule the network is under.
+    let frozen = number("FROZENCOUNTER") > 0;
+    if frozen {
+        if let Ok(guard) = TRAIN_STREAM.lock()
+            && let Some(train) = guard.as_ref()
+        {
+            let mut dummy: Vec<Vec<f64>> = vec![vec![0.0f64; alphabet]; train.len().max(1)];
+            let mut build = MixState {
+                counts: (0..=orders).map(|_| CountTable::new(1usize << mix.slots_log, number("ESCAPE") > 0)).collect(),
+                weights: vec![1.0f64; orders + 1],
+                hist: Vec::with_capacity(orders),
+                context: vec![0u64; orders + 1],
+            };
+            count_logprobs(train, alphabet, &mix, &mut dummy, &mut build, false, true);
+            state = build;
+        }
+        COUNTER_FROZEN.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
     count_logprobs(&stream, alphabet, &mix, &mut counter_rows, &mut state, false, true);
+    COUNTER_FROZEN.store(false, std::sync::atomic::Ordering::Relaxed);
     let n = model_rows.len().saturating_sub(1);
     // **Each predictor's own cost, position by position, before any mixing.** The mix never feeds back into either, so the
     // two passes are the same number the one pass gave.
@@ -5646,6 +5709,14 @@ fn main() {
         symbols.retain(|c| *c != '\u{fffd}');
     }
     let alphabet = symbols.len();
+    // **The training stream, in symbols, where the price can reach it.** A frozen counter has to be built on the same text
+    // the network trained on, through the same alphabet, so it is converted here once and stored.
+    {
+        let codes: Vec<usize> = train_text.chars().map(|c| symbols.iter().position(|s| *s == c).unwrap_or(0)).collect();
+        if let Ok(mut slot) = TRAIN_STREAM.lock() {
+            *slot = Some(codes);
+        }
+    }
     let unknown = alphabet - 1;
     let space = symbols.iter().position(|c| *c == ' ').unwrap_or(0);
     let fallback = if closed { space } else { unknown };
