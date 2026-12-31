@@ -5015,7 +5015,7 @@ fn main() {
     let total: usize = w.fields().iter().map(|field| field.len()).sum();
     let dormant_cells = dormant(&w);
     println!(
-        "CONFIG|A {alphabet}|d {d}|FF {}|maxlen {max_len}|V {total}|V active {}|dormant {dormant_cells}|measured",
+        "CONFIG|A {alphabet}|d {d}|FF {}|maxlen {max_len}|k {total}|k active {}|dormant {dormant_cells}|measured",
         number("FF"),
         total - dormant_cells
     );
@@ -5432,7 +5432,7 @@ fn main() {
         let packed_cells: usize = w.fields_ref().iter().filter(|f| f.packed.is_some()).map(|f| f.data.len()).sum();
         let loose_cells: usize = w.fields_ref().iter().filter(|f| f.packed.is_none()).map(|f| f.data.len()).sum();
         println!(
-            "PACK|fields {}|packed fields {packed_fields}|V {}|packed cells {packed_cells}|values {values} bytes|scales {scales} bytes|packed store {} bytes|loose cells {loose_cells}|loose {} bytes|whole store {} bytes|a scale a row at eight bytes|measured",
+            "PACK|fields {}|packed fields {packed_fields}|k {}|packed cells {packed_cells}|values {values} bytes|scales {scales} bytes|packed store {} bytes|loose cells {loose_cells}|loose {} bytes|whole store {} bytes|a scale a row at eight bytes|measured",
             w.fields_ref().len(),
             packed_cells + loose_cells,
             values + scales,
