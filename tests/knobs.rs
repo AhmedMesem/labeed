@@ -73,7 +73,7 @@ fn value_of(key: &str) -> Option<&'static str> {
         // `SAVE`, `SOLVE`, `SOLVE_WORDS`, `SOLVE_TARGET`, `PROBE`, `PAIRS`, `TRAIN_OUT` and `EVAL_OUT` are read by the
         // commands that need one, and running them here would be a run of a different command than the one below.
         "CORPUS" | "EVAL" | "LOAD" | "SAVE" | "SOLVE" | "SOLVE_WORDS" | "SOLVE_TARGET" | "ROWPROBE" | "GIT_COMMIT" | "ALPHA" | "PAIRS"
-        | "TRAIN_OUT" | "EVAL_OUT" | "RESUME" | "HALLUC" | "CONF" | "ZEROS" | "PLACEOFF" | "CODEPLACE"
+        | "TRAIN_OUT" | "EVAL_OUT" | "COUNTDUMP" | "PRICE_DUMP" | "RESUME" | "HALLUC" | "CONF" | "ZEROS" | "PLACEOFF" | "CODEPLACE"
         | "CODE5" => return None,
         // A declaration is a path, so the gate writes one before it sets the key: `a`, `b` and the space, and the corpus's
         // own `c` and `d` fall to the unknown class, which is the path this key exists to exercise.
@@ -106,6 +106,8 @@ fn value_of(key: &str) -> Option<&'static str> {
         "KEYS_MAX" => "10",
         "CYCLE_STARTS" => "20",
         "CYCLE_SEED" => "1",
+        "FROZENCOUNTER" => "1",
+        "ENTRY_BITS" => "26",
         // **The cycle measurement's two keys.** `LAMBDA_STARTS` is how many states the walk starts from and `LAMBDA_SEED`
         // offsets the seed the walk is taken with; both are counts with a declared fallback, so they are set to a small
         // number here rather than to their defaults, which would exercise nothing.
@@ -177,6 +179,13 @@ fn value_of(key: &str) -> Option<&'static str> {
         "PRUNE" => "0.25",
         "BLOCK" => "4",
         "WINDOW" => "2",
+        "K" => "1",
+        "PROFILE" => "1",
+        "PRICE_WORDS" => "2",
+        "WEIGHTPRICE" => "1",
+        "WEIGHTWINDOW" => "2",
+        "LAMBDAWORD" => "1",
+        "LAMBDANORM" => "1",
         "WR" => "1",
         other => panic!("no value for the key {other}"),
     })
