@@ -14,7 +14,7 @@ use std::path::Path;
 /// picked has nothing to measure, and a `const ASSUMED` that nothing reads is a list the compiler warns about; so the
 /// label is written here, once, with the file and the name. A constant added anywhere in the tree and named neither in
 /// its file's lists nor here fails the test below.
-const REGISTRY: [&str; 34] = [
+const REGISTRY: [&str; 37] = [
     "src/bin/coverage/main.rs::BASE",
     "src/bin/commits/main.rs::LABELS",
     // The collector's fold table: a reading of what a character means, and not a quantity a run picked. What the run
@@ -22,6 +22,11 @@ const REGISTRY: [&str; 34] = [
     "src/bin/ledger.rs::FOLD",
     // The floor a log and a division are taken against, and the normal's entropy factor `sqrt(2*pi*e)`: one is a guard
     // against a zero and the other is derived from the distribution, so neither is a number a run picked.
+    // The build's own identity: the commit, the time and the dirty flag that `build.rs` bakes in. A format, and not a
+    // number a run picked.
+    "src/bin/hier.rs::HEAD",
+    "src/bin/hier.rs::BUILT",
+    "src/bin/hier.rs::DIRTY",
     "src/bin/hier.rs::FLOOR",
     "src/bin/hier.rs::GAUSS",
     "src/compute.rs::HANDOFF",
