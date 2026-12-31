@@ -5881,6 +5881,11 @@ pub fn corpus() {
 /// measurement and they are written once, here, so a later reader who moves one moves it in one place: under 2,000,000
 /// positions 16 pays, 2 to 4 million 20, 4 to 17 million 26, and above 17 million 32. `40` is not in the map because no
 /// boundary was measured for it, and a number with no measurement behind it is a choice dressed as a rule.
+/// **The four boundaries are a measurement and not a choice**, so they are named as claims: the capacity lane
+/// priced a held-out that is in no arm's training text at each width and these are the points where `8·ΔV` stops
+/// paying for itself, `8·ΔV/ΔH` read at the measured `ΔH` and `ΔV`.
+const CLAIMS: [&str; 4] = ["DEPTH_UNDER_2M", "DEPTH_UNDER_4M", "DEPTH_UNDER_17M", "DEPTH_ABOVE_17M"];
+
 const DEPTH_UNDER_2M: usize = 16;
 const DEPTH_UNDER_4M: usize = 20;
 const DEPTH_UNDER_17M: usize = 26;
