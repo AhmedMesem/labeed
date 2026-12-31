@@ -4753,7 +4753,7 @@ From here, a number quoted from this line says which definition it is on, and an
 
 The last row is the count of the description and not of a file: a set of `n` keys chosen from `61^4` costs `n*log2(61^4/n) + n*log2(e)`, and the counts cost their own entropy. A range coder over sorted keys approaches it.
 
-**The counter alone, from the `COUNT` line of the same runs:** `2.7567` bits a position at order 2 and `2.3111` at order 3. Against the network's `2.7031`, order 3 saves `(2.7031 - 2.3111) * 1,175,999 = 460,992` bits and costs `596,638`, so it loses `135,646` bits on this corpus and breaks even at `1,522,036` positions, `1.29x` the corpus - against `4.3x` when the store was priced as the twelve-byte dump.
+**The counter alone, from the `COUNT` line of the same runs:** `2.7567` bits a position at order 2 and `2.3111` at order 3. Against the network's `2.7031`, order 3 saves `(2.7031 - 2.3111) * 1,175,999 = 460,992` bits and costs `596,638`, so it loses `135,646` bits on this corpus and breaks even at `1,522,036` positions, `1.29x` the corpus - against `2.95x` when the store was priced as the twelve-byte dump (`1,358,144` bits compressed, `460,992` bits saved).
 
 **What this does not say.** It does not say the counter wins: it says the price that decided against it was a price for a hash, and the real one is a third of it. The change it names - the state stored as the key, collisions resolved by probing on a state that is unique per context - is not in this commit.
 
