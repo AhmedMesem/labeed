@@ -1798,6 +1798,18 @@ impl CountTable {
         CountTable { keys: vec![COUNT_EMPTY; slots], vals: vec![0; slots], dkeys, dvals, slots }
     }
 
+    /// **The table as bytes, for a compressor to price.** Every occupied slot is written as its key and its count; an empty
+    /// slot is not written at all, because a sparse store would not keep it. The file is the raw material of a measured
+    /// description length, not an estimate of one.
+    fn dump(&self, out: &mut Vec<u8>) {
+        for (key, value) in self.keys.iter().zip(self.vals.iter()) {
+            if *key != COUNT_EMPTY {
+                out.extend_from_slice(&key.to_le_bytes());
+                out.extend_from_slice(&value.to_le_bytes());
+            }
+        }
+    }
+
     /// The slots that hold a key, which is what a sparse store would have to keep.
     fn occupied(&self) -> usize {
         self.keys.iter().filter(|key| **key != COUNT_EMPTY).count()
@@ -2551,6 +2563,16 @@ fn count_logprobs(stream: &[usize], alphabet: usize, mix: &Mix, logits: &mut [Ve
         }
     }
     let held: Vec<usize> = counts.iter().map(|table| table.occupied()).collect();
+    if let Ok(path) = std::env::var("COUNTDUMP")
+        && !path.is_empty()
+    {
+        let mut out: Vec<u8> = Vec::new();
+        for table in counts.iter() {
+            table.dump(&mut out);
+        }
+        let _ = std::fs::write(&path, &out);
+        println!("COUNTDUMP|{path}|{} entries|{} bytes|measured", held.iter().sum::<usize>(), out.len());
+    }
     if report {
         print_count(&held, orders, mix, alphabet, n, bits);
     }
