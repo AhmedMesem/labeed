@@ -518,17 +518,12 @@ fn dormant_of(pred: usize, chan: usize, jepa: bool, channel: bool) -> usize {
     predictor + carry
 }
 
-/// **The head is the table.** `TIE=1` reads the head as the embedding itself, so the two are one matrix and the model
-/// carries one table instead of two. The saving is `alphabet * d` numbers; the cost is that the row a symbol enters by
-/// and the row it is read out by can no longer differ.
-/// **Whether the head is the table.** Tied is the default: one table for the lift and the read-out is 560 columns fewer at
-/// the shape this walk runs, which is 2,240 bytes per symbol and 26,535 bits at the byte bound - eleven times the 2,385-bit
-/// floor the 400k comparisons are judged against. What it costs in price was measured at three seeds and is not a
-/// measurement: -0.0140 +- 0.0254. `TIE=0` keeps the two tables apart.
-/// **Whether the head is the table, and it is off by default.** Tying is 560 columns fewer at this walk's shape - 2,240
-/// bytes per symbol, 0.0223 bits per position at 200k - but a structural arm is decided on its own deviation, and the upper
-/// bound on tying's cost in price (+-0.0254 over three seeds) covers the saving, so the decision is not settled by the
-/// numbers we have. It comes back when five seeds settle it; `TIE=1` runs tied meanwhile.
+/// **Whether the head is the table, and it is off by default.** `TIE=1` reads the head as the embedding itself, so the two
+/// are one matrix and the model carries one table instead of two; `TIE=0`, the default, keeps them apart, and the row a
+/// symbol enters by is not the row it is read out by. Tying is 560 columns fewer at this walk's shape - 2,240 bytes per
+/// symbol, 0.0223 bits per position at 200k - but a structural arm is decided on its own deviation, and the upper bound on
+/// tying's cost in price (+-0.0254 over three seeds) covers the saving, so the decision is not settled by the numbers we
+/// have. It comes back when five seeds settle it; `TIE=1` runs tied meanwhile.
 fn tied() -> bool {
     static TIED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *TIED.get_or_init(|| number("TIE") > 0)
