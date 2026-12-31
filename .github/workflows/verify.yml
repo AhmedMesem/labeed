@@ -80,6 +80,31 @@ jobs:
           fi
           RANGE="$BASE..$TIP" cargo run --locked --bin commits
 
+      - name: a fresh clone builds every target
+        run: cargo build --all-targets --locked
+
+      - name: the suite
+        run: cargo test --locked
+
+      - name: clippy, every warning an error
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+  # **The identity a commit carries, as its own job so its name is a name.** This ran inside the build job until
+  # 1 January: GitHub reports a check under its job's name, so a required check called "the identity the commits carry"
+  # was a check no job would ever send, and every pull request would have waited for it forever. The split is not
+  # cosmetic - a required status check has to have a job that reports it under exactly that name, and that name was
+  # read off a real run's `check-runs` before it was added to the branch protection.
+  identity:
+    name: the identity the commits carry
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      # The range is a range of commits, so the history it names has to be here: the default checkout is one commit
+      # deep and has no base to compare against.
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
       # **The file this step exists because of.** `/etc/gitconfig` in this image is root-owned, dated 23 December, and
       # declares `Instinct Agent <agent@instinct.com>` as the default user - so any clone whose owner has no
       # `~/.gitconfig` commits under a name that is not the account. Four commits on this history were written that way
@@ -136,12 +161,3 @@ jobs:
           done < <(git log --format='%H%x09%ae%x09%ce' "$BASE..$TIP")
           echo "identity|$BASE..$TIP|$commits commits|$bad not the account"
           [ "$bad" -eq 0 ]
-
-      - name: a fresh clone builds every target
-        run: cargo build --all-targets --locked
-
-      - name: the suite
-        run: cargo test --locked
-
-      - name: clippy, every warning an error
-        run: cargo clippy --all-targets --locked -- -D warnings
