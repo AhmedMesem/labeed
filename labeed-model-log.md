@@ -4656,3 +4656,41 @@ with the place folded into the fourth number. A point that carried the place in 
 give the symbol more than three numbers, is a different arm with its own prediction.
 
 `ORIGIN: src/bin/hier.rs::row_of (the two geometric branches), and the arm's own key, `INPUT=point`.`
+
+## 158 - the bits on the triangle with the determinant, and it is a small gain over the point and still a large loss
+
+**What was run.** The reference line with `INPUT=bits`, from scratch, `SEED=11`, 20 epochs chained by `RESUME`
+(`STEPS=26541` an epoch, one full turn of 212,324 words at window 8), the same protocol as entry 157.
+
+**The arm.** The first three bits of the symbol are a sign on each of the three vertices of the fundamental triangle
+(`1`, `w`, `-1-w` in the lattice's own basis), so they are a point `(a, b)`; the last two are a second vector `(c, e)`;
+the fourth number in the row is the determinant `a*e - b*c`, the one coordinate that flips sign when the two sides are
+swapped, so it carries the parity the norm cannot. The place is folded in as `place*a`. `bits_point` is one definition
+read by the forward and the backward.
+
+**The price.**
+
+| epoch | `H` |
+| --- | --- |
+| 1 | 3.6957 |
+| 8 | 3.5981 |
+| 12 | 3.5787 |
+| 16 | 3.5791 |
+| 20 | 3.5769 |
+
+`k 6060`, the store 48,480 bits. `L` is `xz -9` on `ckpt/bits.bin` (48,504 bytes) = 46,124 bytes = **368,992 bits**.
+`J = H*N + L` = **4,575,422.8** bits against the reference's **3,596,506.9**: worse by **978,915.9 bits, 27.2%**. It is
+**31,346.4 bits better than the point arm** (4,606,769.2), which is the determinant and the fourth number earning
+something and not the encoding closing the gap.
+
+**The prediction, and it was wrong in the size of the gain.** Written down before the first step: `H` in 3.30 to 3.55,
+centre 3.42, `J` about 4,391,000 - 795,000 worse than the reference and 215,000 better than the point. The run read
+3.5769, outside the range, and the gain over the point is 31,346 bits and not 215,000.
+
+**What it says.** The determinant is real and it is small: four numbers instead of three buys 0.0269 bits a position
+and 31,346 bits on the corpus. The tables it replaces are worth 800 cells, 6,400 bits, and they were buying 0.87 bits a
+position. So the direction is not a rounding error away - it needs an encoding that carries tens of numbers per symbol
+and not four, and the next arm the owner named (the place as a shift, `place mod 3` choosing a direction) is the one that
+adds to the fourth number without growing the range.
+
+`ORIGIN: src/bin/hier.rs::bits_point, and the arm's own key, `INPUT=bits`.`
