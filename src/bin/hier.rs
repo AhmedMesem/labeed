@@ -4178,7 +4178,11 @@ fn key_layer(train: &[usize], eval: &[usize], orders: usize, alphabet: usize, co
     // nothing, and that happens in silence, so a hash that differs drops every key and says so as a conflict.
     let (stored, stored_hash) = keys_load(&report.corpus);
     if let Some(hash) = stored_hash {
-        if hash != report.corpus {
+        // **The stored header against the corpus it names, at the length the header is.** `corpus` is the held-out
+        // digest, sixty-four characters, and the header carries its first thirty-two: compared whole, the two are never
+        // equal, so every store was dropped as stale on the run after the one that wrote it - and the conflict that
+        // should have said so is read before it is written.
+        if hash.as_str() != &report.corpus[..32] {
             report.stale = Some(hash);
             report.admitted = 0;
             report.fired = 0;
