@@ -34,7 +34,7 @@
 //! is a lever that is not the one on trial. `DECISION` and `C_SOURCE` name the two, and when they are the same the gate
 //! says so instead of answering.
 
-use rutrix::knobs::real;
+use labeed::knobs::real;
 
 /// A number from the environment, or nothing: an absent key is the difference between a measurement and a guess, and the
 /// gate reports it instead of filling it in.
@@ -350,7 +350,7 @@ fn main() {
     let rho = given("RHO").unwrap_or(0.475);
     let floor = real("FLOOR", 0.0);
 
-    let changes = rutrix::knobs::path_of("CHANGES", "");
+    let changes = labeed::knobs::path_of("CHANGES", "");
     if !changes.is_empty() {
         let path = changes.clone();
         let Some(n) = n else {
@@ -412,7 +412,7 @@ fn main() {
     let verdict = judged(&change, &answer, here, given("WINDOW"));
     // **A key set to `0` is off here too.** `ASSUMED=0` used to label the line `assumed`, which is the one thing a reader
     // checks this word for: whether the floor was measured or assumed.
-    let measured = if rutrix::knobs::flag("ASSUMED") { "assumed" } else { "measured" };
+    let measured = if labeed::knobs::flag("ASSUMED") { "assumed" } else { "measured" };
     println!(
         "GATE|worst {:.2}|limit {:.2}|verdict {verdict}|dominant {}|floor {here:.4}|{measured}",
         answer.worst, answer.limit, answer.dominant

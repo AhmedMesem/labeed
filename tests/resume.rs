@@ -35,7 +35,7 @@ fn run(corpus: &std::path::Path, eval: &std::path::Path, steps: &str, save: Opti
 
 #[test]
 fn a_walk_cut_in_two_is_the_same_walk() {
-    let dir = std::env::temp_dir().join("rutrix-resume");
+    let dir = std::env::temp_dir().join("labeed-resume");
     std::fs::create_dir_all(&dir).expect("a directory for the ground");
     let corpus = dir.join("train.txt");
     let eval = dir.join("eval.txt");
