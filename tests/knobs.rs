@@ -172,6 +172,11 @@ fn value_of(key: &str) -> Option<&'static str> {
         "MIXONLINE" => "1",
         "MIXETA" => "0.2",
         "MIXALPHA" => "0.001",
+        // **The table's three keys.** `PREDICT` is set on a run and has to come back zero with its children, which is the
+        // path the table is; `STORE_ONLY` and `A_COUNT` are the shape a child is asked for, and a child sets them itself.
+        "PREDICT" => "1",
+        "STORE_ONLY" => "1",
+        "A_COUNT" => "27",
         "FFSTAT" => "1",
         "HEADOUT" => "",
         "SCHED" => "cos",
