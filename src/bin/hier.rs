@@ -68,7 +68,7 @@ knobs! {
     "KEYS_FILE" => "keys.bin", "KEYS_SAVE" => "0", "KEYS_CAP" => "5.0", "KEYS_MAX" => "0", "LOAD" => "",
     "MAXLEN" => "36", "UNKNOWN" => "1", "JEPA" => "0", "JEPA_DIST" => "", "JEPA_SHUFFLE" => "0", "LYAP" => "", "RESUME" => "", "VOLUME" => "", "JEPA_RATIO" => "0.10", "WR" => "0", "DESTINY_T" => "0.01", "PAIRS" => "", "PERTURB" => "", "PERTURB_IN" => "", "ROWPROBE" => "", "GIT_COMMIT" => "", "ALPHA" => "0.15", "QUANT" => "8", "QUANT_GRAN" => "",
     "ALPHABET_FILE" => "", "QUANT_SCOPE" => "", "RATE" => "3e-4", "SAVE" => "", "SAY" => "", "SEED" => "11", "SOLVE" => "",
-    "LOWRANK" => "", "PRUNE" => "", "BLOCK" => "16", "ALLOCS" => "", "HALLUC" => "", "CONF" => "", "ZEROS" => "", "BOOTS" => "0", "CALIB_CHARS" => "4000", "SOLVE_TARGET" => "", "SOLVE_WORDS" => "20000", "SCHED" => "", "SCHED_END" => "0.1", "TOTAL" => "0", "SPACEWORD" => "1", "SPAN" => "12", "PRICE_WORDS" => "0", "LAYERS" => "1", "MIXSTEP" => "0.02", "ORDONLINE" => "0", "HALF" => "0", "ESCAPE" => "0", "EXCLMODE" => "0", "LIFTFILL" => "0", "STEPS" => "0", "TIE" => "0", "TIEAVG" => "",
+    "LOWRANK" => "", "PRUNE" => "", "BLOCK" => "16", "ALLOCS" => "", "HALLUC" => "", "CONF" => "", "ZEROS" => "", "BOOTS" => "0", "CALIB_CHARS" => "4000", "SOLVE_TARGET" => "", "SOLVE_WORDS" => "20000", "SCHED" => "", "SCHED_END" => "0.1", "TOTAL" => "0", "SPACEWORD" => "1", "SPAN" => "12", "PRICE_WORDS" => "0", "WEIGHTPRICE" => "", "LAYERS" => "1", "MIXSTEP" => "0.02", "ORDONLINE" => "0", "HALF" => "0", "ESCAPE" => "0", "EXCLMODE" => "0", "LIFTFILL" => "0", "STEPS" => "0", "TIE" => "0", "TIEAVG" => "",
     "HEADOUT" => "", "TOPN" => "0", "TRAIN_CHARS" => "4000000", "TRAIN_OUT" => "", "WINDOW" => "8", "TEMPERATURE" => "1.2", "BLOCKS" => "0",
     "SHARE" => "0", "CONV" => "0", "GATE" => "0", "LEAK" => "0", "CALLS" => "0", "SENS" => "0", "HISTO" => "0", "SHAPE" => "0", "BATCH" => "1", "AGREE" => "0",
     "LAMORDERS" => "", "PRECISE" => "0", "MATP" => "61", "MATSPEC" => "2,4,1,0,3,2,1,-1,-1,1,-1,13,54,18,15", "MIX" => "0.8", "ORDERS" => "4", "SLOTSLOG" => "20", "CURVE" => "0", "MIXGATE" => "0", "MIXGATEWIN" => "1024", "MIXTABLE" => "", "MIXFORGET" => "0", "MIXRHO" => "0.999", "MIXU" => "0.2", "MIXONLINE" => "0", "MIXETA" => "0.2", "MIXALPHA" => "0.001",
@@ -3377,7 +3377,53 @@ fn position_cost(row: &[f64], target: usize) -> f64 {
     -(((row[target] - high).exp()) / total).log2()
 }
 
+/// **The two predictors, weighted by what each has cost so far.** No parameter: at every position the weight is the
+/// softmax of the running description lengths `-B_model` and `-B_counter`, both accumulated over the positions **before**
+/// this one, so a position's weight never sees the position it prices. The mixture is the counter alone, the model is the
+/// network alone, and the weighted price is the sum of the two distributions under that weight.
+fn price_weighted(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len: usize) -> (f64, usize) {
+    let (model_rows, _) = forward_mixed(w, words, d, alphabet, max_len, false);
+    let mut counter_rows = model_rows.clone();
+    let orders = number("ORDERS").max(1);
+    let mut mix = mix_from_env();
+    mix.alone = true;
+    mix.lambda = 1.0;
+    let mut state = MixState {
+        counts: (0..=orders).map(|_| CountTable::new(1usize << mix.slots_log, number("ESCAPE") > 0)).collect(),
+        weights: vec![1.0f64; orders + 1],
+        hist: Vec::with_capacity(orders),
+        context: vec![0u64; orders + 1],
+    };
+    let stream: Vec<usize> = words.iter().flat_map(|word| word.symbols.iter().cloned()).collect();
+    count_logprobs(&stream, alphabet, &mix, &mut counter_rows, &mut state, false, true);
+    let mut bits = 0.0f64;
+    let mut counted = 0usize;
+    let (mut model_total, mut counter_total) = (0.0f64, 0.0f64);
+    for i in 0..model_rows.len().saturating_sub(1) {
+        let target = stream[i + 1];
+        let row = &model_rows[i];
+        let high = row.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+        let total: f64 = row.iter().map(|value| (value - high).exp()).sum();
+        let p_model = ((row[target] - high).exp()) / total;
+        let p_counter = counter_rows[i][target].exp();
+        // The weight from the two running sums, and only from them: neither includes this position.
+        let (a, b) = (-model_total, -counter_total);
+        let top = a.max(b);
+        let (wm, wc) = ((a - top).exp(), (b - top).exp());
+        let norm = wm + wc;
+        let mixed = (wm / norm) * p_model + (wc / norm) * p_counter;
+        bits -= mixed.max(1e-300).log2();
+        counted += 1;
+        model_total -= p_model.max(1e-300).log2();
+        counter_total -= p_counter.max(1e-300).log2();
+    }
+    (bits, counted)
+}
+
 fn price(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len: usize) -> (f64, usize) {
+    if on("WEIGHTPRICE") {
+        return price_weighted(w, words, d, alphabet, max_len);
+    }
     let mut bits = 0.0f64;
     let mut counted = 0usize;
     // **One line a position, when asked.** The window's boundary is a claim about which position was priced with which
@@ -4029,6 +4075,11 @@ fn key_layer(train: &[usize], eval: &[usize], orders: usize, alphabet: usize, co
 }
 
 fn price_stats(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len: usize, _chars: &[char]) -> (f64, usize, f64, f64) {
+    if on("WEIGHTPRICE") {
+        let (bits, counted) = price_weighted(w, words, d, alphabet, max_len);
+        let mean = bits / counted.max(1) as f64;
+        return (bits, counted, mean, 0.0);
+    }
     let mut bits = 0.0f64;
     let mut squares = 0.0f64;
     let mut counted = 0usize;
