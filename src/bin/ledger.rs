@@ -378,11 +378,16 @@ fn main() {
                 "PACK|{text_path}|{total} symbols|alphabet {alphabet}|{width} bits a symbol|{capacity} symbols a word|{} packed words|round trip {exact} exact|{wrong} wrong|{outside} outside the alphabet|measured",
                 words.len()
             );
+            // **The comparison is signed, and it has to be.** `8 - width` is a subtraction of two numbers a text does
+            // not choose: at a 95-symbol alphabet the word is seven bits and the packed span is smaller, at a 319-symbol
+            // one it is nine and the packed span is larger, and `total * 8 - total * width` underflows in the second
+            // case - a panic in a debug build and a number near 2^64 in a release one. `abs_diff` and the word that
+            // matches it print both cases and neither panics.
+            let (at8, at_width) = (total * 8, total * width);
             println!(
-                "PACK|{total} symbols at 8 bits a symbol {} bits|at {width} bits {} bits|the packed span is {} bits smaller|measured",
-                total * 8,
-                total * width,
-                total * 8 - total * width
+                "PACK|{total} symbols at 8 bits a symbol {at8} bits|at {width} bits {at_width} bits|the packed span is {} bits {}|measured",
+                at8.abs_diff(at_width),
+                if at_width <= at8 { "smaller" } else { "larger" }
             );
         }
         Some("sources") => {
