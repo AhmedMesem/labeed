@@ -3889,7 +3889,10 @@ fn key_layer(train: &[usize], eval: &[usize], orders: usize, alphabet: usize, co
     let mut report = KeyReport { proposed: 0, psig: 0, tsig: 0, esig: 0, train_len: 0, eval_len: 0, admitted: 0, dropped: 0, fired: 0, saved: 0.0, best_firing: 0.0, mean_length: 0.0, max_length: 0, span_counts: vec![0; labeed::pack::capacity(alphabet)], best_net: 0.0, median_net: 0.0, corpus: corpus.to_string(), stale: None, entries_before: 0, covered: 0, covered_bits: 0.0, key_bits_total: 0.0, kept: std::collections::HashMap::new() };
     // **The row the price would read**, built here from the training stream: `(seen + alpha) / (total + alpha*A)`. The
     // layer carries its own table so that it can be measured on the held-out without borrowing the price pass's state.
-    let alpha = 0.15;
+    // **The smoothing is the price's own.** It was the literal `0.15`, which is `ALPHA`'s declared fallback, so the key
+    // layer kept smoothing at 0.15 on a run that set `ALPHA` to anything else - two tables in one binary and one line
+    // that named neither.
+    let alpha = real("ALPHA");
     // **How long a span may be: the packed word is the ceiling, and the number under it is a choice.** `KEYS_SPAN=1` is
     // the version that returns one symbol; the most the word holds is `pack::capacity(alphabet)` - nine symbols at a
     // 95-symbol alphabet, eight at 150 - and a longer span is not a span the key can carry, so the clamp is the
@@ -4967,7 +4970,7 @@ fn corpus_counts(symbols: &[char]) -> Counts {
     let alphabet = symbols.len();
     let codes: Vec<usize> = text.chars().map(|c| symbols.iter().position(|s| *s == c).unwrap_or(alphabet - 1)).collect();
     let orders = number("ORDERS").max(1);
-    let counts = Counts::build(&codes, orders, real("ALPHA"), number("SLOTSLOG").max(10), 0.02, alphabet);
+    let counts = Counts::build(&codes, orders, real("ALPHA"), number("SLOTSLOG").max(10), real("MIXSTEP"), alphabet);
     println!(
         "MIXLINE|MIX {}|orders {orders}|the table walked once from {path} over {} symbols|occupied {}|measured",
         real("MIX"),
@@ -5445,7 +5448,7 @@ fn halluc() {
     configs.push(("temp1.2repeat4repen1.2".to_string(), Draw { temperature: 1.2, repeat: 4, repen: 1.2, ..Draw::plain() }));
 
     let orders = number("ORDERS").max(1);
-    let counts = Counts::build(&train_codes, orders, real("ALPHA"), number("SLOTSLOG").max(10), 0.02, alphabet);
+    let counts = Counts::build(&train_codes, orders, real("ALPHA"), number("SLOTSLOG").max(10), real("MIXSTEP"), alphabet);
     println!(
         "MIXLINE|MIX {}|orders {orders}|the table walked once from {} over {} symbols|occupied {}|measured",
         real("MIX"),
