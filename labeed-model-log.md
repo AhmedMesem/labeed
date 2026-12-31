@@ -4610,3 +4610,49 @@ a state carries is bounded by the structure of its orbit - and on this text the 
 to say the model's own prediction. `beta` and `lambda` are the two readings of that bound and neither is a target.
 
 `ORIGIN: src/bin/hier.rs::state_cycle, called from price_stats.`
+
+## 157 - the point encoding measured: the tables were buying discrimination, and `J` says so
+
+**What was run.** The reference line with `INPUT=point` added, from scratch (`LOAD` unset: `C20` is a walk on the
+tables and cannot stand as a starting point for this arm), `SEED=11`, 20 epochs. An epoch is one run of the binary and
+one full turn of the words - `STEPS=26541` = `ceil(212324 / 8)` - and the 20 are chained by `RESUME`, so the optimiser,
+its step and the text cursor carry across: `SAVE` writes the walk and `<walk>.opt` beside it, and each epoch's line
+below is the state after that epoch's turn. The prediction was written into `PREDICTION.md` in the same commit as the
+code, before the first step.
+
+**The cells.** `k 6860 -> 6060`. `embed` (28 x 20 = 560) and `pos` (12 x 20 = 240) are not read by the point's row
+builder, so they are not sized, not seeded, not saved and not charged; `k active` goes 6460 -> 5660. The lift the point
+does read (20 x 4 = 80) was already in `k`. The store goes 54,880 bits to 48,480.
+
+**The price.**
+
+| epoch | `H` |
+| --- | --- |
+| 1 | 3.6595 |
+| 5 | 3.6196 |
+| 10 | 3.6125 |
+| 15 | 3.6088 |
+| 20 | 3.6038 |
+
+`L` is the store measured by compression, the same way the reference's was: `xz -9` on `ckpt/point.bin` (48,504 bytes)
+is 46,088 bytes, so `L` is **368,704 bits** against the reference's 417,664 (52,208 bytes of `ckpt/C20.bin`).
+`J = H*N + L` is **4,606,769.2** bits against **3,596,506.9**: **worse by 1,010,262.3 bits, 28.1%**. The 800 cells the
+arm removes are worth at most `800 * 8 = 6,400` bits; the price it pays is 0.9007 bits a position, 1,059,222 bits on
+`H*N`, and the store returns 48,960 of that.
+
+**The prediction, and it was wrong.** The centre written down was `H 2.85` in a range of 2.75 to 2.95; the run read
+3.6038. The range did not contain the number and the arm is rejected on it.
+
+**Why, read off the row builder.** `row_of` at `INPUT=point` builds `[a, b, a*a + a*b + b*b, place*a]` and multiplies
+it by the learned 20 x 4 lift. The third number is a function of the first two, so the row is a 20-dimensional linear
+image of **three** numbers, and the place enters as one direction scaled by `a` - the position inside the word can only
+modulate along that one direction. The table it replaces gives the symbol 20 free numbers and the place 20 more. So the
+800 cells were not carrying the alphabet's bookkeeping: they were the model's per-symbol and per-place discrimination,
+and 4 numbers cannot stand in for 40 at this width. `GRADCHECK` on the point reads 1.357187e-7, the same as before the
+tables were dropped, so the derivative is not the explanation and the arm is not a bug.
+
+**What this does not say.** It does not close the geometric direction - it closes this encoding at `D=20`, `MAXLEN=12`
+with the place folded into the fourth number. A point that carried the place in its own right, or a lift wide enough to
+give the symbol more than three numbers, is a different arm with its own prediction.
+
+`ORIGIN: src/bin/hier.rs::row_of (the two geometric branches), and the arm's own key, `INPUT=point`.`
