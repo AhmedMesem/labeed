@@ -583,7 +583,7 @@ fn predict(n: usize, alphabet: usize, d: usize, max_len: usize) {
             None => "no-floor-measured",
         };
         println!(
-            "PREDICT|{label}|k {k}|V {v} bytes|dk {dk:+}|dV {dv:+} bytes|8dV/N {per:+.5}|kind {kind:?}|sigma {}|bar dH {}|{verdict}",
+            "PREDICT|{label}|k {k}|V {v} bytes|dk {dk:+}|dV {dv:+} bytes|N {n}|8dV/N {per:+.5}|kind {kind:?}|sigma {}|bar dH {}|{verdict}",
             sigma.map(|s| format!("{s:.4}")).unwrap_or_else(|| "none".to_string()),
             bar.map(|b| format!("{b:+.5}")).unwrap_or_else(|| "none".to_string()),
         );
