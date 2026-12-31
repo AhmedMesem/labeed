@@ -104,8 +104,10 @@ it: `lambda_leak >= 1` prints `inf`, never a negative number.
 
 1. **The verdict is the quantity**; `sigma_phi_hat` alone is not (`25` of 60 against `60` of 60).
 2. **`acf1` passed its test** (inverted orderings) and is not a restatement.
-3. **`lambda`** is the renormalised (Benettin) estimate at `dt = 0.002` over 200 units of time, `delta_0 = 1e-8`, stable
-   under `delta_0` in `{1e-6, 1e-8, 1e-10}` to `0.0001`. `t_div` is reported separately with its `eps` and is not the
+3. **`lambda`** is the renormalised (Benettin) estimate at `dt = 0.002` over 200 units of time, `delta_0 = 1e-8`. It is
+   stable to `0.0001` between `1e-8` and `1e-10`, and only to `0.0010` between `1e-6` and `1e-8`: measured on lorenz,
+   `delta_0 = 1e-6` gives `0.8511` against `0.8501` at `1e-8` and `1e-10`. The earlier "stable to `0.0001`" covered the
+   whole ladder and was ten times the difference the top of it carries. `t_div` is reported separately with its `eps` and is not the
    basis of `lambda`.
 4. **The energy row** applies only to the Hamiltonian systems (figure eight, burrau). lorenz and van der Pol have no
    conserved energy, and printing one measures nothing.
