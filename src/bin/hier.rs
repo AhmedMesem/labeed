@@ -6003,8 +6003,15 @@ fn main() {
     let fallback = if closed { space } else { unknown };
     let code = |c: char| symbols.iter().position(|s| *s == c).unwrap_or(fallback);
     let codes: Vec<usize> = train_text.chars().map(code).collect();
-    // Kept for `HEADOUT`: the text's own conditionals are counted on the same codes the walk reads.
-    let cond_codes = codes.clone();
+    // **Kept for `HEADOUT` and for nothing else.** The text's own conditionals are counted on the same codes the walk
+    // reads, and that pass runs only when `HEADOUT` names a prefix. It was cloned on every run: eight bytes a position
+    // held to the end of a run that never reads it, the second copy of the whole text in the same function. Measured on
+    // the ten-book corpus at 10,529,784 characters, peak resident fell from 613,956 kB to 531,732 kB.
+    let cond_codes: Vec<usize> = if std::env::var("HEADOUT").map(|v| v.is_empty()).unwrap_or(true) {
+        Vec::new()
+    } else {
+        codes.clone()
+    };
     let eval_codes: Vec<usize> = eval_text.chars().map(code).collect();
     let words = segment(&codes, space, max_len);
     let eval_words = segment(&eval_codes, space, max_len);
