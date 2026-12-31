@@ -6683,7 +6683,6 @@ fn main() {
     let cells_bits = cell_bits * live;
     let (_, packed_values, packed_scales, _) = w.packed_size();
     let loose_cells: usize = w.fields_ref().iter().filter(|f| f.packed.is_none()).map(|f| f.data.len()).sum();
-    let full_store = w.store_bits_full();
     // **The price at the resolution a finite difference needs.** Four decimals is 1e-4 and the parameters this tree can
     // tune move H by 1e-5, so a paired difference read at four decimals is quantization, not a slope. `PRECISE=1` prints
     // H at eight decimals; unset leaves the line exactly as it was, so every parser and every recorded number is unmoved.
@@ -6693,7 +6692,13 @@ fn main() {
     // not a run without a model, so `V` is the whole store, the packed part prints as `V packed`, and the cells' width
     // count prints as `8k` - the cell count times eight is a property of the cells and not of the store, and one name for
     // two quantities is the defect the guard below exists for.
-    let v_bytes = full_store.div_ceil(8);
+    // **`V` is the bytes the file carries, not the cells' width times their count.** `store_bits_full` prices a cell at
+    // eight bits, so `V` was the cell count under a byte's name: the reference store read `V 6780 bytes` while the file
+    // it writes is 54,240 bytes, and every `J` in the record was charged 8x less than the store it describes. `V` is now
+    // the packed part the quantizer wrote plus the loose cells at eight bytes each - the same sum `PACK` prints as the
+    // whole store, so the two lines cannot disagree.
+    let (_, packed_values_bytes, packed_scales_bytes, _) = w.packed_size();
+    let v_bytes = packed_values_bytes + packed_scales_bytes + loose_cells * 8;
     let store_term = 8.0 * v_bytes as f64;
     let loss_line = format!(
         "LOSS|H {h_text}|N {counted}|k {live}|k active {active}|cells {cells_bits} bits naive|packed {packed_values} bytes values {packed_scales} bytes scales|loose {} cells {} bits|{cell_bits}k {}|{cell_bits}k active {}|L {:.1} bits|L active {:.1} bits|L packed {:.1} bits|L per position {:.6}|L active per position {:.6}|mode SPACEWORD={} ESCAPE={} K {}|LAMORDERS {}|commit {}|measured",
@@ -6744,7 +6749,7 @@ fn main() {
         let agrees = (j_store - (mean * counted as f64 + store_term)).abs() < 1e-6;
         let counts = agrees && v_bytes > 0;
         let j_line = format!(
-            "J|H {h_text}|N {counted}|alphabet {alphabet}|k {live}|log2N {log2n:.4}|V {v_bytes} bytes|V bits {full_store}|V packed {} bytes|8V {store_term:.1} bits|cap {capacity:.1} bits|J {j_bits:.1} bits|J per position {:.6}|J store {j_store:.1} bits|J store per position {:.6}|J delta {:.1} bits|L {:.1} bits|J equals L {}|V nonzero {}|equality counts {}|J formula H*N+(k/2)*log2N|measured",
+            "J|H {h_text}|N {counted}|alphabet {alphabet}|k {live}|log2N {log2n:.4}|V {v_bytes} bytes|V bits {store_term:.0}|V packed {} bytes|8V {store_term:.1} bits|cap {capacity:.1} bits|J {j_bits:.1} bits|J per position {:.6}|J store {j_store:.1} bits|J store per position {:.6}|J delta {:.1} bits|L {:.1} bits|J equals L {}|V nonzero {}|equality counts {}|J formula H*N+(k/2)*log2N|measured",
             store.div_ceil(8),
             j_bits / counted.max(1) as f64,
             j_store / counted.max(1) as f64,
