@@ -63,9 +63,10 @@ macro_rules! knobs {
 knobs! {
     "CHARMASK" => "0", "CORPUS" => "", "CUT" => "", "D" => "16", "EVAL" => "", "EVAL_AT" => "",
     "FOLD" => "0", "EVAL_CHARS" => "20000", "EVAL_OUT" => "", "FF" => "128", "FFSTAT" => "0", "GRADCHECK" => "", "GROUND_D" => "20", "LAMBDA" => "0.0", "K" => "1", "PROFILE" => "0", "DIAG" => "0", "CLIP" => "0", "WARMUP" => "0", "DECAY" => "0.01", "RELBIAS" => "0", "CYCLE" => "0", "CYCLE_STARTS" => "1000", "CYCLE_SEED" => "0", "COUNTDUMP" => "", "PRICE_DUMP" => "", "ENTRY_BITS" => "26.0",
-    // **The key layer.** `KEYS_FILE` is where the store lives, `KEYS_SAVE` writes it back, and `KEYS_CAP` is the share of
-    // the model's store the keys are allowed - a declared number, printed with `cap declared not measured` beside it.
-    "KEYS_FILE" => "keys.bin", "KEYS_SAVE" => "0", "KEYS_CAP" => "5.0", "KEYS_MAX" => "0", "KEYS_SPAN" => "3", "KEYS_M" => "2", "KEYS_APPLY" => "0", "KEYS_SPLIT" => "0", "EVAL_CHUNK" => "0", "EVAL_WARM" => "8", "KEYS_DUMP" => "", "CAL_DUMP" => "", "LOAD" => "",
+    // **The key layer.** `KEYS_FILE` is where the store lives and `KEYS_SAVE` writes it back. There is no cap on the
+    // layer's total: the rule that admits a key already bounds it, per key, and a share of the store laid on top of that
+    // was a number that decided nothing and a line that said `cap not enforced` about it.
+    "KEYS_FILE" => "keys.bin", "KEYS_SAVE" => "0", "KEYS_MAX" => "0", "KEYS_SPAN" => "3", "KEYS_M" => "2", "KEYS_APPLY" => "0", "KEYS_SPLIT" => "0", "EVAL_CHUNK" => "0", "EVAL_WARM" => "8", "KEYS_DUMP" => "", "CAL_DUMP" => "", "LOAD" => "",
     "MAXLEN" => "36", "UNKNOWN" => "1", "JEPA" => "0", "JEPA_DIST" => "", "JEPA_SHUFFLE" => "0", "LYAP" => "", "RESUME" => "", "VOLUME" => "", "JEPA_RATIO" => "0.10", "WR" => "0", "DESTINY_T" => "0.01", "PAIRS" => "", "PERTURB" => "", "PERTURB_IN" => "", "ROWPROBE" => "", "GIT_COMMIT" => "", "ALPHA" => "0.15", "QUANT" => "8", "QUANT_GRAN" => "",
     "ALPHABET_FILE" => "", "QUANT_SCOPE" => "", "RATE" => "3e-4", "SAVE" => "", "SAY" => "", "SEED" => "11", "SOLVE" => "",
     "LOWRANK" => "", "PRUNE" => "", "BLOCK" => "16", "ALLOCS" => "", "HALLUC" => "", "CONF" => "", "ZEROS" => "", "BOOTS" => "0", "CALIB_CHARS" => "4000", "SOLVE_TARGET" => "", "SOLVE_WORDS" => "20000", "SCHED" => "", "SCHED_END" => "0.1", "TOTAL" => "0", "SPACEWORD" => "1", "SPAN" => "12", "PRICE_WORDS" => "0", "WEIGHTPRICE" => "", "WEIGHTWINDOW" => "0", "LAMBDAWORD" => "0", "LAMBDANORM" => "0", "FROZENCOUNTER" => "0", "COUNTCUT" => "0", "LAYERS" => "1", "MIXSTEP" => "0.02", "ORDONLINE" => "0", "HALF" => "0", "ESCAPE" => "0", "EXCLMODE" => "0", "STEPS" => "0", "TIE" => "0", "TIEAVG" => "",
@@ -783,6 +784,12 @@ impl Weights {
     /// **The whole store, not the packed part of it.** `store_bits` counts the fields the quantizer wrote; a field with no
     /// byte form is still carried, at eight bits a cell. `V` priced `store_bits` alone and read `0 bytes` on a run with no
     /// `QUANT`, which charged a model of thousands of cells nothing at all.
+    ///
+    /// **It is the test's now.** The `J` line takes the same sum inline (`values + scales + 8*loose`) and the key layer's
+    /// declared share of it is gone with `KEYS_CAP`, so nothing in a run reads this: the rule it pins - every cell carried
+    /// at eight bits, and the store is `live` bytes and not zero - is the one `a_store_with_no_quantizer_is_still_a_store`
+    /// holds.
+    #[cfg(test)]
     fn store_bits_full(&self) -> usize {
         let loose: usize = self.fields_ref().iter().filter(|field| field.packed.is_none()).map(|field| field.data.len()).sum();
         self.store_bits() + loose * 8
@@ -7072,16 +7079,13 @@ fn main() {
             // and it uses the same width `key_cost` does: one store, one width.
             let span_symbols: usize = (1..=span_capacity).map(|len| len * report.span_counts[len - 1]).sum();
             let total_bits = report.admitted as f64 * KEY_BITS as f64 + span_symbols as f64 * span_symbol_bits;
-            let cap_share = std::env::var("KEYS_CAP").ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(5.0);
-            let cap_bits = (cap_share / 100.0 * w.store_bits_full() as f64) as usize;
             println!(
-                "KEYS|held-out {}|count {}|bits per key {key_bits}|span bits per symbol {span_symbol_bits:.3}|total bits {total_bits}|fired {}|saved {:.1} bits|net {:.1} bits|cap share {cap_share:.2}|cap bits {cap_bits}|over cap {}|cap not enforced, per-key net is the bound|span cap {span_cap} chosen not measured|spans per context {per_context} chosen not measured|split {}|max per firing {:.2} bits|mean span {:.2}|max span {}|spans 1..{span_capacity} {}|best net {:.1}|median net {:.1}|entries {}|covered {}|covered bits {:.0}|key bits {:.0}|store delta {:.0}|proposed {}|psig {:#x}|train {}|eval {}|tsig {:#x}|esig {:#x}|dropped {}|q below 0.50|repeat at least 2|thresholds chosen not measured|measured",
+                "KEYS|held-out {}|count {}|bits per key {key_bits}|span bits per symbol {span_symbol_bits:.3}|total bits {total_bits}|fired {}|saved {:.1} bits|net {:.1} bits|span cap {span_cap} chosen not measured|spans per context {per_context} chosen not measured|split {}|max per firing {:.2} bits|mean span {:.2}|max span {}|spans 1..{span_capacity} {}|best net {:.1}|median net {:.1}|entries {}|covered {}|covered bits {:.0}|key bits {:.0}|store delta {:.0}|proposed {}|psig {:#x}|train {}|eval {}|tsig {:#x}|esig {:#x}|dropped {}|q below 0.50|repeat at least 2|thresholds chosen not measured|measured",
                 &report.corpus[..12.min(report.corpus.len())],
                 report.admitted,
                 report.fired,
                 report.saved,
                 report.saved - total_bits as f64,
-                u8::from(total_bits > cap_bits as f64),
                 u8::from(on("KEYS_SPLIT")),
                 report.best_firing,
                 report.mean_length,
