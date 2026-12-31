@@ -1580,7 +1580,7 @@ fn forward_mixed(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len
             hist: Vec::with_capacity(orders),
             context: vec![0u64; orders + 1],
         };
-        count_logprobs(&stream, orders, alphabet, &mix, &mut logits, &mut state, true, true);
+        count_logprobs(&stream, alphabet, &mix, &mut logits, &mut state, true, true);
     }
     let states: Vec<Vec<f64>> = states.chunks(d.max(1)).map(|row| row.to_vec()).collect();
     (logits, states)
@@ -1976,8 +1976,11 @@ fn mix_from_env() -> Mix {
     }
 }
 
-fn count_logprobs(stream: &[usize], orders: usize, alphabet: usize, mix: &Mix, logits: &mut [Vec<f64>], state: &mut MixState, report: bool, bump_last: bool) -> f64 {
+fn count_logprobs(stream: &[usize], alphabet: usize, mix: &Mix, logits: &mut [Vec<f64>], state: &mut MixState, report: bool, bump_last: bool) -> f64 {
     const GRID: usize = 11;
+    // **The order is the state's own length.** It was an argument beside the tables it describes, and two ways to say one
+    // number is one more chance for them to disagree.
+    let orders = state.counts.len().saturating_sub(1);
     let n = stream.len();
     let slots = 1usize << mix.slots_log;
     let counts = &mut state.counts;
@@ -2070,10 +2073,10 @@ fn count_logprobs(stream: &[usize], orders: usize, alphabet: usize, mix: &Mix, l
             *slot = if hist.len() < order {
                 u64::MAX - order as u64
             } else {
-                state_key(&hist, order, alphabet)
+                state_key(hist, order, alphabet)
             };
         }
-        context[0] = state_key(&hist, 0, alphabet);
+        context[0] = state_key(hist, 0, alphabet);
         if at >= 1 && at - 1 < logits.len() {
             znet.copy_from_slice(&logits[at - 1][..alphabet]);
         }
@@ -2481,10 +2484,10 @@ fn count_logprobs(stream: &[usize], orders: usize, alphabet: usize, mix: &Mix, l
             *slot = if hist.len() < order {
                 u64::MAX - order as u64
             } else {
-                state_key(&hist, order, alphabet)
+                state_key(hist, order, alphabet)
             };
         }
-        context[0] = state_key(&hist, 0, alphabet);
+        context[0] = state_key(hist, 0, alphabet);
         for order in 0..=orders {
             totals[order] = counts[order].get(context[order]) as f64;
         }
@@ -3352,7 +3355,7 @@ where
             // here and not counted again, and every symbol after it is new.
             let start = skip.saturating_sub(1);
             let mut rows: Vec<Vec<f64>> = logits.drain(start..).collect();
-            mix_bits += count_logprobs(&flat[start..], orders, alphabet, &mix, &mut rows, &mut state, false, false);
+            mix_bits += count_logprobs(&flat[start..], alphabet, &mix, &mut rows, &mut state, false, false);
             logits.extend(rows);
         }
         f(&logits, &flat, skip, base);
