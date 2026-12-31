@@ -132,6 +132,7 @@ fn calls_on() -> bool {
 /// price that stops falling because the gradient vanished, and the two are one line apart.
 static DIAG_LOGIT: AtomicU64 = AtomicU64::new(0);
 static DIAG_STATE: AtomicU64 = AtomicU64::new(0);
+static DIAG_MINP: AtomicU64 = AtomicU64::new(0);
 
 fn diag_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -3058,6 +3059,10 @@ fn price_and_grads(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_l
     // `alphabet` wide, so a buffer beside the loop is the same sum in the same order with one `Vec` per position taken out
     // of the step - and the step is taken on every position of the text.
     let mut exps = vec![0.0f64; alphabet];
+    // **The smallest probability the walk gave the symbol that actually came.** A gradient that grows because the model is
+    // confident is a different animal from one that grows because a state ran away, and the two are told apart by this
+    // number beside the state's largest value.
+    let mut smallest = 1.0f64;
     for i in 0..flat.len().saturating_sub(1) {
         let target = flat[i + 1];
         let row = &logits[i];
@@ -3066,11 +3071,16 @@ fn price_and_grads(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_l
             exps[a] = (value - high).exp();
         }
         let total: f64 = exps.iter().sum();
-        bits -= (exps[target] / total).log2();
+        let chance = exps[target] / total;
+        smallest = smallest.min(chance);
+        bits -= chance.log2();
         counted += 1;
         for (a, e) in exps.iter().enumerate() {
             dlogits[i][a] = (e / total - if a == target { 1.0 } else { 0.0 }) / std::f64::consts::LN_2;
         }
+    }
+    if diag_on() {
+        DIAG_MINP.store(smallest.to_bits(), Ordering::Relaxed);
     }
     let mut dout = vec![vec![0.0f64; d]; flat.len()];
     let mut dcontext = vec![vec![0.0f64; d]; words.len()];
@@ -6398,9 +6408,10 @@ fn main() {
         if step == 0 && diag_on() {
             let norm = raw_norm;
             println!(
-                "DIAG|grad norm {norm:.6e}|max logit {:.6}|max state {:.6}|the first step of the run|measured",
+                "DIAG|grad norm {norm:.6e}|max logit {:.6}|max state {:.6}|smallest chance {:.3e}|the first step of the run|measured",
                 f64::from_bits(DIAG_LOGIT.load(Ordering::Relaxed)),
-                f64::from_bits(DIAG_STATE.load(Ordering::Relaxed))
+                f64::from_bits(DIAG_STATE.load(Ordering::Relaxed)),
+                f64::from_bits(DIAG_MINP.load(Ordering::Relaxed))
             );
         }
         train_positions += slice.iter().map(|word| word.symbols.len()).sum::<usize>();
