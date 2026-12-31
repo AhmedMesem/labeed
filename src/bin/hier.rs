@@ -4208,7 +4208,10 @@ fn price_with_keys(
     // **The same slices as the price, for the same reason.** `EVAL_CHUNK` words a slice with `EVAL_WARM` words walked in
     // front of it, so a text too big to hold is read a slice at a time and the bits still sum.
     let chunk = labeed::knobs::number("EVAL_CHUNK", 0);
-    let warm = labeed::knobs::number("EVAL_WARM", 8);
+    // **The warm window is at least the word level's span.** `EVAL_WARM=8` against `SPAN=12` priced the first four words
+    // of every slice against a shorter window than the same words had in the whole-text walk, and the span is the number
+    // the window is: a warm window under it is a price of a different model.
+    let warm = labeed::knobs::number("EVAL_WARM", 8).max(span());
     let mut slices: Vec<(usize, usize, usize)> = Vec::new();
     if chunk == 0 {
         slices.push((0, words.len(), 0));
@@ -4287,13 +4290,25 @@ fn price_stats(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len: 
     // words with a shorter window than the same words had in the whole-text walk. The channel's carry is the one state
     // that cannot be carried across a slice boundary, and it decays by `LAMBDA` a position.
     let chunk = labeed::knobs::number("EVAL_CHUNK", 0);
-    let warm = labeed::knobs::number("EVAL_WARM", 8);
+    // **The warm window is at least the word level's span.** `EVAL_WARM=8` against `SPAN=12` priced the first four words
+    // of every slice against a shorter window than the same words had in the whole-text walk, and the span is the number
+    // the window is: a warm window under it is a price of a different model.
+    let warm = labeed::knobs::number("EVAL_WARM", 8).max(span());
     // **The row's own top, when asked.** A price says what the symbol that came cost and not whether the model put its
     // mass there: a position priced at five bits can be a symbol the model ranked first in a flat row or one it ranked
     // tenth, and the two want different fixes. `CAL_DUMP` writes `index top hit`, off unless a path is given.
     let cal_path = labeed::knobs::path_of("CAL_DUMP", "");
     let mut cal: Vec<(usize, f64, u8)> = Vec::new();
-    if chunk == 0 {
+    // **A slice is not taken when the channel is on.** The channel's carry is the one state that cannot cross a slice
+    // boundary, so a chunked price with `LAMBDA` above zero is a price of a different model. The slice is refused and the
+    // price is the whole text's, and the refusal is printed rather than left to a reader to notice.
+    if chunk != 0 && real("LAMBDA") > 0.0 {
+        println!(
+            "CHUNK|EVAL_CHUNK {chunk}|LAMBDA {}|the channel's carry does not cross a slice, so the slice is not taken|measured",
+            real("LAMBDA")
+        );
+    }
+    if chunk == 0 || real("LAMBDA") > 0.0 {
         walk_positions(w, words, d, alphabet, max_len, |logits, flat, skip, _| {
             for i in skip.saturating_sub(1)..logits.len().saturating_sub(1) {
                 let at = position_cost(&logits[i], flat[i + 1]);
@@ -4314,21 +4329,58 @@ fn price_stats(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len: 
             }
         });
     } else {
+        // **A slice carries the mixture and not only the word window.** The count table is a state of the walk: a slice
+        // that built its own priced its first positions against a table that had never seen the text in front of it, and
+        // the measurement is what that costs - `EVAL_CHUNK=200` on this file's own ground reads 3.9626 bits a position
+        // against 2.9110 for the whole text, and raising `EVAL_WARM` to the whole text closes it. The state below is the
+        // one the single call would have had at that point, and the last symbol of a slice is left to the next one, so
+        // the chunked price is the whole-text price.
+        let orders = number("ORDERS").max(1);
+        let mix = mix_from_env();
+        let mixing = real("MIX") != 0.0 || number("CURVE") > 0;
+        let mut state = MixState {
+            counts: (0..=orders).map(|_| CountTable::new(1usize << mix.slots_log, number("ESCAPE") > 0)).collect(),
+            weights: vec![1.0f64; orders + 1],
+            hist: Vec::with_capacity(orders),
+            context: vec![0u64; orders + 1],
+        };
+        let mut mix_bits = 0.0f64;
+        let mut tail = 0.0f64;
         let mut start = 0usize;
         while start < words.len() {
             let end = (start + chunk).min(words.len());
             let first = start.saturating_sub(warm);
-            let warm_positions: usize = words[first..start].iter().map(|word| word.symbols.len()).sum();
-            walk_positions(w, &words[first..end], d, alphabet, max_len, |logits, flat, skip, _| {
-                let from = skip.saturating_sub(1) + warm_positions;
-                for i in from..logits.len().saturating_sub(1) {
-                    let at = position_cost(&logits[i], flat[i + 1]);
-                    bits += at;
-                    squares += at * at;
-                    counted += 1;
-                }
-            });
+            let (mut logits, _) = forward_mixed(w, &words[first..end], d, alphabet, max_len, false);
+            let flat: Vec<usize> = words[first..end].iter().flat_map(|word| word.symbols.iter().cloned()).collect();
+            let skip: usize = words[first..start].iter().map(|word| word.symbols.len()).sum();
+            if mixing {
+                let from = skip.saturating_sub(1);
+                let mut rows: Vec<Vec<f64>> = logits.drain(from..).collect();
+                // **The boundary symbol is counted once and priced twice by the counter.** The slice starts one symbol
+                // back so that the position it prices has a mixed row, and that symbol's own cost is the one the slice
+                // before it ended on: the line is the counter's bits, so the repeat comes back out and the chunked line
+                // reads what the whole-text line reads.
+                let got = count_logprobs(&flat[from..], alphabet, &mix, &mut rows, &mut state, false, false);
+                mix_bits += got - if start > 0 { tail } else { 0.0 };
+                tail = match (rows.len(), flat.last()) {
+                    (len, Some(last)) if len >= 2 => position_cost(&rows[len - 2], *last),
+                    _ => 0.0,
+                };
+                logits.extend(rows);
+            }
+            for i in skip.saturating_sub(1)..logits.len().saturating_sub(1) {
+                let at = position_cost(&logits[i], flat[i + 1]);
+                bits += at;
+                squares += at * at;
+                counted += 1;
+            }
             start = end;
+        }
+        // **The counter's line, from the state the slices filled.** A chunked price that printed no `COUNT` line was a
+        // price whose table nobody could read; the line is the whole stream's table and the slices' own bits.
+        if mixing {
+            let held: Vec<usize> = state.counts.iter().map(|table| table.occupied()).collect();
+            print_count(&held, orders, &mix, alphabet, counted, mix_bits);
         }
     }
     if !cal_path.is_empty() && !cal.is_empty() {
