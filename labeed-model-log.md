@@ -24,7 +24,7 @@ Two directions closed by the same measurement: **no new arm that increases the s
 situations and no longer behaviour. The one arm still open is the context, because it changes the map itself rather than
 its size.
 **Two things a reader needs before the numbers below.** First, the model binary that produced every
-number in this log up to 31 December 2026 (`src/bin/labeed.rs`, with `geom`, `eisen`, `omega`, `state`
+number in this log up to 31 December 2026 (`src/bin/rutrix.rs`, with `geom`, `eisen`, `omega`, `state`
 and `bpe` beside it) is deleted from the tree in the unification commit: those numbers are no longer
 reproducible from the tree, and the code is recoverable from history at `88cea42`. Second, the count
 table as it stands is sparse and pays twelve bytes for every occupied cell, so its memory tracks the
