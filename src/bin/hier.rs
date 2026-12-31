@@ -62,13 +62,13 @@ macro_rules! knobs {
 
 knobs! {
     "CHARMASK" => "0", "CORPUS" => "", "CUT" => "", "D" => "16", "EVAL" => "", "EVAL_AT" => "",
-    "FOLD" => "0", "PLACEOFF" => "0", "CODEPLACE" => "0", "CODE5" => "0", "EVAL_CHARS" => "20000", "EVAL_OUT" => "", "FF" => "128", "FFSTAT" => "0", "GRADCHECK" => "", "GROUND_D" => "20", "INPUT" => "", "LAMBDA" => "0.0", "K" => "1", "PROFILE" => "0", "DIAG" => "0", "CLIP" => "0", "WARMUP" => "0", "DECAY" => "0.01", "RELBIAS" => "0", "CYCLE" => "0", "CYCLE_STARTS" => "1000", "CYCLE_SEED" => "0", "COUNTDUMP" => "", "PRICE_DUMP" => "", "ENTRY_BITS" => "26.0",
+    "FOLD" => "0", "EVAL_CHARS" => "20000", "EVAL_OUT" => "", "FF" => "128", "FFSTAT" => "0", "GRADCHECK" => "", "GROUND_D" => "20", "LAMBDA" => "0.0", "K" => "1", "PROFILE" => "0", "DIAG" => "0", "CLIP" => "0", "WARMUP" => "0", "DECAY" => "0.01", "RELBIAS" => "0", "CYCLE" => "0", "CYCLE_STARTS" => "1000", "CYCLE_SEED" => "0", "COUNTDUMP" => "", "PRICE_DUMP" => "", "ENTRY_BITS" => "26.0",
     // **The key layer.** `KEYS_FILE` is where the store lives, `KEYS_SAVE` writes it back, and `KEYS_CAP` is the share of
     // the model's store the keys are allowed - a declared number, printed with `cap declared not measured` beside it.
     "KEYS_FILE" => "keys.bin", "KEYS_SAVE" => "0", "KEYS_CAP" => "5.0", "KEYS_MAX" => "0", "LOAD" => "",
     "MAXLEN" => "36", "UNKNOWN" => "1", "JEPA" => "0", "JEPA_DIST" => "", "JEPA_SHUFFLE" => "0", "LYAP" => "", "RESUME" => "", "VOLUME" => "", "JEPA_RATIO" => "0.10", "WR" => "0", "DESTINY_T" => "0.01", "PAIRS" => "", "PERTURB" => "", "PERTURB_IN" => "", "ROWPROBE" => "", "GIT_COMMIT" => "", "ALPHA" => "0.15", "QUANT" => "8", "QUANT_GRAN" => "",
     "ALPHABET_FILE" => "", "QUANT_SCOPE" => "", "RATE" => "3e-4", "SAVE" => "", "SAY" => "", "SEED" => "11", "SOLVE" => "",
-    "LOWRANK" => "", "PRUNE" => "", "BLOCK" => "16", "ALLOCS" => "", "HALLUC" => "", "CONF" => "", "ZEROS" => "", "BOOTS" => "0", "CALIB_CHARS" => "4000", "SOLVE_TARGET" => "", "SOLVE_WORDS" => "20000", "SCHED" => "", "SCHED_END" => "0.1", "TOTAL" => "0", "SPACEWORD" => "1", "SPAN" => "12", "PRICE_WORDS" => "0", "WEIGHTPRICE" => "", "WEIGHTWINDOW" => "0", "LAMBDAWORD" => "0", "LAMBDANORM" => "0", "FROZENCOUNTER" => "0", "LAYERS" => "1", "MIXSTEP" => "0.02", "ORDONLINE" => "0", "HALF" => "0", "ESCAPE" => "0", "EXCLMODE" => "0", "LIFTFILL" => "0", "STEPS" => "0", "TIE" => "0", "TIEAVG" => "",
+    "LOWRANK" => "", "PRUNE" => "", "BLOCK" => "16", "ALLOCS" => "", "HALLUC" => "", "CONF" => "", "ZEROS" => "", "BOOTS" => "0", "CALIB_CHARS" => "4000", "SOLVE_TARGET" => "", "SOLVE_WORDS" => "20000", "SCHED" => "", "SCHED_END" => "0.1", "TOTAL" => "0", "SPACEWORD" => "1", "SPAN" => "12", "PRICE_WORDS" => "0", "WEIGHTPRICE" => "", "WEIGHTWINDOW" => "0", "LAMBDAWORD" => "0", "LAMBDANORM" => "0", "FROZENCOUNTER" => "0", "LAYERS" => "1", "MIXSTEP" => "0.02", "ORDONLINE" => "0", "HALF" => "0", "ESCAPE" => "0", "EXCLMODE" => "0", "STEPS" => "0", "TIE" => "0", "TIEAVG" => "",
     "HEADOUT" => "", "TOPN" => "0", "TRAIN_CHARS" => "4000000", "TRAIN_OUT" => "", "WINDOW" => "8", "TEMPERATURE" => "1.2", "BLOCKS" => "0",
     "SHARE" => "0", "CONV" => "0", "GATE" => "0", "LEAK" => "0", "CALLS" => "0", "SENS" => "0", "HISTO" => "0", "SHAPE" => "0", "BATCH" => "1", "AGREE" => "0",
     "LAMORDERS" => "", "PRECISE" => "0", "MATP" => "61", "MATSPEC" => "2,4,1,0,3,2,1,-1,-1,1,-1,13,54,18,15", "MIX" => "0.8", "ORDERS" => "4", "SLOTSLOG" => "20", "CURVE" => "0", "MIXGATE" => "0", "MIXGATEWIN" => "1024", "MIXTABLE" => "", "MIXFORGET" => "0", "MIXRHO" => "0.999", "MIXU" => "0.2", "MIXONLINE" => "0", "MIXETA" => "0.2", "MIXALPHA" => "0.001",
@@ -391,18 +391,7 @@ fn attn_note(slot: usize, top: f64, weights: &[f64]) {
 /// The weights of both levels. Every matrix is row-major, `rows * cols`.
 struct Weights {
     embed: Field,   // alphabet * d, the lift of a symbol's index onto the width
-    lift: Field,    // d * 4, the projection of a turned point onto the width, used when the point is the input
-    turned: bool,      // the input is the point of the symbol turned by its place in the word
-    quad: bool,        // the input is the point at `1 + e`, the place times the first coordinate as the fourth number
-    both: bool,
-    /// **The symbol's bits on the triangle's three directions, and the determinant as its own number.** `INPUT=bits`:
-    /// the bits decide a sign on each of the three vertices of the fundamental triangle, the pair of vectors those signs
-    /// build has a determinant, and that determinant is the only coordinate in the row that changes sign when the two
-    /// sides are swapped - the norm is symmetric and cannot carry it.
-    bits: bool,
-    place_off: bool,
-    code_place: bool,
-    code5: bool,        // the table and the point at `1 + e` together
+    lift: Field,    // sized to zero: no path reads it, and a table nothing reads is not carried
     bound: i64,        // the lattice the alphabet sits on
     pos: Field,     // max_len * d, the position inside the word
     wq1: Field,
@@ -682,19 +671,13 @@ impl Weights {
         // counts what the walk reads instead of a table it cannot use, and the store stops carrying the 800 cells. Every
         // other input sizes the two exactly as it did, so a run on the learned table writes the same file and prices the
         // same numbers.
-        let geometric = geometric_input();
         Weights {
-            embed: Field::new(vec![0.0; if geometric { 0 } else { alphabet * d }]),
-            lift: Field::new(vec![0.0; d * 4]),
-            turned: false,
-            quad: false,
-            both: false,
-            bits: false,
-            place_off: false,
-            code_place: false,
-            code5: false,
+            embed: Field::new(vec![0.0; alphabet * d]),
+            // **Sized to zero.** No path reads `lift` now, and a table nothing reads is not carried: `k` falls by the
+            // `d * 4` cells it used to hold, which is a gain from removing the encodings and not a change to the model.
+            lift: Field::new(Vec::new()),
             bound: 0,
-            pos: Field::new(vec![0.0; if geometric { 0 } else { max_len * d }]),
+            pos: Field::new(vec![0.0; max_len * d]),
             wq1: Field::new(vec![0.0; d * d]),
             wk1: Field::new(vec![0.0; d * d]),
             wv1: Field::new(vec![0.0; d * d]),
@@ -906,236 +889,16 @@ fn softmax(scores: &[f64]) -> Vec<f64> {
     exps.iter().map(|e| e / total).collect()
 }
 
-/// The four numbers of a symbol's point, turned by the symbol's place in the word.
-fn turned_point(symbol: usize, place: usize, bound: i64) -> [f64; 4] {
-    let side = bound + 1;
-    let half = bound / 2;
-    let a0 = (symbol as i64 / side) - half;
-    let b0 = (symbol as i64 % side) - half;
-    // The turn `(a, b) -> (-b, a - b)`, applied `place` times.
-    let (mut a, mut b) = (a0, b0);
-    for _ in 0..place.min(40) {
-        let next = (-b, a - b);
-        a = next.0;
-        b = next.1;
-    }
-    let a = a as f64;
-    let b = b as f64;
-    let norm = a * a + a * b + b * b;
-    let angle = (b * 0.866_025_403_784_438_6).atan2(a - 0.5 * b);
-    [a, b, norm, angle]
-}
-
-/// The row the model reads at one place of a word: the learned table, or the turned point projected onto the width.
-/// **The symbol as five bits, balanced.** All 32 codes less four - 3, 6, 24 and 29 - chosen so that every one of the five
-/// columns holds exactly two of them: 28 codes, each bit splitting the symbols 14 and 14, no constant bit and no unused
-/// code in use. Codes 0..27 in order would have split the third bit 12 and 16.
-fn code_of(symbol: usize) -> usize {
-    let mut at = 0usize;
-    for code in 0..32usize {
-        if matches!(code, 3 | 6 | 24 | 29) {
-            continue;
-        }
-        if at == symbol {
-            return code;
-        }
-        at += 1;
-    }
-    31
-}
-
-/// **The lift, computed from the trained table instead of inherited from the file.** The same construction `code5` uses
-/// for its five bits: each of the four rows is the difference between the mean of the table's rows on one side of that
-/// coordinate and the mean on the other, which is the least squares coefficient of the coordinate as a regressor, and
-/// each row is then scaled to the table's own average row length so the price reads a code and not a scale. Nothing here
-/// is trained and nothing here is a number set by hand: it is the table's own rows, read through the point's coordinates.
-fn lift_from_table(w: &Weights, d: usize) -> Vec<f64> {
-    {
-        {
-        let rows = (w.embed.len() / d).max(1);
-        let bound = 6i64;
-        let side = bound + 1;
-        let half = bound / 2;
-        let coord = |s: usize, m: usize| -> f64 {
-            let a = ((s as i64 / side) - half) as f64;
-            let b = ((s as i64 % side) - half) as f64;
-            match m {
-                0 => a,
-                1 => b,
-                _ => a * a + a * b + b * b,
-            }
-        };
-        let mut lift = vec![0.0f64; d * 4];
-        let mut table_row = 0.0f64;
-        for s in 0..rows {
-            let norm: f64 = (0..d).map(|k| w.embed[s * d + k] * w.embed[s * d + k]).sum::<f64>().sqrt();
-            table_row += norm;
-        }
-        table_row /= rows as f64;
-        for m in 0..3 {
-            let mean: f64 = (0..rows).map(|s| coord(s, m)).sum::<f64>() / rows as f64;
-            let mut high = vec![0.0f64; d];
-            let mut low = vec![0.0f64; d];
-            let (mut nh, mut nl) = (0usize, 0usize);
-            for s in 0..rows {
-                if coord(s, m) >= mean {
-                    nh += 1;
-                    for k in 0..d {
-                        high[k] += w.embed[s * d + k];
-                    }
-                } else {
-                    nl += 1;
-                    for k in 0..d {
-                        low[k] += w.embed[s * d + k];
-                    }
-                }
-            }
-            let mut row: Vec<f64> = (0..d)
-                .map(|k| high[k] / nh.max(1) as f64 - low[k] / nl.max(1) as f64)
-                .collect();
-            // **The product is what is scaled, not the row.** The point's coordinates are not one, so a row of the table's
-            // own length times a coordinate of size six is six rows: the row is cut to the table's length divided by the
-            // coordinate's own root mean square over the alphabet, which is the factor `code5` gets for free from a bit.
-            let rms: f64 = ((0..rows).map(|s| { let c = coord(s, m); c * c }).sum::<f64>() / rows as f64).sqrt();
-            let norm: f64 = row.iter().map(|v| v * v).sum::<f64>().sqrt();
-            if norm > 0.0 && rms > 0.0 {
-                for v in row.iter_mut() {
-                    *v *= table_row / (norm * rms);
-                }
-            }
-            for k in 0..d {
-                lift[k * 4 + m] = row[k];
-            }
-        }
-        lift
-        }
-    }
-}
-
-/// **The symbol's bits on the triangle, and the determinant beside them.** The three vertices of the fundamental triangle
-/// in the lattice's own basis are `1`, `w` and `-1-w`; a bit is a sign on one of them, so the first three bits are a point
-/// `(a, b)` in the lattice and the last two are a second vector `(c, e)`. The determinant `a*e - b*c` is the fourth number:
-/// it is the one coordinate that flips sign when the two sides are swapped, so it carries the parity the norm cannot, and
-/// it is a number of its own in the row and not a function of `a` and `b` the way `a*a + a*b + b*b` was. The place is
-/// folded into the fourth slot as `place * a`. One definition, read by the forward (`row_of`) and by the backward
-/// (`price_and_grads`), so the two cannot disagree about what the input was.
-fn bits_point(symbol: usize, place: usize) -> [f64; 4] {
-    const VERTEX: [[f64; 2]; 3] = [[1.0, 0.0], [0.0, 1.0], [-1.0, -1.0]];
-    let sign = |m: usize| if (symbol >> m) & 1 == 1 { 1.0 } else { -1.0 };
-    let (mut a, mut b) = (0.0f64, 0.0f64);
-    for (m, vertex) in VERTEX.iter().enumerate() {
-        a += sign(m) * vertex[0];
-        b += sign(m) * vertex[1];
-    }
-    let (mut c, mut e) = (0.0f64, 0.0f64);
-    for (m, vertex) in VERTEX.iter().take(2).enumerate() {
-        c += sign(3 + m) * vertex[0];
-        e += sign(3 + m) * vertex[1];
-    }
-    [a, b, a * e - b * c, place as f64 * a]
-}
-
-fn row_of(w: &Weights, symbol: usize, place: usize, d: usize, max_len: usize, bound: i64) -> Vec<f64> {
-    // **The two tables apart.** `PLACEOFF` keeps the character's row and drops the place's, and `CODEPLACE` takes the
-    // character from the rule and keeps the place's row, so what each of the two tables buys is read on its own.
-    let filled = number("LIFTFILL") > 0;
-    let built = if filled { lift_from_table(w, d) } else { Vec::new() };
-    let lift: &[f64] = if filled { &built } else { &w.lift.data };
-    if w.code_place {
-        let side = bound + 1;
-        let half = bound / 2;
-        let a = ((symbol as i64 / side) - half) as f64;
-        let b = ((symbol as i64 % side) - half) as f64;
-        let point = [a, b, a * a + a * b + b * b, place as f64 * a];
-        return (0..d)
-            .map(|k| {
-                (0..4).map(|m| lift[k * 4 + m] * point[m]).sum::<f64>()
-                    + w.pos[place.min(max_len - 1) * d + k]
-            })
-            .collect();
-    }
-    if w.place_off {
-        return (0..d).map(|k| w.embed[symbol * d + k]).collect();
-    }
-    // **The symbol as five bits, and a fixed projection of them.** The code is the symbol's own index in five bits, and
-    // the 5 x 20 lift is fixed - not learned, not saved in a way that trains - so the price reads the code's own
-    // richness and nothing else. Its rows are scaled so their norm matches the table's average row: without that the
-    // price would be reading a scale and not a code.
-    if w.code5 {
-        // **The best a five-bit code can carry from the trained table.** The lift is not trained with the model: each of
-        // its five rows is the difference between the mean of the table's rows whose bit is one and the mean of those
-        // whose bit is zero, which is the least squares coefficient of a balanced 0/1 regressor. So the price reads what
-        // the code's own five bits can say about the table, not a random projection of them.
-        let rows = (w.embed.len() / d).max(1);
-        let mut one = vec![vec![0.0f64; d]; 5];
-        let mut zero = vec![vec![0.0f64; d]; 5];
-        let mut ones = [0usize; 5];
-        for symbol in 0..rows {
-            let code = code_of(symbol);
-            for m in 0..5 {
-                if (code >> m) & 1 == 1 {
-                    ones[m] += 1;
-                    for k in 0..d {
-                        one[m][k] += w.embed[symbol * d + k];
-                    }
-                } else {
-                    for k in 0..d {
-                        zero[m][k] += w.embed[symbol * d + k];
-                    }
-                }
-            }
-        }
-        let code = code_of(symbol.min(rows - 1));
-        return (0..d)
-            .map(|k| {
-                (0..5)
-                    .map(|m| {
-                        let high = one[m][k] / ones[m].max(1) as f64;
-                        let low = zero[m][k] / (rows - ones[m]).max(1) as f64;
-                        (((code >> m) & 1) as f64) * (high - low)
-                    })
-                    .sum::<f64>()
-            })
-            .collect();
-    }
-    if w.both {
-        // The learned table and the geometric point together: the row is the table's row plus the projection of the point
-        // at `1 + e`, so the geometry can only add to what the table already carries.
-        let side = bound + 1;
-        let half = bound / 2;
-        let a = ((symbol as i64 / side) - half) as f64;
-        let b = ((symbol as i64 % side) - half) as f64;
-        let point = [a, b, a * a + a * b + b * b, place as f64 * a];
-        return (0..d)
-            .map(|k| {
-                w.embed[symbol * d + k]
-                    + w.pos[place.min(max_len - 1) * d + k]
-                    + (0..4).map(|m| lift[k * 4 + m] * point[m]).sum::<f64>()
-            })
-            .collect();
-    }
-    if w.quad {
-        // The character at `1 + e` with `e*e = 0`: the fourth number is the place times the first coordinate, so the sum
-        // over a word's places is the word's own fourth number and no place sees a character after it.
-        let side = bound + 1;
-        let half = bound / 2;
-        let a = ((symbol as i64 / side) - half) as f64;
-        let b = ((symbol as i64 % side) - half) as f64;
-        let point = [a, b, a * a + a * b + b * b, place as f64 * a];
-        return (0..d).map(|k| (0..4).map(|m| lift[k * 4 + m] * point[m]).sum::<f64>()).collect();
-    }
-    if w.bits {
-        let point = bits_point(symbol, place);
-        return (0..d).map(|k| (0..4).map(|m| lift[k * 4 + m] * point[m]).sum::<f64>()).collect();
-    }
-    if w.turned {
-        let point = turned_point(symbol, place, bound);
-        (0..d)
-            .map(|k| (0..4).map(|m| lift[k * 4 + m] * point[m]).sum::<f64>())
-            .collect()
-    } else {
-        (0..d).map(|k| w.embed[symbol * d + k] + w.pos[place.min(max_len - 1) * d + k]).collect()
-    }
+/// The row the model reads at one place of a word: the symbol's table row plus the place's row.
+/// **One path.** The geometric encodings that used to branch here were measured and lost, so what is left is the row
+/// the default run has always built.
+fn row_of(w: &Weights, symbol: usize, place: usize, d: usize, max_len: usize, _bound: i64) -> Vec<f64> {
+    // **One row, built from the two tables.** Every encoding that projected a symbol onto a geometric point was measured
+    // and lost on `J`, so the branches are gone rather than left off: `INPUT`, `PLACEOFF`, `CODEPLACE`, `CODE5` and
+    // `LIFTFILL` named a row this function no longer builds, and a key that names a path the code does not have is a
+    // number about nothing. The row is the symbol's table row plus the place's, and `lift` is sized to zero because
+    // nothing reads it.
+    (0..d).map(|k| w.embed[symbol * d + k] + w.pos[place.min(max_len - 1) * d + k]).collect()
 }
 
 /// How many words back the word level reads: twelve, the window the run trains on. Without a span the level read every
@@ -1237,16 +1000,6 @@ fn row_times_block(w: &Field, x: &[f64], rows: usize, inn: usize, out: usize, y:
 /// the same two additions, so the block holds the rows the per-position call held.
 fn rows_of_block(w: &Weights, symbols: &[usize], d: usize, max_len: usize) -> Vec<f64> {
     let mut block = vec![0.0f64; symbols.len() * d];
-    // **The three switches of the row builder are on the same branch as the three of the input.** `row_of` is where
-    // `PLACEOFF`, `CODEPLACE` and `CODE5` are read, and this branch was taken only when `INPUT` named one of its three
-    // modes, so a run that set any of the other three fell through to the table's own rows and the key did nothing. The
-    // branch is the union now: a run with all six off takes the same fast path it took before.
-    if w.both || w.quad || w.turned || w.bits || w.place_off || w.code_place || w.code5 {
-        for (t, symbol) in symbols.iter().enumerate() {
-            block[t * d..t * d + d].copy_from_slice(&row_of(w, *symbol, t, d, max_len, w.bound));
-        }
-        return block;
-    }
     for (t, symbol) in symbols.iter().enumerate() {
         let at = symbol * d;
         let place = t.min(max_len - 1) * d;
@@ -2905,9 +2658,6 @@ fn volume(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len: usize
 /// A second copy of the weights, for a probe that has to move one number and read the rest as they were.
 fn copy_of(w: &Weights, alphabet: usize, d: usize, max_len: usize) -> Weights {
     let mut copy = Weights::zeros(alphabet, d, max_len);
-    copy.turned = w.turned;
-    copy.quad = w.quad;
-    copy.both = w.both;
     copy.bound = w.bound;
     let source: Vec<Vec<f64>> = w.fields().iter().map(|field| (*field).clone()).collect();
     for (to, from) in copy.fields_mut().iter_mut().zip(source.iter()) {
@@ -3514,39 +3264,9 @@ fn price_and_grads(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_l
         }
     }
     for i in 0..flat.len() {
-        if w.turned || w.quad || w.both || w.bits {
-            // The input row is the projection of the point, so the gradient lands on the projection and not on a table the
-            // input does not read.
-            let point = if w.bits {
-                bits_point(flat[i], position[i])
-            } else if w.quad || w.both {
-                let side = w.bound + 1;
-                let half = w.bound / 2;
-                let a = ((flat[i] as i64 / side) - half) as f64;
-                let b = ((flat[i] as i64 % side) - half) as f64;
-                [a, b, a * a + a * b + b * b, position[i] as f64 * a]
-            } else {
-                turned_point(flat[i], position[i], w.bound)
-            };
-            for k in 0..d {
-                let total = drow[i][k] + dres[i][k];
-                for m in 0..4 {
-                    grads.lift[k * 4 + m] += total * point[m];
-                }
-            }
-        } else {
-            for k in 0..d {
-                grads.embed[flat[i] * d + k] += drow[i][k] + dres[i][k];
-                grads.pos[position[i].min(max_len - 1) * d + k] += drow[i][k] + dres[i][k];
-            }
-        }
-        if w.both {
-            // The table's path is graded above only when the table is the input; with both, the same total feeds the table
-            // and the projection.
-            for k in 0..d {
-                grads.embed[flat[i] * d + k] += drow[i][k] + dres[i][k];
-                grads.pos[position[i].min(max_len - 1) * d + k] += drow[i][k] + dres[i][k];
-            }
+        for k in 0..d {
+            grads.embed[flat[i] * d + k] += drow[i][k] + dres[i][k];
+            grads.pos[position[i].min(max_len - 1) * d + k] += drow[i][k] + dres[i][k];
         }
     }
     (bits, counted, grads)
@@ -4896,25 +4616,6 @@ fn learning_slice(path: &str, take: usize) -> (String, Vec<char>) {
 }
 
 /// The text, the walk, and the alphabet the corpus carries: one place for the three commands that need all of it.
-/// **The three input switches, read once.** `INPUT` was compared three times in `ground()` and three times again in
-/// `main()`, and the two copies agreed - which is the shape `PLACEOFF` had before it disagreed: two readers, and a change
-/// to one is a change the other never hears about.
-fn set_input(w: &mut Weights) {
-    let input = std::env::var("INPUT").unwrap_or_default();
-    w.turned = input == "point";
-    w.quad = input == "quad";
-    w.both = input == "both";
-    w.bits = input == "bits";
-}
-
-/// **Whether the input is built from the point alone.** `row_of` reads `lift` and the place in the two geometric branches
-/// and never touches `embed` or `pos`, so `Weights::zeros` sizes those two to nothing there and the run does not carry a
-/// table it cannot read. Read by value on the same rule as `set_input`, and from one place so the two cannot disagree
-/// about which branches are geometric.
-fn geometric_input() -> bool {
-    matches!(std::env::var("INPUT").unwrap_or_default().as_str(), "point" | "quad" | "bits")
-}
-
 fn ground() -> (Weights, Vec<char>, usize) {
     let corpus_path = labeed::knobs::path_of("CORPUS", "corpus/train.txt");
     // **`LOAD` is a path and not a presence.** `LOAD=0` used to read a file named `0`, and an unreadable checkpoint is a
@@ -4951,31 +4652,9 @@ fn ground() -> (Weights, Vec<char>, usize) {
         eprintln!("LOAD is not set: there is no walk to speak from");
         std::process::exit(2);
     }
-    // **The four switches the price reads, set where the walk is built.** `main()` sets them on its own `Weights` after the
-    // dispatch that returns to every command that speaks, so `talk`, `agent` and `destiny` ran with all four off: the point
-    // encoding, the place row, the rule's character and the five-bit code were never on in any run that spoke. The read is
-    // by value and not by existence, so `PLACEOFF=0` is off and the declared default means what it says.
-    set_input(&mut w);
-    w.place_off = std::env::var("PLACEOFF").map(|value| value != "0").unwrap_or(false);
-    w.code_place = std::env::var("CODEPLACE").map(|value| value != "0").unwrap_or(false);
-    w.code5 = std::env::var("CODE5").map(|value| value != "0").unwrap_or(false);
-    println!(
-        "POINT|input {}|placeoff {}|codeplace {}|code5 {}|liftfill {}|bound {}|measured",
-        if w.turned {
-            "point"
-        } else if w.quad {
-            "quad"
-        } else if w.both {
-            "both"
-        } else {
-            "symbol"
-        },
-        w.place_off as u8,
-        w.code_place as u8,
-        w.code5 as u8,
-        number("LIFTFILL"),
-        w.bound
-    );
+    // **One input, and the line says which.** The encodings are gone, so the line names the row the run builds and the
+    // lattice it sits on and nothing else.
+    println!("POINT|input symbol|bound {}|measured", w.bound);
     (w, symbols, space)
 }
 
@@ -5988,13 +5667,6 @@ fn main() {
         added_v = 3 * d * taps + if gated { d * d } else { 0 },
         removed_v = if share() { 4 * d * d } else { 0 },
     );
-    set_input(&mut w);
-    // **The same three switches, read the same way the speaking path reads them.** `is_ok()` is a read by existence, so
-    // `PLACEOFF=0` turned the switch on here and off in `ground()`: one key, two meanings, and the mode line said on in
-    // both. A switch is read by value or it is not a switch.
-    w.place_off = std::env::var("PLACEOFF").map(|value| value != "0").unwrap_or(false);
-    w.code_place = std::env::var("CODEPLACE").map(|value| value != "0").unwrap_or(false);
-    w.code5 = std::env::var("CODE5").map(|value| value != "0").unwrap_or(false);
     w.bound = {
         let area = alphabet as f64 * 3f64.sqrt() / 2.0;
         let radius = (area / std::f64::consts::PI).sqrt();
@@ -6060,11 +5732,7 @@ fn main() {
         weights = w_count,
         tied = tied()
     );
-    println!(
-        "INPUT|{}|bound {}|measured",
-        if w.both { "the table and the point at 1 + e" } else if w.quad { "the point at 1 + e" } else if w.bits { "the bits on the triangle and the determinant" } else if w.turned { "the turned point" } else { "the learned table" },
-        w.bound
-    );
+    println!("INPUT|the learned table|bound {}|measured", w.bound);
     if on("GRADCHECK") {
         // Every weight against the price a finite difference finds, on a stream small enough to walk twice.
         // Long enough to pass the span, so the word level's window is exercised and not only its first words.
@@ -6088,16 +5756,9 @@ fn main() {
                 break;
             }
             let mut probe = Weights::zeros(alphabet, d, max_len);
-            probe.turned = w.turned;
-            probe.quad = w.quad;
-            probe.both = w.both;
             // **Every switch the row builder reads.** The probe is a copy of the walk, and a switch left behind is a
             // probe that prices a different input: `bits` was off here, so the finite difference read the table's path
             // with the table sized to nothing and the check panicked instead of measuring.
-            probe.bits = w.bits;
-            probe.place_off = w.place_off;
-            probe.code_place = w.code_place;
-            probe.code5 = w.code5;
             probe.bound = w.bound;
             for (to, from) in probe.fields_mut().iter_mut().zip(w.fields_mut().iter_mut()) {
                 to.copy_from_slice(from);
