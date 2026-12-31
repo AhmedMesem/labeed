@@ -162,19 +162,21 @@ fn v_is_the_same_number_in_the_shape_the_store_and_the_file() {
     let pack = line(&saved, "PACK");
     let size = line(&loaded, "LOADSIZE");
 
-    let v = number_of(&config, "V");
-    assert_eq!(number_of(&loss, "V"), v, "`LOSS` counts a V the shape does not build");
-    assert_eq!(number_of(&pack, "V"), v, "`PACK` counts a V the shape does not build");
-    assert_eq!(number_of(&size, "values"), v, "the file carries a V the shape does not build");
+    // **`k` is the cells and `V` is bytes.** The two were the same symbol on two lines in one run, so the cell count has
+    // its own name on every line that prints it and `V` is only ever the store in bytes.
+    let k = number_of(&config, "k");
+    assert_eq!(number_of(&loss, "k"), k, "`LOSS` counts cells the shape does not build");
+    assert_eq!(number_of(&pack, "k"), k, "`PACK` counts cells the shape does not build");
+    assert_eq!(number_of(&size, "values"), k, "the file carries cells the shape does not build");
     assert_eq!(
-        number_of(&loss, "V_active") + number_of(&config, "dormant"),
-        v,
-        "the active count and the dormant count do not add up to V"
+        number_of(&loss, "k_active") + number_of(&config, "dormant"),
+        k,
+        "the active count and the dormant count do not add up to k"
     );
     assert_eq!(
         number_of(&pack, "packed_cells") + number_of(&pack, "loose_cells"),
-        v,
-        "the packed cells and the loose cells do not add up to V"
+        k,
+        "the packed cells and the loose cells do not add up to k"
     );
     assert_eq!(
         number_of(&pack, "fields"),
