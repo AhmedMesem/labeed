@@ -65,7 +65,7 @@ knobs! {
     "FOLD" => "0", "PLACEOFF" => "0", "CODEPLACE" => "0", "CODE5" => "0", "EVAL_CHARS" => "20000", "EVAL_OUT" => "", "FF" => "128", "FFSTAT" => "0", "GRADCHECK" => "", "GROUND_D" => "20", "INPUT" => "", "LAMBDA" => "0.0", "LOAD" => "",
     "MAXLEN" => "36", "UNKNOWN" => "1", "JEPA" => "0", "JEPA_DIST" => "", "JEPA_SHUFFLE" => "0", "LYAP" => "", "RESUME" => "", "VOLUME" => "", "JEPA_RATIO" => "0.10", "WR" => "0", "DESTINY_T" => "0.01", "PAIRS" => "", "PERTURB" => "", "PERTURB_IN" => "", "ROWPROBE" => "", "GIT_COMMIT" => "", "ALPHA" => "0.15", "QUANT" => "8", "QUANT_GRAN" => "",
     "ALPHABET_FILE" => "", "QUANT_SCOPE" => "", "RATE" => "3e-4", "SAVE" => "", "SAY" => "", "SEED" => "11", "SOLVE" => "",
-    "LOWRANK" => "", "PRUNE" => "", "BLOCK" => "16", "ALLOCS" => "", "HALLUC" => "", "CONF" => "", "ZEROS" => "", "BOOTS" => "0", "CALIB_CHARS" => "4000", "SOLVE_TARGET" => "", "SOLVE_WORDS" => "20000", "SCHED" => "", "SCHED_END" => "0.1", "TOTAL" => "0", "SPACEWORD" => "1", "SPAN" => "12", "MIXSTEP" => "0.02", "ORDONLINE" => "0", "HALF" => "0", "ESCAPE" => "0", "EXCLMODE" => "0", "LIFTFILL" => "0", "STEPS" => "0", "TIE" => "0", "TIEAVG" => "",
+    "LOWRANK" => "", "PRUNE" => "", "BLOCK" => "16", "ALLOCS" => "", "HALLUC" => "", "CONF" => "", "ZEROS" => "", "BOOTS" => "0", "CALIB_CHARS" => "4000", "SOLVE_TARGET" => "", "SOLVE_WORDS" => "20000", "SCHED" => "", "SCHED_END" => "0.1", "TOTAL" => "0", "SPACEWORD" => "1", "SPAN" => "12", "LAYERS" => "1", "MIXSTEP" => "0.02", "ORDONLINE" => "0", "HALF" => "0", "ESCAPE" => "0", "EXCLMODE" => "0", "LIFTFILL" => "0", "STEPS" => "0", "TIE" => "0", "TIEAVG" => "",
     "HEADOUT" => "", "TOPN" => "0", "TRAIN_CHARS" => "4000000", "TRAIN_OUT" => "", "WINDOW" => "8", "TEMPERATURE" => "1.2", "BLOCKS" => "0",
     "SHARE" => "0", "CONV" => "0", "GATE" => "0", "LEAK" => "0", "CALLS" => "0", "SENS" => "0", "HISTO" => "0", "SHAPE" => "0", "BATCH" => "1", "AGREE" => "0",
     "MATP" => "61", "MATSPEC" => "2,4,1,0,3,2,1,-1,-1,1,-1,13,54,18,15", "MIX" => "0.8", "ORDERS" => "4", "SLOTSLOG" => "20", "CURVE" => "0", "MIXGATE" => "0", "MIXGATEWIN" => "1024", "MIXTABLE" => "", "MIXFORGET" => "0", "MIXRHO" => "0.999", "MIXU" => "0.2", "MIXONLINE" => "0", "MIXETA" => "0.2", "MIXALPHA" => "0.001",
@@ -331,6 +331,12 @@ struct Weights {
     c1: Field,
     w2: Field,
     c2: Field,
+    // **The second feed-forward layer, present only when `LAYERS=2`.** An unasked-for layer is an empty field, so a
+    // one-layer run carries not one cell more than it did and prices exactly what it always priced.
+    w1b: Field,
+    w2b: Field,
+    c1b: Field,
+    c2b: Field,
     wq2: Field,
     wk2: Field,
     wv2: Field,
@@ -604,6 +610,10 @@ impl Weights {
             c1: Field::new(vec![0.0; ff]),
             w2: Field::new(vec![0.0; d * ff]),
             c2: Field::new(vec![0.0; d]),
+            w1b: Field::new(vec![0.0; if number("LAYERS") > 1 { ff * d } else { 0 }]),
+            w2b: Field::new(vec![0.0; if number("LAYERS") > 1 { d * ff } else { 0 }]),
+            c1b: Field::new(vec![0.0; if number("LAYERS") > 1 { ff } else { 0 }]),
+            c2b: Field::new(vec![0.0; if number("LAYERS") > 1 { d } else { 0 }]),
             wq2: Field::new(vec![0.0; if shared { 0 } else { d * d }]),
             wk2: Field::new(vec![0.0; if shared { 0 } else { d * d }]),
             wv2: Field::new(vec![0.0; if shared { 0 } else { d * d }]),
@@ -621,7 +631,11 @@ impl Weights {
     fn fields(&self) -> Vec<&Vec<f64>> {
         vec![
             &self.embed.data, &self.lift.data, &self.pos.data, &self.wq1.data, &self.wk1.data, &self.wv1.data, &self.wo1.data, &self.wc.data,
-            &self.w1.data, &self.c1.data, &self.w2.data, &self.c2.data,
+            // **The second and third layer's own biases, in the list that is written and read.** They are sized zero unless
+            // `LAYERS` is above one, so the file at one layer is the same file it was; above one they were carried by the
+            // struct, counted by the packer and missing from the save, so the walk was written at one row width and read
+            // at another and the run panicked instead of saying so.
+            &self.w1.data, &self.c1.data, &self.w2.data, &self.c2.data, &self.w1b.data, &self.w2b.data, &self.c1b.data, &self.c2b.data,
             &self.wq2.data, &self.wk2.data, &self.wv2.data, &self.wo2.data, &self.head.data, &self.pred.data, &self.chan.data, &self.convq.data,
             &self.convk.data, &self.convv.data, &self.gate.data,
         ]
@@ -630,7 +644,8 @@ impl Weights {
     fn fields_mut(&mut self) -> Vec<&mut Vec<f64>> {
         vec![
             &mut self.embed.data, &mut self.lift.data, &mut self.pos.data, &mut self.wq1.data, &mut self.wk1.data, &mut self.wv1.data, &mut self.wo1.data, &mut self.wc.data,
-            &mut self.w1.data, &mut self.c1.data, &mut self.w2.data, &mut self.c2.data,
+            &mut self.w1.data, &mut self.c1.data, &mut self.w2.data, &mut self.c2.data, &mut self.w1b.data, &mut self.w2b.data,
+            &mut self.c1b.data, &mut self.c2b.data,
             &mut self.wq2.data, &mut self.wk2.data, &mut self.wv2.data, &mut self.wo2.data, &mut self.head.data, &mut self.pred.data, &mut self.chan.data,
             &mut self.convq.data, &mut self.convk.data, &mut self.convv.data, &mut self.gate.data,
         ]
@@ -641,7 +656,7 @@ impl Weights {
     fn fields_all(&mut self) -> Vec<&mut Field> {
         vec![
             &mut self.embed, &mut self.lift, &mut self.pos, &mut self.wq1, &mut self.wk1, &mut self.wv1, &mut self.wo1,
-            &mut self.wc, &mut self.w1, &mut self.c1, &mut self.w2, &mut self.c2, &mut self.wq2, &mut self.wk2,
+            &mut self.wc, &mut self.w1, &mut self.c1, &mut self.w2, &mut self.c2, &mut self.w1b, &mut self.w2b, &mut self.c1b, &mut self.c2b, &mut self.wq2, &mut self.wk2,
             &mut self.wv2, &mut self.wo2, &mut self.head, &mut self.pred, &mut self.chan, &mut self.convq, &mut self.convk,
             &mut self.convv, &mut self.gate,
         ]
@@ -651,7 +666,7 @@ impl Weights {
     fn fields_ref(&self) -> Vec<&Field> {
         vec![
             &self.embed, &self.lift, &self.pos, &self.wq1, &self.wk1, &self.wv1, &self.wo1, &self.wc, &self.w1,
-            &self.c1, &self.w2, &self.c2, &self.wq2, &self.wk2, &self.wv2, &self.wo2, &self.head, &self.pred,
+            &self.c1, &self.w2, &self.c2, &self.w1b, &self.w2b, &self.c1b, &self.c2b, &self.wq2, &self.wk2, &self.wv2, &self.wo2, &self.head, &self.pred,
             &self.chan, &self.convq, &self.convk, &self.convv, &self.gate,
         ]
     }
@@ -1427,6 +1442,25 @@ fn forward_mixed(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len
         for wi in 0..count {
             for c in 0..d {
                 last_rows[wi * d + c] += delta[wi * d + c] + w.c2[c];
+            }
+        }
+        // **The second layer, when it is asked for.** The same feed-forward on the row the first one wrote, with its own
+        // weights: `x += w2b * gelu(w1b * x + c1b) + c2b`.
+        if !w.w1b.data.is_empty() {
+            let mut pre_b = vec![0.0f64; count * ff];
+            row_times_block(&w.w1b, &last_rows, count, d, ff, &mut pre_b);
+            for row in pre_b.chunks_mut(ff) {
+                for (value, b) in row.iter_mut().zip(w.c1b.iter()) {
+                    *value += b;
+                }
+            }
+            let hidden_b: Vec<f64> = pre_b.iter().map(|value| gelu(*value)).collect();
+            let mut delta_b = vec![0.0f64; count * d];
+            row_times_block(&w.w2b, &hidden_b, count, ff, d, &mut delta_b);
+            for wi in 0..count {
+                for c in 0..d {
+                    last_rows[wi * d + c] += delta_b[wi * d + c] + w.c2b[c];
+                }
             }
         }
         for (wi, at) in last_at.iter().enumerate() {
@@ -2932,6 +2966,47 @@ fn price_and_grads(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_l
         for (row, i) in last.iter().enumerate() {
             residual_block[row * d..(row + 1) * d].copy_from_slice(&residual[*i]);
             dout_block[row * d..(row + 1) * d].copy_from_slice(&dout[*i]);
+        }
+        // **The second layer's gradient, walked before the first's.** With `LAYERS=2` the row the first layer wrote went
+        // through `w1b, c1b, w2b, c2b` before it reached the head, so the gradient arriving at the head is the gradient at
+        // the *second* layer's output. The second layer's own gradients are taken here, the gradient is carried back
+        // through its residual to the first layer's output, and the block below then runs unchanged on that row.
+        if !w.w1b.data.is_empty() {
+            let mut pre_one = vec![0.0f64; rows * ff];
+            matvec(&Floats(&w.w1), &residual_block, rows, d, ff, &mut pre_one, Some(&w.c1));
+            let hidden_one: Vec<f64> = pre_one.iter().map(|value| gelu(*value)).collect();
+            let mut delta_one = vec![0.0f64; rows * d];
+            matvec(&Floats(&w.w2), &hidden_one, rows, ff, d, &mut delta_one, Some(&w.c2));
+            let mut x_one = vec![0.0f64; rows * d];
+            for i in 0..rows * d {
+                x_one[i] = residual_block[i] + delta_one[i];
+            }
+            let mut pre_two = vec![0.0f64; rows * ff];
+            matvec(&Floats(&w.w1b), &x_one, rows, d, ff, &mut pre_two, Some(&w.c1b));
+            let hidden_two: Vec<f64> = pre_two.iter().map(|value| gelu(*value)).collect();
+            outer_add(&mut grads.w2b, &dout_block, &hidden_two, rows, ff, d);
+            for row in 0..rows {
+                for (a, delta) in dout_block[row * d..(row + 1) * d].iter().enumerate() {
+                    grads.c2b[a] += delta;
+                }
+            }
+            let mut dh_two = vec![0.0f64; rows * ff];
+            matvec_t(&Floats(&w.w2b), &dout_block, rows, ff, d, &mut dh_two);
+            let mut dpre_two = vec![0.0f64; rows * ff];
+            for ((slot, row), value) in dpre_two.iter_mut().zip(dh_two.iter()).zip(pre_two.iter()) {
+                *slot = *row * gelu_back(*value);
+            }
+            outer_add(&mut grads.w1b, &dpre_two, &x_one, rows, d, ff);
+            for row in 0..rows {
+                for (a, delta) in dpre_two[row * ff..(row + 1) * ff].iter().enumerate() {
+                    grads.c1b[a] += delta;
+                }
+            }
+            let mut dx_one = vec![0.0f64; rows * d];
+            matvec_t(&Floats(&w.w1b), &dpre_two, rows, d, ff, &mut dx_one);
+            for i in 0..rows * d {
+                dout_block[i] += dx_one[i];
+            }
         }
         let mut pre_block = vec![0.0f64; rows * ff];
         note_product(rows, d, ff);
@@ -5029,7 +5104,7 @@ fn main() {
         let mut worst_at = String::new();
         let names = [
             "embed", "lift", "pos", "wq1", "wk1", "wv1", "wo1", "wc", "w1", "c1", "w2", "c2", "wq2", "wk2", "wv2",
-            "wo2", "head", "pred", "chan", "convq", "convk", "convv", "gate",
+            "w1b", "w2b", "c1b", "c2b", "wo2", "head", "pred", "chan", "convq", "convk", "convv", "gate",
         ];
         for (field, name) in names.iter().enumerate() {
             if field >= w.fields().len() {
@@ -5344,7 +5419,7 @@ fn main() {
         let scope = std::env::var("QUANT_SCOPE").unwrap_or_else(|_| "all".to_string());
         let steps = (1u32 << (bits.saturating_sub(1))) as f64 - 1.0;
         let hidden = number("FF").max(1);
-        let rows = [d, 0, d, d, d, d, d, d, hidden, 0, d, 0, d, d, d, d, d, d, d, number("CONV"), number("CONV"), number("CONV"), d];
+        let rows = [d, 0, d, d, d, d, d, d, hidden, 0, d, 0, hidden, d, 0, 0, d, d, d, d, d, d, d, d, d, number("CONV"), number("CONV"), number("CONV"), d];
         for (index, field) in w.fields_all().iter_mut().enumerate() {
             if index == 9 || index == 11 {
                 continue;
@@ -5686,7 +5761,7 @@ fn main() {
             .collect();
         let named = [
             "embed", "lift", "pos", "wq1", "wk1", "wv1", "wo1", "wc", "w1", "c1", "w2", "c2", "wq2", "wk2", "wv2",
-            "wo2", "head", "pred", "chan", "convq", "convk", "convv", "gate",
+            "w1b", "w2b", "c1b", "c2b", "wo2", "head", "pred", "chan", "convq", "convk", "convv", "gate",
         ];
         means.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
         let top = means.first().map(|pair| pair.1).unwrap_or(0.0);
@@ -5711,7 +5786,7 @@ fn main() {
         // Laplace, and between 4.0 and 5.0 is not read at all.
         let names = [
             "embed", "lift", "pos", "wq1", "wk1", "wv1", "wo1", "wc", "w1", "c1", "w2", "c2", "wq2", "wk2", "wv2",
-            "wo2", "head", "pred", "chan", "convq", "convk", "convv", "gate",
+            "w1b", "w2b", "c1b", "c2b", "wo2", "head", "pred", "chan", "convq", "convk", "convv", "gate",
         ];
         for (index, field) in w.fields_ref().iter().enumerate() {
             let values = &field.data;
