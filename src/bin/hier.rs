@@ -65,7 +65,7 @@ knobs! {
     "FOLD" => "0", "EVAL_CHARS" => "20000", "EVAL_OUT" => "", "FF" => "128", "FFSTAT" => "0", "GRADCHECK" => "", "GROUND_D" => "20", "LAMBDA" => "0.0", "K" => "1", "PROFILE" => "0", "DIAG" => "0", "CLIP" => "0", "WARMUP" => "0", "DECAY" => "0.01", "RELBIAS" => "0", "CYCLE" => "0", "CYCLE_STARTS" => "1000", "CYCLE_SEED" => "0", "COUNTDUMP" => "", "PRICE_DUMP" => "", "ENTRY_BITS" => "26.0",
     // **The key layer.** `KEYS_FILE` is where the store lives, `KEYS_SAVE` writes it back, and `KEYS_CAP` is the share of
     // the model's store the keys are allowed - a declared number, printed with `cap declared not measured` beside it.
-    "KEYS_FILE" => "keys.bin", "KEYS_SAVE" => "0", "KEYS_CAP" => "5.0", "KEYS_MAX" => "0", "LOAD" => "",
+    "KEYS_FILE" => "keys.bin", "KEYS_SAVE" => "0", "KEYS_CAP" => "5.0", "KEYS_MAX" => "0", "KEYS_SPAN" => "3", "LOAD" => "",
     "MAXLEN" => "36", "UNKNOWN" => "1", "JEPA" => "0", "JEPA_DIST" => "", "JEPA_SHUFFLE" => "0", "LYAP" => "", "RESUME" => "", "VOLUME" => "", "JEPA_RATIO" => "0.10", "WR" => "0", "DESTINY_T" => "0.01", "PAIRS" => "", "PERTURB" => "", "PERTURB_IN" => "", "ROWPROBE" => "", "GIT_COMMIT" => "", "ALPHA" => "0.15", "QUANT" => "8", "QUANT_GRAN" => "",
     "ALPHABET_FILE" => "", "QUANT_SCOPE" => "", "RATE" => "3e-4", "SAVE" => "", "SAY" => "", "SEED" => "11", "SOLVE" => "",
     "LOWRANK" => "", "PRUNE" => "", "BLOCK" => "16", "ALLOCS" => "", "HALLUC" => "", "CONF" => "", "ZEROS" => "", "BOOTS" => "0", "CALIB_CHARS" => "4000", "SOLVE_TARGET" => "", "SOLVE_WORDS" => "20000", "SCHED" => "", "SCHED_END" => "0.1", "TOTAL" => "0", "SPACEWORD" => "1", "SPAN" => "12", "PRICE_WORDS" => "0", "WEIGHTPRICE" => "", "WEIGHTWINDOW" => "0", "LAMBDAWORD" => "0", "LAMBDANORM" => "0", "FROZENCOUNTER" => "0", "COUNTCUT" => "0", "LAYERS" => "1", "MIXSTEP" => "0.02", "ORDONLINE" => "0", "HALF" => "0", "ESCAPE" => "0", "EXCLMODE" => "0", "STEPS" => "0", "TIE" => "0", "TIEAVG" => "",
@@ -3869,6 +3869,10 @@ fn key_layer(train: &[usize], eval: &[usize], orders: usize, alphabet: usize, co
     // **The row the price would read**, built here from the training stream: `(seen + alpha) / (total + alpha*A)`. The
     // layer carries its own table so that it can be measured on the held-out without borrowing the price pass's state.
     let alpha = 0.15;
+    // **How long a span may be, and it is a choice.** `KEYS_SPAN=1` is the version that returns one symbol, `3` is the
+    // longest span the packed key can hold. The cap is printed with the line as a choice and not a measurement, because
+    // three was picked for what fits in the key and not for what the held-out prefers.
+    let span_cap = number("KEYS_SPAN").max(1).min(3);
     let mut rows: std::collections::HashMap<u64, std::collections::HashMap<usize, u32>> = std::collections::HashMap::new();
     let mut totals: std::collections::HashMap<u64, u32> = std::collections::HashMap::new();
     let mut hist: Vec<usize> = Vec::with_capacity(orders);
@@ -3898,7 +3902,7 @@ fn key_layer(train: &[usize], eval: &[usize], orders: usize, alphabet: usize, co
         if hist.len() == orders {
             let context = state_key(&hist, orders, alphabet);
             if q_of(context, train[at]) < 0.5 {
-                for length in 1..=3usize {
+                for length in 1..=span_cap {
                     if at + length > train.len() {
                         break;
                     }
@@ -3978,61 +3982,81 @@ fn key_layer(train: &[usize], eval: &[usize], orders: usize, alphabet: usize, co
     // **The admission, on the held-out, and the span is consumed.** A key that fires reads its whole span off the text:
     // the symbols it covers are the ones it pays for and the ones the coder would otherwise price one at a time, so the
     // walk steps past them. A firing whose second or third symbol does not match is not a firing.
-    let mut paid: std::collections::HashMap<u64, (usize, f64)> = std::collections::HashMap::new();
-    let mut hist: Vec<usize> = Vec::with_capacity(orders);
-    let mut at = 0usize;
-    while at < eval.len() {
-        let mut consumed = 1usize;
-        if hist.len() == orders {
-            let context = state_key(&hist, orders, alphabet);
-            if let Some(&(packed, length)) = spans.get(&context)
-                && at + length <= eval.len()
-            {
-                let mut matches = true;
-                let mut divisor = 1u32;
-                for _ in 1..length {
-                    divisor *= 64;
-                }
-                let mut rest = packed;
-                for j in 0..length {
-                    if rest / divisor != eval[at + j] as u32 {
-                        matches = false;
-                        break;
+    let walk = |stream: &[usize]| -> std::collections::HashMap<u64, (usize, f64)> {
+        let mut paid: std::collections::HashMap<u64, (usize, f64)> = std::collections::HashMap::new();
+        let mut hist: Vec<usize> = Vec::with_capacity(orders);
+        let mut at = 0usize;
+        while at < stream.len() {
+            let mut consumed = 1usize;
+            if hist.len() == orders {
+                let context = state_key(&hist, orders, alphabet);
+                if let Some(&(packed, length)) = spans.get(&context)
+                    && at + length <= stream.len()
+                {
+                    let mut matches = true;
+                    let mut divisor = 1u32;
+                    for _ in 1..length {
+                        divisor *= 64;
                     }
-                    rest %= divisor;
-                    divisor /= 64;
-                }
-                if matches {
-                    let mut saved = 0.0f64;
+                    let mut rest = packed;
                     for j in 0..length {
-                        let q = q_of(context, eval[at + j]).max(1e-12);
-                        saved += -q.log2();
+                        if rest / divisor != stream[at + j] as u32 {
+                            matches = false;
+                            break;
+                        }
+                        rest %= divisor;
+                        divisor /= 64;
                     }
-                    let entry = paid.entry(context).or_insert((0, 0.0));
-                    entry.0 += 1;
-                    entry.1 += saved;
-                    consumed = length;
+                    if matches {
+                        let mut saved = 0.0f64;
+                        for j in 0..length {
+                            let q = q_of(context, stream[at + j]).max(1e-12);
+                            saved += -q.log2();
+                        }
+                        let entry = paid.entry(context).or_insert((0, 0.0));
+                        entry.0 += 1;
+                        entry.1 += saved;
+                        consumed = length;
+                    }
                 }
             }
-        }
-        for j in 0..consumed {
-            hist.push(eval[at + j]);
-            if hist.len() > orders {
-                hist.remove(0);
+            for j in 0..consumed {
+                hist.push(stream[at + j]);
+                if hist.len() > orders {
+                    hist.remove(0);
+                }
             }
+            at += consumed;
         }
-        at += consumed;
-    }
+        paid
+    };
+    // **The text that admits a key and the text that prices it are not the same text.** `KEYS_SPLIT=1` admits on the
+    // first half of the held-out and prices on the second, so a key that survived selection on one half is paid for on a
+    // half it never saw. Without it the two halves are the whole held-out, which is the line the record has printed, and
+    // that line selects and prices on one text: it is an upper bound and not a measurement of a layer.
+    let split = on("KEYS_SPLIT");
+    let (admit_text, measure_text) = if split {
+        let mid = eval.len() / 2;
+        (&eval[..mid], &eval[mid..])
+    } else {
+        (eval, eval)
+    };
+    let paid_admit = walk(admit_text);
+    let paid = if split { walk(measure_text) } else { paid_admit.clone() };
     // **Every key's own arithmetic.** The bound on the layer is the per-key rule and nothing else: a key lives while
     // `fired * h` beats its 41 bits, and the sum of the living keys' nets is positive by construction. A declared cap on
     // the total was a guess laid on top of a rule that already bounds, and it is gone; `KEYS_MAX` exists only to read the
     // curve of `net` against the number of keys.
     let mut scored: Vec<(Key, usize, f64, f64)> = Vec::new();
     for key in &proposed {
-        let (fired, saved) = paid.get(&key.context).copied().unwrap_or((0, 0.0));
+        let (fired, saved) = paid_admit.get(&key.context).copied().unwrap_or((0, 0.0));
         let net = saved - key_cost(key.length, alphabet);
         if fired > 0 && net > 0.0 {
-            scored.push((*key, fired, saved, net));
+            // **Admitted on one text, priced on the other.** The rule that keeps a key is the admission half's; the
+            // numbers it is kept on are the half it never saw, so a key that stops paying there keeps its negative net
+            // in the sum instead of being quietly re-selected.
+            let (fired, saved) = paid.get(&key.context).copied().unwrap_or((0, 0.0));
+            scored.push((*key, fired, saved, saved - key_cost(key.length, alphabet)));
         } else {
             report.dropped += 1;
         }
@@ -6832,17 +6856,23 @@ fn main() {
             let report = key_layer(&train, &eval_stream, number("ORDERS").max(1), alphabet, &corpus_sha);
             let key_bits = key_cost(1, alphabet) as usize;
             let span_symbol_bits = (alphabet as f64).log2();
-    let total_bits = report.admitted * KEY_BITS;
+            let span_cap = number("KEYS_SPAN").max(1).min(3);
+            // **The store is the keys' own cost, and a span's key is not a symbol's.** The admission rule prices a key at
+            // `KEY_BITS + length*log2(A)` and this line charged every admitted key 41 bits, so a three-symbol span was
+            // priced at two symbols' worth less than the rule that admitted it. The sum below is the rule, per key.
+            let span_symbols = report.span_counts[0] + 2 * report.span_counts[1] + 3 * report.span_counts[2];
+            let total_bits = report.admitted as f64 * KEY_BITS as f64 + span_symbols as f64 * span_symbol_bits;
             let cap_share = std::env::var("KEYS_CAP").ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(5.0);
             let cap_bits = (cap_share / 100.0 * w.store_bits_full() as f64) as usize;
             println!(
-                "KEYS|held-out {}|count {}|bits per key {key_bits}|span bits per symbol {span_symbol_bits:.3}|total bits {total_bits}|fired {}|saved {:.1} bits|net {:.1} bits|cap share {cap_share:.2}|cap bits {cap_bits}|over cap {}|cap not enforced, per-key net is the bound|max per firing {:.2} bits|mean span {:.2}|max span {}|spans 1/2/3 {}/{}/{}|best net {:.1}|median net {:.1}|entries {}|covered {}|covered bits {:.0}|key bits {:.0}|store delta {:.0}|proposed {}|psig {:#x}|train {}|eval {}|tsig {:#x}|esig {:#x}|dropped {}|q below 0.50|repeat at least 2|thresholds chosen not measured|measured",
+                "KEYS|held-out {}|count {}|bits per key {key_bits}|span bits per symbol {span_symbol_bits:.3}|total bits {total_bits}|fired {}|saved {:.1} bits|net {:.1} bits|cap share {cap_share:.2}|cap bits {cap_bits}|over cap {}|cap not enforced, per-key net is the bound|span cap {span_cap} chosen not measured|split {}|max per firing {:.2} bits|mean span {:.2}|max span {}|spans 1/2/3 {}/{}/{}|best net {:.1}|median net {:.1}|entries {}|covered {}|covered bits {:.0}|key bits {:.0}|store delta {:.0}|proposed {}|psig {:#x}|train {}|eval {}|tsig {:#x}|esig {:#x}|dropped {}|q below 0.50|repeat at least 2|thresholds chosen not measured|measured",
                 &report.corpus[..12.min(report.corpus.len())],
                 report.admitted,
                 report.fired,
                 report.saved,
                 report.saved - total_bits as f64,
-                u8::from(total_bits > cap_bits),
+                u8::from(total_bits > cap_bits as f64),
+                u8::from(on("KEYS_SPLIT")),
                 report.best_firing,
                 report.mean_length,
                 report.max_length,
