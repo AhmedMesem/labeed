@@ -157,12 +157,16 @@ verdict. Measured on lorenz and van der Pol: the verdict is `RW` in every cell o
 
 ## State of the run
 
-**The runner is built.** It is `src/bin/bodies.rs`, and the run it produces is the table at the top of that file: the
-four systems on the grid above, with `phi`, `resid_var`, `acf1`, `sigphi`, `J_C`, `J_RW`, the verdict, `lambda` and
-`bits/180` for each, and the window rows and energy drift below it. The previous executor stopped at its limit, and the
+**The runner is built.** It is `src/bin/bodies.rs`, and the run prints the table; the recorded numbers live in the docs.
+The runner prints, per system: `phi`, `resid_var`, `acf1`, `sigma_phi_hat`, `J_C`, `J_RW`, the verdict, `lambda`,
+`t_div`, `lambda_data`, `traj_bits_180`, and the three integration columns `worst_local_dE`, `max_substeps` and
+`capped_steps`; then the window rows, then a sampling-rate sweep. No copy of that table is kept in the source file,
+because a table written into a header goes stale on its own and this specification is the only document that carries
+these numbers. The previous executor stopped at its limit, and the
 three-loop diagnosis (the sample grid, the energy measurement, the state layout) is recorded in the change that carries
 the systems code; that diagnosis is what the runner was built against.
 
-The table is also where the one disagreement with the prediction above shows: the main window reads `RW` on lorenz, van
-der Pol and figure eight and **`C` on burrau**, and the window rows carry burrau `C` at 40..63.75 by 26.0 bits and at
-40..100 by 26.8. By this specification's own rule that is a result and not a confirmation.
+Where the prediction above stands: it was `RW` on all four. With the energy condition applied on both branches the main
+window reads `RW` on all four, burrau included - and the burrau row is the one that cannot satisfy that condition, so its
+`capped_steps` and `worst_local_dE` columns are the ones to read before quoting it. The verdicts, the window rows and the
+drift are printed by the run and are not copied here.
