@@ -3931,7 +3931,13 @@ fn key_layer(train: &[usize], eval: &[usize], orders: usize, alphabet: usize, co
     // cut to the cap, and the admission pass below then keeps the ones that pay. The order is by length because that is
     // the order the walk consumes them in - the longest match wins the position, as a greedy parse does - and the choice
     // among them is by net, which is measured on the admission half and not guessed.
-    let per_context = number("KEYS_M").clamp(1, 8);
+    // **The cap is the knob's range and not a finding.** It was eight, so every `KEYS_M` above eight ran as eight and
+    // the line printed `spans per context 8`: the curve looked like it had a ceiling the code had put there. Raised, the
+    // net on `R12`'s held-out (1,175,999 positions) goes 8 -> 519,576.1, 16 -> 568,441.9, 32 -> 617,999.0, 64 ->
+    // 661,537.7 bits and is still rising, and on the ten-book held-out (3,954,653 positions) `m = 64` keeps 2,493,404.9
+    // against `m = 2`'s 1,398,408.0. What bounds it is the store and not this number: at 64 the keys cost 447,673.8 bits
+    // on the small text, more than the model's own 433,920, so the sweep stops there.
+    let per_context = number("KEYS_M").clamp(1, 64);
     let mut proposed: Vec<Key> = Vec::new();
     for (context, spans) in &seen_spans {
         let mut candidates: Vec<(usize, u64, u32)> = spans
@@ -6999,7 +7005,7 @@ fn main() {
             let key_bits = key_cost(1, alphabet) as usize;
             let span_symbol_bits = (alphabet as f64).log2();
             let span_cap = number("KEYS_SPAN").clamp(1, 8);
-            let per_context = number("KEYS_M").clamp(1, 8);
+            let per_context = number("KEYS_M").clamp(1, 64);
             // **The store is the keys' own cost, and a span's key is not a symbol's.** The admission rule prices a key at
             // `KEY_BITS + length*log2(A)` and this line charged every admitted key 41 bits, so a three-symbol span was
             // priced at two symbols' worth less than the rule that admitted it. The sum below is the rule, per key.
