@@ -4,3 +4,10 @@ target/
 # The model's persistent state, written by `SAVE` and read by `LOAD` in the transformer:
 # a walk's own file, and never a file the tree carries.
 memory.bin
+
+# **The corpus and the checkpoint are the owner's files, not the tree's.** `CORPUS`, `EVAL`, `ALPHABET_FILE`
+# and `LOAD` name them and no test reads one; a commit that carries them is a patch nobody else can apply and
+# a repository that grows by a megabyte a book.
+corpus/
+ckpt/
+runs/
