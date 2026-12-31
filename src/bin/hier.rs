@@ -6904,28 +6904,31 @@ fn main() {
         std::env::var("GIT_COMMIT").unwrap_or_else(|_| "unset".to_string())
     );
     println!("{loss_line}");
-    // **`J`, and its model term is a capacity, not a byte count.** `8*V` prices the store at the bytes the encoding it
-    // happens to use occupies; `(k/2)*log2(N)` prices what it takes to describe `k` free parameters at the resolution `N`
-    // positions can distinguish. They are two estimates of the same term, so they are printed side by side and never
-    // added: adding them charges the model twice. `k` is the free cells and `V` is bytes - the two were the same symbol
-    // on two lines in the same run once, and that is the defect the guard below is for.
+    // **`J` is the byte term, and the capacity is printed beside it under its own name.** The store is the bytes the
+    // model ships as, `8*V`, and that is the cost the decision names: our cells are discrete and each one is carried at
+    // eight bits, so the byte count is the description. `(k/2)*log2(N)` is a BIC-style approximation of the same term -
+    // what it takes to describe `k` free parameters at the resolution `N` positions can distinguish - and it is an
+    // approximation for a continuous parameter, which our cells are not, so it is printed as `J bic` and is not the
+    // number a change is judged on. The two are printed side by side and never added: adding them charges the model
+    // twice. `k` is the free cells and `V` is bytes - the two were the same symbol on two lines in the same run once,
+    // and that is the defect the guard below is for.
     {
         let log2n = (counted.max(2) as f64).log2();
         let capacity = live as f64 / 2.0 * log2n;
-        let j_bits = mean * counted as f64 + capacity;
-        let j_store = mean * counted as f64 + store_term;
-        // **An equality is evidence only when the value it lands on is not zero and not a boundary.** `L` and `J store`
+        let j_bic = mean * counted as f64 + capacity;
+        let j_byte = mean * counted as f64 + store_term;
+        // **An equality is evidence only when the value it lands on is not zero and not a boundary.** `L` and `J`
         // read the same field by construction, so they agree on any run, including a run where that field is zero - and a
         // shared zero would have been filed as the inside reading proving the outside one. The line says whether the
         // agreement counts, so nobody has to remember to check.
-        let agrees = (j_store - (mean * counted as f64 + store_term)).abs() < 1e-6;
+        let agrees = (j_byte - (mean * counted as f64 + store_term)).abs() < 1e-6;
         let counts = agrees && v_bytes > 0;
         let j_line = format!(
-            "J|H {h_text}|N {counted}|alphabet {alphabet}|k {live}|log2N {log2n:.4}|V {v_bytes} bytes|V bits {store_term:.0}|V packed {} bytes|8V {store_term:.1} bits|cap {capacity:.1} bits|J {j_bits:.1} bits|J per position {:.6}|J store {j_store:.1} bits|J store per position {:.6}|J delta {:.1} bits|L {:.1} bits|J equals L {}|V nonzero {}|equality counts {}|J formula H*N+(k/2)*log2N|measured",
+            "J|H {h_text}|N {counted}|alphabet {alphabet}|k {live}|log2N {log2n:.4}|V {v_bytes} bytes|V bits {store_term:.0}|V packed {} bytes|8V {store_term:.1} bits|J {j_byte:.1} bits|J per position {:.6}|J bic {j_bic:.1} bits|J bic per position {:.6}|J bic capacity {capacity:.1} bits|J bic delta {:.1} bits|L {:.1} bits|J equals L {}|V nonzero {}|equality counts {}|J formula H*N+8V|J bic formula H*N+(k/2)*log2N|measured",
             store.div_ceil(8),
-            j_bits / counted.max(1) as f64,
-            j_store / counted.max(1) as f64,
-            j_bits - j_store,
+            j_byte / counted.max(1) as f64,
+            j_bic / counted.max(1) as f64,
+            j_bic - j_byte,
             mean * counted as f64 + store_term,
             u8::from(agrees),
             u8::from(v_bytes > 0),
