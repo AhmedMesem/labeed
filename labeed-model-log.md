@@ -4694,3 +4694,43 @@ and not four, and the next arm the owner named (the place as a shift, `place mod
 adds to the fourth number without growing the range.
 
 `ORIGIN: src/bin/hier.rs::bits_point, and the arm's own key, `INPUT=bits`.`
+
+## 159 - the definition of `J` is the user's, and `L` was three different numbers
+
+The definition is `J = H·N + (k/2)·log2(N)`, the one the user set: `H` bits a position, `N` positions,
+`k` the live cells, and the second term the capacity it takes to describe `k` free parameters at the
+resolution `N` positions can distinguish. This is what the `J` line prints and it is the number a change
+is judged on.
+
+Three numbers have worn the letter `L`, and the arm comparisons in entries 157 and 158 were computed on
+the third one:
+
+- **`L` printed on the `LOSS` line** is `H·N + 8V`, the description length with the whole store in whole
+  bytes. On the reference it is **3,233,753.3** bits.
+- **`J` printed on the `J` line** is `H·N + (k/2)·log2(N)`. On the reference it is **3,248,040.8** bits.
+- **`L_xz`**, which is what entries 157 and 158 used, is `xz -9` of the checkpoint times eight: **417,664**
+  bits for the reference (52,208 bytes of `ckpt/C20.bin`), 368,992 for the bits arm, 368,704 for the point
+  arm. It is a hand-run measurement of the file on disk and the binary never prints it.
+
+**The three arms on the user's formula**, from each arm's printed `H` and `k`, `N = 1,175,999` and
+`log2(N) = 20.1655`:
+
+| arm | `k` | `H` | `H·N` | `(k/2)·log2(N)` | **`J`** | `L_xz` |
+| --- | --- | --- | --- | --- | --- | --- |
+| the tables (reference) | 6,860 | 2.7031 | 3,178,842.9 | 69,167.5 | **3,248,010.4** | 417,664 |
+| the bits on the triangle | 6,060 | 3.5769 | 4,206,430.8 | 61,101.3 | **4,267,532.2** | 368,992 |
+| the point encoding | 6,060 | 3.6038 | 4,238,065.2 | 61,101.3 | **4,299,166.5** | 368,704 |
+
+The bits arm is **31,634.4** bits better than the point arm and **1,019,521.7** worse than the tables. The
+point arm is **1,051,156.1** worse than the tables. Entry 157's "worse by 1,010,262.3" and entry 158's
+"978,915.9" are the same two comparisons on `L_xz`; the ordering and the verdict do not change, and the
+numbers do, because the two definitions charge the model differently: `8V` prices the store at the bytes
+it occupies, `(k/2)·log2(N)` prices it at the parameters it can carry.
+
+One thing to keep straight when reading the table against a run: the table evaluates the formula on `H` as
+printed, four decimals. The run evaluates it on the unrounded mean, so the reference's printed `J` is
+**3,248,040.8** against the table's **3,248,010.4**, a **30.4** bit gap that is the rounding of `H` and not
+a difference of definition.
+
+From here, a number quoted from this line says which definition it is on, and an arm comparison publishes
+`L_xz` beside `J` rather than instead of it.
