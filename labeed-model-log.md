@@ -4734,3 +4734,43 @@ a difference of definition.
 
 From here, a number quoted from this line says which definition it is on, and an arm comparison publishes
 `L_xz` beside `J` rather than instead of it.
+
+## 160 - the cells that save less than they cost, and there are almost none
+
+**Run line.** The reference line with `FROZENCOUNTER=1`, `LOAD=ckpt/C20.bin`, `ORDERS=2` at `MIX=0.2` and `ORDERS=3`
+at `MIX=0.5`, `COUNTCUT` at 5, 10.083, 20 and 30, on `01e31e0`. No training and no seed drawn.
+
+**The rule.** `FROZENCOUNTER=1` walks the training stream once, closes the table, and prices the eval without counting
+it, which is the only place a cell's count and its context's `n` are both final before the price reads them. A cell seen
+`c` times in a context seen `n` times contributes `c*log2(n/c)` bits to that context's own entropy; `COUNTCUT` zeroes
+every cell whose contribution is below the threshold, leaving the key in place so probing is untouched and the symbol
+falls back to the escape.
+
+| order | threshold | cells zeroed | `dH` | `H*N` cost | `k` saved at `8V` | net |
+| --- | --- | --- | --- | --- | --- | --- |
+| 2 | 10.083 | 407 | +0.0016 | 1,882 | 3,256 | **+1,374** |
+| 3 | 5 | 3,400 | +0.0358 | 42,101 | 27,200 | -14,901 |
+| 3 | 10.083 | 6,388 | +0.0468 | 55,037 | 51,104 | **-3,933** |
+| 3 | 20 | 9,463 | +0.0665 | 78,204 | 75,704 | -2,500 |
+| 3 | 30 | 11,399 | +0.1005 | 118,188 | 91,192 | -26,996 |
+
+**What it says.** At eight bits a cell, a cell that is used once in a large context already pays for itself, so the
+ceiling of 91,725 bits this log estimated from the low-count cells is not there: those cells do save more than eight
+bits each, and the ones that are cut show up in `H` larger than what they return in `k`. The best point is the threshold
+the user named, at order 2, for **1,374 bits** - four hundredths of a percent of `J`, which is not a decision. Order 3
+loses at every threshold tried.
+
+**The conclusion, recorded as the user asked.** Pruning is not a free win at this scale: it stays a recorded option at
+order 2 worth 1,374 bits, and it is in no decision. The lever that is nearly exhausted is fewer variables - at eight bits
+a cell there is nothing left to cut - while the expensive term is `H*N`, so the work has to come down on `H` and not on
+`k`.
+
+**One thing the code does not do yet.** A cut cell keeps its key and loses its count, so `COUNT` still counts it and the
+`k` saving is only realised when the dump skips zero entries - one line in `CountTable::dump`, left out so the number
+above is about the decision and not about the storage.
+
+**The number on this entry.** The executor wrote this as entry 163, because its log carries 160 to 162 (the `8V`
+repricing and the entries after it) and this tree does not. The record is appended here as the next entry this log has,
+160, and the text is otherwise unchanged.
+
+`ORIGIN: src/bin/hier.rs::CountTable::prune, and the `FROZENCOUNTER` branch of `forward_mixed`.`
