@@ -3762,10 +3762,15 @@ fn state_cycle(stream: &[usize], orders: usize, alphabet: usize, starts: usize, 
 const KEY_BITS: usize = 41;
 
 /// **The price of a span, per symbol.** The pointer is 41 bits and it says where the span starts; the span itself is
-/// stored, so a span of `length` symbols costs `length * log2(alphabet)` bits on top. A flat two bits for the length was
-/// the same price for a one-symbol key and a three-symbol key, and a three-symbol key covers three positions.
+/// stored, so a span of `length` symbols costs `length * pack::width(alphabet)` bits on top. A flat two bits for the
+/// length was the same price for a one-symbol key and a three-symbol key, and a three-symbol key covers three positions.
+///
+/// **The width is the packed word's and not `log2(A)`.** The span is written into a `u64` at `ceil(log2(alphabet))` bits
+/// a symbol, and a stored symbol occupies that width whether or not the alphabet fills it: at 95 symbols `log2(95)` is
+/// 6.57 bits and the word spends 7, so a symbol priced at `log2(A)` is a store charged less than it pays and a key
+/// admitted on a saving it does not have. `J` is a real description length, so the price is the width the store uses.
 fn key_cost(length: usize, alphabet: usize) -> f64 {
-    KEY_BITS as f64 + length as f64 * (alphabet as f64).log2()
+    KEY_BITS as f64 + length as f64 * labeed::pack::width(alphabet) as f64
 }
 
 /// **A store whose corpus hash does not match the text being read.** It is a conflict and not a line: the protocol guard
@@ -7005,13 +7010,14 @@ fn main() {
             let corpus_sha = labeed::model::sha256(&eval_stream.iter().map(|s| *s as u8).collect::<Vec<u8>>());
             let report = key_layer(&train, &eval_stream, number("ORDERS").max(1), alphabet, &corpus_sha);
             let key_bits = key_cost(1, alphabet) as usize;
-            let span_symbol_bits = (alphabet as f64).log2();
+            let span_symbol_bits = labeed::pack::width(alphabet) as f64;
             let span_capacity = labeed::pack::capacity(alphabet);
             let span_cap = number("KEYS_SPAN").clamp(1, span_capacity);
             let per_context = number("KEYS_M").clamp(1, 64);
             // **The store is the keys' own cost, and a span's key is not a symbol's.** The admission rule prices a key at
-            // `KEY_BITS + length*log2(A)` and this line charged every admitted key 41 bits, so a three-symbol span was
-            // priced at two symbols' worth less than the rule that admitted it. The sum below is the rule, per key.
+            // `KEY_BITS + length*pack::width(A)` and this line charged every admitted key 41 bits, so a three-symbol span
+            // was priced at two symbols' worth less than the rule that admitted it. The sum below is the rule, per key,
+            // and it uses the same width `key_cost` does: one store, one width.
             let span_symbols: usize = (1..=span_capacity).map(|len| len * report.span_counts[len - 1]).sum();
             let total_bits = report.admitted as f64 * KEY_BITS as f64 + span_symbols as f64 * span_symbol_bits;
             let cap_share = std::env::var("KEYS_CAP").ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(5.0);
