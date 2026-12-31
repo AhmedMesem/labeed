@@ -4176,7 +4176,11 @@ fn load_weights(path: &str, w: &mut Weights, alphabet: usize, d: usize, max_len:
     let expected_len = 24 + 8 * w.fields().iter().map(|field| field.len()).sum::<usize>();
     let legacy_len = expected_len - 8 * (w.pred.len() + w.chan.len());
     let legacy = bytes.len() != expected_len && bytes.len() == legacy_len;
-    if bytes.len() != expected_len && !legacy {
+    // **A walk written while `lift` was carried.** The geometric encodings are gone and `lift` is sized to zero, so a file
+    // from before that is longer by exactly the cells it held - `d * 4` of them, right after the symbol table. The read is
+    // one-way: the block is skipped and nothing writes it back, because a file this tree writes is the shape it builds.
+    let carried_lift = bytes.len() == expected_len + 8 * (d * 4);
+    if bytes.len() != expected_len && !legacy && !carried_lift {
         return Err(format!(
             "the file holds {} bytes and this shape needs {expected_len} (or {legacy_len} for a walk written before the predictor and the channel): the hidden width is not in the header, so the length is what says it",
             bytes.len()
@@ -4184,6 +4188,9 @@ fn load_weights(path: &str, w: &mut Weights, alphabet: usize, d: usize, max_len:
     }
     if legacy {
         println!("LOAD|legacy|{path}|no header");
+    }
+    if carried_lift {
+        println!("LOAD|carried lift|{path}|{} cells dropped, and the file is not written back|measured", d * 4);
     }
     // **The length the file is, beside the length the header claims.** The check above refuses a file that is neither the
     // shape's length nor the legacy one, but a file that is the right length for a shape built at a different `FF` passes
@@ -4199,7 +4206,7 @@ fn load_weights(path: &str, w: &mut Weights, alphabet: usize, d: usize, max_len:
     // **A field added after a file was written reads as zeros.** The channel and the predictor are at the end of the list, so
     // a walk saved before they existed is the same walk with those two at zero - which is what the run they came from had.
     // A shortfall anywhere else is still a broken file.
-    for field in w.fields_mut() {
+    for (index, field) in w.fields_mut().into_iter().enumerate() {
         for value in field.iter_mut() {
             if at + 8 > bytes.len() {
                 *value = 0.0;
@@ -4209,6 +4216,11 @@ fn load_weights(path: &str, w: &mut Weights, alphabet: usize, d: usize, max_len:
             eight.copy_from_slice(&bytes[at..at + 8]);
             *value = f64::from_le_bytes(eight);
             at += 8;
+        }
+        // The block the old file carried sits right after the symbol table and before the place's, so it is skipped
+        // where it was, not at the end.
+        if index == 0 && carried_lift {
+            at += 8 * (d * 4);
         }
     }
     Ok(())
