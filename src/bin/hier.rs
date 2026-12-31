@@ -1567,12 +1567,10 @@ fn forward_mixed(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len
         for i in 0..out.len() {
             let wi = word_of[i];
             let last = i + 1 == out.len() || word_of[i + 1] != wi;
-            for c in 0..d {
-                word_state[c] = states[i * d + c];
-            }
-            for c in 0..d {
-                states[i * d + c] += carry[c];
-            }
+            word_state.copy_from_slice(&states[i * d..i * d + d]);
+            // **The carry is built from this position and then read by it.** `c_i = lambda*c_{i-1} + (1-lambda)*g*row_i`
+            // is the equation, and the state the head reads is `row_i + c_i`: the carry has this position in it. The
+            // order was the other way round for one commit and priced the channel a position late.
             if !per_word || last {
                 // **A state with a length, not a shift with a size.** A word's state added whole is a bias the head has to
                 // undo; scaled to unit length it is a direction, and the channel's own weights say how far to go.
@@ -1590,6 +1588,9 @@ fn forward_mixed(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len
                     }
                     carry[a] = lambda * carry[a] + gain * moved;
                 }
+            }
+            for c in 0..d {
+                states[i * d + c] += carry[c];
             }
         }
         }
