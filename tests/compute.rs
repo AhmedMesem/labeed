@@ -4,7 +4,7 @@
 //!
 //! The inputs are made here and not read from a file, so the suite needs nothing on disk and no environment.
 
-use rutrix::compute::{
+use labeed::compute::{
     Bytes, Floats, Six, NormGrads, NormStep, Repr, axpy, dot, matvec, matvec_t, norm_backward, norm_forward, outer_add, pieces_of,
     softmax,
 };
