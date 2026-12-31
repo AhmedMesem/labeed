@@ -26,8 +26,6 @@ const H: f64 = 0.01;
 const TRANSIENT: f64 = 40.0;
 const NSAMP: usize = 18_000;
 
-type Vec3 = [f64; 3];
-
 #[derive(Clone, Copy)]
 struct Body {
     m: [f64; 3],
@@ -116,7 +114,7 @@ fn step(name: &str, b: &Body, y: &[f64], h: f64, tol: f64, e0: Option<f64>) -> (
 fn integrate(name: &str, b: &Body, y0: &[f64], nsteps: usize) -> Vec<f64> {
     let ham = name != "lorenz" && name != "vanderpol";
     let sub = if ham { 20usize } else { 1usize };
-    let e0 = if ham { Some(energy(b, y0)) } else { None };
+    let _e0 = if ham { Some(energy(b, y0)) } else { None };
     let adv = |y: &Vec<f64>| -> Vec<f64> {
         if ham {
             let mut z = y.clone();
@@ -211,7 +209,7 @@ fn fit(y: &[f64], t: usize) -> Fit {
             ll += -0.5 * ((2.0 * PI * s).ln() + e * e / s);
             let k = p * hh / s;
             ph += k * e;
-            p = (1.0 - k * hh) * p;
+            p *= 1.0 - k * hh;
         }
         if ll > best_ll {
             best_ll = ll;
@@ -316,15 +314,15 @@ fn lambda_data(y: &[f64], m: usize, exclude: usize) -> (f64, usize) {
     }
     // least squares over t in [0.5, 5.0] units
     let (mut sx, mut sy, mut sxx, mut sxy, mut cnt) = (0.0, 0.0, 0.0, 0.0, 0usize);
-    for t in 0..maxt {
+    for (t, d) in div.iter().enumerate().take(maxt) {
         let tt = t as f64 * H;
-        if !div[t].is_finite() || tt < 0.5 || tt > 5.0 {
+        if !d.is_finite() || tt < 0.5 || tt > 5.0 {
             continue;
         }
         sx += tt;
-        sy += div[t];
+        sy += *d;
         sxx += tt * tt;
-        sxy += tt * div[t];
+        sxy += tt * *d;
         cnt += 1;
     }
     let den = cnt as f64 * sxx - sx * sx;
