@@ -702,6 +702,14 @@ impl Weights {
         bits
     }
 
+    /// **The whole store, not the packed part of it.** `store_bits` counts the fields the quantizer wrote; a field with no
+    /// byte form is still carried, at eight bits a cell. `V` priced `store_bits` alone and read `0 bytes` on a run with no
+    /// `QUANT`, which charged a model of thousands of cells nothing at all.
+    fn store_bits_full(&self) -> usize {
+        let loose: usize = self.fields_ref().iter().filter(|field| field.packed.is_none()).map(|field| field.data.len()).sum();
+        self.store_bits() + loose * 8
+    }
+
     fn seeded(seed: u64, alphabet: usize, d: usize, max_len: usize) -> Weights {
         let mut w = Weights::zeros(alphabet, d, max_len);
         let scale = 1.0 / (d as f64).sqrt();
@@ -5953,23 +5961,34 @@ fn main() {
     let cells_bits = cell_bits * live;
     let (_, packed_values, packed_scales, _) = w.packed_size();
     let loose_cells: usize = w.fields_ref().iter().filter(|f| f.packed.is_none()).map(|f| f.data.len()).sum();
-    let full_store = store + loose_cells * 8;
+    let full_store = w.store_bits_full();
     // **The price at the resolution a finite difference needs.** Four decimals is 1e-4 and the parameters this tree can
     // tune move H by 1e-5, so a paired difference read at four decimals is quantization, not a slope. `PRECISE=1` prints
     // H at eight decimals; unset leaves the line exactly as it was, so every parser and every recorded number is unmoved.
     let h_text = if number("PRECISE") > 0 { format!("{mean:.8}") } else { format!("{mean:.4}") };
+    // **`V` is the whole store in bytes, and the cells are `k`.** `V` priced the packed part alone, so a run with no
+    // quantizer read `V 0 bytes` and `J = H*N + 0`: a model of a thousand cells charged nothing. A run without `QUANT` is
+    // not a run without a model, so `V` is the whole store, the packed part prints as `V packed`, and the cells' width
+    // count prints as `8k` - the cell count times eight is a property of the cells and not of the store, and one name for
+    // two quantities is the defect the guard below exists for.
+    let v_bytes = full_store.div_ceil(8);
+    let store_term = 8.0 * v_bytes as f64;
     let loss_line = format!(
-        "LOSS|H {h_text}|N {counted}|k {live}|k active {active}|cells {cells_bits} bits naive|packed {packed_values} bytes values {packed_scales} bytes scales|loose {} cells {} bits|{cell_bits}V {}|{cell_bits}V active {}|L {:.1} bits|L active {:.1} bits|L per position {:.6}|L active per position {:.6}|mode SPACEWORD={} ESCAPE={}|LAMORDERS {}|commit {}|measured",
+        "LOSS|H {h_text}|N {counted}|k {live}|k active {active}|cells {cells_bits} bits naive|packed {packed_values} bytes values {packed_scales} bytes scales|loose {} cells {} bits|{cell_bits}k {}|{cell_bits}k active {}|L {:.1} bits|L active {:.1} bits|L packed {:.1} bits|L per position {:.6}|L active per position {:.6}|mode SPACEWORD={} ESCAPE={}|LAMORDERS {}|commit {}|measured",
         loose_cells,
         loose_cells * 8,
         cells_bits,
         cell_bits * active,
+        // **`L` is the length of the description, so it charges the whole store in whole bytes** - the same field `J`
+        // takes, because a length read two ways is two claims. The packed-only reading is printed beside it as `L packed`
+        // so the part the quantizer saved is still visible.
+        mean * counted as f64 + store_term,
+        mean * counted as f64 + store_term * active as f64 / live.max(1) as f64,
         mean * counted as f64 + store as f64,
-        mean * counted as f64 + store as f64 * active as f64 / live.max(1) as f64,
-        // `store` is already in bits, so the per-position share is `store/N` and not `8*store/N`: the eight belongs to
-        // the bytes, and mixing the two units is how a `V` of 4,324 bytes reads as 34,592.
-        mean + store as f64 / counted.max(1) as f64,
-        mean + store as f64 * active as f64 / live.max(1) as f64 / counted.max(1) as f64,
+        // `store_term` is bits, so the per-position share is `store_term/N` and not `8*store_term/N`: the eight belongs
+        // to the bytes, and mixing the two units is how a `V` of 4,324 bytes reads as 34,592.
+        mean + store_term / counted.max(1) as f64,
+        mean + store_term * active as f64 / live.max(1) as f64 / counted.max(1) as f64,
         if std::env::var("SPACEWORD").map(|value| value != "0").unwrap_or(true) { "1" } else { "0" },
         number("ESCAPE"),
         // **A key that moves a number says so on the line the number is on.** Unset is not blank: it prints the scales
@@ -5991,18 +6010,26 @@ fn main() {
     // added: adding them charges the model twice. `k` is the free cells and `V` is bytes - the two were the same symbol
     // on two lines in the same run once, and that is the defect the guard below is for.
     {
-        let v_bytes = store.div_ceil(8);
-        let store_term = 8.0 * v_bytes as f64;
         let log2n = (counted.max(2) as f64).log2();
         let capacity = live as f64 / 2.0 * log2n;
         let j_bits = mean * counted as f64 + capacity;
         let j_store = mean * counted as f64 + store_term;
+        // **An equality is evidence only when the value it lands on is not zero and not a boundary.** `L` and `J store`
+        // read the same field by construction, so they agree on any run, including a run where that field is zero - and a
+        // shared zero would have been filed as the inside reading proving the outside one. The line says whether the
+        // agreement counts, so nobody has to remember to check.
+        let agrees = (j_store - (mean * counted as f64 + store_term)).abs() < 1e-6;
+        let counts = agrees && v_bytes > 0;
         let j_line = format!(
-            "J|H {h_text}|N {counted}|k {live}|log2N {log2n:.4}|V {v_bytes} bytes|V bits {store}|8V {store_term:.1} bits|V full {full_store} bits|V full bytes {}|cap {capacity:.1} bits|J {j_bits:.1} bits|J per position {:.6}|J store {j_store:.1} bits|J store per position {:.6}|J delta {:.1} bits|J formula H*N+(k/2)*log2N|measured",
-            full_store.div_ceil(8),
+            "J|H {h_text}|N {counted}|k {live}|log2N {log2n:.4}|V {v_bytes} bytes|V bits {full_store}|V packed {} bytes|8V {store_term:.1} bits|cap {capacity:.1} bits|J {j_bits:.1} bits|J per position {:.6}|J store {j_store:.1} bits|J store per position {:.6}|J delta {:.1} bits|L {:.1} bits|J equals L {}|V nonzero {}|equality counts {}|J formula H*N+(k/2)*log2N|measured",
+            store.div_ceil(8),
             j_bits / counted.max(1) as f64,
             j_store / counted.max(1) as f64,
-            j_bits - j_store
+            j_bits - j_store,
+            mean * counted as f64 + store_term,
+            u8::from(agrees),
+            u8::from(v_bytes > 0),
+            u8::from(counts)
         );
         println!("{j_line}");
         // **One symbol, one value, in one run.** `V` printed the cells on `LOSS` and the bytes on `J` in the same run and
@@ -6065,6 +6092,19 @@ mod tests {
         let (symbols, conflicts) = protocol_scan(&good);
         assert_eq!(symbols, 4, "H, N, k and V");
         assert!(conflicts.is_empty(), "{conflicts:?}");
+    }
+
+    /// **A run with no quantizer is not a run with no model.** `V` priced the packed fields alone and read `0 bytes` where
+    /// the store was the whole weight vector, so `J store` was `H*N + 0`. Every cell a field carries is stored, at eight
+    /// bits when the quantizer did not touch it, and the bytes of that store are never zero while the model has a weight.
+    #[test]
+    fn a_store_with_no_quantizer_is_still_a_store() {
+        let w = Weights::zeros(5, 8, 4);
+        let live: usize = w.fields().iter().map(|field| field.len()).sum();
+        assert!(live > 0, "the model has weights");
+        assert_eq!(w.store_bits(), 0, "nothing was packed");
+        assert_eq!(w.store_bits_full(), live * 8, "every cell is carried at eight bits");
+        assert_eq!(w.store_bits_full().div_ceil(8), live, "and the store is `live` bytes, not zero");
     }
 
     /// **The count is the fields, less the ones the price does not read.** `weight_count` was a hand-written list of
