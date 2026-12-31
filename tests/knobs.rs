@@ -155,6 +155,10 @@ fn value_of(key: &str) -> Option<&'static str> {
         // build - `EXCLMODE` acts through the rank weights and needs `MIX=-1`, `LIFTFILL` needs a point-encoded walk - so
         // what is exercised here is that the key is read and the run comes back zero, not the path behind it.
         "MIXSTEP" | "ORDONLINE" | "HALF" | "ESCAPE" | "EXCLMODE" | "LIFTFILL" => "0",
+        // **The second layer is the path this key exists for**, and it is the one that used to panic: the four biases it
+        // adds were counted by the packer and left out of the save, so the walk was written at one row width and read at
+        // another. Set at two, so the run exercises the layers rather than the default.
+        "LAYERS" => "2",
         "LOWRANK" => "2",
         "PRUNE" => "0.25",
         "BLOCK" => "4",
