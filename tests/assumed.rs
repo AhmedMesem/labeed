@@ -14,7 +14,7 @@ use std::path::Path;
 /// picked has nothing to measure, and a `const ASSUMED` that nothing reads is a list the compiler warns about; so the
 /// label is written here, once, with the file and the name. A constant added anywhere in the tree and named neither in
 /// its file's lists nor here fails the test below.
-const REGISTRY: [&str; 18] = [
+const REGISTRY: [&str; 21] = [
     "src/bin/coverage/main.rs::BASE",
     "src/bin/commits/main.rs::LABELS",
     "src/compute.rs::HANDOFF",
@@ -49,6 +49,13 @@ const REGISTRY: [&str; 18] = [
     "src/bin/bodies.rs::H",
     "src/bin/bodies.rs::TRANSIENT",
     "src/bin/bodies.rs::NSAMP",
+    // The same three kinds of number the runner gained with its energy condition: the agreement tolerance of the
+    // doubling loop, the local energy tolerance, and the refinement cap. They are the run's own inputs, printed nowhere
+    // and picked by no run - the run that would pick them is the same convergence sweep as `H`, `TRANSIENT` and `NSAMP`
+    // above, read against the cap and drift the runner now prints per system.
+    "src/bin/bodies.rs::TOL",
+    "src/bin/bodies.rs::E_TOL",
+    "src/bin/bodies.rs::CAP",
 ];
 
 /// The names in a `const NAME: [&str; N] = [ ... ];` array of strings, or the empty set when the file has none.

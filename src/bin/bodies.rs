@@ -219,7 +219,7 @@ fn fit(y: &[f64], t: usize) -> Fit {
             ll += -0.5 * ((2.0 * PI * s).ln() + e * e / s);
             let k = p * hh / s;
             ph += k * e;
-            p = (1.0 - k * hh) * p;
+            p *= 1.0 - k * hh;
         }
         if ll > best_ll {
             best_ll = ll;
@@ -322,15 +322,15 @@ fn lambda_data(y: &[f64], m: usize, exclude: usize) -> (f64, usize) {
         }
     }
     let (mut sx, mut sy, mut sxx, mut sxy, mut cnt) = (0.0, 0.0, 0.0, 0.0, 0usize);
-    for t in 0..maxt {
+    for (t, d) in div.iter().enumerate().take(maxt) {
         let tt = t as f64 * H;
-        if !div[t].is_finite() || tt < 0.5 || tt > 5.0 {
+        if !d.is_finite() || tt < 0.5 || tt > 5.0 {
             continue;
         }
         sx += tt;
-        sy += div[t];
+        sy += *d;
         sxx += tt * tt;
-        sxy += tt * div[t];
+        sxy += tt * *d;
         cnt += 1;
     }
     let den = cnt as f64 * sxx - sx * sx;
