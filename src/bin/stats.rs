@@ -5,7 +5,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use rutrix::knobs::number;
+use labeed::knobs::number;
 
 /// A word as the text writes it: a run of characters that are neither a space nor a punctuation mark the plain reading
 /// stops at. Apostrophes stay inside a word, so `don't` is one word and not two.
@@ -26,8 +26,8 @@ fn collatz_steps(index: usize) -> u64 {
 }
 
 fn main() {
-    let path = rutrix::knobs::path_of("CORPUS", "corpus/train.txt");
-    let eval_path = rutrix::knobs::path_of("EVAL", "corpus/eval.txt");
+    let path = labeed::knobs::path_of("CORPUS", "corpus/train.txt");
+    let eval_path = labeed::knobs::path_of("EVAL", "corpus/eval.txt");
     let take = number("TRAIN_CHARS", 0);
     let eval_take = number("EVAL_CHARS", 20000);
     let train: String = std::fs::read_to_string(&path).unwrap_or_else(|e| {

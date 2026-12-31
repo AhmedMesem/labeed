@@ -151,7 +151,7 @@ fn timed_out(out: &str) -> String {
 /// row width and panicked instead of saying so.
 #[test]
 fn v_is_the_same_number_in_the_shape_the_store_and_the_file() {
-    let dir = dir("rutrix-contradictions-v");
+    let dir = dir("labeed-contradictions-v");
     let walk = dir.join("walk.bin");
     let walk = walk.to_str().expect("a path");
     let saved = run(&dir, &[("SAVE", walk)]);
@@ -189,7 +189,7 @@ fn v_is_the_same_number_in_the_shape_the_store_and_the_file() {
 /// the run has no way to tell that from a walk that was saved under a different `d`.
 #[test]
 fn the_saved_file_is_the_size_the_header_claims() {
-    let dir = dir("rutrix-contradictions-size");
+    let dir = dir("labeed-contradictions-size");
     let walk = dir.join("walk.bin");
     let walk_text = walk.to_str().expect("a path");
     run(&dir, &[("SAVE", walk_text)]);
@@ -208,7 +208,7 @@ fn the_saved_file_is_the_size_the_header_claims() {
 /// `n` characters has `n - 1`, and a line that prints `n` beside a number divided by something else cannot be read back.
 #[test]
 fn the_positions_a_price_counts_are_the_positions_the_text_has() {
-    let dir = dir("rutrix-contradictions-positions");
+    let dir = dir("labeed-contradictions-positions");
     let walk = dir.join("walk.bin");
     let walk_text = walk.to_str().expect("a path");
     let saved = run(&dir, &[("SAVE", walk_text)]);
@@ -254,7 +254,7 @@ fn the_positions_a_price_counts_are_the_positions_the_text_has() {
 /// key, two meanings, and no line anywhere that compared them.
 #[test]
 fn a_switch_at_its_own_default_changes_nothing() {
-    let dir = dir("rutrix-contradictions-default");
+    let dir = dir("labeed-contradictions-default");
     let plain = timed_out(&run(&dir, &[]));
     for key in ["PLACEOFF", "CODEPLACE", "CODE5"] {
         assert_eq!(
@@ -270,7 +270,7 @@ fn a_switch_at_its_own_default_changes_nothing() {
 /// under it were the numbers of a run that never read them. A switch that is printed has to be a switch that acts.
 #[test]
 fn a_switch_printed_in_the_mode_line_changes_the_run() {
-    let dir = dir("rutrix-contradictions-mode");
+    let dir = dir("labeed-contradictions-mode");
     let walk = dir.join("walk.bin");
     let walk_text = walk.to_str().expect("a path");
     let saved = run(&dir, &[("SAVE", walk_text)]);
@@ -431,7 +431,7 @@ fn a_key_has_one_fallback() {
 /// to be the same run as leaving it unset. This is what the source check above is protecting.
 #[test]
 fn a_flag_set_to_zero_is_the_same_run_as_unset() {
-    let dir = dir("rutrix-contradictions-flags");
+    let dir = dir("labeed-contradictions-flags");
     let plain = timed_out(&run(&dir, &[]));
     for key in ["HALLUC", "CONF", "ZEROS", "ROWPROBE", "GRADCHECK", "VOLUME", "LYAP", "TIEAVG", "ALLOCS"] {
         assert_eq!(plain, timed_out(&run(&dir, &[(key, "0")])), "`{key}=0` is not the same run as `{key}` unset");

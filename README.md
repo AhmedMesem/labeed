@@ -1,4 +1,4 @@
-# rutrix
+# labeed
 
 A model in the integers: two levels, the characters inside a word and the words between each other,
 and a count table mixed into its logits.
@@ -7,10 +7,10 @@ The model is `src/bin/hier.rs`: the encoder, the attention and the matrix, the s
 mixture, and the runs the log's numbers come from, with one tensor read as a 2D slice, a 3D
 contraction, a 4D composition and a 5D one. `src/lib.rs` is the crate root and holds its
 documentation and nothing else. The crate is the model work that used to live in `sigha-app/Sigha`
-as `crates/rutrix`, moved out with its history; the commits are the ones that touched that path,
+as `crates/labeed`, moved out with its history; the commits are the ones that touched that path,
 not a fresh copy.
 
-There is no build-time width: `build.rs` and `RUTRIX_D` are gone. The block reads its width from `D` (32 when
+There is no build-time width: `build.rs` and `LABEED_D` are gone. The block reads its width from `D` (32 when
 unset) and the counts path carries none, so nothing in the tree is fixed by a build script.
 
 The model's persistent state is a file the run names with `SAVE` and reads back with `LOAD`; the
@@ -35,7 +35,7 @@ cargo build
 cargo test
 ```
 
-The crate has no dependencies: `Cargo.lock` names `rutrix` and nothing else. The three checks a
+The crate has no dependencies: `Cargo.lock` names `labeed` and nothing else. The three checks a
 change has to keep true are `cargo build --all-targets --locked`, `cargo test --locked` and
 `cargo clippy --all-targets --locked -- -D warnings`, and `.github/workflows/verify.yml` runs them
 on every pull request and on main.
