@@ -1,5 +1,28 @@
 # Rutrix model line: the measurement log
 
+
+## 31 December 2026 — the structure law: what it measures, and why it does not enter J
+
+`beta = (mean cycle)^2 / N_eff` was read off the walk the model induces on its own states, at five corpus lengths and
+two window lengths. The result that decides its status: `N_eff` grows with the corpus (1.81x at k=4, 2.68x at k=6 over
+1.2 M to 9.07 M symbols) while the longest argmax cycle does not grow at all (31 -> 12 at k=4, 18 -> 18 at k=6). The
+cycle is a property of the map on a finite commutative field: there is no forgetting, so the walk closes on a short cycle
+whose length the map sets and the text does not.
+
+So **beta falls as the corpus grows** (0.0035 -> 0.00054 at k=4, 0.00023 -> 0.000055 at k=6), because its numerator is
+fixed and its denominator grows. **beta is a diagnostic and does not enter J.** A number that punishes the model for
+reading more data is not a capacity measure, and putting it in J would make the objective prefer ignorance. It is printed
+beside H and V in the report and nothing else.
+
+**Rule, and it has now happened twice in one night: a number that looks like a measurement but is a diagnostic.** The
+first was `sigma_phi_hat` in `specs/bodies.md`; the second is `beta`. Before any number enters J it has to answer one
+question - if the data grows, what does this number do? If the answer is that it falls, it is not a measure of the thing
+that grows with the data, and it belongs in the report and not in the objective.
+
+Two directions closed by the same measurement: **no new arm that increases the size of the state.** `N_eff` rose by
+1.8x and 2.7x and the deterministic dynamics stayed inside 12 to 19 states, so a larger state buys more distinct
+situations and no longer behaviour. The one arm still open is the context, because it changes the map itself rather than
+its size.
 **Two things a reader needs before the numbers below.** First, the model binary that produced every
 number in this log up to 31 December 2026 (`src/bin/rutrix.rs`, with `geom`, `eisen`, `omega`, `state`
 and `bpe` beside it) is deleted from the tree in the unification commit: those numbers are no longer
