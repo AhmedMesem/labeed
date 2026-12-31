@@ -68,7 +68,7 @@ knobs! {
     "KEYS_FILE" => "keys.bin", "KEYS_SAVE" => "0", "KEYS_CAP" => "5.0", "KEYS_MAX" => "0", "LOAD" => "",
     "MAXLEN" => "36", "UNKNOWN" => "1", "JEPA" => "0", "JEPA_DIST" => "", "JEPA_SHUFFLE" => "0", "LYAP" => "", "RESUME" => "", "VOLUME" => "", "JEPA_RATIO" => "0.10", "WR" => "0", "DESTINY_T" => "0.01", "PAIRS" => "", "PERTURB" => "", "PERTURB_IN" => "", "ROWPROBE" => "", "GIT_COMMIT" => "", "ALPHA" => "0.15", "QUANT" => "8", "QUANT_GRAN" => "",
     "ALPHABET_FILE" => "", "QUANT_SCOPE" => "", "RATE" => "3e-4", "SAVE" => "", "SAY" => "", "SEED" => "11", "SOLVE" => "",
-    "LOWRANK" => "", "PRUNE" => "", "BLOCK" => "16", "ALLOCS" => "", "HALLUC" => "", "CONF" => "", "ZEROS" => "", "BOOTS" => "0", "CALIB_CHARS" => "4000", "SOLVE_TARGET" => "", "SOLVE_WORDS" => "20000", "SCHED" => "", "SCHED_END" => "0.1", "TOTAL" => "0", "SPACEWORD" => "1", "SPAN" => "12", "PRICE_WORDS" => "0", "WEIGHTPRICE" => "", "LAYERS" => "1", "MIXSTEP" => "0.02", "ORDONLINE" => "0", "HALF" => "0", "ESCAPE" => "0", "EXCLMODE" => "0", "LIFTFILL" => "0", "STEPS" => "0", "TIE" => "0", "TIEAVG" => "",
+    "LOWRANK" => "", "PRUNE" => "", "BLOCK" => "16", "ALLOCS" => "", "HALLUC" => "", "CONF" => "", "ZEROS" => "", "BOOTS" => "0", "CALIB_CHARS" => "4000", "SOLVE_TARGET" => "", "SOLVE_WORDS" => "20000", "SCHED" => "", "SCHED_END" => "0.1", "TOTAL" => "0", "SPACEWORD" => "1", "SPAN" => "12", "PRICE_WORDS" => "0", "WEIGHTPRICE" => "", "WEIGHTWINDOW" => "0", "LAYERS" => "1", "MIXSTEP" => "0.02", "ORDONLINE" => "0", "HALF" => "0", "ESCAPE" => "0", "EXCLMODE" => "0", "LIFTFILL" => "0", "STEPS" => "0", "TIE" => "0", "TIEAVG" => "",
     "HEADOUT" => "", "TOPN" => "0", "TRAIN_CHARS" => "4000000", "TRAIN_OUT" => "", "WINDOW" => "8", "TEMPERATURE" => "1.2", "BLOCKS" => "0",
     "SHARE" => "0", "CONV" => "0", "GATE" => "0", "LEAK" => "0", "CALLS" => "0", "SENS" => "0", "HISTO" => "0", "SHAPE" => "0", "BATCH" => "1", "AGREE" => "0",
     "LAMORDERS" => "", "PRECISE" => "0", "MATP" => "61", "MATSPEC" => "2,4,1,0,3,2,1,-1,-1,1,-1,13,54,18,15", "MIX" => "0.8", "ORDERS" => "4", "SLOTSLOG" => "20", "CURVE" => "0", "MIXGATE" => "0", "MIXGATEWIN" => "1024", "MIXTABLE" => "", "MIXFORGET" => "0", "MIXRHO" => "0.999", "MIXU" => "0.2", "MIXONLINE" => "0", "MIXETA" => "0.2", "MIXALPHA" => "0.001",
@@ -3396,28 +3396,45 @@ fn price_weighted(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_le
     };
     let stream: Vec<usize> = words.iter().flat_map(|word| word.symbols.iter().cloned()).collect();
     count_logprobs(&stream, alphabet, &mix, &mut counter_rows, &mut state, false, true);
-    let mut bits = 0.0f64;
-    let mut counted = 0usize;
-    let (mut model_total, mut counter_total) = (0.0f64, 0.0f64);
-    for i in 0..model_rows.len().saturating_sub(1) {
+    let n = model_rows.len().saturating_sub(1);
+    // **Each predictor's own cost, position by position, before any mixing.** The mix never feeds back into either, so the
+    // two passes are the same number the one pass gave.
+    let mut model_cost = vec![0.0f64; n];
+    let mut counter_cost = vec![0.0f64; n];
+    for i in 0..n {
         let target = stream[i + 1];
         let row = &model_rows[i];
         let high = row.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
         let total: f64 = row.iter().map(|value| (value - high).exp()).sum();
-        let p_model = ((row[target] - high).exp()) / total;
-        let p_counter = counter_rows[i][target].exp();
-        // The weight from the two running sums, and only from them: neither includes this position.
+        model_cost[i] = -((((row[target] - high).exp()) / total).max(1e-300)).log2();
+        counter_cost[i] = -counter_rows[i][target].exp().max(1e-300).log2();
+    }
+    // **The weight, over the window the run names.** `WEIGHTWINDOW=0` is the whole prefix; anything else is the last `W`
+    // positions, which is the local description the cumulative sum could not see.
+    let window = number("WEIGHTWINDOW");
+    // **The sums as prefixes.** A window summed position by position is a product of the slice's length and the window's,
+    // which is hours; the prefix makes each window one subtraction.
+    let mut model_prefix = vec![0.0f64; n + 1];
+    let mut counter_prefix = vec![0.0f64; n + 1];
+    for i in 0..n {
+        model_prefix[i + 1] = model_prefix[i] + model_cost[i];
+        counter_prefix[i + 1] = counter_prefix[i] + counter_cost[i];
+    }
+    let mut bits = 0.0f64;
+    for i in 0..n {
+        let from = if window == 0 { 0 } else { i.saturating_sub(window) };
+        let model_total = model_prefix[i] - model_prefix[from];
+        let counter_total = counter_prefix[i] - counter_prefix[from];
         let (a, b) = (-model_total, -counter_total);
         let top = a.max(b);
         let (wm, wc) = ((a - top).exp(), (b - top).exp());
         let norm = wm + wc;
+        let p_model = 2f64.powf(-model_cost[i]);
+        let p_counter = 2f64.powf(-counter_cost[i]);
         let mixed = (wm / norm) * p_model + (wc / norm) * p_counter;
         bits -= mixed.max(1e-300).log2();
-        counted += 1;
-        model_total -= p_model.max(1e-300).log2();
-        counter_total -= p_counter.max(1e-300).log2();
     }
-    (bits, counted)
+    (bits, n)
 }
 
 fn price(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len: usize) -> (f64, usize) {
