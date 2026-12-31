@@ -157,7 +157,12 @@ verdict. Measured on lorenz and van der Pol: the verdict is `RW` in every cell o
 
 ## State of the run
 
-**The runner is not built.** The previous executor stopped at its limit, and the three-loop diagnosis (the sample grid,
-the energy measurement, the state layout) is recorded in the change that carries the systems code. **The next work is
-the runner built to this specification.** Nothing below the specification exists yet, and its absence is deliberate
-rather than an oversight.
+**The runner is built.** It is `src/bin/bodies.rs`, and the run it produces is the table at the top of that file: the
+four systems on the grid above, with `phi`, `resid_var`, `acf1`, `sigphi`, `J_C`, `J_RW`, the verdict, `lambda` and
+`bits/180` for each, and the window rows and energy drift below it. The previous executor stopped at its limit, and the
+three-loop diagnosis (the sample grid, the energy measurement, the state layout) is recorded in the change that carries
+the systems code; that diagnosis is what the runner was built against.
+
+The table is also where the one disagreement with the prediction above shows: the main window reads `RW` on lorenz, van
+der Pol and figure eight and **`C` on burrau**, and the window rows carry burrau `C` at 40..63.75 by 26.0 bits and at
+40..100 by 26.8. By this specification's own rule that is a result and not a confirmation.
