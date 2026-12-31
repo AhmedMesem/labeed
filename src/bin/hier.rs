@@ -1065,6 +1065,15 @@ fn span() -> usize {
 
 /// **The fields a product reads, and the row a product reads them by.** A field outside this list is never handed to
 /// `matvec`, so a byte form of it would be bytes nothing reads.
+/// **How many symbols a command that speaks says when `SAY` is not set.** Two hundred is the default the speaking
+/// commands share; `talk` shows a hundred and twenty, which is `TALK_SAY` and not a second default inside a parse.
+const SAY_DEFAULT: usize = 200;
+const TALK_SAY: usize = 120;
+
+/// **How much of the text `CUT` keeps when it is not set.** A percentage of the text, and the read clamps it to a hundred:
+/// above that a "cut" would be a text longer than the one it cuts.
+const CUT_DEFAULT: usize = 90;
+
 const PACKED_FIELDS: [usize; 13] = [0, 3, 4, 5, 6, 7, 8, 10, 12, 13, 14, 15, 16];
 
 /// The row length the product uses for a field, which is the width of the block it is read in and not always the width the
@@ -5135,7 +5144,10 @@ fn corpus_counts(symbols: &[char]) -> Counts {
 /// **The model says something.** The prompt comes from stdin and the walk from the file `SAVE` wrote, and the command says
 /// exactly what it was given before it speaks, so a sentence can be traced to the prompt and the seed that made it.
 fn talk() {
-    let say: usize = std::env::var("SAY").ok().and_then(|v| v.parse().ok()).unwrap_or(120);
+    // **A talk sample is short on purpose, and the number has a name.** `SAY`'s default is two hundred symbols for every
+    // command that speaks; `talk` shows a hundred and twenty, and the difference is this constant and not a second
+    // default hidden in a parse. The read goes through `knobs::number`, so a guard that scans the reads can see it.
+    let say: usize = labeed::knobs::number("SAY", TALK_SAY);
     let seed = number("SEED") as u64;
     let d = number("D");
     let max_len = number("MAXLEN");
@@ -5208,7 +5220,7 @@ const KEPT_CHARACTERS: usize = 2000;
 const KEPT_CONTEXT: usize = 400;
 
 fn agent() {
-    let say: usize = std::env::var("SAY").ok().and_then(|v| v.parse().ok()).unwrap_or(200);
+    let say: usize = labeed::knobs::number("SAY", SAY_DEFAULT);
     let seed = number("SEED") as u64;
     let d = number("D");
     let max_len = number("MAXLEN");
@@ -5537,7 +5549,7 @@ fn halluc() {
     let d = number("GROUND_D");
     let max_len = number("MAXLEN");
     let seed = number("SEED") as u64;
-    let count: usize = std::env::var("SAY").ok().and_then(|v| v.parse().ok()).unwrap_or(200);
+    let count: usize = labeed::knobs::number("SAY", SAY_DEFAULT);
     let alphabet = symbols.len();
     let prompts = ["the ", "in the ", "she said ", "and then ", "the world "];
     let code = |character: char| symbols.iter().position(|s| *s == character).unwrap_or(alphabet - 1);
@@ -5901,7 +5913,7 @@ fn destiny() {
     let d = number("GROUND_D");
     let max_len = number("MAXLEN");
     let seed = number("SEED") as u64;
-    let count: usize = std::env::var("SAY").ok().and_then(|v| v.parse().ok()).unwrap_or(200);
+    let count: usize = labeed::knobs::number("SAY", SAY_DEFAULT);
     let alphabet = symbols.len();
     let prompts = ["the ", "in the ", "she said ", "and then ", "the world "];
     let counts = corpus_counts(&symbols);
@@ -5967,7 +5979,7 @@ pub fn corpus() {
     let pairs_path = required("PAIRS");
     let train_out = required("TRAIN_OUT");
     let eval_out = required("EVAL_OUT");
-    let cut: usize = std::env::var("CUT").ok().and_then(|v| v.parse().ok()).unwrap_or(90).min(100);
+    let cut: usize = labeed::knobs::number("CUT", CUT_DEFAULT).min(100);
     let bytes = std::fs::read(&pairs_path).unwrap_or_else(|e| {
         eprintln!("{pairs_path}: {e}");
         std::process::exit(2);
