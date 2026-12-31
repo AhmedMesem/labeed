@@ -5875,6 +5875,61 @@ pub fn corpus() {
     );
 }
 
+/// **The depth the text can pay for, as a map and not a constant.** A wider `D` buys a better price and costs `8*delta V`
+/// bits a position, and which side wins is decided by how many positions there are: the equal point is `8*dV/dH`, and it
+/// was measured by the capacity lane on a held-out that is in no arm's training text. The boundaries are that
+/// measurement and they are written once, here, so a later reader who moves one moves it in one place: under 2,000,000
+/// positions 16 pays, 2 to 4 million 20, 4 to 17 million 26, and above 17 million 32. `40` is not in the map because no
+/// boundary was measured for it, and a number with no measurement behind it is a choice dressed as a rule.
+/// **The four boundaries are a measurement and not a choice**, so they are named as claims: the capacity lane
+/// priced a held-out that is in no arm's training text at each width and these are the points where `8·ΔV` stops
+/// paying for itself, `8·ΔV/ΔH` read at the measured `ΔH` and `ΔV`.
+#[allow(dead_code)]
+const CLAIMS: [&str; 5] = ["DEPTH_UNDER_2M", "DEPTH_UNDER_4M", "DEPTH_UNDER_17M", "DEPTH_ABOVE_17M", "DEPTH_MAP_FLOOR"];
+
+const DEPTH_UNDER_2M: usize = 16;
+const DEPTH_UNDER_4M: usize = 20;
+const DEPTH_UNDER_17M: usize = 26;
+const DEPTH_ABOVE_17M: usize = 32;
+
+fn d_of_n(n: usize) -> usize {
+    if n < 2_000_000 {
+        DEPTH_UNDER_2M
+    } else if n < 4_000_000 {
+        DEPTH_UNDER_4M
+    } else if n < 17_000_000 {
+        DEPTH_UNDER_17M
+    } else {
+        DEPTH_ABOVE_17M
+    }
+}
+
+/// **`D` named by the environment, or read off the text.** An explicit `D` is the run's and is never overridden, so a
+/// reference line that names it reads exactly what it named. Without one the depth follows the number of positions the
+/// run actually reads, because the width that pays on a million positions does not pay on twenty million: at 11,660,000
+/// the old default of 16 cost 0.1165 bits a position against 26, which is fifty times the seed's spread.
+/// **The shortest text the map was measured on.** Below it the map's first band is an extrapolation and not a
+/// measurement: at 1,180,000 positions the map's arithmetic reads 9 and the lane measured 16 against 6 by 0.087 bits a
+/// position, so both the map and the budget were wrong in the same direction at the low end. The number is the shortest
+/// text the capacity lane read, and it is here so that a run below it says so instead of choosing quietly.
+const DEPTH_MAP_FLOOR: usize = 1_000_000;
+
+fn depth_for(n: usize) -> usize {
+    if let Some(named) = std::env::var("D").ok().and_then(|value| value.parse::<usize>().ok()) {
+        return named;
+    }
+    let d = d_of_n(n);
+    // **A number outside the range it was measured on is an extrapolation, and it says so.** A run that reads fewer
+    // positions than the map was built from takes a width the lane never priced there; printing it means the choice is
+    // visible in the output and not only in this comment.
+    if n < DEPTH_MAP_FLOOR {
+        println!(
+            "DEPTH|N {n}|d {d}|the map was measured from {DEPTH_MAP_FLOOR} positions up, so this depth is an extrapolation and not a measurement|measured"
+        );
+    }
+    d
+}
+
 fn main() {
     let command = std::env::args().nth(1).unwrap_or_default();
     match command.as_str() {
@@ -5885,7 +5940,6 @@ fn main() {
         "destiny" => return destiny(),
         _ => {}
     }
-    let d = number("D");
     let max_len = number("MAXLEN");
     let steps = number("STEPS");
     // **A probe does not train.** `TOPN` cuts an attention row to its `n` largest weights, and which `n` those are is a
@@ -5913,6 +5967,9 @@ fn main() {
     let train_chars = number("TRAIN_CHARS");
     let eval_chars = number("EVAL_CHARS");
     let (train_text, mut symbols) = learning_slice(&corpus_path, train_chars);
+    // **The depth is read off the text that was actually loaded**, not off the knob and not off the file on disk: a
+    // run that names `D` keeps it, and a run that names none gets the width the positions it reads can pay for.
+    let d = depth_for(train_text.chars().count());
     let eval_text: String = std::fs::read_to_string(&eval_path).unwrap_or_else(|e| {
         eprintln!("{eval_path}: {e}");
         std::process::exit(2);
