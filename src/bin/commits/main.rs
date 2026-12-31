@@ -4,11 +4,14 @@
 //! pattern worked and whether the same reason holds here, and `DROPPED:` what of the old example did not come with it.
 //! A rule kept in a document is a rule nobody runs, so it is a command here and a step in `verify.yml`.
 //!
-//! **A path that exists is not an origin.** `ORIGIN:` is read as `<file>::<fn>`: the file has to be in the tree at that
-//! commit and the function's name has to be in the file, because a commit that names any file at all would pass a check
-//! of shape and not of quotation. `git cat-file -e <commit>:<path>` answers the first and `git show <commit>:<path>`
-//! the second. `ORIGIN: standard - <reference>` is the other legitimate form, for a pattern that is documented outside
-//! this tree: there is no function to find, so the reference only has to name itself.
+//! **A path that exists is not an origin.** `ORIGIN:` is read as `<file>::<fn>@<sha>`: the commit is part of the
+//! reference and not a decoration, because an origin that names a file and a function and no commit goes stale in
+//! silence - the rename of this tree moved ten of them onto a path that no commit ever held and nothing failed. The
+//! file has to be in the tree **at that sha** and the function's name has to be in the file there, so
+//! `git cat-file -e <sha>:<path>` answers the first and `git show <sha>:<path>` the second. An `ORIGIN:` that names a
+//! commit the repository does not have, or a file that commit does not have, is red: a reference to a file that was
+//! deleted is a reference to nothing. `ORIGIN: standard - <reference>` is the other legitimate form, for a pattern
+//! documented outside this tree: there is no function and no commit to find, so the reference only names itself.
 //!
 //! The walk is `rev-list --no-merges` over `RANGE`, `main..HEAD` when nothing says otherwise: GitHub writes a merge
 //! commit's body and it carries no work of its own, so the protocol is about the commits that changed the tree.
@@ -30,13 +33,25 @@ pub fn run() {
         return;
     }
     let mut failed = 0;
+    let mut checked = 0;
+    let mut unresolved = 0;
     for sha in &commits {
         let body = git(&["log", "-1", "--format=%B", sha]).unwrap_or_default();
-        let exists = |path: &str| git(&["cat-file", "-e", &format!("{sha}:{path}")]).is_some();
-        let holds = |path: &str, name: &str| {
-            git(&["show", &format!("{sha}:{path}")]).is_some_and(|text| text.contains(name))
+        // **The commit the reference names, not the commit that carries the line.** The question is whether the
+        // origin existed where it says it did; asking the commit under test would make every reference true by
+        // accident, which is the fault the rename found.
+        let rev = |named: &str| git(&["rev-parse", "--verify", &format!("{named}^{{commit}}")]).is_some();
+        let exists = |named: &str, path: &str| git(&["cat-file", "-e", &format!("{named}:{path}")]).is_some();
+        let holds = |named: &str, path: &str, name: &str| {
+            git(&["show", &format!("{named}:{path}")]).is_some_and(|text| text.contains(name))
         };
-        let missing = missing(&body, &exists, &holds);
+        let missing = missing(&body, &rev, &exists, &holds);
+        // A `standard` reference is counted too: it is a reference the run read, and a guard that does not say how
+        // many it read is a guard nobody knows is running.
+        checked += 1;
+        if missing.iter().any(|line| line.starts_with("ORIGIN:")) {
+            unresolved += 1;
+        }
         if missing.is_empty() {
             continue;
         }
@@ -45,6 +60,9 @@ pub fn run() {
         let subject = git(&["log", "-1", "--format=%s", sha]).unwrap_or_default();
         println!("{short} {} -> {}", subject.trim(), missing.join("; "));
     }
+    println!(
+        "ORIGIN|refs {checked}|resolved at the commit they name|{unresolved} not resolved|measured"
+    );
     println!(
         "PROTOCOL|range {range}|{} commits|{failed} missing a line",
         commits.len()
@@ -57,7 +75,12 @@ pub fn run() {
 /// **What a commit body is missing.** The three labels are read off the body's own lines; `ORIGIN:` is read as
 /// `<file>::<fn>` and handed to `exists` and `holds`, so the command asks git and a test asks closures with no
 /// repository behind them.
-fn missing(body: &str, exists: &dyn Fn(&str) -> bool, holds: &dyn Fn(&str, &str) -> bool) -> Vec<String> {
+fn missing(
+    body: &str,
+    rev: &dyn Fn(&str) -> bool,
+    exists: &dyn Fn(&str, &str) -> bool,
+    holds: &dyn Fn(&str, &str, &str) -> bool,
+) -> Vec<String> {
     let mut missing: Vec<String> = Vec::new();
     let field = |label: &str| -> Option<String> {
         body.lines()
@@ -87,15 +110,32 @@ fn missing(body: &str, exists: &dyn Fn(&str) -> bool, holds: &dyn Fn(&str, &str)
                     )),
                     Some((path, rest)) => {
                         let path = clean(path);
-                        let name = clean(rest.split_whitespace().next().unwrap_or(""));
-                        if !exists(&path) {
-                            missing.push(format!("ORIGIN: (the file {path} is not in this tree at this commit)"));
-                        } else if name.is_empty() {
+                        let tail = rest.split_whitespace().next().unwrap_or("");
+                        // The commit is read off the function token and not off the line, for the same reason the
+                        // `::` is: an `ORIGIN:` that goes on to mention an `@` in its description is talking about
+                        // the pattern, not naming a commit.
+                        let (name, at) = match tail.rsplit_once('@') {
+                            Some((name, at)) => (clean(name), Some(clean(at))),
+                            None => (clean(tail), None),
+                        };
+                        if name.is_empty() {
                             missing.push(format!("ORIGIN: (the file {path} is there and no function is named)"));
-                        } else if !holds(&path, &name) {
-                            missing.push(format!(
-                                "ORIGIN: (the file {path} is there and `{name}` is not in it)"
-                            ));
+                            return missing;
+                        }
+                        match at {
+                            None => missing.push(format!(
+                                "ORIGIN: ({path}::{name} names no `@<sha>`, so nothing says where it came from)"
+                            )),
+                            Some(at) if !rev(&at) => missing.push(format!(
+                                "ORIGIN: ({path}::{name}@{at} - the repository has no commit {at})"
+                            )),
+                            Some(at) if !exists(&at, &path) => missing.push(format!(
+                                "ORIGIN: (the file {path} is not in this tree at {at})"
+                            )),
+                            Some(at) if !holds(&at, &path, &name) => missing.push(format!(
+                                "ORIGIN: (the file {path} is there at {at} and `{name}` is not in it)"
+                            )),
+                            Some(_) => {}
                         }
                     }
                 }
@@ -152,7 +192,7 @@ mod tests {
     const FULL: &str = "\
 the subject
 
-ORIGIN: `src/bin/rutrix.rs`::main - the subcommand dispatch this command is written like
+ORIGIN: `src/bin/rutrix.rs`::main@88cea42 - the subcommand dispatch this command is written like
 REASON: the dispatch is one match and every arm calls a `run`, so a new command costs one arm
 DROPPED: the model commands read a corpus from the environment; this one reads only the repository
 ";
@@ -165,47 +205,55 @@ DROPPED: the model commands read a corpus from the environment; this one reads o
         false
     }
 
-    fn holds_everything(_: &str, _: &str) -> bool {
+    fn file_everywhere(_: &str, _: &str) -> bool {
         true
     }
 
-    fn holds_nothing(_: &str, _: &str) -> bool {
+    fn file_nowhere(_: &str, _: &str) -> bool {
         false
     }
 
-    fn file_but_no_function(_: &str, _: &str) -> bool {
+    fn holds_everything(_: &str, _: &str, _: &str) -> bool {
+        true
+    }
+
+    fn holds_nothing(_: &str, _: &str, _: &str) -> bool {
+        false
+    }
+
+    fn file_but_no_function(_: &str, _: &str, _: &str) -> bool {
         false
     }
 
     #[test]
     fn a_body_with_the_three_lines_has_nothing_missing() {
-        assert!(missing(FULL, &everything, &holds_everything).is_empty(), "{:?}", missing(FULL, &everything, &holds_everything));
+        assert!(missing(FULL, &everything, &file_everywhere, &holds_everything).is_empty(), "{:?}", missing(FULL, &everything, &file_everywhere, &holds_everything));
     }
 
     #[test]
     fn a_body_without_the_dropped_line_is_missing_it() {
         let body = FULL.replace("DROPPED:", "NOTE:");
-        let said = missing(&body, &everything, &holds_everything);
+        let said = missing(&body, &everything, &file_everywhere, &holds_everything);
         assert_eq!(said, vec!["DROPPED: (no line)".to_string()], "{said:?}");
     }
 
     #[test]
     fn a_label_with_nothing_after_it_is_missing_its_value() {
         let body = FULL.replace("REASON: the dispatch", "REASON:  \nthe dispatch");
-        let said = missing(&body, &everything, &holds_everything);
+        let said = missing(&body, &everything, &file_everywhere, &holds_everything);
         assert_eq!(said, vec!["REASON: (empty)".to_string()], "{said:?}");
     }
 
     #[test]
     fn a_file_that_is_not_in_the_tree_fails_and_the_token_is_named() {
-        let said = missing(FULL, &nothing, &holds_everything);
+        let said = missing(FULL, &everything, &file_nowhere, &holds_everything);
         assert_eq!(said.len(), 1, "{said:?}");
         assert!(said[0].contains("src/bin/rutrix.rs") && said[0].contains("not in this tree"), "{said:?}");
     }
 
     #[test]
     fn a_file_that_is_there_without_the_function_in_it_fails() {
-        let said = missing(FULL, &everything, &file_but_no_function);
+        let said = missing(FULL, &everything, &file_everywhere, &file_but_no_function);
         assert_eq!(said.len(), 1, "{said:?}");
         assert!(said[0].contains("`main` is not in it"), "{said:?}");
     }
@@ -213,25 +261,25 @@ DROPPED: the model commands read a corpus from the environment; this one reads o
     #[test]
     fn a_backticked_path_with_a_comma_after_it_is_read_as_the_path() {
         let body = FULL.replace(
-            "ORIGIN: `src/bin/rutrix.rs`::main - the subcommand dispatch this command is written like",
-            "ORIGIN: `src/bin/rutrix.rs`::main, and the coverage command is written the same way",
+            "ORIGIN: `src/bin/rutrix.rs`::main@88cea42 - the subcommand dispatch this command is written like",
+            "ORIGIN: `src/bin/rutrix.rs`::main@88cea42, and the coverage command is written the same way",
         );
-        assert!(missing(&body, &everything, &holds_everything).is_empty(), "{:?}", missing(&body, &everything, &holds_everything));
+        assert!(missing(&body, &everything, &file_everywhere, &holds_everything).is_empty(), "{:?}", missing(&body, &everything, &file_everywhere, &holds_everything));
     }
 
     #[test]
     fn only_the_first_of_several_paths_is_read() {
         let body = FULL.replace(
-            "ORIGIN: `src/bin/rutrix.rs`::main - the subcommand dispatch this command is written like",
-            "ORIGIN: src/bin/rutrix.rs::main, src/bin/nowhere.rs::gone - the dispatch",
+            "ORIGIN: `src/bin/rutrix.rs`::main@88cea42 - the subcommand dispatch this command is written like",
+            "ORIGIN: src/bin/rutrix.rs::main@88cea42, src/bin/nowhere.rs::gone - the dispatch",
         );
-        assert!(missing(&body, &everything, &holds_everything).is_empty(), "{:?}", missing(&body, &everything, &holds_everything));
+        assert!(missing(&body, &everything, &file_everywhere, &holds_everything).is_empty(), "{:?}", missing(&body, &everything, &file_everywhere, &holds_everything));
     }
 
     #[test]
     fn a_path_with_no_function_named_fails() {
-        let body = FULL.replace("ORIGIN: `src/bin/rutrix.rs`::main - the", "ORIGIN: src/bin/rutrix.rs - the");
-        let said = missing(&body, &everything, &holds_everything);
+        let body = FULL.replace("ORIGIN: `src/bin/rutrix.rs`::main@88cea42 - the", "ORIGIN: src/bin/rutrix.rs@88cea42 - the");
+        let said = missing(&body, &everything, &file_everywhere, &holds_everything);
         assert_eq!(said.len(), 1, "{said:?}");
         assert!(said[0].contains("no `::<fn>`"), "{said:?}");
     }
@@ -239,13 +287,13 @@ DROPPED: the model commands read a corpus from the environment; this one reads o
     #[test]
     fn a_standard_origin_names_the_reference_it_is() {
         let body = FULL.replace(
-            "ORIGIN: `src/bin/rutrix.rs`::main - the subcommand dispatch this command is written like",
+            "ORIGIN: `src/bin/rutrix.rs`::main@88cea42 - the subcommand dispatch this command is written like",
             "ORIGIN: standard - the Rust API guidelines on error messages, C-GOOD-ERR",
         );
-        assert!(missing(&body, &nothing, &holds_nothing).is_empty(), "{:?}", missing(&body, &nothing, &holds_nothing));
+        assert!(missing(&body, &everything, &file_nowhere, &holds_nothing).is_empty(), "{:?}", missing(&body, &everything, &file_nowhere, &holds_nothing));
         let unnamed = body.replace("standard - the Rust API guidelines on error messages, C-GOOD-ERR", "standard");
         assert_eq!(
-            missing(&unnamed, &nothing, &holds_nothing),
+            missing(&unnamed, &everything, &file_nowhere, &holds_nothing),
             vec!["ORIGIN: (says standard and does not name the reference)".to_string()]
         );
     }
@@ -253,12 +301,27 @@ DROPPED: the model commands read a corpus from the environment; this one reads o
     #[test]
     fn the_token_reported_is_the_path_after_the_quotes_and_the_possessive() {
         let body = FULL.replace(
-            "ORIGIN: `src/bin/rutrix.rs`::main - the subcommand dispatch this command is written like",
+            "ORIGIN: `src/bin/rutrix.rs`::main@88cea42 - the subcommand dispatch this command is written like",
             "ORIGIN: `src/bin/nowhere.rs`'s counts path, which the dispatch is written like",
         );
-        let said = missing(&body, &nothing, &holds_nothing);
+        let said = missing(&body, &everything, &file_nowhere, &holds_nothing);
         assert_eq!(said.len(), 1, "{said:?}");
         assert!(said[0].starts_with("ORIGIN: (src/bin/nowhere.rs names a file"), "{said:?}");
+    }
+
+    #[test]
+    fn a_reference_with_no_commit_is_missing_it() {
+        let body = FULL.replace("`src/bin/rutrix.rs`::main@88cea42 - the", "`src/bin/rutrix.rs`::main - the");
+        let said = missing(&body, &everything, &file_everywhere, &holds_everything);
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].contains("names no `@<sha>`"), "{said:?}");
+    }
+
+    #[test]
+    fn a_commit_the_repository_does_not_have_is_red() {
+        let said = missing(FULL, &nothing, &file_everywhere, &holds_everything);
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].contains("has no commit 88cea42"), "{said:?}");
     }
 
     #[test]
@@ -266,6 +329,7 @@ DROPPED: the model commands read a corpus from the environment; this one reads o
         let said = missing(
             "Merge pull request #7 from AhmedMesem/lane/x\n\nthe title of the pull request\n",
             &everything,
+            &file_everywhere,
             &holds_everything,
         );
         assert_eq!(said.len(), 3, "{said:?}");
