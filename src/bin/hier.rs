@@ -68,7 +68,7 @@ knobs! {
     "KEYS_FILE" => "keys.bin", "KEYS_SAVE" => "0", "KEYS_CAP" => "5.0", "KEYS_MAX" => "0", "LOAD" => "",
     "MAXLEN" => "36", "UNKNOWN" => "1", "JEPA" => "0", "JEPA_DIST" => "", "JEPA_SHUFFLE" => "0", "LYAP" => "", "RESUME" => "", "VOLUME" => "", "JEPA_RATIO" => "0.10", "WR" => "0", "DESTINY_T" => "0.01", "PAIRS" => "", "PERTURB" => "", "PERTURB_IN" => "", "ROWPROBE" => "", "GIT_COMMIT" => "", "ALPHA" => "0.15", "QUANT" => "8", "QUANT_GRAN" => "",
     "ALPHABET_FILE" => "", "QUANT_SCOPE" => "", "RATE" => "3e-4", "SAVE" => "", "SAY" => "", "SEED" => "11", "SOLVE" => "",
-    "LOWRANK" => "", "PRUNE" => "", "BLOCK" => "16", "ALLOCS" => "", "HALLUC" => "", "CONF" => "", "ZEROS" => "", "BOOTS" => "0", "CALIB_CHARS" => "4000", "SOLVE_TARGET" => "", "SOLVE_WORDS" => "20000", "SCHED" => "", "SCHED_END" => "0.1", "TOTAL" => "0", "SPACEWORD" => "1", "SPAN" => "12", "LAYERS" => "1", "MIXSTEP" => "0.02", "ORDONLINE" => "0", "HALF" => "0", "ESCAPE" => "0", "EXCLMODE" => "0", "LIFTFILL" => "0", "STEPS" => "0", "TIE" => "0", "TIEAVG" => "",
+    "LOWRANK" => "", "PRUNE" => "", "BLOCK" => "16", "ALLOCS" => "", "HALLUC" => "", "CONF" => "", "ZEROS" => "", "BOOTS" => "0", "CALIB_CHARS" => "4000", "SOLVE_TARGET" => "", "SOLVE_WORDS" => "20000", "SCHED" => "", "SCHED_END" => "0.1", "TOTAL" => "0", "SPACEWORD" => "1", "SPAN" => "12", "PRICE_WORDS" => "0", "LAYERS" => "1", "MIXSTEP" => "0.02", "ORDONLINE" => "0", "HALF" => "0", "ESCAPE" => "0", "EXCLMODE" => "0", "LIFTFILL" => "0", "STEPS" => "0", "TIE" => "0", "TIEAVG" => "",
     "HEADOUT" => "", "TOPN" => "0", "TRAIN_CHARS" => "4000000", "TRAIN_OUT" => "", "WINDOW" => "8", "TEMPERATURE" => "1.2", "BLOCKS" => "0",
     "SHARE" => "0", "CONV" => "0", "GATE" => "0", "LEAK" => "0", "CALLS" => "0", "SENS" => "0", "HISTO" => "0", "SHAPE" => "0", "BATCH" => "1", "AGREE" => "0",
     "LAMORDERS" => "", "PRECISE" => "0", "MATP" => "61", "MATSPEC" => "2,4,1,0,3,2,1,-1,-1,1,-1,13,54,18,15", "MIX" => "0.8", "ORDERS" => "4", "SLOTSLOG" => "20", "CURVE" => "0", "MIXGATE" => "0", "MIXGATEWIN" => "1024", "MIXTABLE" => "", "MIXFORGET" => "0", "MIXRHO" => "0.999", "MIXU" => "0.2", "MIXONLINE" => "0", "MIXETA" => "0.2", "MIXALPHA" => "0.001",
@@ -3263,22 +3263,60 @@ fn price_and_grads(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_l
 /// The price of the stream at the weights as they stand: the bits the model spends on each next symbol. The backward pass
 /// is the next step and is not written here yet, so this file prices a forward pass and nothing else - a run of it says the
 /// shape of the two levels and the price they read before any training.
-fn price(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len: usize) -> (f64, usize) {
-    let (logits, _) = forward(w, words, d, alphabet, max_len);
-    let flat: Vec<usize> = words.iter().flat_map(|word| word.symbols.iter().cloned()).collect();
-    let mut bits = 0.0f64;
-    let mut counted = 0usize;
-    for i in 0..logits.len().saturating_sub(1) {
-        let target = flat[i + 1];
-        let row = &logits[i];
-        let high = row.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
-        let total: f64 = row.iter().map(|v| (v - high).exp()).sum();
-        bits -= (((row[target] - high).exp()) / total).log2();
-        counted += 1;
+/// **One slice, walked in windows.** `forward` materializes a `Vec<f64>` for every position of the slice - the logits and
+/// the hidden rows - so pricing a slice cost about 1.3 KB a position: 1,176,000 positions were 1.6 GB while the model
+/// itself is 7 KB. The walk below prices `PRICE_WORDS` words at a time and carries an overlap of `span()` words, the window
+/// the word level reads, so every kept position sees the context it saw when the whole slice was one call. A run with the
+/// channel on (`LAMBDA > 0`) keeps the single call: the channel is a recurrence over the whole prefix and a window cuts it.
+/// The callback gets the window's logits, its symbols, how many leading positions the overlap owns, and the global index of
+/// the window's first position, so every reader below builds the same numbers the single call gave.
+fn walk_positions<F>(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len: usize, mut f: F)
+where
+    F: FnMut(&[Vec<f64>], &[usize], usize, usize),
+{
+    let chunk = number("PRICE_WORDS");
+    if chunk == 0 || words.len() <= chunk || real("LAMBDA") > 0.0 {
+        let (logits, _) = forward(w, words, d, alphabet, max_len);
+        let flat: Vec<usize> = words.iter().flat_map(|word| word.symbols.iter().cloned()).collect();
+        f(&logits, &flat, 0, 0);
+        return;
     }
-    (bits, counted)
+    let overlap = span().max(number("ORDERS") + 1);
+    let mut at = 0usize;
+    let mut base = 0usize;
+    while at < words.len() {
+        let from = at.saturating_sub(overlap);
+        let end = (at + chunk).min(words.len());
+        let slice = &words[from..end];
+        let (logits, _) = forward(w, slice, d, alphabet, max_len);
+        let flat: Vec<usize> = slice.iter().flat_map(|word| word.symbols.iter().cloned()).collect();
+        let skip: usize = slice[..at - from].iter().map(|word| word.symbols.len()).sum();
+        f(&logits, &flat, skip, base);
+        base += flat.len();
+        at = end;
+    }
 }
 
+/// **The bits one position costs**, the same arithmetic every reader below used: the row's softmax at the target symbol.
+fn position_cost(row: &[f64], target: usize) -> f64 {
+    let high = row.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+    let total: f64 = row.iter().map(|value| (value - high).exp()).sum();
+    -(((row[target] - high).exp()) / total).log2()
+}
+
+fn price(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len: usize) -> (f64, usize) {
+    let mut bits = 0.0f64;
+    let mut counted = 0usize;
+    walk_positions(w, words, d, alphabet, max_len, |logits, flat, skip, _| {
+        // Position `i` prices the symbol `flat[i + 1]`, so a position is kept when the symbol it prices is inside the
+        // words this window owns - the first kept word included, whose prediction reads the overlap before it.
+        for i in skip.saturating_sub(1)..logits.len().saturating_sub(1) {
+            bits += position_cost(&logits[i], flat[i + 1]);
+            counted += 1;
+        }
+    });
+    (bits, counted)
+}
 
 /// **The price with its spread.** A single number cannot say whether it came from one measurement or from many, so this
 /// carries the mean and the standard deviation over the positions it read and the count of them: a line that prints them
@@ -3906,21 +3944,17 @@ fn key_layer(train: &[usize], eval: &[usize], orders: usize, alphabet: usize, co
 }
 
 fn price_stats(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len: usize, _chars: &[char]) -> (f64, usize, f64, f64) {
-    let (logits, _) = forward(w, words, d, alphabet, max_len);
-    let flat: Vec<usize> = words.iter().flat_map(|word| word.symbols.iter().cloned()).collect();
     let mut bits = 0.0f64;
     let mut squares = 0.0f64;
     let mut counted = 0usize;
-    for i in 0..logits.len().saturating_sub(1) {
-        let target = flat[i + 1];
-        let row = &logits[i];
-        let high = row.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
-        let total: f64 = row.iter().map(|v| (v - high).exp()).sum();
-        let at = -(((row[target] - high).exp()) / total).log2();
-        bits += at;
-        squares += at * at;
-        counted += 1;
-    }
+    walk_positions(w, words, d, alphabet, max_len, |logits, flat, skip, _| {
+        for i in skip.saturating_sub(1)..logits.len().saturating_sub(1) {
+            let at = position_cost(&logits[i], flat[i + 1]);
+            bits += at;
+            squares += at * at;
+            counted += 1;
+        }
+    });
     let n = counted.max(1) as f64;
     let mean = bits / n;
     let spread = (squares / n - mean * mean).max(0.0).sqrt();
@@ -6489,7 +6523,7 @@ fn main() {
         let agrees = (j_store - (mean * counted as f64 + store_term)).abs() < 1e-6;
         let counts = agrees && v_bytes > 0;
         let j_line = format!(
-            "J|H {h_text}|N {counted}|k {live}|log2N {log2n:.4}|V {v_bytes} bytes|V bits {full_store}|V packed {} bytes|8V {store_term:.1} bits|cap {capacity:.1} bits|J {j_bits:.1} bits|J per position {:.6}|J store {j_store:.1} bits|J store per position {:.6}|J delta {:.1} bits|L {:.1} bits|J equals L {}|V nonzero {}|equality counts {}|J formula H*N+(k/2)*log2N|measured",
+            "J|H {h_text}|N {counted}|alphabet {alphabet}|k {live}|log2N {log2n:.4}|V {v_bytes} bytes|V bits {full_store}|V packed {} bytes|8V {store_term:.1} bits|cap {capacity:.1} bits|J {j_bits:.1} bits|J per position {:.6}|J store {j_store:.1} bits|J store per position {:.6}|J delta {:.1} bits|L {:.1} bits|J equals L {}|V nonzero {}|equality counts {}|J formula H*N+(k/2)*log2N|measured",
             store.div_ceil(8),
             j_bits / counted.max(1) as f64,
             j_store / counted.max(1) as f64,
