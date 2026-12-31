@@ -65,7 +65,7 @@ knobs! {
     "FOLD" => "0", "EVAL_CHARS" => "20000", "EVAL_OUT" => "", "FF" => "128", "FFSTAT" => "0", "GRADCHECK" => "", "GROUND_D" => "20", "LAMBDA" => "0.0", "K" => "1", "PROFILE" => "0", "DIAG" => "0", "CLIP" => "0", "WARMUP" => "0", "DECAY" => "0.01", "RELBIAS" => "0", "CYCLE" => "0", "CYCLE_STARTS" => "1000", "CYCLE_SEED" => "0", "COUNTDUMP" => "", "PRICE_DUMP" => "", "ENTRY_BITS" => "26.0",
     // **The key layer.** `KEYS_FILE` is where the store lives, `KEYS_SAVE` writes it back, and `KEYS_CAP` is the share of
     // the model's store the keys are allowed - a declared number, printed with `cap declared not measured` beside it.
-    "KEYS_FILE" => "keys.bin", "KEYS_SAVE" => "0", "KEYS_CAP" => "5.0", "KEYS_MAX" => "0", "KEYS_SPAN" => "3", "KEYS_M" => "2", "KEYS_APPLY" => "0", "KEYS_SPLIT" => "0", "EVAL_CHUNK" => "0", "EVAL_WARM" => "8", "LOAD" => "",
+    "KEYS_FILE" => "keys.bin", "KEYS_SAVE" => "0", "KEYS_CAP" => "5.0", "KEYS_MAX" => "0", "KEYS_SPAN" => "3", "KEYS_M" => "2", "KEYS_APPLY" => "0", "KEYS_SPLIT" => "0", "EVAL_CHUNK" => "0", "EVAL_WARM" => "8", "KEYS_DUMP" => "", "CAL_DUMP" => "", "LOAD" => "",
     "MAXLEN" => "36", "UNKNOWN" => "1", "JEPA" => "0", "JEPA_DIST" => "", "JEPA_SHUFFLE" => "0", "LYAP" => "", "RESUME" => "", "VOLUME" => "", "JEPA_RATIO" => "0.10", "WR" => "0", "DESTINY_T" => "0.01", "PAIRS" => "", "PERTURB" => "", "PERTURB_IN" => "", "ROWPROBE" => "", "GIT_COMMIT" => "", "ALPHA" => "0.15", "QUANT" => "8", "QUANT_GRAN" => "",
     "ALPHABET_FILE" => "", "QUANT_SCOPE" => "", "RATE" => "3e-4", "SAVE" => "", "SAY" => "", "SEED" => "11", "SOLVE" => "",
     "LOWRANK" => "", "PRUNE" => "", "BLOCK" => "16", "ALLOCS" => "", "HALLUC" => "", "CONF" => "", "ZEROS" => "", "BOOTS" => "0", "CALIB_CHARS" => "4000", "SOLVE_TARGET" => "", "SOLVE_WORDS" => "20000", "SCHED" => "", "SCHED_END" => "0.1", "TOTAL" => "0", "SPACEWORD" => "1", "SPAN" => "12", "PRICE_WORDS" => "0", "WEIGHTPRICE" => "", "WEIGHTWINDOW" => "0", "LAMBDAWORD" => "0", "LAMBDANORM" => "0", "FROZENCOUNTER" => "0", "COUNTCUT" => "0", "LAYERS" => "1", "MIXSTEP" => "0.02", "ORDONLINE" => "0", "HALF" => "0", "ESCAPE" => "0", "EXCLMODE" => "0", "STEPS" => "0", "TIE" => "0", "TIEAVG" => "",
@@ -3885,7 +3885,7 @@ fn key_layer(train: &[usize], eval: &[usize], orders: usize, alphabet: usize, co
         if hist.len() == orders {
             let context = state_key(&hist, orders, alphabet);
             *rows.entry(context).or_default().entry(symbol).or_insert(0) += 1;
-            *totals.entry(context).or_default() += 1;
+            *totals.entry(context).or_insert(0) += 1;
         }
         hist.push(symbol);
         if hist.len() > orders {
@@ -4222,6 +4222,11 @@ fn price_with_keys(
     let mut counted = 0usize;
     let mut covered = 0usize;
     let mut firings = 0usize;
+    // **Which positions a key took, when asked.** A total says how many bits the layer saved and not where they came
+    // from, and where they came from is a question about the text: a position whose context was seen once and one whose
+    // context was seen a thousand times are both a position here. Off unless a path is given, like `PRICE_DUMP`.
+    let dump_path = labeed::knobs::path_of("KEYS_DUMP", "");
+    let mut dumped: Vec<usize> = Vec::new();
     // **The same slices as the price, for the same reason.** `EVAL_CHUNK` words a slice with `EVAL_WARM` words walked in
     // front of it, so a text too big to hold is read a slice at a time and the bits still sum.
     let chunk = labeed::knobs::number("EVAL_CHUNK", 0);
@@ -4240,11 +4245,11 @@ fn price_with_keys(
         }
     }
     for &(first, end, warm_positions) in &slices {
-    walk_positions(w, &words[first..end], d, alphabet, max_len, |logits, flat, skip, _| {
+    walk_positions(w, &words[first..end], d, alphabet, max_len, |logits, flat, skip, base| {
         let mut t = skip.max(orders).max(1) + warm_positions;
         while t < flat.len() {
             let mut consumed = 1usize;
-            if t + orders <= flat.len() {
+            if t >= orders && t + orders <= flat.len() {
                 let context = state_key(&flat[t - orders..t], orders, alphabet);
                 if let Some(candidates) = keys.get(&context) {
                     for &(packed, length) in candidates {
@@ -4269,6 +4274,15 @@ fn price_with_keys(
                             consumed = length;
                             covered += length;
                             firings += 1;
+                            if !dump_path.is_empty() {
+                                // **The price's index, not this walk's.** `t` counts symbols inside the slice; `PRICE_DUMP`
+                                // writes `base + i`, a position in the whole text. The two were written in two spaces and a
+                                // table built across them was off by more than the slice's start: the covered positions'
+                                // mean cost read 1.89 bits where the total says 9.22.
+                                for j in 0..length {
+                                    dumped.push(base + t + j);
+                                }
+                            }
                             break;
                         }
                     }
@@ -4284,6 +4298,12 @@ fn price_with_keys(
             t += consumed;
         }
     });
+    }
+    // **Only the walk that had keys writes.** The same function is called a second time with an empty map to price the
+    // text without the layer, and that call has nothing covered: writing there emptied the file the first call wrote.
+    if !dump_path.is_empty() && !dumped.is_empty() {
+        let text: String = dumped.iter().map(|at| format!("{at}\n")).collect();
+        let _ = std::fs::write(&dump_path, text);
     }
     (bits, counted, covered, firings)
 }
@@ -4304,6 +4324,11 @@ fn price_stats(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len: 
     // that cannot be carried across a slice boundary, and it decays by `LAMBDA` a position.
     let chunk = labeed::knobs::number("EVAL_CHUNK", 0);
     let warm = labeed::knobs::number("EVAL_WARM", 8);
+    // **The row's own top, when asked.** A price says what the symbol that came cost and not whether the model put its
+    // mass there: a position priced at five bits can be a symbol the model ranked first in a flat row or one it ranked
+    // tenth, and the two want different fixes. `CAL_DUMP` writes `index top hit`, off unless a path is given.
+    let cal_path = labeed::knobs::path_of("CAL_DUMP", "");
+    let mut cal: Vec<(usize, f64, u8)> = Vec::new();
     if chunk == 0 {
         walk_positions(w, words, d, alphabet, max_len, |logits, flat, skip, _| {
             for i in skip.saturating_sub(1)..logits.len().saturating_sub(1) {
@@ -4311,6 +4336,17 @@ fn price_stats(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len: 
                 bits += at;
                 squares += at * at;
                 counted += 1;
+                if !cal_path.is_empty() {
+                    let row = &logits[i];
+                    let mut best = 0usize;
+                    for (a, value) in row.iter().enumerate() {
+                        if *value > row[best] {
+                            best = a;
+                        }
+                    }
+                    let top = 1.0 / row.iter().map(|v| (v - row[best]).exp()).sum::<f64>();
+                    cal.push((i, top, u8::from(best == flat[i + 1])));
+                }
             }
         });
     } else {
@@ -4330,6 +4366,10 @@ fn price_stats(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len: 
             });
             start = end;
         }
+    }
+    if !cal_path.is_empty() && !cal.is_empty() {
+        let text: String = cal.iter().map(|(at, top, hit)| format!("{at} {top:.9} {hit}\n")).collect();
+        let _ = std::fs::write(&cal_path, text);
     }
     let n = counted.max(1) as f64;
     let mean = bits / n;
