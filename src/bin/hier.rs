@@ -672,8 +672,14 @@ impl Weights {
         let taps = number("CONV");
         let gated = number("GATE") > 0;
         let shared = share();
+        // **A table the input never reads is not carried.** `INPUT=point` and `INPUT=quad` build a row from `lift` and the
+        // place alone (`row_of`), so `embed` and `pos` are cells nothing in the forward reads. Sized to zero here, `k`
+        // counts what the walk reads instead of a table it cannot use, and the store stops carrying the 800 cells. Every
+        // other input sizes the two exactly as it did, so a run on the learned table writes the same file and prices the
+        // same numbers.
+        let geometric = geometric_input();
         Weights {
-            embed: Field::new(vec![0.0; alphabet * d]),
+            embed: Field::new(vec![0.0; if geometric { 0 } else { alphabet * d }]),
             lift: Field::new(vec![0.0; d * 4]),
             turned: false,
             quad: false,
@@ -682,7 +688,7 @@ impl Weights {
             code_place: false,
             code5: false,
             bound: 0,
-            pos: Field::new(vec![0.0; max_len * d]),
+            pos: Field::new(vec![0.0; if geometric { 0 } else { max_len * d }]),
             wq1: Field::new(vec![0.0; d * d]),
             wk1: Field::new(vec![0.0; d * d]),
             wv1: Field::new(vec![0.0; d * d]),
@@ -4865,6 +4871,14 @@ fn set_input(w: &mut Weights) {
     w.both = input == "both";
 }
 
+/// **Whether the input is built from the point alone.** `row_of` reads `lift` and the place in the two geometric branches
+/// and never touches `embed` or `pos`, so `Weights::zeros` sizes those two to nothing there and the run does not carry a
+/// table it cannot read. Read by value on the same rule as `set_input`, and from one place so the two cannot disagree
+/// about which branches are geometric.
+fn geometric_input() -> bool {
+    matches!(std::env::var("INPUT").unwrap_or_default().as_str(), "point" | "quad")
+}
+
 fn ground() -> (Weights, Vec<char>, usize) {
     let corpus_path = labeed::knobs::path_of("CORPUS", "corpus/train.txt");
     // **`LOAD` is a path and not a presence.** `LOAD=0` used to read a file named `0`, and an unreadable checkpoint is a
@@ -6031,8 +6045,7 @@ fn main() {
         let mut worst = 0.0f64;
         let mut worst_at = String::new();
         let names = [
-            "embed", "lift", "pos", "wq1", "wk1", "wv1", "wo1", "wc", "w1", "c1", "w2", "c2", "wq2", "wk2", "wv2",
-            "w1b", "w2b", "c1b", "c2b", "wo2", "head", "pred", "chan", "convq", "convk", "convv", "gate",
+            "embed", "lift", "pos", "wq1", "wk1", "wv1", "wo1", "wc", "w1", "c1", "w2", "c2", "w1b", "w2b", "c1b", "c2b", "wq2", "wk2", "wv2", "wo2", "head", "pred", "chan", "convq", "convk", "convv", "gate", "rel",
         ];
         for (field, name) in names.iter().enumerate() {
             if field >= w.fields().len() {
@@ -6730,8 +6743,7 @@ fn main() {
             })
             .collect();
         let named = [
-            "embed", "lift", "pos", "wq1", "wk1", "wv1", "wo1", "wc", "w1", "c1", "w2", "c2", "wq2", "wk2", "wv2",
-            "w1b", "w2b", "c1b", "c2b", "wo2", "head", "pred", "chan", "convq", "convk", "convv", "gate",
+            "embed", "lift", "pos", "wq1", "wk1", "wv1", "wo1", "wc", "w1", "c1", "w2", "c2", "w1b", "w2b", "c1b", "c2b", "wq2", "wk2", "wv2", "wo2", "head", "pred", "chan", "convq", "convk", "convv", "gate", "rel",
         ];
         means.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
         let top = means.first().map(|pair| pair.1).unwrap_or(0.0);
@@ -6755,8 +6767,7 @@ fn main() {
         // The limits were written down before the first number came out: 2.5 to 4.0 reads as a normal, above 5.0 as a
         // Laplace, and between 4.0 and 5.0 is not read at all.
         let names = [
-            "embed", "lift", "pos", "wq1", "wk1", "wv1", "wo1", "wc", "w1", "c1", "w2", "c2", "wq2", "wk2", "wv2",
-            "w1b", "w2b", "c1b", "c2b", "wo2", "head", "pred", "chan", "convq", "convk", "convv", "gate",
+            "embed", "lift", "pos", "wq1", "wk1", "wv1", "wo1", "wc", "w1", "c1", "w2", "c2", "w1b", "w2b", "c1b", "c2b", "wq2", "wk2", "wv2", "wo2", "head", "pred", "chan", "convq", "convk", "convv", "gate", "rel",
         ];
         for (index, field) in w.fields_ref().iter().enumerate() {
             let values = &field.data;
