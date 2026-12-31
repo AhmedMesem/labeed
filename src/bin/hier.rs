@@ -62,7 +62,7 @@ macro_rules! knobs {
 
 knobs! {
     "CHARMASK" => "0", "CORPUS" => "", "CUT" => "", "D" => "16", "EVAL" => "", "EVAL_AT" => "",
-    "FOLD" => "0", "PLACEOFF" => "0", "CODEPLACE" => "0", "CODE5" => "0", "EVAL_CHARS" => "20000", "EVAL_OUT" => "", "FF" => "128", "FFSTAT" => "0", "GRADCHECK" => "", "GROUND_D" => "20", "INPUT" => "", "LAMBDA" => "0.0", "K" => "1", "PROFILE" => "0", "CYCLE" => "0", "CYCLE_STARTS" => "1000", "CYCLE_SEED" => "0",
+    "FOLD" => "0", "PLACEOFF" => "0", "CODEPLACE" => "0", "CODE5" => "0", "EVAL_CHARS" => "20000", "EVAL_OUT" => "", "FF" => "128", "FFSTAT" => "0", "GRADCHECK" => "", "GROUND_D" => "20", "INPUT" => "", "LAMBDA" => "0.0", "K" => "1", "PROFILE" => "0", "CYCLE" => "0", "CYCLE_STARTS" => "1000", "CYCLE_SEED" => "0", "COUNTDUMP" => "", "PRICE_DUMP" => "", "ENTRY_BITS" => "26.0",
     // **The key layer.** `KEYS_FILE` is where the store lives, `KEYS_SAVE` writes it back, and `KEYS_CAP` is the share of
     // the model's store the keys are allowed - a declared number, printed with `cap declared not measured` beside it.
     "KEYS_FILE" => "keys.bin", "KEYS_SAVE" => "0", "KEYS_CAP" => "5.0", "KEYS_MAX" => "0", "LOAD" => "",
@@ -2638,9 +2638,11 @@ fn count_logprobs(stream: &[usize], alphabet: usize, mix: &Mix, logits: &mut [Ve
         }
     }
     let held: Vec<usize> = counts.iter().map(|table| table.occupied()).collect();
-    if let Ok(path) = std::env::var("COUNTDUMP")
-        && !path.is_empty()
-    {
+    // **A path and not a presence.** `COUNTDUMP=0` used to write a file named `0`: the key is read by value, so `0` and an
+    // empty string are both off, the same rule `LOAD` and `SAVE` follow.
+    let count_dump = labeed::knobs::path_of("COUNTDUMP", "");
+    if !count_dump.is_empty() {
+        let path = count_dump;
         let mut out: Vec<u8> = Vec::new();
         for table in counts.iter() {
             table.dump(&mut out);
@@ -3496,7 +3498,7 @@ where
         let (mut logits, _) = forward_mixed(w, slice, d, alphabet, max_len, false);
         let flat: Vec<usize> = slice.iter().flat_map(|word| word.symbols.iter().cloned()).collect();
         let skip: usize = slice[..at - from].iter().map(|word| word.symbols.len()).sum();
-        if std::env::var("PRICE_DUMP").is_ok() {
+        if !labeed::knobs::path_of("PRICE_DUMP", "").is_empty() {
             println!("WINDOW|at {at}|from {from}|skip {skip}|base {base}|symbols {}", flat.len());
         }
         if mixing {
@@ -3615,7 +3617,12 @@ fn price(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len: usize)
     let mut counted = 0usize;
     // **One line a position, when asked.** The window's boundary is a claim about which position was priced with which
     // context, and a total cannot settle it: `PRICE_DUMP` writes every position's cost so two runs can be diffed by index.
-    let dump = std::env::var("PRICE_DUMP").ok();
+    // **The same rule as `COUNTDUMP`:** a path and not a presence, so `PRICE_DUMP=0` is off and does not write a file named
+    // `0`.
+    let dump = match labeed::knobs::path_of("PRICE_DUMP", "") {
+        path if path.is_empty() => None,
+        path => Some(path),
+    };
     let mut rows: Vec<(usize, f64)> = Vec::new();
     walk_positions(w, words, d, alphabet, max_len, |logits, flat, skip, base| {
         // Position `i` prices the symbol `flat[i + 1]`, so a position is kept when the symbol it prices is inside the
@@ -4179,7 +4186,7 @@ fn key_layer(train: &[usize], eval: &[usize], orders: usize, alphabet: usize, co
     // row it walks through. The pass below walks the training stream - the same stream the rows were counted from - and
     // for every admitted span marks the (context, symbol) pairs it covers. The entries are priced at the counter's own
     // bits per entry, and the keys' price sits beside them: `covered <= keys` means the layer adds a store, not replaces.
-    let entry_bits = labeed::knobs::real("ENTRY_BITS", 26.0);
+    let entry_bits = real("ENTRY_BITS");
     let mut covered: std::collections::HashSet<(u64, usize)> = std::collections::HashSet::new();
     let mut hist: Vec<usize> = Vec::with_capacity(orders);
     let mut at = 0usize;
@@ -6924,7 +6931,7 @@ fn main() {
             // **One text conversion, passed in.** The training stream is built here from `CORPUS` through the same
             // `symbols` table the run already carries: a second conversion in a second place is a second answer to which
             // symbol a character is.
-            let corpus = std::fs::read_to_string(labeed::knobs::path_of("CORPUS", "")).unwrap_or_default();
+            let corpus = std::fs::read_to_string(labeed::knobs::path_of("CORPUS", "corpus/train.txt")).unwrap_or_default();
             let train: Vec<usize> = corpus.chars().map(|c| symbols.iter().position(|s| *s == c).unwrap_or(0)).collect();
             // **The held-out is the text `J` prices, not the text the model was built from.** This was `words`, the
             // run's own training segmentation, so the layer was admitted on the stream it was proposed from and the line
