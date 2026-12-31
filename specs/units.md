@@ -45,22 +45,30 @@ Two things a reader should not have to rediscover:
   the arithmetic used is `2.703111…`. Any check of `J` from the printed `H` will be out by the rounding,
   about 600 bits on this run, and that is the rounding and not a fault.
 
-## The third `L`: a compressed checkpoint
+## Two definitions of `J`, and the name of the third number
 
-The arm entries in `labeed-model-log.md` use `L` for something else: **the checkpoint compressed with
-`xz -9`, in bytes times eight**, and they compute `J = H·N + L` from it. On this reference that is
-`ckpt/C20.bin` (54,904 bytes) compressed to 52,208 bytes, so `417,664 bits`.
+**The definition is `J = H·N + (k/2)·log2(N)`.** That is what the `J` line prints and what a change is
+judged on.
 
-That is neither of the printed numbers: the printed `L` on this run is `3,233,753.3` bits and the printed
-`J` is `3,248,040.8`. Both are real measurements of different things:
+`H·N + 8V` is the other estimate of the same model term, and the run prints it beside `J` as `J store` and
+as `L`. It is a different number: on the reference, `L` is 3,233,753.3 bits and `J` is 3,248,040.8.
 
-- the printed `L` is what the run itself charges for the store, in whole bytes, on the same line as `J`;
-- the compressed checkpoint is a hand-run measurement of the file on disk, and it is smaller because
-  `xz` finds structure the run's own accounting does not.
+The third one has its own name now: **`L_xz`** is the checkpoint compressed with `xz -9`, times eight. On
+the reference, `ckpt/C20.bin` (54,904 bytes) compresses to 52,208 bytes, so `L_xz = 417,664` bits. The
+binary never prints it; it is a hand-run measurement of the file on disk, and it is smaller than either
+printed number because `xz` finds structure the run's own accounting does not.
 
-An arm comparison that quotes `J = H·N + L` with the compressed size is comparing runs on that third
-definition. It is a valid comparison as long as it says so, and it is not the `J` the binary prints. When
-a number goes into the log, say which of the three it is.
+A number is quoted with the definition it is on. An arm comparison publishes `J` on the formula above and
+`L_xz` beside it, never one in place of the other.
+
+| arm | `k` | `H` | `J` | `L_xz` |
+| --- | --- | --- | --- | --- |
+| the tables (reference) | 6,860 | 2.7031 | 3,248,010.4 | 417,664 |
+| the bits on the triangle | 6,060 | 3.5769 | 4,267,532.2 | 368,992 |
+| the point encoding | 6,060 | 3.6038 | 4,299,166.5 | 368,704 |
+
+Evaluated on `H` as printed, four decimals. The run uses the unrounded mean, which is why the reference's
+printed `J` is 3,248,040.8 and the table says 3,248,010.4: 30.4 bits of rounding, not a second definition.
 
 ## The reserved corpus
 
