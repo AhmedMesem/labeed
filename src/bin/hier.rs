@@ -5947,7 +5947,7 @@ fn main() {
     let store = w.store_bits();
     let cells_bits = cell_bits * live;
     println!(
-        "LOSS|H {mean:.4}|N {counted}|V {live}|V active {active}|cells {cells_bits} bits|scales {} bits|{cell_bits}V {}|{cell_bits}V active {}|L {:.1} bits|L active {:.1} bits|L per position {:.4}|L active per position {:.4}|mode SPACEWORD={} ESCAPE={}|commit {}|measured",
+        "LOSS|H {mean:.4}|N {counted}|V {live}|V active {active}|cells {cells_bits} bits|scales {} bits|{cell_bits}V {}|{cell_bits}V active {}|L {:.1} bits|L active {:.1} bits|L per position {:.4}|L active per position {:.4}|mode SPACEWORD={} ESCAPE={}|LAMORDERS {}|commit {}|measured",
         store.saturating_sub(cells_bits),
         cells_bits,
         cell_bits * active,
@@ -5957,6 +5957,16 @@ fn main() {
         mean + 8.0 * active as f64 / counted.max(1) as f64,
         if std::env::var("SPACEWORD").map(|value| value != "0").unwrap_or(true) { "1" } else { "0" },
         number("ESCAPE"),
+        // **A key that moves a number says so on the line the number is on.** Unset is not blank: it prints the scales
+        // the chain actually ran with, so a reader can tell an untrained chain from a chain whose scales are all one.
+        {
+            let said = std::env::var("LAMORDERS").unwrap_or_default();
+            if said.trim().is_empty() {
+                format!("unset ({} ones)", number("ORDERS") + 1)
+            } else {
+                said
+            }
+        },
         std::env::var("GIT_COMMIT").unwrap_or_else(|_| "unset".to_string())
     );
 }
