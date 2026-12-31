@@ -70,6 +70,12 @@ A number is quoted with the definition it is on. An arm comparison publishes `J`
 Evaluated on `H` as printed, four decimals. The run uses the unrounded mean, which is why the reference's
 printed `J` is 3,248,040.8 and the table says 3,248,010.4: 30.4 bits of rounding, not a second definition.
 
+## The law this `J` is read by
+
+`specs/state-law.md` is **the state law**: `ΔJ = N·ΔH + (log2(N)/2)·Δk`, the price of one cell
+`log2(N)/(2N)` bits a position, and the condition under which a change pays for its cells. It is not the
+destiny law, which is about the cycles and tails of a deterministic map and is a different object.
+
 ## The reserved corpus
 
 `corpus/book_eval_clean.txt` (1,176,000 bytes, sha256
