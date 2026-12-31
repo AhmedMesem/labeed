@@ -62,7 +62,7 @@ macro_rules! knobs {
 
 knobs! {
     "CHARMASK" => "0", "CORPUS" => "", "CUT" => "", "D" => "16", "EVAL" => "", "EVAL_AT" => "",
-    "FOLD" => "0", "PLACEOFF" => "0", "CODEPLACE" => "0", "CODE5" => "0", "EVAL_CHARS" => "20000", "EVAL_OUT" => "", "FF" => "128", "FFSTAT" => "0", "GRADCHECK" => "", "GROUND_D" => "20", "INPUT" => "", "LAMBDA" => "0.0", "K" => "1", "PROFILE" => "0", "CYCLE" => "0", "CYCLE_STARTS" => "1000", "CYCLE_SEED" => "0", "COUNTDUMP" => "", "PRICE_DUMP" => "", "ENTRY_BITS" => "26.0",
+    "FOLD" => "0", "PLACEOFF" => "0", "CODEPLACE" => "0", "CODE5" => "0", "EVAL_CHARS" => "20000", "EVAL_OUT" => "", "FF" => "128", "FFSTAT" => "0", "GRADCHECK" => "", "GROUND_D" => "20", "INPUT" => "", "LAMBDA" => "0.0", "K" => "1", "PROFILE" => "0", "DIAG" => "0", "CLIP" => "0", "WARMUP" => "0", "CYCLE" => "0", "CYCLE_STARTS" => "1000", "CYCLE_SEED" => "0", "COUNTDUMP" => "", "PRICE_DUMP" => "", "ENTRY_BITS" => "26.0",
     // **The key layer.** `KEYS_FILE` is where the store lives, `KEYS_SAVE` writes it back, and `KEYS_CAP` is the share of
     // the model's store the keys are allowed - a declared number, printed with `cap declared not measured` beside it.
     "KEYS_FILE" => "keys.bin", "KEYS_SAVE" => "0", "KEYS_CAP" => "5.0", "KEYS_MAX" => "0", "LOAD" => "",
@@ -127,6 +127,18 @@ fn calls_on() -> bool {
 /// **Where a step's seconds go.** `PROFILE=1` puts a clock on the boundaries of the step and prints the split at the end
 /// of the run. It reads the clock and nothing else: the walk's numbers are the same with it on, and what it measures is
 /// the code, not the model.
+/// **What the walk's own numbers are doing.** `DIAG=1` prints the gradient's length and the largest logit and state the
+/// step produced, once per run. A price that stops falling while the gradient is still large is a different fault from a
+/// price that stops falling because the gradient vanished, and the two are one line apart.
+static DIAG_LOGIT: AtomicU64 = AtomicU64::new(0);
+static DIAG_STATE: AtomicU64 = AtomicU64::new(0);
+static DIAG_MINP: AtomicU64 = AtomicU64::new(0);
+
+fn diag_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| number("DIAG") > 0)
+}
+
 static PROF_LAST: AtomicU64 = AtomicU64::new(0);
 static PROF_SLOTS: [AtomicU64; 9] = [
     AtomicU64::new(0),
@@ -1690,6 +1702,12 @@ fn forward_mixed(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len
         count_logprobs(&stream, alphabet, &mix, &mut logits, &mut state, true, !number("FROZENCOUNTER").eq(&1));
         COUNTER_FROZEN.store(false, std::sync::atomic::Ordering::Relaxed);
     }
+    if diag_on() {
+        let big_logit = logits.iter().flat_map(|row| row.iter()).fold(0.0f64, |a, v| a.max(v.abs()));
+        let big_state = states.iter().fold(0.0f64, |a, v| a.max(v.abs()));
+        DIAG_LOGIT.store(big_logit.to_bits(), Ordering::Relaxed);
+        DIAG_STATE.store(big_state.to_bits(), Ordering::Relaxed);
+    }
     let states: Vec<Vec<f64>> = states.chunks(d.max(1)).map(|row| row.to_vec()).collect();
     (logits, states)
 }
@@ -3030,11 +3048,21 @@ fn price_and_grads(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_l
     let mut bits = 0.0f64;
     let mut counted = 0usize;
     let mut dlogits = vec![vec![0.0f64; alphabet]; flat.len()];
+    if diag_on() {
+        let big_logit = logits.iter().flat_map(|row| row.iter()).fold(0.0f64, |a, v| a.max(v.abs()));
+        let big_state = out.iter().flat_map(|row| row.iter()).fold(0.0f64, |a, v| a.max(v.abs()));
+        DIAG_LOGIT.store(big_logit.to_bits(), Ordering::Relaxed);
+        DIAG_STATE.store(big_state.to_bits(), Ordering::Relaxed);
+    }
     prof_mark(4);
     // **One row of exponentials for the whole walk.** The price is read a position at a time and each position's row is
     // `alphabet` wide, so a buffer beside the loop is the same sum in the same order with one `Vec` per position taken out
     // of the step - and the step is taken on every position of the text.
     let mut exps = vec![0.0f64; alphabet];
+    // **The smallest probability the walk gave the symbol that actually came.** A gradient that grows because the model is
+    // confident is a different animal from one that grows because a state ran away, and the two are told apart by this
+    // number beside the state's largest value.
+    let mut smallest = 1.0f64;
     for i in 0..flat.len().saturating_sub(1) {
         let target = flat[i + 1];
         let row = &logits[i];
@@ -3043,11 +3071,16 @@ fn price_and_grads(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_l
             exps[a] = (value - high).exp();
         }
         let total: f64 = exps.iter().sum();
-        bits -= (exps[target] / total).log2();
+        let chance = exps[target] / total;
+        smallest = smallest.min(chance);
+        bits -= chance.log2();
         counted += 1;
         for (a, e) in exps.iter().enumerate() {
             dlogits[i][a] = (e / total - if a == target { 1.0 } else { 0.0 }) / std::f64::consts::LN_2;
         }
+    }
+    if diag_on() {
+        DIAG_MINP.store(smallest.to_bits(), Ordering::Relaxed);
     }
     let mut dout = vec![vec![0.0f64; d]; flat.len()];
     let mut dcontext = vec![vec![0.0f64; d]; words.len()];
@@ -6336,6 +6369,10 @@ fn main() {
     // label exists for.
     let turn = orbit.saturating_sub(cursor_offset.div_ceil(window));
     reset_calls();
+    // **The gradient's length, and the clip that keeps it finite.** `CLIP=0` is off, which is every run before this knob;
+    // a clip at `c` scales a step whose gradient is longer than `c` back to `c`, and the raw length is what `DIAG` prints.
+    let clip = real("CLIP");
+    let warmup = number("WARMUP");
     let mut train_positions: usize = 0;
     let began = std::time::Instant::now();
     for step in 0..steps {
@@ -6353,6 +6390,30 @@ fn main() {
             COUNTING_ALLOCATIONS.store(true, Ordering::Relaxed);
         }
         let (_, _, mut grads) = price_and_grads(&w, slice, d, alphabet, max_len);
+        let raw_norm: f64 = grads
+            .fields()
+            .iter()
+            .flat_map(|field| field.iter())
+            .map(|v| v * v)
+            .sum::<f64>()
+            .sqrt();
+        if clip > 0.0 && raw_norm > clip {
+            let scale = clip / raw_norm;
+            for field in grads.fields_mut().iter_mut() {
+                for value in field.iter_mut() {
+                    *value *= scale;
+                }
+            }
+        }
+        if step == 0 && diag_on() {
+            let norm = raw_norm;
+            println!(
+                "DIAG|grad norm {norm:.6e}|max logit {:.6}|max state {:.6}|smallest chance {:.3e}|the first step of the run|measured",
+                f64::from_bits(DIAG_LOGIT.load(Ordering::Relaxed)),
+                f64::from_bits(DIAG_STATE.load(Ordering::Relaxed)),
+                f64::from_bits(DIAG_MINP.load(Ordering::Relaxed))
+            );
+        }
         train_positions += slice.iter().map(|word| word.symbols.len()).sum::<usize>();
         if step + 1 == steps && calls_on() {
             let work = WORK.load(Ordering::Relaxed);
@@ -6430,6 +6491,14 @@ fn main() {
             rate * (sched_end + (1.0 - sched_end) * 0.5 * (1.0 + (std::f64::consts::PI * share).cos()))
         } else {
             rate
+        };
+        // **A warm start, because Adam's second moment starts at zero.** `WARMUP=n` walks the rate up over the run's first
+        // `n` steps: without it the first steps take full-size jumps while `v` is still the average of one number, which is
+        // the shape that runs away. Each run of this binary is one epoch, so the warm-up is per epoch and not per chain.
+        let rate_now = if warmup > 0 && (seen_now as usize) < warmup {
+            rate_now * seen_now as f64 / warmup as f64
+        } else {
+            rate_now
         };
         for (index, (field, grad)) in w.fields_mut().iter_mut().zip(grads.fields_mut().iter()).enumerate() {
             let m = &mut first.fields_mut()[index];
