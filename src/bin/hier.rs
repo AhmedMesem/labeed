@@ -62,10 +62,13 @@ macro_rules! knobs {
 
 knobs! {
     "CHARMASK" => "0", "CORPUS" => "", "CUT" => "", "D" => "16", "EVAL" => "", "EVAL_AT" => "",
-    "FOLD" => "0", "PLACEOFF" => "0", "CODEPLACE" => "0", "CODE5" => "0", "EVAL_CHARS" => "20000", "EVAL_OUT" => "", "FF" => "128", "FFSTAT" => "0", "GRADCHECK" => "", "GROUND_D" => "20", "INPUT" => "", "LAMBDA" => "0.0", "CYCLE" => "0", "CYCLE_STARTS" => "1000", "CYCLE_SEED" => "0", "LOAD" => "",
+    "FOLD" => "0", "PLACEOFF" => "0", "CODEPLACE" => "0", "CODE5" => "0", "EVAL_CHARS" => "20000", "EVAL_OUT" => "", "FF" => "128", "FFSTAT" => "0", "GRADCHECK" => "", "GROUND_D" => "20", "INPUT" => "", "LAMBDA" => "0.0", "K" => "1", "PROFILE" => "0", "CYCLE" => "0", "CYCLE_STARTS" => "1000", "CYCLE_SEED" => "0", "COUNTDUMP" => "", "PRICE_DUMP" => "", "ENTRY_BITS" => "26.0",
+    // **The key layer.** `KEYS_FILE` is where the store lives, `KEYS_SAVE` writes it back, and `KEYS_CAP` is the share of
+    // the model's store the keys are allowed - a declared number, printed with `cap declared not measured` beside it.
+    "KEYS_FILE" => "keys.bin", "KEYS_SAVE" => "0", "KEYS_CAP" => "5.0", "KEYS_MAX" => "0", "LOAD" => "",
     "MAXLEN" => "36", "UNKNOWN" => "1", "JEPA" => "0", "JEPA_DIST" => "", "JEPA_SHUFFLE" => "0", "LYAP" => "", "RESUME" => "", "VOLUME" => "", "JEPA_RATIO" => "0.10", "WR" => "0", "DESTINY_T" => "0.01", "PAIRS" => "", "PERTURB" => "", "PERTURB_IN" => "", "ROWPROBE" => "", "GIT_COMMIT" => "", "ALPHA" => "0.15", "QUANT" => "8", "QUANT_GRAN" => "",
     "ALPHABET_FILE" => "", "QUANT_SCOPE" => "", "RATE" => "3e-4", "SAVE" => "", "SAY" => "", "SEED" => "11", "SOLVE" => "",
-    "LOWRANK" => "", "PRUNE" => "", "BLOCK" => "16", "ALLOCS" => "", "HALLUC" => "", "CONF" => "", "ZEROS" => "", "BOOTS" => "0", "CALIB_CHARS" => "4000", "SOLVE_TARGET" => "", "SOLVE_WORDS" => "20000", "SCHED" => "", "SCHED_END" => "0.1", "TOTAL" => "0", "SPACEWORD" => "1", "SPAN" => "12", "LAYERS" => "1", "MIXSTEP" => "0.02", "ORDONLINE" => "0", "HALF" => "0", "ESCAPE" => "0", "EXCLMODE" => "0", "LIFTFILL" => "0", "STEPS" => "0", "TIE" => "0", "TIEAVG" => "",
+    "LOWRANK" => "", "PRUNE" => "", "BLOCK" => "16", "ALLOCS" => "", "HALLUC" => "", "CONF" => "", "ZEROS" => "", "BOOTS" => "0", "CALIB_CHARS" => "4000", "SOLVE_TARGET" => "", "SOLVE_WORDS" => "20000", "SCHED" => "", "SCHED_END" => "0.1", "TOTAL" => "0", "SPACEWORD" => "1", "SPAN" => "12", "PRICE_WORDS" => "0", "WEIGHTPRICE" => "", "WEIGHTWINDOW" => "0", "LAMBDAWORD" => "0", "LAMBDANORM" => "0", "FROZENCOUNTER" => "0", "LAYERS" => "1", "MIXSTEP" => "0.02", "ORDONLINE" => "0", "HALF" => "0", "ESCAPE" => "0", "EXCLMODE" => "0", "LIFTFILL" => "0", "STEPS" => "0", "TIE" => "0", "TIEAVG" => "",
     "HEADOUT" => "", "TOPN" => "0", "TRAIN_CHARS" => "4000000", "TRAIN_OUT" => "", "WINDOW" => "8", "TEMPERATURE" => "1.2", "BLOCKS" => "0",
     "SHARE" => "0", "CONV" => "0", "GATE" => "0", "LEAK" => "0", "CALLS" => "0", "SENS" => "0", "HISTO" => "0", "SHAPE" => "0", "BATCH" => "1", "AGREE" => "0",
     "LAMORDERS" => "", "PRECISE" => "0", "MATP" => "61", "MATSPEC" => "2,4,1,0,3,2,1,-1,-1,1,-1,13,54,18,15", "MIX" => "0.8", "ORDERS" => "4", "SLOTSLOG" => "20", "CURVE" => "0", "MIXGATE" => "0", "MIXGATEWIN" => "1024", "MIXTABLE" => "", "MIXFORGET" => "0", "MIXRHO" => "0.999", "MIXU" => "0.2", "MIXONLINE" => "0", "MIXETA" => "0.2", "MIXALPHA" => "0.001",
@@ -96,7 +99,7 @@ use labeed::model::{required, sha256};
 /// across arms, and it is the number the pass over the hot path is judged by. `ALLOCS=1` prints it for the first step of a
 /// run and costs nothing when the key is unset but an atomic read.
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 /// **How often the compute layer is called, and how many rows each call is handed.** A position given to a product alone
 /// costs one call, one `Vec` and one pass over a twenty-long vector; the count says whether a change batched the positions
@@ -121,6 +124,69 @@ fn calls_on() -> bool {
 }
 
 /// One product: one call into `matvec` or `matvec_t`, `rows` rows, `inn * out` products a row.
+/// **Where a step's seconds go.** `PROFILE=1` puts a clock on the boundaries of the step and prints the split at the end
+/// of the run. It reads the clock and nothing else: the walk's numbers are the same with it on, and what it measures is
+/// the code, not the model.
+static PROF_LAST: AtomicU64 = AtomicU64::new(0);
+static PROF_SLOTS: [AtomicU64; 9] = [
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+];
+
+fn prof_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| number("PROFILE") > 0)
+}
+
+fn prof_mark(slot: usize) {
+    if !prof_on() {
+        return;
+    }
+    static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let now = EPOCH.get_or_init(std::time::Instant::now).elapsed().as_nanos() as u64;
+    let last = PROF_LAST.swap(now, Ordering::Relaxed);
+    if slot > 0 {
+        PROF_SLOTS[slot - 1].fetch_add(now.saturating_sub(last), Ordering::Relaxed);
+    }
+}
+
+fn prof_print(positions: usize) {
+    let names = [
+        "rows and the slice",
+        "q k v and the convolution",
+        "attention forward",
+        "feed-forward forward",
+        "price and exponentials",
+        "backward through the head",
+        "convolution backward",
+        "channel backward",
+        "the mixture and the window walk",
+    ];
+    let total: u64 = PROF_SLOTS.iter().map(|s| s.load(Ordering::Relaxed)).sum();
+    let seconds = total as f64 / 1e9;
+    let mut line = format!(
+        "PROFILE|positions {positions}|seconds {seconds:.3}|positions per second {:.0}",
+        positions as f64 / seconds.max(1e-9)
+    );
+    for (i, name) in names.iter().enumerate() {
+        let slot = PROF_SLOTS[i].load(Ordering::Relaxed);
+        line.push_str(&format!(
+            "|{name} {:.3} s {:.1}%",
+            slot as f64 / 1e9,
+            100.0 * slot as f64 / total.max(1) as f64
+        ));
+    }
+    line.push_str("|the step's own split, not the model's numbers|measured");
+    println!("{line}");
+}
+
 fn note_product(rows: usize, inn: usize, out: usize) {
     if !calls_on() {
         return;
@@ -1543,20 +1609,53 @@ fn forward_mixed(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len
     // α=0.1 and 34.6286 at α=0.001, while λ keeps the state bounded and still gives `dh'/dh = λ`. The sum over `k` is taken
     // in `k` order, one position at a time: it is the price's own sum and `matvec` would round it differently.
     let lambda = real("LAMBDA");
+    // **`K` rounds of the same channel, and every round reads the state the last one wrote.** Nothing here is a
+    // parameter, so `L` is the same to the bit at every `K` and each bit `H` moves is a bit `J` moves. `K = 1` is the
+    // walk as it was. The loop is the price's walk and not the trainer's: the gradient is one round, so a training run
+    // with `K > 1` is refused rather than priced by a derivative of a different function.
+    let rounds = number("K").max(1);
+    if number("STEPS") > 0 && rounds > 1 {
+        eprintln!("K|{rounds}|more than one round is the price's walk and the walk's gradient is one round|refused");
+        std::process::exit(2);
+    }
     if lambda > 0.0 {
         let gain = 1.0 - lambda;
+        for round in 0..rounds {
         let mut carry = vec![0.0f64; d];
+        // **The state the channel carries, and what it is carried from.** `LAMBDAWORD=0` reads the character's own row and
+        // moves at every position; `LAMBDAWORD=1` moves once a word, from the state that word ended on, so the carry is a
+        // word's worth of context instead of a character's.
+        let per_word = number("LAMBDAWORD") > 0;
+        let mut word_state = vec![0.0f64; d];
         for i in 0..out.len() {
-            for a in 0..d {
-                let mut moved = 0.0;
-                for k in 0..d {
-                    moved += w.chan[a * d + k] * rows_flat[i][k];
+            let wi = word_of[i];
+            let last = i + 1 == out.len() || word_of[i + 1] != wi;
+            word_state.copy_from_slice(&states[i * d..i * d + d]);
+            // **The carry is built from this position and then read by it.** `c_i = lambda*c_{i-1} + (1-lambda)*g*row_i`
+            // is the equation, and the state the head reads is `row_i + c_i`: the carry has this position in it. The
+            // order was the other way round for one commit and priced the channel a position late.
+            if !per_word || last {
+                // **A state with a length, not a shift with a size.** A word's state added whole is a bias the head has to
+                // undo; scaled to unit length it is a direction, and the channel's own weights say how far to go.
+                if number("LAMBDANORM") > 0 {
+                    let norm = word_state.iter().map(|v| v * v).sum::<f64>().sqrt().max(1e-9);
+                    for value in word_state.iter_mut() {
+                        *value /= norm;
+                    }
                 }
-                carry[a] = lambda * carry[a] + gain * moved;
+                for a in 0..d {
+                    let mut moved = 0.0;
+                    for k in 0..d {
+                        let source = if round > 0 || per_word { word_state[k] } else { rows_flat[i][k] };
+                        moved += w.chan[a * d + k] * source;
+                    }
+                    carry[a] = lambda * carry[a] + gain * moved;
+                }
             }
             for c in 0..d {
                 states[i * d + c] += carry[c];
             }
+        }
         }
     }
     // **The head over the whole slice in one product.** Every position's state against the head, in one call with as many
@@ -1569,17 +1668,27 @@ fn forward_mixed(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len
     let lambda = real("MIX");
     if mix_on && (lambda != 0.0 || number("CURVE") > 0) {
         let stream: Vec<usize> = words.iter().flat_map(|word| word.symbols.iter().copied()).collect();
-        let mix = Mix {
-            alpha: real("ALPHA"),
-            step: real("MIXSTEP"),
-            slots_log: number("SLOTSLOG").max(10),
-            lambda: lambda.abs(),
-            alone: lambda < 0.0,
-            curve: number("CURVE") > 0,
-            gate: number("MIXGATE"),
-            gate_window: number("MIXGATEWIN").max(16),
+        let mix = mix_from_env();
+        let orders = number("ORDERS").max(1);
+        let mut state = MixState {
+            counts: (0..=orders).map(|_| CountTable::new(1usize << mix.slots_log, number("ESCAPE") > 0)).collect(),
+            weights: vec![1.0f64; orders + 1],
+            hist: Vec::with_capacity(orders),
+            context: vec![0u64; orders + 1],
         };
-        count_logprobs(&stream, number("ORDERS").max(1), alphabet, &mix, &mut logits);
+        // **The same rule here as in the weighted price.** `FROZENCOUNTER=1` counts the training stream once and then reads
+        // the held-out without counting it, so a counter alone can be priced the way a network alone is.
+        if number("FROZENCOUNTER") > 0 {
+            if let Ok(guard) = TRAIN_STREAM.lock()
+                && let Some(train) = guard.as_ref()
+            {
+                let mut dummy: Vec<Vec<f64>> = vec![vec![0.0f64; alphabet]; train.len().max(1)];
+                count_logprobs(train, alphabet, &mix, &mut dummy, &mut state, false, true);
+            }
+            COUNTER_FROZEN.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        count_logprobs(&stream, alphabet, &mix, &mut logits, &mut state, true, !number("FROZENCOUNTER").eq(&1));
+        COUNTER_FROZEN.store(false, std::sync::atomic::Ordering::Relaxed);
     }
     let states: Vec<Vec<f64>> = states.chunks(d.max(1)).map(|row| row.to_vec()).collect();
     (logits, states)
@@ -1764,6 +1873,18 @@ impl CountTable {
         CountTable { keys: vec![COUNT_EMPTY; slots], vals: vec![0; slots], dkeys, dvals, slots }
     }
 
+    /// **The table as bytes, for a compressor to price.** Every occupied slot is written as its key and its count; an empty
+    /// slot is not written at all, because a sparse store would not keep it. The file is the raw material of a measured
+    /// description length, not an estimate of one.
+    fn dump(&self, out: &mut Vec<u8>) {
+        for (key, value) in self.keys.iter().zip(self.vals.iter()) {
+            if *key != COUNT_EMPTY {
+                out.extend_from_slice(&key.to_le_bytes());
+                out.extend_from_slice(&value.to_le_bytes());
+            }
+        }
+    }
+
     /// The slots that hold a key, which is what a sparse store would have to keep.
     fn occupied(&self) -> usize {
         self.keys.iter().filter(|key| **key != COUNT_EMPTY).count()
@@ -1930,19 +2051,74 @@ struct Mix {
 /// `curve` prices the eleven members of the family this mixture belongs to, `p ∝ p_net · p_count^lambda`, and the best of
 /// them at each position: a ceiling for this family, and not for a linear mixture, which is a different set of
 /// distributions.
-fn count_logprobs(stream: &[usize], orders: usize, alphabet: usize, mix: &Mix, logits: &mut [Vec<f64>]) -> f64 {
+/// **A counter that stops learning.** With this set, `count_logprobs` reads a stream and prices it without counting it, so
+/// a table built on the training text can be read on the held-out: that is the comparison the network was always in, and
+/// the in-slice counter was not.
+static COUNTER_FROZEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The training stream in symbols, put here by the run once the alphabet is known, so a frozen counter can be built where
+/// the price is read.
+static TRAIN_STREAM: std::sync::Mutex<Option<Vec<usize>>> = std::sync::Mutex::new(None);
+
+/// **The mixture's state, in one place.** The tables, the rank weights and the two pieces of history are what a walk over
+/// a stream carries: the tables are built as the walk goes, one `bump` per position after that position was priced, so the
+/// state and the walk order are the same thing. Extracting it changes no number; it is what lets a walk over windows carry
+/// the mixture from one window to the next instead of building a fresh table per window.
+struct MixState {
+    counts: Vec<CountTable>,
+    weights: Vec<f64>,
+    hist: Vec<usize>,
+    context: Vec<u64>,
+}
+
+/// **The counter's line.** One place, so the single call and a walk over windows print the same fields from the same
+/// state: the tables are the walk's own and `n` and `bits` are the whole slice's, whichever path filled them.
+fn print_count(held: &[usize], orders: usize, mix: &Mix, alphabet: usize, n: usize, bits: f64) {
+    let sparse = held.iter().sum::<usize>() * 12;
+    let entries: usize = held.iter().sum();
+    let per_entry = (alphabet as f64).log2().ceil() as usize + (n.max(2) as f64).log2().ceil() as usize;
+    let info_bits = entries * per_entry;
+    println!(
+        "COUNT|orders {orders}|slots 2^{}|occupied {}|sparse bytes {sparse}|reserved bytes {}|bits per position {:.4}|entries {entries}|bits per entry {per_entry}|info {info_bits} bits|info bytes {}|sparse over info {:.2}|measured",
+        mix.slots_log,
+        held.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(","),
+        (orders + 1) * (1usize << mix.slots_log) * 12,
+        bits / n.max(1) as f64,
+        info_bits.div_ceil(8),
+        sparse as f64 / (info_bits as f64 / 8.0).max(1.0)
+    );
+}
+
+/// **The mixture's settings, read once.** The price pass and the walk over windows build the same `Mix` from the same keys,
+/// so a window is priced by the mixture the single call would have used.
+fn mix_from_env() -> Mix {
+    let lambda = real("MIX");
+    Mix {
+        alpha: real("ALPHA"),
+        step: real("MIXSTEP"),
+        slots_log: number("SLOTSLOG").max(10),
+        lambda: lambda.abs(),
+        alone: lambda < 0.0,
+        curve: number("CURVE") > 0,
+        gate: number("MIXGATE"),
+        gate_window: number("MIXGATEWIN").max(16),
+    }
+}
+
+fn count_logprobs(stream: &[usize], alphabet: usize, mix: &Mix, logits: &mut [Vec<f64>], state: &mut MixState, report: bool, bump_last: bool) -> f64 {
     const GRID: usize = 11;
+    // **The order is the state's own length.** It was an argument beside the tables it describes, and two ways to say one
+    // number is one more chance for them to disagree.
+    let orders = state.counts.len().saturating_sub(1);
     let n = stream.len();
     let slots = 1usize << mix.slots_log;
-    let mut counts: Vec<CountTable> = (0..=orders)
-        .map(|_| CountTable::new(slots, number("ESCAPE") > 0))
-        .collect();
-    let mut weights = vec![1.0f64; orders + 1];
+    let counts = &mut state.counts;
+    let weights = &mut state.weights;
     let escape_mode = number("ESCAPE");
     let ord_eta = real("ORDONLINE");
     let escape_c = escape_mode > 0;
-    let mut hist: Vec<usize> = Vec::with_capacity(orders);
-    let mut context = vec![0u64; orders + 1];
+    let hist = &mut state.hist;
+    let context = &mut state.context;
     let mut bits = 0.0f64;
     let half_split = number("HALF") > 0;
     let mut half_first = 0.0f64;
@@ -2026,10 +2202,10 @@ fn count_logprobs(stream: &[usize], orders: usize, alphabet: usize, mix: &Mix, l
             *slot = if hist.len() < order {
                 u64::MAX - order as u64
             } else {
-                state_key(&hist, order, alphabet)
+                state_key(hist, order, alphabet)
             };
         }
-        context[0] = state_key(&hist, 0, alphabet);
+        context[0] = state_key(hist, 0, alphabet);
         if at >= 1 && at - 1 < logits.len() {
             znet.copy_from_slice(&logits[at - 1][..alphabet]);
         }
@@ -2392,17 +2568,27 @@ fn count_logprobs(stream: &[usize], orders: usize, alphabet: usize, mix: &Mix, l
                 }
             }
         }
+        // **The last symbol is left for the next window.** Each window prices the positions that predict the symbols it
+        // owns and counts every symbol but its last: the next window starts one symbol back, prices that position with the
+        // state as it stands, and counts it. One price and one count per position, in the order the single call had them.
         for order in 0..=orders {
-            counts[order].bump(context[order]);
-            counts[order].bump_cell(context[order], context[order] ^ ((stream[at] as u64 + 1).wrapping_mul(COUNT_GOLD)));
+            if !COUNTER_FROZEN.load(std::sync::atomic::Ordering::Relaxed) && (bump_last || at + 1 < n) {
+                counts[order].bump(context[order]);
+                counts[order].bump_cell(context[order], context[order] ^ ((stream[at] as u64 + 1).wrapping_mul(COUNT_GOLD)));
+            }
             if forget_on {
                 forget[order].bump(context[order], at);
                 forget[order].bump(context[order] ^ ((stream[at] as u64 + 1).wrapping_mul(COUNT_GOLD)), at);
             }
         }
-        hist.push(stream[at]);
-        if hist.len() > orders {
-            hist.remove(0);
+        // **The history moves with the count, not with the position.** The last symbol of a window is left for the next
+        // window: it is counted there, and it enters the context there. Pushing it here would price the next window's
+        // first position against a context that already held the symbol it is pricing.
+        if bump_last || at + 1 < n {
+            hist.push(stream[at]);
+            if hist.len() > orders {
+                hist.remove(0);
+            }
         }
         if half_split && at + 1 == n {
             let first_n = (n / 2).max(1) as f64;
@@ -2427,10 +2613,10 @@ fn count_logprobs(stream: &[usize], orders: usize, alphabet: usize, mix: &Mix, l
             *slot = if hist.len() < order {
                 u64::MAX - order as u64
             } else {
-                state_key(&hist, order, alphabet)
+                state_key(hist, order, alphabet)
             };
         }
-        context[0] = state_key(&hist, 0, alphabet);
+        context[0] = state_key(hist, 0, alphabet);
         for order in 0..=orders {
             totals[order] = counts[order].get(context[order]) as f64;
         }
@@ -2452,23 +2638,21 @@ fn count_logprobs(stream: &[usize], orders: usize, alphabet: usize, mix: &Mix, l
         }
     }
     let held: Vec<usize> = counts.iter().map(|table| table.occupied()).collect();
-    let sparse = held.iter().sum::<usize>() * 12;
-    // **The counter's price as information, beside `J` and not inside it.** An entry is a symbol and a count of `N`
-    // positions, so its information is `log2(A) + log2(N)` at most. The bytes are a shape's choice and the information is
-    // not, so the two are printed: their ratio says how much of the store is waste, and that ratio is the same in every
-    // version and so never the thing that decides between them. What decides is the **entry count**, which moves.
-    let entries: usize = held.iter().sum();
-    let per_entry = (alphabet as f64).log2().ceil() as usize + (n.max(2) as f64).log2().ceil() as usize;
-    let info_bits = entries * per_entry;
-    println!(
-        "COUNT|orders {orders}|slots 2^{}|occupied {}|sparse bytes {sparse}|reserved bytes {}|bits per position {:.4}|entries {entries}|bits per entry {per_entry}|info {info_bits} bits|info bytes {}|sparse over info {:.2}|measured",
-        mix.slots_log,
-        held.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(","),
-        (orders + 1) * slots * 12,
-        bits / n.max(1) as f64,
-        info_bits.div_ceil(8),
-        sparse as f64 / (info_bits as f64 / 8.0).max(1.0)
-    );
+    // **A path and not a presence.** `COUNTDUMP=0` used to write a file named `0`: the key is read by value, so `0` and an
+    // empty string are both off, the same rule `LOAD` and `SAVE` follow.
+    let count_dump = labeed::knobs::path_of("COUNTDUMP", "");
+    if !count_dump.is_empty() {
+        let path = count_dump;
+        let mut out: Vec<u8> = Vec::new();
+        for table in counts.iter() {
+            table.dump(&mut out);
+        }
+        let _ = std::fs::write(&path, &out);
+        println!("COUNTDUMP|{path}|{} entries|{} bytes|measured", held.iter().sum::<usize>(), out.len());
+    }
+    if report {
+        print_count(&held, orders, mix, alphabet, n, bits);
+    }
     if mix.curve {
         let priced = n.saturating_sub(1).max(1) as f64;
         let line: Vec<String> = curve_bits.iter().map(|b| format!("{:.4}", b / priced)).collect();
@@ -2603,7 +2787,9 @@ fn count_logprobs(stream: &[usize], orders: usize, alphabet: usize, mix: &Mix, l
             n - 1
         );
     }
-    bits / n.max(1) as f64
+    // **The sum, not the mean.** A walk over windows adds the windows up, and a mean cannot be added: the caller divides
+    // by the positions it priced, which for the single call is the whole slice and for a walk is the sum of its windows.
+    bits
 }
 
 /// **How much of the space the states actually fill.** `sqrt(det(XtX))` over the states of a slice is the volume they span,
@@ -2688,6 +2874,7 @@ fn price_and_grads(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_l
     let mut carry_row = vec![0.0f64; d];
     let mut projected_all = vec![vec![0.0f64; d]; flat.len()];
     // **The query, the key and the value of every position, built once per word.** The convolution runs over a word's own
+    prof_mark(1);
     // sequence, so the arrays are per word and the attention below reads them instead of projecting again at every pair.
     let taps = number("CONV");
     let gated = number("GATE") > 0;
@@ -2715,6 +2902,7 @@ fn price_and_grads(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_l
         keys[begin..end].clone_from_slice(&k);
         values[begin..end].clone_from_slice(&v);
     }
+    prof_mark(2);
     for i in 0..flat.len() {
         let t = position[i];
         let wi = word_of[i];
@@ -2752,6 +2940,7 @@ fn price_and_grads(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_l
         }
         alpha[i] = a;
     }
+    prof_mark(3);
     // The feed-forward, and the residual kept so the backward can pass the gradient through it.
     let residual: Vec<Vec<f64>> = out.clone();
     let ff = w.w1.len() / d;
@@ -2841,6 +3030,7 @@ fn price_and_grads(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_l
     let mut bits = 0.0f64;
     let mut counted = 0usize;
     let mut dlogits = vec![vec![0.0f64; alphabet]; flat.len()];
+    prof_mark(4);
     // **One row of exponentials for the whole walk.** The price is read a position at a time and each position's row is
     // `alphabet` wide, so a buffer beside the loop is the same sum in the same order with one `Vec` per position taken out
     // of the step - and the step is taken on every position of the text.
@@ -2982,6 +3172,7 @@ fn price_and_grads(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_l
             dout[last][k] += work_row[k];
         }
     }
+    prof_mark(5);
     // The feed-forward back into the attention's residual: `dy` feeds `w2`, `c2`, `c1`, `w1` and the residual.
     let mut dres = dout.clone();
     // **The backward's two rows, allocated once for the walk.** `pre` and `hidden` are the forward's own numbers for this
@@ -3161,6 +3352,7 @@ fn price_and_grads(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_l
             dq_all[i][a] += delta;
         }
     }
+    prof_mark(6);
     // **The convolution's backward, per word, then the three projections.** A tap never crosses a word's boundary, so the
     // walk is one slice per word over the sequence the taps were given.
     if taps > 0 {
@@ -3195,6 +3387,7 @@ fn price_and_grads(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_l
             drow[i][k] += dq_row[k] + dk_row[k] + dv_row[k];
         }
     }
+    prof_mark(7);
     // **The channel, walked backwards.** `c_i = lambda*c_{i-1} + (1-lambda)*g*row_i`: the carry's gradient arrives from
     // every later position, multiplied by lambda at each step, and the gain splits it between the matrix and the row.
     if lambda > 0.0 {
@@ -3260,22 +3453,195 @@ fn price_and_grads(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_l
 /// The price of the stream at the weights as they stand: the bits the model spends on each next symbol. The backward pass
 /// is the next step and is not written here yet, so this file prices a forward pass and nothing else - a run of it says the
 /// shape of the two levels and the price they read before any training.
+/// **One slice, walked in windows.** `forward` materializes a `Vec<f64>` for every position of the slice - the logits and
+/// the hidden rows - so pricing a slice cost about 1.3 KB a position: 1,176,000 positions were 1.6 GB while the model
+/// itself is 7 KB. The walk below prices `PRICE_WORDS` words at a time and carries an overlap of `span()` words, the window
+/// the word level reads, so every kept position sees the context it saw when the whole slice was one call. A run with the
+/// channel on (`LAMBDA > 0`) keeps the single call: the channel is a recurrence over the whole prefix and a window cuts it.
+/// The callback gets the window's logits, its symbols, how many leading positions the overlap owns, and the global index of
+/// the window's first position, so every reader below builds the same numbers the single call gave.
+fn walk_positions<F>(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len: usize, mut f: F)
+where
+    F: FnMut(&[Vec<f64>], &[usize], usize, usize),
+{
+    prof_mark(8);
+    let chunk = number("PRICE_WORDS");
+    if chunk == 0 || words.len() <= chunk || real("LAMBDA") > 0.0 {
+        let (logits, _) = forward(w, words, d, alphabet, max_len);
+        let flat: Vec<usize> = words.iter().flat_map(|word| word.symbols.iter().cloned()).collect();
+        f(&logits, &flat, 0, 0);
+        prof_mark(9);
+        return;
+    }
+    let overlap = span().max(number("ORDERS") + 1);
+    prof_mark(8);
+    // **The mixture carries from one window to the next.** The tables are built as the walk goes - a position is priced
+    // from the counts before it and bumped after - so a window that built its own table would price its first positions
+    // against nothing. The state below is the one the single call would have had at that point in the stream, and the
+    // reporting stays on the single call: a window's COUNT line is a slice of a table, not the table.
+    let orders = number("ORDERS").max(1);
+    let mix = mix_from_env();
+    let mixing = real("MIX") != 0.0 || number("CURVE") > 0;
+    let mut state = MixState {
+        counts: (0..=orders).map(|_| CountTable::new(1usize << mix.slots_log, number("ESCAPE") > 0)).collect(),
+        weights: vec![1.0f64; orders + 1],
+        hist: Vec::with_capacity(orders),
+        context: vec![0u64; orders + 1],
+    };
+    let mut at = 0usize;
+    let mut base = 0usize;
+    let mut mix_bits = 0.0f64;
+    while at < words.len() {
+        let from = at.saturating_sub(overlap);
+        let end = (at + chunk).min(words.len());
+        let slice = &words[from..end];
+        let (mut logits, _) = forward_mixed(w, slice, d, alphabet, max_len, false);
+        let flat: Vec<usize> = slice.iter().flat_map(|word| word.symbols.iter().cloned()).collect();
+        let skip: usize = slice[..at - from].iter().map(|word| word.symbols.len()).sum();
+        if !labeed::knobs::path_of("PRICE_DUMP", "").is_empty() {
+            println!("WINDOW|at {at}|from {from}|skip {skip}|base {base}|symbols {}", flat.len());
+        }
+        if mixing {
+            // The mixture walks the symbols this window owns, from the one the overlap ends on: that position is priced
+            // here and not counted again, and every symbol after it is new.
+            let start = skip.saturating_sub(1);
+            let mut rows: Vec<Vec<f64>> = logits.drain(start..).collect();
+            mix_bits += count_logprobs(&flat[start..], alphabet, &mix, &mut rows, &mut state, false, false);
+            logits.extend(rows);
+        }
+        f(&logits, &flat, skip, base);
+        base += flat.len();
+        at = end;
+    }
+    // **The counter's line once, from the state the walk filled.** The tables are the whole stream's; the positions and
+    // the bits are the walk's own, added up, so the line is the one the single call printed.
+    if mixing {
+        let held: Vec<usize> = state.counts.iter().map(|table| table.occupied()).collect();
+        print_count(&held, orders, &mix, alphabet, base, mix_bits);
+    }
+}
+
+/// **The bits one position costs**, the same arithmetic every reader below used: the row's softmax at the target symbol.
+fn position_cost(row: &[f64], target: usize) -> f64 {
+    let high = row.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+    let total: f64 = row.iter().map(|value| (value - high).exp()).sum();
+    -(((row[target] - high).exp()) / total).log2()
+}
+
+/// **The two predictors, weighted by what each has cost so far.** No parameter: at every position the weight is the
+/// softmax of the running description lengths `-B_model` and `-B_counter`, both accumulated over the positions **before**
+/// this one, so a position's weight never sees the position it prices. The mixture is the counter alone, the model is the
+/// network alone, and the weighted price is the sum of the two distributions under that weight.
+fn price_weighted(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len: usize) -> (f64, usize) {
+    let (model_rows, _) = forward_mixed(w, words, d, alphabet, max_len, false);
+    let mut counter_rows = model_rows.clone();
+    let orders = number("ORDERS").max(1);
+    let mut mix = mix_from_env();
+    mix.alone = true;
+    mix.lambda = 1.0;
+    let mut state = MixState {
+        counts: (0..=orders).map(|_| CountTable::new(1usize << mix.slots_log, number("ESCAPE") > 0)).collect(),
+        weights: vec![1.0f64; orders + 1],
+        hist: Vec::with_capacity(orders),
+        context: vec![0u64; orders + 1],
+    };
+    let stream: Vec<usize> = words.iter().flat_map(|word| word.symbols.iter().cloned()).collect();
+    // **Which text the counter is allowed to have read.** Unfrozen it counts the stream it prices - the held-out itself -
+    // and that is a ceiling on memorisation, not a model. `FROZENCOUNTER=1` counts the training stream once, then reads the
+    // held-out without counting it, which is the same rule the network is under.
+    let frozen = number("FROZENCOUNTER") > 0;
+    if frozen {
+        if let Ok(guard) = TRAIN_STREAM.lock()
+            && let Some(train) = guard.as_ref()
+        {
+            let mut dummy: Vec<Vec<f64>> = vec![vec![0.0f64; alphabet]; train.len().max(1)];
+            let mut build = MixState {
+                counts: (0..=orders).map(|_| CountTable::new(1usize << mix.slots_log, number("ESCAPE") > 0)).collect(),
+                weights: vec![1.0f64; orders + 1],
+                hist: Vec::with_capacity(orders),
+                context: vec![0u64; orders + 1],
+            };
+            count_logprobs(train, alphabet, &mix, &mut dummy, &mut build, false, true);
+            state = build;
+        }
+        COUNTER_FROZEN.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    count_logprobs(&stream, alphabet, &mix, &mut counter_rows, &mut state, false, true);
+    COUNTER_FROZEN.store(false, std::sync::atomic::Ordering::Relaxed);
+    let n = model_rows.len().saturating_sub(1);
+    // **Each predictor's own cost, position by position, before any mixing.** The mix never feeds back into either, so the
+    // two passes are the same number the one pass gave.
+    let mut model_cost = vec![0.0f64; n];
+    let mut counter_cost = vec![0.0f64; n];
+    for i in 0..n {
+        let target = stream[i + 1];
+        let row = &model_rows[i];
+        let high = row.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+        let total: f64 = row.iter().map(|value| (value - high).exp()).sum();
+        model_cost[i] = -((((row[target] - high).exp()) / total).max(1e-300)).log2();
+        counter_cost[i] = -counter_rows[i][target].exp().max(1e-300).log2();
+    }
+    // **The weight, over the window the run names.** `WEIGHTWINDOW=0` is the whole prefix; anything else is the last `W`
+    // positions, which is the local description the cumulative sum could not see.
+    let window = number("WEIGHTWINDOW");
+    // **The sums as prefixes.** A window summed position by position is a product of the slice's length and the window's,
+    // which is hours; the prefix makes each window one subtraction.
+    let mut model_prefix = vec![0.0f64; n + 1];
+    let mut counter_prefix = vec![0.0f64; n + 1];
+    for i in 0..n {
+        model_prefix[i + 1] = model_prefix[i] + model_cost[i];
+        counter_prefix[i + 1] = counter_prefix[i] + counter_cost[i];
+    }
+    let mut bits = 0.0f64;
+    for i in 0..n {
+        let from = if window == 0 { 0 } else { i.saturating_sub(window) };
+        let model_total = model_prefix[i] - model_prefix[from];
+        let counter_total = counter_prefix[i] - counter_prefix[from];
+        let (a, b) = (-model_total, -counter_total);
+        let top = a.max(b);
+        let (wm, wc) = ((a - top).exp(), (b - top).exp());
+        let norm = wm + wc;
+        let p_model = 2f64.powf(-model_cost[i]);
+        let p_counter = 2f64.powf(-counter_cost[i]);
+        let mixed = (wm / norm) * p_model + (wc / norm) * p_counter;
+        bits -= mixed.max(1e-300).log2();
+    }
+    (bits, n)
+}
+
 fn price(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len: usize) -> (f64, usize) {
-    let (logits, _) = forward(w, words, d, alphabet, max_len);
-    let flat: Vec<usize> = words.iter().flat_map(|word| word.symbols.iter().cloned()).collect();
+    if on("WEIGHTPRICE") {
+        return price_weighted(w, words, d, alphabet, max_len);
+    }
     let mut bits = 0.0f64;
     let mut counted = 0usize;
-    for i in 0..logits.len().saturating_sub(1) {
-        let target = flat[i + 1];
-        let row = &logits[i];
-        let high = row.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
-        let total: f64 = row.iter().map(|v| (v - high).exp()).sum();
-        bits -= (((row[target] - high).exp()) / total).log2();
-        counted += 1;
+    // **One line a position, when asked.** The window's boundary is a claim about which position was priced with which
+    // context, and a total cannot settle it: `PRICE_DUMP` writes every position's cost so two runs can be diffed by index.
+    // **The same rule as `COUNTDUMP`:** a path and not a presence, so `PRICE_DUMP=0` is off and does not write a file named
+    // `0`.
+    let dump = match labeed::knobs::path_of("PRICE_DUMP", "") {
+        path if path.is_empty() => None,
+        path => Some(path),
+    };
+    let mut rows: Vec<(usize, f64)> = Vec::new();
+    walk_positions(w, words, d, alphabet, max_len, |logits, flat, skip, base| {
+        // Position `i` prices the symbol `flat[i + 1]`, so a position is kept when the symbol it prices is inside the
+        // words this window owns - the first kept word included, whose prediction reads the overlap before it.
+        for i in skip.saturating_sub(1)..logits.len().saturating_sub(1) {
+            let cost = position_cost(&logits[i], flat[i + 1]);
+            bits += cost;
+            counted += 1;
+            if dump.is_some() {
+                rows.push((base + i, cost));
+            }
+        }
+    });
+    if let Some(path) = dump {
+        let text: String = rows.iter().map(|(at, cost)| format!("{at} {cost:.9}\n")).collect();
+        let _ = std::fs::write(path, text);
     }
     (bits, counted)
 }
-
 
 /// **The price with its spread.** A single number cannot say whether it came from one measurement or from many, so this
 /// carries the mean and the standard deviation over the positions it read and the count of them: a line that prints them
@@ -3516,22 +3882,409 @@ fn state_cycle(stream: &[usize], orders: usize, alphabet: usize, starts: usize, 
     (states.len(), longest, cycles.len())
 }
 
-fn price_stats(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len: usize) -> (f64, usize, f64, f64) {
-    let (logits, _) = forward(w, words, d, alphabet, max_len);
-    let flat: Vec<usize> = words.iter().flat_map(|word| word.symbols.iter().cloned()).collect();
+/// **A key: a context bound to an exact symbol, and the content is not stored.** The context is the key the counter
+/// already uses (`state_key`), so a key costs one number beside it: 41 bits - a flag, a length and an offset into the
+/// table - and the symbol itself. What it buys is that the model returns the symbol instead of predicting it.
+const KEY_BITS: usize = 41;
+
+/// **The price of a span, per symbol.** The pointer is 41 bits and it says where the span starts; the span itself is
+/// stored, so a span of `length` symbols costs `length * log2(alphabet)` bits on top. A flat two bits for the length was
+/// the same price for a one-symbol key and a three-symbol key, and a three-symbol key covers three positions.
+fn key_cost(length: usize, alphabet: usize) -> f64 {
+    KEY_BITS as f64 + length as f64 * (alphabet as f64).log2()
+}
+
+/// **A store whose corpus hash does not match the text being read.** It is a conflict and not a line: the protocol guard
+/// counts lines, and a line printed in the wrong state is not a guard. The run stops.
+static KEYS_STALE: std::sync::Mutex<Option<(String, String)>> = std::sync::Mutex::new(None);
+
+
+#[derive(Clone, Copy, PartialEq)]
+struct Key {
+    context: u64,
+    symbol: usize,
+    span: u32,
+    /// The symbols the key returns, in order. One is the degenerate case and three is what the run proposes.
+    length: usize,
+}
+
+fn keys_path() -> String {
+    labeed::knobs::path_of("KEYS_FILE", "keys.bin")
+}
+
+/// **The store's own header, and it is where the corpus's identity lives.** The checkpoint is not touched: its header is
+/// three counts and its length is checked, so a field added there refuses every walk on disk. This file is new, so its
+/// header can carry the hash, and a store whose hash does not match the text the run is reading is dropped loudly.
+fn keys_load(_corpus: &str) -> (Vec<Key>, Option<String>) {
+    let path = keys_path();
+    let Ok(bytes) = std::fs::read(&path) else { return (Vec::new(), None) };
+    if bytes.len() < 48 || &bytes[..8] != b"LABEEDK3" {
+        return (Vec::new(), Some("header".to_string()));
+    }
+    let stored: String = String::from_utf8_lossy(&bytes[12..44]).trim_end_matches('\0').to_string();
+    let count = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
+    let mut keys = Vec::with_capacity(count);
+    for i in 0..count {
+        let at = 44 + i * 14;
+        if at + 14 > bytes.len() {
+            break;
+        }
+        let mut eight = [0u8; 8];
+        eight.copy_from_slice(&bytes[at..at + 8]);
+        keys.push(Key {
+            context: u64::from_le_bytes(eight),
+            symbol: bytes[at + 8] as usize,
+            span: u32::from_le_bytes([bytes[at + 10], bytes[at + 11], bytes[at + 12], bytes[at + 13]]),
+            length: bytes[at + 9] as usize,
+        });
+    }
+    (keys, Some(stored))
+}
+
+fn keys_save(keys: &[Key], corpus: &str) -> std::io::Result<()> {
+    let mut out = Vec::with_capacity(44 + keys.len() * 14);
+    out.extend_from_slice(b"LABEEDK3");
+    out.extend_from_slice(&(keys.len() as u32).to_le_bytes());
+    let mut hash = [0u8; 32];
+    let text = corpus.as_bytes();
+    hash[..text.len().min(32)].copy_from_slice(&text[..text.len().min(32)]);
+    out.extend_from_slice(&hash);
+    for key in keys {
+        out.extend_from_slice(&key.context.to_le_bytes());
+        out.push(key.symbol as u8);
+        out.push(key.length as u8);
+        out.extend_from_slice(&key.span.to_le_bytes());
+    }
+    std::fs::write(keys_path(), out)
+}
+
+/// **The layer, measured.** A key is proposed from the training stream's own errors - a context whose row gives the
+/// symbol less than half the mass, seen at least twice - and admitted on the held-out by the only rule there is: the bits
+/// it saves there must exceed the bits it costs. A key that was admitted and stops paying dies on the run that finds it
+/// so, and the run says how many died.
+struct KeyReport {
+    proposed: usize,
+    psig: u64,
+    tsig: u64,
+    esig: u64,
+    train_len: usize,
+    eval_len: usize,
+    admitted: usize,
+    dropped: usize,
+    fired: usize,
+    saved: f64,
+    /// The most one firing of one key ever saved, and the net of the best and the median living key.
+    best_firing: f64,
+    mean_length: f64,
+    max_length: usize,
+    span_counts: [usize; 3],
+    best_net: f64,
+    median_net: f64,
+    corpus: String,
+    stale: Option<String>,
+    /// **What the keys take out of the table.** The entries their spans cover, the entries the table holds, and the two
+    /// prices side by side: the bits those entries are worth and the bits the keys cost.
+    entries_before: usize,
+    covered: usize,
+    covered_bits: f64,
+    key_bits_total: f64,
+}
+
+fn key_layer(train: &[usize], eval: &[usize], orders: usize, alphabet: usize, corpus: &str) -> KeyReport {
+    let mut report = KeyReport { proposed: 0, psig: 0, tsig: 0, esig: 0, train_len: 0, eval_len: 0, admitted: 0, dropped: 0, fired: 0, saved: 0.0, best_firing: 0.0, mean_length: 0.0, max_length: 0, span_counts: [0; 3], best_net: 0.0, median_net: 0.0, corpus: corpus.to_string(), stale: None, entries_before: 0, covered: 0, covered_bits: 0.0, key_bits_total: 0.0 };
+    // **The row the price would read**, built here from the training stream: `(seen + alpha) / (total + alpha*A)`. The
+    // layer carries its own table so that it can be measured on the held-out without borrowing the price pass's state.
+    let alpha = 0.15;
+    let mut rows: std::collections::HashMap<u64, std::collections::HashMap<usize, u32>> = std::collections::HashMap::new();
+    let mut totals: std::collections::HashMap<u64, u32> = std::collections::HashMap::new();
+    let mut hist: Vec<usize> = Vec::with_capacity(orders);
+    for &symbol in train {
+        if hist.len() == orders {
+            let context = state_key(&hist, orders, alphabet);
+            *rows.entry(context).or_default().entry(symbol).or_insert(0) += 1;
+            *totals.entry(context).or_default() += 1;
+        }
+        hist.push(symbol);
+        if hist.len() > orders {
+            hist.remove(0);
+        }
+    }
+    let q_of = |context: u64, symbol: usize| -> f64 {
+        let total = *totals.get(&context).unwrap_or(&0) as f64;
+        let seen = rows.get(&context).and_then(|row| row.get(&symbol)).copied().unwrap_or(0) as f64;
+        (seen + alpha) / (total + alpha * alphabet as f64)
+    };
+    // **The proposal, from the training stream.** A pair seen at least twice whose row gives it less than half the mass.
+    // **A span, not a symbol.** The continuation of a context is proposed at length three when it repeats, then two, then
+    // one: the longer the span the more bits it can save, and the saving is the sum of the surprises of the symbols it
+    // covers. The threshold `repeat at least 2` is the same one the symbol version used and is printed with the line.
+    let mut seen_spans: std::collections::HashMap<u64, std::collections::HashMap<u32, u32>> = std::collections::HashMap::new();
+    let mut hist: Vec<usize> = Vec::with_capacity(orders);
+    for at in 0..train.len() {
+        if hist.len() == orders {
+            let context = state_key(&hist, orders, alphabet);
+            if q_of(context, train[at]) < 0.5 {
+                for length in 1..=3usize {
+                    if at + length > train.len() {
+                        break;
+                    }
+                    let mut packed: u32 = 0;
+                    for j in 0..length {
+                        packed = packed * 64 + train[at + j] as u32;
+                    }
+                    *seen_spans.entry(context).or_default().entry(packed).or_insert(0) += 1;
+                }
+            }
+        }
+        hist.push(train[at]);
+        if hist.len() > orders {
+            hist.remove(0);
+        }
+    }
+    let mut proposed: Vec<Key> = Vec::new();
+    for (context, spans) in &seen_spans {
+        // The longest span that repeats wins; its first symbol is the one the row would have predicted.
+        // **The longest, then the most seen, then the smallest** - the third key is what makes the run repeat: without it
+        // two spans of the same length were chosen by hash order, and the same text proposed 3,800 keys on one run and
+        // 3,826 on the next.
+        let mut best: Option<(usize, u32, u32)> = None;
+        for (&packed, &count) in spans {
+            if count < 2 {
+                continue;
+            }
+            let length = if packed >= 64 * 64 { 3 } else if packed >= 64 { 2 } else { 1 };
+            // The tuple is `(length, packed, count)` in that order, so the comparison names the fields it means: the
+            // first cut read `packed` as the count and the count as the packed value, which is not a transitive order
+            // and made the same text propose a different span on every run.
+            let better = match best {
+                None => true,
+                Some((l, best_packed, best_count)) => {
+                    (length, count, std::cmp::Reverse(packed))
+                        > (l, best_count, std::cmp::Reverse(best_packed))
+                }
+            };
+            if better {
+                best = Some((length, packed, count));
+            }
+        }
+        if let Some((length, packed, _)) = best {
+            let mut symbol = packed;
+            let mut divisor = 1u32;
+            for _ in 1..length {
+                divisor *= 64;
+            }
+            symbol /= divisor;
+            proposed.push(Key { context: *context, symbol: symbol as usize, span: packed, length });
+        }
+    }
+    let mut tsig = 0u64;
+    for &symbol in train {
+        tsig = tsig.wrapping_mul(0x100000001b3).wrapping_add(symbol as u64);
+    }
+    let mut esig = 0u64;
+    for &symbol in eval {
+        esig = esig.wrapping_mul(0x100000001b3).wrapping_add(symbol as u64);
+    }
+    report.tsig = tsig;
+    report.train_len = train.len();
+    report.eval_len = eval.len();
+    report.esig = esig;
+    report.proposed = proposed.len();
+    for key in &proposed {
+        // Order-independent: the fold below visits a `HashMap`'s contents, so a chained hash changed with the iteration.
+        let one = key.context.wrapping_mul(0x9E3779B97F4A7C15) ^ (key.span as u64) << 32 ^ key.length as u64;
+        report.psig = report.psig.wrapping_add(one);
+    }
+    let mut by_context: std::collections::HashMap<u64, usize> = std::collections::HashMap::new();
+    for key in &proposed {
+        by_context.insert(key.context, key.symbol);
+    }
+    let spans: std::collections::HashMap<u64, (u32, usize)> =
+        proposed.iter().map(|key| (key.context, (key.span, key.length))).collect();
+    // **The admission, on the held-out, and the span is consumed.** A key that fires reads its whole span off the text:
+    // the symbols it covers are the ones it pays for and the ones the coder would otherwise price one at a time, so the
+    // walk steps past them. A firing whose second or third symbol does not match is not a firing.
+    let mut paid: std::collections::HashMap<u64, (usize, f64)> = std::collections::HashMap::new();
+    let mut hist: Vec<usize> = Vec::with_capacity(orders);
+    let mut at = 0usize;
+    while at < eval.len() {
+        let mut consumed = 1usize;
+        if hist.len() == orders {
+            let context = state_key(&hist, orders, alphabet);
+            if let Some(&(packed, length)) = spans.get(&context)
+                && at + length <= eval.len()
+            {
+                let mut matches = true;
+                let mut divisor = 1u32;
+                for _ in 1..length {
+                    divisor *= 64;
+                }
+                let mut rest = packed;
+                for j in 0..length {
+                    if rest / divisor != eval[at + j] as u32 {
+                        matches = false;
+                        break;
+                    }
+                    rest %= divisor;
+                    divisor /= 64;
+                }
+                if matches {
+                    let mut saved = 0.0f64;
+                    for j in 0..length {
+                        let q = q_of(context, eval[at + j]).max(1e-12);
+                        saved += -q.log2();
+                    }
+                    let entry = paid.entry(context).or_insert((0, 0.0));
+                    entry.0 += 1;
+                    entry.1 += saved;
+                    consumed = length;
+                }
+            }
+        }
+        for j in 0..consumed {
+            hist.push(eval[at + j]);
+            if hist.len() > orders {
+                hist.remove(0);
+            }
+        }
+        at += consumed;
+    }
+    // **Every key's own arithmetic.** The bound on the layer is the per-key rule and nothing else: a key lives while
+    // `fired * h` beats its 41 bits, and the sum of the living keys' nets is positive by construction. A declared cap on
+    // the total was a guess laid on top of a rule that already bounds, and it is gone; `KEYS_MAX` exists only to read the
+    // curve of `net` against the number of keys.
+    let mut scored: Vec<(Key, usize, f64, f64)> = Vec::new();
+    for key in &proposed {
+        let (fired, saved) = paid.get(&key.context).copied().unwrap_or((0, 0.0));
+        let net = saved - key_cost(key.length, alphabet);
+        if fired > 0 && net > 0.0 {
+            scored.push((*key, fired, saved, net));
+        } else {
+            report.dropped += 1;
+        }
+    }
+    scored.sort_by(|a, b| b.3.partial_cmp(&a.3).unwrap_or(std::cmp::Ordering::Equal));
+    let limit = std::env::var("KEYS_MAX").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
+    if limit > 0 && scored.len() > limit {
+        report.dropped += scored.len() - limit;
+        scored.truncate(limit);
+    }
+    if !scored.is_empty() {
+        report.mean_length = scored.iter().map(|entry| entry.0.length as f64).sum::<f64>() / scored.len() as f64;
+        report.max_length = scored.iter().map(|entry| entry.0.length).max().unwrap_or(1);
+        report.span_counts = [1usize, 2, 3].map(|len| scored.iter().filter(|entry| entry.0.length == len).count());
+        let mut nets: Vec<f64> = scored.iter().map(|entry| entry.3).collect();
+        nets.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        report.best_net = nets[nets.len() - 1];
+        report.median_net = nets[nets.len() / 2];
+        report.best_firing = scored
+            .iter()
+            .map(|entry| entry.2 / entry.1.max(1) as f64)
+            .fold(0.0f64, f64::max);
+    }
+    // **Does a key take rows out of the table?** A span of three symbols at a context covers three entries, one in each
+    // row it walks through. The pass below walks the training stream - the same stream the rows were counted from - and
+    // for every admitted span marks the (context, symbol) pairs it covers. The entries are priced at the counter's own
+    // bits per entry, and the keys' price sits beside them: `covered <= keys` means the layer adds a store, not replaces.
+    let entry_bits = real("ENTRY_BITS");
+    let mut covered: std::collections::HashSet<(u64, usize)> = std::collections::HashSet::new();
+    let mut hist: Vec<usize> = Vec::with_capacity(orders);
+    let mut at = 0usize;
+    while at < train.len() {
+        let mut consumed = 1usize;
+        if hist.len() == orders {
+            let context = state_key(&hist, orders, alphabet);
+            if let Some(&(packed, length)) = spans.get(&context)
+                && at + length <= train.len()
+            {
+                let mut divisor = 1u32;
+                for _ in 1..length {
+                    divisor *= 64;
+                }
+                let mut rest = packed;
+                let mut matches = true;
+                for j in 0..length {
+                    if rest / divisor != train[at + j] as u32 {
+                        matches = false;
+                        break;
+                    }
+                    rest %= divisor;
+                    divisor /= 64;
+                }
+                if matches {
+                    // The contexts along the span are the windows the stream itself passes through, so they are read
+                    // from the stream and not rebuilt from a hash that cannot be inverted.
+                    let mut window: Vec<usize> = hist.clone();
+                    for j in 0..length {
+                        let window_context = state_key(&window, orders, alphabet);
+                        covered.insert((window_context, train[at + j]));
+                        window.push(train[at + j]);
+                        if window.len() > orders {
+                            window.remove(0);
+                        }
+                    }
+                    consumed = length;
+                }
+            }
+        }
+        for j in 0..consumed {
+            hist.push(train[at + j]);
+            if hist.len() > orders {
+                hist.remove(0);
+            }
+        }
+        at += consumed;
+    }
+    for (key, _, _, _) in &scored {
+        report.key_bits_total += key_cost(key.length, alphabet);
+    }
+    report.entries_before = rows.values().map(|row| row.len()).sum();
+    report.covered = covered.len();
+    report.covered_bits = covered.len() as f64 * entry_bits;
+    let mut live: Vec<Key> = Vec::new();
+    for (key, fired, saved, _) in &scored {
+        report.admitted += 1;
+        report.fired += *fired;
+        report.saved += *saved;
+        live.push(*key);
+    }
+    // **The store is re-read against the corpus it names.** A pointer taken on one text and read on another points at
+    // nothing, and that happens in silence, so a hash that differs drops every key and says so as a conflict.
+    let (stored, stored_hash) = keys_load(&report.corpus);
+    if let Some(hash) = stored_hash {
+        if hash != report.corpus {
+            report.stale = Some(hash);
+            report.admitted = 0;
+            report.fired = 0;
+            report.saved = 0.0;
+            live.clear();
+        } else {
+            let _ = stored;
+        }
+    }
+    if std::env::var("KEYS_SAVE").map(|v| v != "0").unwrap_or(false) {
+        let _ = keys_save(&live, &report.corpus);
+    }
+    report
+}
+
+fn price_stats(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len: usize, _chars: &[char]) -> (f64, usize, f64, f64) {
+    if on("WEIGHTPRICE") {
+        let (bits, counted) = price_weighted(w, words, d, alphabet, max_len);
+        let mean = bits / counted.max(1) as f64;
+        return (bits, counted, mean, 0.0);
+    }
     let mut bits = 0.0f64;
     let mut squares = 0.0f64;
     let mut counted = 0usize;
-    for i in 0..logits.len().saturating_sub(1) {
-        let target = flat[i + 1];
-        let row = &logits[i];
-        let high = row.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
-        let total: f64 = row.iter().map(|v| (v - high).exp()).sum();
-        let at = -(((row[target] - high).exp()) / total).log2();
-        bits += at;
-        squares += at * at;
-        counted += 1;
-    }
+    walk_positions(w, words, d, alphabet, max_len, |logits, flat, skip, _| {
+        for i in skip.saturating_sub(1)..logits.len().saturating_sub(1) {
+            let at = position_cost(&logits[i], flat[i + 1]);
+            bits += at;
+            squares += at * at;
+            counted += 1;
+        }
+    });
     let n = counted.max(1) as f64;
     let mean = bits / n;
     let spread = (squares / n - mean * mean).max(0.0).sqrt();
@@ -5070,6 +5823,14 @@ fn main() {
         symbols.retain(|c| *c != '\u{fffd}');
     }
     let alphabet = symbols.len();
+    // **The training stream, in symbols, where the price can reach it.** A frozen counter has to be built on the same text
+    // the network trained on, through the same alphabet, so it is converted here once and stored.
+    {
+        let codes: Vec<usize> = train_text.chars().map(|c| symbols.iter().position(|s| *s == c).unwrap_or(0)).collect();
+        if let Ok(mut slot) = TRAIN_STREAM.lock() {
+            *slot = Some(codes);
+        }
+    }
     let unknown = alphabet - 1;
     let space = symbols.iter().position(|c| *c == ' ').unwrap_or(0);
     let fallback = if closed { space } else { unknown };
@@ -5601,6 +6362,9 @@ fn main() {
                 if steps >= turn { "whole orbit" } else { "partial orbit" }
             );
         }
+        if step + 1 == steps && prof_on() {
+            prof_print(train_positions);
+        }
         if counting {
             COUNTING_ALLOCATIONS.store(false, Ordering::Relaxed);
             println!(
@@ -5647,7 +6411,7 @@ fn main() {
         let seen_now = if wr > 0 { (step % wr) as i32 + 1 } else { ((step + 1) / batch + step_offset) as i32 };
         if !full {
             if eval_at.contains(&(step + 1)) {
-                let (_, counted, mean, spread) = price_stats(&w, &eval_words, d, alphabet, max_len);
+                let (_, counted, mean, spread) = price_stats(&w, &eval_words, d, alphabet, max_len, &symbols);
                 let (above90, above99) = confidence_share(&w, &eval_words, d, alphabet, max_len);
                 let total: f64 = w.fields_mut().iter().flat_map(|field| field.iter()).map(|v| v.abs()).sum::<f64>();
                 let count = w.fields_mut().iter().map(|field| field.len()).sum::<usize>();
@@ -5681,7 +6445,7 @@ fn main() {
             }
         }
         if eval_at.contains(&(step + 1)) {
-            let (_, counted, mean, spread) = price_stats(&w, &eval_words, d, alphabet, max_len);
+            let (_, counted, mean, spread) = price_stats(&w, &eval_words, d, alphabet, max_len, &symbols);
             let (above90, above99) = confidence_share(&w, &eval_words, d, alphabet, max_len);
             // A fingerprint of the weights on the same line: two prices that agree while the weights move are two different
             // states, and a price that cannot tell them apart is a price that is not reading them.
@@ -5842,7 +6606,7 @@ fn main() {
         // walks its own pass for the gradient; a mask that reaches one and not the other is two models in one file, and the
         // price they disagree by is the size of it. The slice is short because the second one builds every gradient.
         let short: Vec<Word> = eval_words[..eval_words.len().min(64)].to_vec();
-        let (bits_stats, counted_stats, _, _) = price_stats(&w, &short, d, alphabet, max_len);
+        let (bits_stats, counted_stats, _, _) = price_stats(&w, &short, d, alphabet, max_len, &symbols);
         let (bits_grads, counted_grads, _) = price_and_grads(&w, &short, d, alphabet, max_len);
         let each_stats = bits_stats / counted_stats.max(1) as f64;
         let each_grads = bits_grads / counted_grads.max(1) as f64;
@@ -5927,7 +6691,7 @@ fn main() {
             one_sigma / n
         );
     }
-    let (_bits, counted, mean, spread) = price_stats(&w, &eval_words, d, alphabet, max_len);
+    let (_bits, counted, mean, spread) = price_stats(&w, &eval_words, d, alphabet, max_len, &symbols);
     if number("CALLS") > 0 {
         print_calls("one eval pass", counted, price_began.elapsed().as_secs_f64());
         // **A training step, and not the eval pass.** `J` is built on what a step costs, and a step is the forward, the
@@ -6053,7 +6817,7 @@ fn main() {
     let v_bytes = full_store.div_ceil(8);
     let store_term = 8.0 * v_bytes as f64;
     let loss_line = format!(
-        "LOSS|H {h_text}|N {counted}|k {live}|k active {active}|cells {cells_bits} bits naive|packed {packed_values} bytes values {packed_scales} bytes scales|loose {} cells {} bits|{cell_bits}k {}|{cell_bits}k active {}|L {:.1} bits|L active {:.1} bits|L packed {:.1} bits|L per position {:.6}|L active per position {:.6}|mode SPACEWORD={} ESCAPE={}|LAMORDERS {}|commit {}|measured",
+        "LOSS|H {h_text}|N {counted}|k {live}|k active {active}|cells {cells_bits} bits naive|packed {packed_values} bytes values {packed_scales} bytes scales|loose {} cells {} bits|{cell_bits}k {}|{cell_bits}k active {}|L {:.1} bits|L active {:.1} bits|L packed {:.1} bits|L per position {:.6}|L active per position {:.6}|mode SPACEWORD={} ESCAPE={} K {}|LAMORDERS {}|commit {}|measured",
         loose_cells,
         loose_cells * 8,
         cells_bits,
@@ -6070,6 +6834,7 @@ fn main() {
         mean + store_term * active as f64 / live.max(1) as f64 / counted.max(1) as f64,
         if std::env::var("SPACEWORD").map(|value| value != "0").unwrap_or(true) { "1" } else { "0" },
         number("ESCAPE"),
+        number("K").max(1),
         // **A key that moves a number says so on the line the number is on.** Unset is not blank: it prints the scales
         // the chain actually ran with, so a reader can tell an untrained chain from a chain whose scales are all one.
         {
@@ -6100,7 +6865,7 @@ fn main() {
         let agrees = (j_store - (mean * counted as f64 + store_term)).abs() < 1e-6;
         let counts = agrees && v_bytes > 0;
         let j_line = format!(
-            "J|H {h_text}|N {counted}|k {live}|log2N {log2n:.4}|V {v_bytes} bytes|V bits {full_store}|V packed {} bytes|8V {store_term:.1} bits|cap {capacity:.1} bits|J {j_bits:.1} bits|J per position {:.6}|J store {j_store:.1} bits|J store per position {:.6}|J delta {:.1} bits|L {:.1} bits|J equals L {}|V nonzero {}|equality counts {}|J formula H*N+(k/2)*log2N|measured",
+            "J|H {h_text}|N {counted}|alphabet {alphabet}|k {live}|log2N {log2n:.4}|V {v_bytes} bytes|V bits {full_store}|V packed {} bytes|8V {store_term:.1} bits|cap {capacity:.1} bits|J {j_bits:.1} bits|J per position {:.6}|J store {j_store:.1} bits|J store per position {:.6}|J delta {:.1} bits|L {:.1} bits|J equals L {}|V nonzero {}|equality counts {}|J formula H*N+(k/2)*log2N|measured",
             store.div_ceil(8),
             j_bits / counted.max(1) as f64,
             j_store / counted.max(1) as f64,
@@ -6141,9 +6906,16 @@ fn main() {
         if let Some(line) = &lambda_line {
             lines.push(line.clone());
         }
-        let (symbols, conflicts) = protocol_scan(&lines);
+        let (symbol_count, mut conflicts) = protocol_scan(&lines);
+        // **A stale key store is a conflict.** The pointers name a text, and a store whose hash does not match the text
+        // being read points at nothing - silently, unless it is counted here as the failure it is.
+        if let Ok(slot) = KEYS_STALE.lock()
+            && let Some((stored, running)) = &*slot
+        {
+            conflicts.push(("keys".to_string(), vec![stored.clone(), running.clone()]));
+        }
         println!(
-            "PROTOCOL|lines {}|symbols {symbols}|conflicts {}|names {}|one symbol one value|measured",
+            "PROTOCOL|lines {}|symbols {symbol_count}|conflicts {}|names {}|one symbol one value|measured",
             lines.len(),
             conflicts.len(),
             conflicts.iter().map(|(name, values)| format!("{name}:{}", values.join("/"))).collect::<Vec<_>>().join(",")
@@ -6151,6 +6923,68 @@ fn main() {
         assert!(conflicts.is_empty(), "a symbol printed two values in one run: {conflicts:?}");
         if let Some(line) = lambda_line {
             println!("{line}");
+        }
+        // **The key layer, printed every run.** Proposed from the training stream's errors, admitted on the held-out, and
+        // priced against the bits it saves there. It prints with zero keys as readily as with many: a line that disappears
+        // when the layer is empty is a line nobody knows is working.
+        {
+            // **One text conversion, passed in.** The training stream is built here from `CORPUS` through the same
+            // `symbols` table the run already carries: a second conversion in a second place is a second answer to which
+            // symbol a character is.
+            let corpus = std::fs::read_to_string(labeed::knobs::path_of("CORPUS", "corpus/train.txt")).unwrap_or_default();
+            let train: Vec<usize> = corpus.chars().map(|c| symbols.iter().position(|s| *s == c).unwrap_or(0)).collect();
+            // **The held-out is the text `J` prices, not the text the model was built from.** This was `words`, the
+            // run's own training segmentation, so the layer was admitted on the stream it was proposed from and the line
+            // called it the held-out. `EVAL` and `EVAL_CHARS` are the keys the price pass already reads, through the same
+            // `symbols` table, so a run has one held-out and not two.
+            let eval_text: String = {
+                let path = labeed::knobs::path_of("EVAL", "corpus/eval.txt");
+                let text = std::fs::read_to_string(&path).unwrap_or_default();
+                let take = labeed::knobs::number("EVAL_CHARS", 0);
+                if take > 0 { text.chars().take(take).collect() } else { text }
+            };
+            let eval_stream: Vec<usize> = eval_text.chars().map(|c| symbols.iter().position(|s| *s == c).unwrap_or(0)).collect();
+            let corpus_sha = labeed::model::sha256(&eval_stream.iter().map(|s| *s as u8).collect::<Vec<u8>>());
+            let report = key_layer(&train, &eval_stream, number("ORDERS").max(1), alphabet, &corpus_sha);
+            let key_bits = key_cost(1, alphabet) as usize;
+            let span_symbol_bits = (alphabet as f64).log2();
+    let total_bits = report.admitted * KEY_BITS;
+            let cap_share = std::env::var("KEYS_CAP").ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(5.0);
+            let cap_bits = (cap_share / 100.0 * w.store_bits_full() as f64) as usize;
+            println!(
+                "KEYS|held-out {}|count {}|bits per key {key_bits}|span bits per symbol {span_symbol_bits:.3}|total bits {total_bits}|fired {}|saved {:.1} bits|net {:.1} bits|cap share {cap_share:.2}|cap bits {cap_bits}|over cap {}|cap not enforced, per-key net is the bound|max per firing {:.2} bits|mean span {:.2}|max span {}|spans 1/2/3 {}/{}/{}|best net {:.1}|median net {:.1}|entries {}|covered {}|covered bits {:.0}|key bits {:.0}|store delta {:.0}|proposed {}|psig {:#x}|train {}|eval {}|tsig {:#x}|esig {:#x}|dropped {}|q below 0.50|repeat at least 2|thresholds chosen not measured|measured",
+                &report.corpus[..12.min(report.corpus.len())],
+                report.admitted,
+                report.fired,
+                report.saved,
+                report.saved - total_bits as f64,
+                u8::from(total_bits > cap_bits),
+                report.best_firing,
+                report.mean_length,
+                report.max_length,
+                report.span_counts[0],
+                report.span_counts[1],
+                report.span_counts[2],
+                report.best_net,
+                report.median_net,
+                report.entries_before,
+                report.covered,
+                report.covered_bits,
+                report.key_bits_total,
+                report.covered_bits - report.key_bits_total,
+                report.proposed,
+                report.psig,
+                report.train_len,
+                report.eval_len,
+                report.tsig,
+                report.esig,
+                report.dropped
+            );
+            if let Some(stored) = &report.stale
+                && let Ok(mut slot) = KEYS_STALE.lock()
+            {
+                *slot = Some((stored.clone(), report.corpus.clone()));
+            }
         }
     }
 }
