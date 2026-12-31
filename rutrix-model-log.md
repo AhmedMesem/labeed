@@ -4448,48 +4448,65 @@ Mean **0.0066** against the best fixed weight and **0.0121** against 0.2, and ev
 
 ## 154 - the model term is a capacity, not a byte count: `k` and `V` part company, and the depth argmin moves from two to three
 
-**The defect the user caught.** In one run the symbol `V` printed **6,680** on the `LOSS` line, where it was the cells,
-and **4,324** on the `J` line, where it was the bytes. Two numbers under one name in one run, which is the defect the
-whole night was spent closing. `V` now means **bytes** in every line, the cells are **`k`**, and a run fails rather than
-warns when a name takes two values: the `PROTOCOL|` line scans every `name value` pair across the lines a run prints and
-the binary asserts the conflict list is empty. The test `a_symbol_that_prints_two_values_in_one_run_is_a_conflict` feeds
-the scan the exact two lines that carried the defect and requires it to name `V`, and requires the same two lines with the
-cells named `k` to come back clean.
+**The defects, three of them, and the gate found the last two on a normal run.** First: in one run the symbol `V` printed
+**6,680** on the `LOSS` line, where it was the cells, and **4,324** on the `J` line, where it was the bytes. Second: `8V`
+then printed two numbers in one run as well, **8,832** on `LOSS` (the cell count times eight, which is a property of the
+cells and not of the store) and **0.0** on `J`. Third and worst: on a run with no quantizer the store was **`V 0 bytes`**
+while the model carried a thousand cells, so `J store` was `H·N + 0` - a model charged nothing for being written down.
+`V` now means **the whole store in bytes**, in every line; the packed part prints as `V packed`; the cells are `k`; the
+cells' width count prints as `8k`; and `store_bits_full` adds the fields no quantizer touched at eight bits a cell, so a
+run without `QUANT` prices its store. The test `a_store_with_no_quantizer_is_still_a_store` requires a store with no
+packed field to be `live` bytes and not zero.
 
-**The change, by the user's decision.** `J = H·N + (k/2)·log2(N)`. The old form's `8V` and the new `(k/2)·log2(N)` are
-two estimates of the **same** term - what it costs to describe the model - so they are printed side by side and never
-added: adding them charges the model twice. `8V` is not removed from the output; the distance between the two estimates
-is the information, not the field. The compute term of entry 145, `c·(T + rho·B)`, is a different charge (what it costs to
-run the model, not to write it down) and is not in this term either way.
+**The guard, and what it does not prove.** The `PROTOCOL|` line scans every `name value` pair across the lines a run prints
+and the binary asserts the conflict list is empty; the test `a_symbol_that_prints_two_values_in_one_run_is_a_conflict`
+feeds the scan the two lines that carried the first defect and requires it to name `V`. But `L` and `J store` read the
+same field by construction, so they agree on every run, **including a run where that field is zero** - and that agreement
+was about to be filed as the outside reading proving the inside one. **An equality on a shared zero is worse than a
+mismatch, because it closes the check.** The `J` line therefore prints the condition with the equality: `J equals L 1|V
+nonzero 1|equality counts 1`, and the equality counts only when `V` is not zero and not a boundary.
 
-Number, printed by the run (`book_eval`, `N = 1,192,559`, `ESCAPE=2`, `ORDERS=4`, `ckpt/bw4.bin`, `7ba4f3f`):
+**The change, by the user's decision.** `J = H·N + (k/2)·log2(N)`. The old `8V` and the new `(k/2)·log2(N)` are two
+estimates of the **same** term - what it costs to describe the model - so they are printed side by side and never added:
+adding them charges the model twice. `8V` is not removed from the output; the distance between the two estimates is the
+information, not the field. The compute term of entry 145, `c·(T + rho·B)`, is a different charge (what it costs to run
+the model, not to write it down) and is not in this term either way.
+
+Number, printed by the run (`book_eval`, `N = 1,192,559`, `ESCAPE=2`, `ORDERS=4`, `ckpt/bw4.bin`, `52f38a2`):
 
 ```text
-J|H 2.1024|N 1192559|k 6680|log2N 20.1856|V 4324 bytes|V bits 34592|8V 34592.0 bits|V full 57952 bits|V full bytes 7244|cap 67420.0 bits|J 2574641.8 bits|J per position 2.158922|J store 2541813.8 bits|J store per position 2.131395|J delta 32828.0 bits|J formula H*N+(k/2)*log2N|measured
+LOSS|H 2.1024|N 1192559|k 6680|k active 5880|cells 40080 bits naive|packed 2820 bytes values 1504 bytes scales|loose 2920 cells 23360 bits|6k 40080|6k active 35280|L 2565173.8 bits|L active 2558233.5 bits|L packed 2541813.8 bits|L per position 2.150983|L active per position 2.145163|mode SPACEWORD=1 ESCAPE=2|LAMORDERS unset (5 ones)|commit 52f38a2|measured
+J|H 2.1024|N 1192559|k 6680|log2N 20.1856|V 7244 bytes|V bits 57952|V packed 4324 bytes|8V 57952.0 bits|cap 67420.0 bits|J 2574641.8 bits|J per position 2.158922|J store 2565173.8 bits|J store per position 2.150983|J delta 9468.0 bits|L 2565173.8 bits|J equals L 1|V nonzero 1|equality counts 1|J formula H*N+(k/2)*log2N|measured
 PROTOCOL|lines 2|symbols 13|conflicts 0|names |one symbol one value|measured
 ```
 
 | model term | bits | bits a position | `J` bits | `J` a position |
 | --- | --- | --- | --- | --- |
-| `8V` (storage, the old form) | 34,592 | 0.029004 | 2,541,813.8 | 2.131395 |
+| `8V`, the whole store (7,244 bytes) | 57,952 | 0.048595 | 2,565,173.8 | 2.150983 |
+| `8V` on the packed part alone (4,324 bytes) | 34,592 | 0.029004 | 2,541,813.8 | 2.131395 |
 | `(k/2)·log2 N`, `k = 6,680` (every cell) | 67,420.0 | 0.056535 | **2,574,641.8** | **2.158922** |
 | `(k/2)·log2 N`, `k = 5,880` (the cells the price reads) | 59,345.7 | 0.049763 | 2,566,567.5 | 2.152146 |
 
-**On this store the capacity is the stricter estimate, by 32,828 bits** - 0.02753 bits a position. The packed store carries
-a cell at **5.18 bits** (34,592 bits over 6,680 cells) and the capacity prices it at **10.09** (67,420 over 6,680), so the
-six-bit form had made the model look cheaper than the description it takes to write it down. The two estimates cross over
-by store shape: the sparse counter pays twelve bytes a cell, 96 bits, and there `8V` is the far larger number.
+**On this store the capacity is the stricter estimate, by 9,468 bits against the whole store** - 0.007939 bits a position -
+and by 32,828 bits against the packed part alone. The packed store carries a cell at 5.18 bits (34,592 over 6,680) and the
+capacity prices it at 10.09 (67,420 over 6,680), so the six-bit form had made the model look cheaper than the description
+it takes to write it down. The two estimates cross over by store shape: the sparse counter pays twelve bytes a cell, 96
+bits, and there `8V` is the far larger number.
+**The same run with no quantizer** (`QUANT=0`, every other key the same): `k 6680`, `V 6680 bytes`, `V packed 0 bytes`,
+`8V 53440.0 bits`, `cap 67420.0 bits`, `J 2574641.8` (2.158922), `J store 2560661.8` (2.147199), delta 13,980.0 bits,
+`PROTOCOL|conflicts 0`, `V nonzero 1`. `H` is identical at both (2.1024), so the quantizer moves the store and not the
+price here, and the store is priced either way.
 
 **What is in `k`, by name.** `k` is every free parameter of the weight vector: **6,680 cells** = 3,760 cells the six-bit
 form carries (2,820 bytes) plus 2,920 cells held in the float form (23,360 bytes). Of those, **800 are dormant** - `pred`
 400 and `chan` 400 at `d = 20` - allocated and moved by the optimiser but not read by the price while `JEPA` and `LAMBDA`
-are off, which is why `k active` prints 5,880 beside `k`. The row above prices both, because a dormant cell is still a free
+are off, which is why `k active` prints 5,880 beside `k`. The table prices both, because a dormant cell is still a free
 parameter the description has to name.
 **Excluded, and why: the scales.** The packed store holds 188 steps, 1,504 bytes, and they are **not** in `k`. A step is
 `high / steps` with `high` the largest magnitude in its own group (`quantize`), so it is a function of the values it
 quantizes: given the cells it is already determined, and counting it as a free parameter would charge the same information
-twice. It is storage and not a parameter, so `V` carries it (1,504 of the 4,324 bytes) and `k` does not.
-Nothing else is stored: the store is cells plus scales, 4,324 bytes packed, 27,684 bytes whole.
+twice. It is storage and not a parameter, so `V` carries it and `k` does not.
+Nothing else is stored: the store is cells plus scales, 7,244 bytes whole, of which 4,324 are the packed form.
 
 **The decision the new bound flips: entry 82's Law 5 argmin, depth two becomes depth three.** Law 5 chose the depth as the
 argmin of `J`, and it read depth two with the table as it stands because the table paid twelve bytes a cell. Re-read under
@@ -4517,7 +4534,7 @@ read and not a quantity the model's cost grows with. What remains of the law is 
 with no forgetting, closes on a short orbit, so the memory a state carries is bounded by the structure of its orbit and not
 by the length of the stream - the argmax cycle saturates at 12 and 19 as `N` grows 1.81x and 2.68x. And `J` now carries the
 **capacity** bound in place of the storage bound alone, because the bytes of one encoding are not the length of the
-description: a store can be twice as large as its information or a sixth of it, which is exactly what the six-bit form
-demonstrated when it read 4,324 bytes where the description takes 67,420 bits.
+description: a store can be larger than its information or a fifth of it, which is exactly what the six-bit form
+demonstrated when the packed store read 4,324 bytes and the whole store 7,244 where the description takes 67,420 bits.
 
-`ORIGIN: src/bin/hier.rs::price_stats (the J and PROTOCOL lines), the LOSS line's k, and protocol_scan.`
+`ORIGIN: src/bin/hier.rs::price_stats (the J and PROTOCOL lines), store_bits_full, and protocol_scan.`
