@@ -53,7 +53,7 @@ fn alphabet_of(stdout: &str) -> usize {
 
 #[test]
 fn the_declared_set_is_the_alphabet_and_the_rest_is_unknown() {
-    let dir = std::env::temp_dir().join("rutrix-alphabet");
+    let dir = std::env::temp_dir().join("labeed-alphabet");
     std::fs::create_dir_all(&dir).expect("a directory for the ground");
     // A set of three: `a`, `b` and the space. The text carries a `z` the declaration does not name.
     let declared = dir.join("alphabet.txt");
@@ -75,7 +75,7 @@ fn the_declared_set_is_the_alphabet_and_the_rest_is_unknown() {
 
 #[test]
 fn a_declaration_that_already_ends_with_the_unknown_class_gets_one_row() {
-    let dir = std::env::temp_dir().join("rutrix-alphabet-unknown");
+    let dir = std::env::temp_dir().join("labeed-alphabet-unknown");
     std::fs::create_dir_all(&dir).expect("a directory for the ground");
     let declared = dir.join("alphabet.txt");
     std::fs::write(&declared, "U+0061\nU+0062\nU+0020\nU+FFFD\n").expect("the declared set");
@@ -86,7 +86,7 @@ fn a_declaration_that_already_ends_with_the_unknown_class_gets_one_row() {
 
 #[test]
 fn a_declaration_with_no_space_is_refused() {
-    let dir = std::env::temp_dir().join("rutrix-alphabet-space");
+    let dir = std::env::temp_dir().join("labeed-alphabet-space");
     std::fs::create_dir_all(&dir).expect("a directory for the ground");
     let declared = dir.join("alphabet.txt");
     std::fs::write(&declared, "U+0061\nU+0062\n").expect("the declared set");

@@ -23,17 +23,17 @@ fn run(arguments: &[&str], environment: &[(&str, &str)]) -> (i32, String) {
 /// **A corpus that is not there.** The path is named in the refusal, so a run that read the wrong variable says which.
 #[test]
 fn a_corpus_that_is_not_there_is_refused() {
-    let (code, errors) = run(&[], &[("CORPUS", "/nonexistent/rutrix/train.txt"), ("STEPS", "1")]);
+    let (code, errors) = run(&[], &[("CORPUS", "/nonexistent/labeed/train.txt"), ("STEPS", "1")]);
     assert_ne!(code, 101, "the run panicked: {errors}");
     assert_eq!(code, 2, "the run neither ran nor refused: {errors}");
-    assert!(errors.contains("/nonexistent/rutrix/train.txt"), "the refusal does not say what: {errors}");
+    assert!(errors.contains("/nonexistent/labeed/train.txt"), "the refusal does not say what: {errors}");
 }
 
 /// **A `talk` with no walk.** Speaking needs a file `SAVE` wrote; without one the command says which variable is missing
 /// instead of speaking from zeros, which would be words with nothing behind them.
 #[test]
 fn a_talk_with_no_walk_is_refused() {
-    let dir = std::env::temp_dir().join("rutrix-panics-talk");
+    let dir = std::env::temp_dir().join("labeed-panics-talk");
     let _ = std::fs::create_dir_all(&dir);
     let corpus = dir.join("train.txt");
     std::fs::write(&corpus, "abcdabcdabcdabcd").expect("a text");
