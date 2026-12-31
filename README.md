@@ -20,11 +20,11 @@ tree carries none.
 
 Every change is judged by one number:
 
-    J = H·N + (k/2)·log2(N)
+    J = H·N + 8·V
 
-H is bits a position, N the positions the price was taken over, and k the live cells of the store. H is the prediction cost, so lower H is more knowledge; the second term is what it takes to describe k free parameters at the resolution N positions can distinguish.
+H is bits a position, N the positions the price was taken over, and V the store in bytes. H is the prediction cost, so lower H is more knowledge; the second term is the store at 8 bits a byte, which is the width of the file the model keeps and not a choice.
 
-The run also prints the other estimate of that same term, `8V` with V the store in bytes, beside it as `J store`. The two are estimates of one cost and are never added: adding them would charge the model twice.
+The run also prints the other estimate of that same term, `(k/2)·log2(N)` with k the live cells, beside it as `J bic`. The two are estimates of one cost and are never added: adding them would charge the model twice.
 
 `specs/units.md` is the letter-by-letter table of what the binary prints, with one reference run quoted whole and its run line. The units there are the units of the printed line, not of this paragraph.
 
