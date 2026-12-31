@@ -4735,7 +4735,44 @@ a difference of definition.
 From here, a number quoted from this line says which definition it is on, and an arm comparison publishes
 `L_xz` beside `J` rather than instead of it.
 
-## 160 - the cells that save less than they cost, and there are almost none
+## 160 - the model term is 8V, the mix wins on two seeds, and the data line rises instead of falling
+
+**The pricing changed and it is the user's.** `J = H*N + 8V`, with `V` the store in bytes and `8V` eight bits a cell;
+`(k/2)*log2(N)` stays printed beside it and never added. On the reference at `k 6780` the model term falls from 68,361
+to 54,240 bits. Every arm re-priced:
+
+| arm | `dJ` on `8V` | `dJ` on the capacity | verdict |
+| --- | --- | --- | --- |
+| `CONV=3`, seed 11 | -80,174 | -79,799 | same, stronger |
+| `CONV=3`, seed 22 | -100,284 | -99,909 | same, stronger |
+| mix order 2, `C20` | -4,764 | +8,539 | **flips to a win** |
+| mix order 3, `C20` | +44,239 | +123,602 | a loss, smaller |
+| mix order 2, `u8` store | +24,989 | +38,291 | a loss |
+| mix order 3, `u8` store | +192,650 | +272,013 | a loss |
+
+**The mix at order 2 on three networks**, `ORDERS=2`, the lambda curve on each network's own `LOAD`, `book_eval_clean`:
+
+| network | alone | best | lambda | gain | counter `8V` | net |
+| --- | --- | --- | --- | --- | --- | --- |
+| `s11` (seed 11, epoch 28) | 2.7817 | 2.6908 | 0.3 | 106,898 | 51,096 | **+55,802** |
+| `s33` (seed 33, epoch 20) | 2.7680 | 2.6872 | 0.3 | 95,021 | 51,096 | **+43,925** |
+| `C20` (the reference) | 2.7031 | 2.6556 | 0.2 | 55,860 | 51,096 | +4,764 |
+
+The two networks the protocol actually produces give 43,925 and 55,802 bits, against a seed range of 0.026 bits a
+position (30,576 bits): **1.4 and 1.8 times the noise**. The 4,764 was `C20`'s, and `C20` is 0.065 to 0.077 better than
+the protocol reaches - so the marginal number was the reference's, not the mix's. The best lambda moves to 0.3 on the
+weaker networks: a mixture carries more weight when the network carries less.
+
+**The data line, and it goes the wrong way.** The reference line, `SEED=11`, 20 epochs, on `curve_train_3.23m` (which is
+`book_train` followed by an `enwiki` prefix): `H 2.8702` against `2.7938` on `book_train` alone. `J` on `8V` rises
+**89,846 bits** when `N` grows 2.8x. The corpora are interleaved, so the added 2.1M characters are Wikipedia and the
+eval is a book: the model is pulled off the eval's distribution, and the leak is identical in all three (331 windows of
+293,988, 0.1126%). **The mix cannot win by adding Wikipedia**; it needs more of the same distribution, and no larger
+book corpus exists here. That is the honest state of it: a small win at order 2 and a loss at order 3.
+
+`ORIGIN: src/bin/hier.rs::price_stats (the J line), CountTable, and the run lines above.`
+
+## 161 - the cells that save less than they cost, and there are almost none
 
 **Run line.** The reference line with `FROZENCOUNTER=1`, `LOAD=ckpt/C20.bin`, `ORDERS=2` at `MIX=0.2` and `ORDERS=3`
 at `MIX=0.5`, `COUNTCUT` at 5, 10.083, 20 and 30, on `01e31e0`. No training and no seed drawn.
@@ -4769,8 +4806,8 @@ a cell there is nothing left to cut - while the expensive term is `H*N`, so the 
 `k` saving is only realised when the dump skips zero entries - one line in `CountTable::dump`, left out so the number
 above is about the decision and not about the storage.
 
-**The number on this entry.** The executor wrote this as entry 163, because its log carries 160 to 162 (the `8V`
-repricing and the entries after it) and this tree does not. The record is appended here as the next entry this log has,
-160, and the text is otherwise unchanged.
+**The number on this entry.** The executor wrote this as entry 163, and the `8V` repricing before it as 162. This tree
+carried neither: its log ended at 159, so the two are appended as 160 and 161 in the order they were written, and the
+text is otherwise unchanged.
 
 `ORIGIN: src/bin/hier.rs::CountTable::prune, and the `FROZENCOUNTER` branch of `forward_mixed`.`
