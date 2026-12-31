@@ -5,43 +5,46 @@ Any reference to it, in the log or anywhere else, uses this name.
 
 ## The objective as a function of the data
 
-    J(N) = H·N + (k/2)·log2(N)
+    J(N) = H·N + 8·V
 
 - `N` the positions the price was taken over,
 - `H` bits a position,
-- `k` the live cells.
+- `V` the store in bytes.
 
-**The price of one cell is `log2(N)/2` bits**, and it depends on `N` alone: no shape, no corpus, no
-measurement. Per position that is `log2(N)/(2N)`. It **gets cheaper as the data grows** - the cell is
-charged once and the text that pays for it gets longer - which is the whole reason a model is a bet on
-`N`.
+**The price of one byte is 8 bits**, and it is the width of the byte and not a choice: the store is a file
+and a file is counted in bytes. Per position that is `8V/N`. It **gets cheaper as the data grows** - the
+store is paid once and the text that pays for it gets longer - which is the whole reason a model is a bet
+on `N`. What does not depend on `N` is the absolute term: `8V` bits, whatever the text.
+
+The capacity estimate `(k/2)·log2(N)` is the other reading of the same model term, and the run prints it
+beside `J` as `J bic` with its own arithmetic. It is a comparison and not a definition: `J` is what the
+store costs, and the store costs its bytes.
 
 ## The law for a change
 
-    ΔJ = N·ΔH + (log2(N)/2)·Δk
+    ΔJ = N·ΔH + 8·ΔV
 
 so `J` falls exactly when
 
-    ΔH < -(log2(N)/(2N))·Δk
+    ΔH < -(8/N)·ΔV
 
-**When `ΔH < 0` and `Δk > 0`** - the model reads better and holds more - the same condition is
+**When `ΔH < 0` and `ΔV > 0`** - the model reads better and holds more - the same condition is
 
-    N/log2(N) > Δk/(2·|ΔH|)
+    N > 8·ΔV/|ΔH|
 
-with **`N ≥ 3`**, because `N/log2(N)` rises from its minimum at `N = e`: from three positions up, a longer
-text makes every cell cheaper and the bound moves in the model's favour. Below that it does not, and the
-inequality is quoted only where it holds.
-
-**The threshold is single.** `N/log2(N) > Δk/(2·|ΔH|)` is one boundary: it rises with `Δk` and falls with
-`|ΔH|`, so the verdict flips once and never comes back. There is no range of `N` where a change both pays
-and does not pay.
+**The threshold is single.** `N > 8·ΔV/|ΔH|` is one boundary: it rises with `ΔV` and falls with `|ΔH|`, so
+the verdict flips once and never comes back. There is no range of `N` where a change both pays and does
+not pay, and no minimum on `N`: the threshold is linear in `N`, where the old form had `N/log2(N)` in it
+and a floor of three positions under that.
 
 ## What share of `J` the model term is
 
-    (k/2)·log2(N) / J
+    8·V / J
 
-The model term is **half** of `J` when `N/log2(N) = k/(2H)`, and **under 5 per cent** when
-`N/log2(N) ≈ 9.5·k/H` (exactly `9.5`, from `0.95·(k/2)·log2(N) < 0.05·H·N`).
+The model term is **half** of `J` when `N = 8V/H`, and **under 5 per cent** when `N > 152·V/H` (the
+`152` is `19·8`: from `0.95·8V < 0.05·H·N`, which divides to `N > 19·8V/H`). On the reference run, `V` is
+54,240 bytes and `H` is 2.7938, so half is at 155,318 positions and five per cent at 2,950,990 - and the
+reference `N` of 1,175,999 sits between them, at **11.7 per cent**.
 
 ## What bounds `J`
 
@@ -51,26 +54,28 @@ What exists is a floor on the source and a ceiling on the regret:
 
 - **the source floor**: `E[J] ≥ N·H(P)` for any prefix code, where `H(P)` is the entropy of the source -
   no model prices the text below what the text contains;
-- **the regret ceiling**: `O(k·log2(N))`, the price of describing `k` free parameters at the resolution the
-  text can distinguish. This is the `(k/2)·log2(N)` term and it is why a bigger model has to earn its
-  cells back.
+- **the regret ceiling**: `8V`, the price of the store the model keeps. This is the second term of `J` and it
+  is why a bigger model has to earn its bytes back.
 
 ## The form proved in burhan
 
     n^m < m^n   for every 3 ≤ m < n
 
-That is the monotonicity of `N/log2(N)` with no logarithm in it, which is the form `burhan` carries.
+That is the monotonicity of `N/log2(N)` with no logarithm in it, which is the form `burhan` carries. The
+state law no longer has an `N/log2(N)` in it: with `8V` the threshold is linear in `N`, so this form is a
+fact about `N` and not a step in this law.
 
 ## One example, from a real run
 
-The reference run: `N = 1,175,999`, `k = 6,780`, `H = 2.7031`, `J = 3,247,234.2` bits.
+The reference run: `N = 1,175,999`, `k = 6,780`, `V = 54,240` bytes, `H = 2.7938`, `J = 3,719,375.0` bits.
 
-- the price of one cell is `log2(1175999)/2` = **10.083 bits**;
-- the model term `(k/2)·log2(N)` = 68,360.9 bits, so its share of `J` is **2.1 per cent**.
+- the store is `8·54,240` = **433,920 bits**, which is `433,920/1,175,999` = **0.3689 bits a position**;
+- its share of `J` is **11.7 per cent**. The capacity estimate the run prints beside it, `J bic`, charges
+  `(k/2)·log2(N)` = 68,360.9 bits, **1.8 per cent**.
 
-And the commit before this file: eighty cells that nothing read were removed, `Δk = -80` with `ΔH = 0`, so
-`ΔJ = 10.08275 · (-80) = -806.6` bits - exactly the gap between the two printed `J` values,
-3,248,040.8 and 3,247,234.2.
+**One byte is worth `8/N` of a position**: at this `N`, `8/1,175,999` = 6.80·10⁻⁶ bits a position. A change
+that adds a byte has to take at least that much off `H` to pay for itself; a change that removes one may
+cost that much and still pay.
 
 ## What it is not
 
