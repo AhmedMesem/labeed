@@ -866,6 +866,145 @@ fn segment(codes: &[usize], space: usize, max_len: usize) -> Vec<Word> {
     words
 }
 
+/// **The same words, one at a time, off a reader.** `segment` needs the whole text as codes before it can hand back its
+/// first word, and the codes are eight bytes a position: a fifty-million-character corpus is four hundred megabytes before
+/// the first step. The loop asks for one window of words at a time, so a reader that produces them in order needs one word
+/// of lookahead and no corpus. The rules are `segment`'s: a space joins the word in front of it when that word has room, a
+/// run of spaces is one boundary, a run of non-spaces is cut at `max_len`, and the words come out in the same order.
+struct WordStream<R: std::io::Read> {
+    reader: std::io::BufReader<R>,
+    buffer: Vec<u8>,
+    filled: usize,
+    consumed: usize,
+    pushback: Option<char>,
+    symbols: Vec<char>,
+    fallback: usize,
+    space: usize,
+    max_len: usize,
+    merge: bool,
+    pending: Option<Vec<usize>>,
+    queued: Option<Word>,
+    bytes_read: u64,
+}
+
+impl<R: std::io::Read> WordStream<R> {
+    fn new(reader: R, symbols: &[char], fallback: usize, space: usize, max_len: usize, merge: bool) -> Self {
+        WordStream {
+            reader: std::io::BufReader::with_capacity(1 << 16, reader),
+            buffer: vec![0u8; 1 << 16],
+            filled: 0,
+            consumed: 0,
+            pushback: None,
+            symbols: symbols.to_vec(),
+            fallback,
+            space,
+            max_len,
+            merge,
+            pending: None,
+            queued: None,
+            bytes_read: 0,
+        }
+    }
+
+    /// **One character, or none at the end.** A multi-byte character straddling the buffer's end is carried, not dropped.
+    fn next_char(&mut self) -> Option<char> {
+        if let Some(c) = self.pushback.take() {
+            return Some(c);
+        }
+        loop {
+            if self.consumed < self.filled {
+                let tail = &self.buffer[self.consumed..self.filled];
+                match std::str::from_utf8(tail) {
+                    Ok(text) => {
+                        let c = text.chars().next()?;
+                        self.consumed += c.len_utf8();
+                        return Some(c);
+                    }
+                    Err(e) => {
+                        let good = e.valid_up_to();
+                        if good > 0 {
+                            let text = std::str::from_utf8(&tail[..good]).ok()?;
+                            let c = text.chars().next()?;
+                            self.consumed += c.len_utf8();
+                            return Some(c);
+                        }
+                        let carry = self.filled - self.consumed;
+                        self.buffer.copy_within(self.consumed..self.filled, 0);
+                        self.filled = carry;
+                        self.consumed = 0;
+                    }
+                }
+            } else {
+                self.filled = 0;
+                self.consumed = 0;
+            }
+            let read = std::io::Read::read(&mut self.reader, &mut self.buffer[self.filled..]).ok()?;
+            if read == 0 {
+                return None;
+            }
+            self.filled += read;
+            self.bytes_read += read as u64;
+        }
+    }
+
+    fn code(&self, c: char) -> usize {
+        self.symbols.iter().position(|s| *s == c).unwrap_or(self.fallback)
+    }
+
+    /// **Past a run of spaces**, and the character that ended the run is handed back for the next read.
+    fn skip_spaces(&mut self) {
+        loop {
+            match self.next_char() {
+                Some(c) if self.code(c) == self.space => continue,
+                Some(c) => {
+                    self.pushback = Some(c);
+                    return;
+                }
+                None => return,
+            }
+        }
+    }
+
+    /// **The next word, and none at the end.** A word is held until the character after it is known, because a space
+    /// decides whether it joins the word in front of it.
+    fn next_word(&mut self) -> Option<Word> {
+        if let Some(word) = self.queued.take() {
+            return Some(word);
+        }
+        loop {
+            // **The last word has no space after it and is still a word.** `segment` emits it, so a reader that ended on
+            // `None` would hand back one word fewer than the segmenter on every text that does not end in a space.
+            let c = match self.next_char() {
+                Some(c) => c,
+                None => return self.pending.take().map(|symbols| Word { symbols }),
+            };
+            let symbol = self.code(c);
+            if symbol == self.space {
+                if let Some(mut word) = self.pending.take() {
+                    let joins = self.merge && word.len() < self.max_len && word.last() != Some(&self.space);
+                    self.skip_spaces();
+                    if joins {
+                        word.push(self.space);
+                        return Some(Word { symbols: word });
+                    }
+                    self.queued = Some(Word { symbols: vec![self.space] });
+                    return Some(Word { symbols: word });
+                }
+                self.skip_spaces();
+                return Some(Word { symbols: vec![self.space] });
+            }
+            match self.pending.as_mut() {
+                Some(word) if word.len() < self.max_len => word.push(symbol),
+                Some(_) => {
+                    let full = self.pending.replace(vec![symbol]).expect("pending was just matched");
+                    return Some(Word { symbols: full });
+                }
+                None => self.pending = Some(vec![symbol]),
+            }
+        }
+    }
+}
+
 fn gelu(v: f64) -> f64 {
     0.5 * v * (1.0 + (0.797_884_560_802_865_4 * (v + 0.044_715 * v * v * v)).tanh())
 }
@@ -5935,6 +6074,7 @@ fn main() {
         "talk" => return talk(),
         "agent" => return agent(),
         "corpus" => return corpus(),
+        "streamcheck" => return stream_check(),
         "unk" => return unk(),
         "destiny" => return destiny(),
         _ => {}
@@ -7533,6 +7673,85 @@ mod jepa_tests {
 /// the training slice's own, built exactly as the run builds it, and every line names the slice it was counted on. A target
 /// outside the alphabet is a position the model cannot get right except by falling to the unknown class, and the price is
 /// where that shows up.
+/// **The reader against the segmenter, word for word.** A reader that produces a different word than `segment` would is not
+/// a memory saving, it is a different corpus, and every number after it would be on a text nobody measured. So the two are
+/// compared on a prefix written to a file: same count, same symbols, same order, and the first difference named.
+fn stream_check() {
+    let path = labeed::knobs::path_of("CORPUS", "corpus/train.txt");
+    let take = match number("TRAIN_CHARS") {
+        0 => 100_000,
+        n => n.min(100_000),
+    };
+    let text: String = match std::fs::read_to_string(&path) {
+        Ok(t) => t.chars().take(take).collect(),
+        Err(e) => {
+            eprintln!("{path}: {e}");
+            std::process::exit(2);
+        }
+    };
+    let alphabet_path = labeed::knobs::path_of("ALPHABET_FILE", "");
+    let symbols: Vec<char> = if alphabet_path.is_empty() {
+        let mut seen: Vec<char> = Vec::new();
+        for c in text.chars() {
+            if !seen.contains(&c) {
+                seen.push(c);
+            }
+        }
+        seen
+    } else {
+        std::fs::read_to_string(&alphabet_path)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| {
+                let line = line.trim();
+                line.strip_prefix("U+").and_then(|hex| u32::from_str_radix(hex, 16).ok()).and_then(char::from_u32)
+            })
+            .collect()
+    };
+    let max_len = number("MAXLEN").max(1);
+    let space = symbols.iter().position(|c| *c == ' ').unwrap_or(0);
+    let fallback = symbols.len().saturating_sub(1);
+    let code = |c: char| symbols.iter().position(|s| *s == c).unwrap_or(fallback);
+    let codes: Vec<usize> = text.chars().map(code).collect();
+    let reference = segment(&codes, space, max_len);
+    // The same prefix, on disk, read back a character at a time.
+    let prefix_path = std::env::temp_dir().join("labeed-streamcheck.txt");
+    std::fs::write(&prefix_path, &text).expect("the prefix is written");
+    let file = std::fs::File::open(&prefix_path).expect("the prefix is read back");
+    let merge = std::env::var("SPACEWORD").map(|value| value != "0").unwrap_or(true);
+    let mut stream = WordStream::new(file, &symbols, fallback, space, max_len, merge);
+    let mut at = 0usize;
+    let mut verdict = "equal";
+    while let Some(word) = stream.next_word() {
+        if at >= reference.len() {
+            verdict = "stream-longer";
+            break;
+        }
+        if word.symbols != reference[at].symbols {
+            verdict = "different";
+            println!(
+                "STREAMCHECK|{path}|chars {}|words {}|word {at}|stream {:?}|segment {:?}|{verdict}|measured",
+                text.chars().count(),
+                reference.len(),
+                word.symbols,
+                reference[at].symbols
+            );
+            return;
+        }
+        at += 1;
+    }
+    if at != reference.len() {
+        verdict = "stream-shorter";
+    }
+    println!(
+        "STREAMCHECK|{path}|chars {}|words {}|read back {at}|alphabet {}|max word {max_len}|space {space}|merge {}|{verdict}|measured",
+        text.chars().count(),
+        reference.len(),
+        symbols.len(),
+        u8::from(merge)
+    );
+}
+
 fn unk() {
     let corpus_path = labeed::knobs::path_of("CORPUS", "corpus/train.txt");
     let eval_path = labeed::knobs::path_of("EVAL", "corpus/eval.txt");
