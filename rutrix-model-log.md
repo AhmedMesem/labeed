@@ -4538,3 +4538,33 @@ description: a store can be larger than its information or a fifth of it, which 
 demonstrated when the packed store read 4,324 bytes and the whole store 7,244 where the description takes 67,420 bits.
 
 `ORIGIN: src/bin/hier.rs::price_stats (the J and PROTOCOL lines), store_bits_full, and protocol_scan.`
+
+## 155 - the store counted from outside the tree, and it agrees to the byte
+
+**Why this exists.** `L` and `J store` read the same field, so their agreement is not evidence about the field: it is one
+number compared with itself, and on a run where that field was zero it would have been filed as proof. The store is
+therefore counted by a program that never reads a number out of the binary. `tools/verify_store.py` reads the checkpoint off
+the disk, parses the header and the doubles itself, solves the shapes from the cell count, and applies the store's own
+definition - six bits a packed cell, one 64-bit scale a group, eight bits a cell no quantizer touched:
+
+```text
+python3 tools/verify_store.py ckpt/bw4.bin 6 7244
+STORE|ckpt/bw4.bin|quant 6|cells 6680|alphabet 28|d 20|ff 20|max word 12|packed cells 3760|groups 188|loose cells 2920|bits 57952|V 7244 bytes|expect 7244|match 1|measured
+```
+
+| key | counted from the file | the binary's line |
+| --- | --- | --- |
+| `QUANT=0` | packed 0, groups 0, loose 6,680, 53,440 bits, **V 6,680 bytes** | `V 6680 bytes`, `8V 53440.0 bits` |
+| `QUANT=6` | packed 3,760 cells, 188 groups, loose 2,920, 57,952 bits, **V 7,244 bytes** | `V 7244 bytes`, `V packed 4324 bytes`, `8V 57952.0 bits` |
+
+The packed part on its own is 3,760 cells at six bits = 2,820 bytes plus 188 scales at eight bytes = 1,504, which is the
+binary's `V packed 4324`. `k` from the file is **6,680** cells, the binary's `k`. The capacity term computed here,
+`(6,680/2)*log2(1,192,559)`, is **67,420.0016** bits, the binary's `67420.0`. The tool exits non-zero on a mismatch: asked for
+the packed part as if it were the store, it returns `match 0` and status 1.
+
+**What it proves and what it does not.** It proves the cell count and the store's arithmetic, and that the file on disk
+closes at the shape the header implies - a wrong header or a wrong shape does not produce 3,760 and 188. It does **not**
+prove the choice of rules: six bits a packed cell, one group a row, a scale at 64 bits are the tree's definitions and the
+tool applies them as they are written. A rule that is wrong would be wrong in both places and this check would not see it.
+
+`ORIGIN: src/bin/hier.rs::store_bits_full, and the packing rules in quantize.`
