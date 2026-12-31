@@ -65,7 +65,7 @@ knobs! {
     "FOLD" => "0", "EVAL_CHARS" => "20000", "EVAL_OUT" => "", "FF" => "128", "FFSTAT" => "0", "GRADCHECK" => "", "GROUND_D" => "20", "LAMBDA" => "0.0", "K" => "1", "PROFILE" => "0", "DIAG" => "0", "CLIP" => "0", "WARMUP" => "0", "DECAY" => "0.01", "RELBIAS" => "0", "CYCLE" => "0", "CYCLE_STARTS" => "1000", "CYCLE_SEED" => "0", "COUNTDUMP" => "", "PRICE_DUMP" => "", "ENTRY_BITS" => "26.0",
     // **The key layer.** `KEYS_FILE` is where the store lives, `KEYS_SAVE` writes it back, and `KEYS_CAP` is the share of
     // the model's store the keys are allowed - a declared number, printed with `cap declared not measured` beside it.
-    "KEYS_FILE" => "keys.bin", "KEYS_SAVE" => "0", "KEYS_CAP" => "5.0", "KEYS_MAX" => "0", "KEYS_SPAN" => "3", "KEYS_M" => "2", "KEYS_APPLY" => "0", "KEYS_SPLIT" => "0", "LOAD" => "",
+    "KEYS_FILE" => "keys.bin", "KEYS_SAVE" => "0", "KEYS_CAP" => "5.0", "KEYS_MAX" => "0", "KEYS_SPAN" => "3", "KEYS_M" => "2", "KEYS_APPLY" => "0", "KEYS_SPLIT" => "0", "EVAL_CHUNK" => "0", "EVAL_WARM" => "8", "LOAD" => "",
     "MAXLEN" => "36", "UNKNOWN" => "1", "JEPA" => "0", "JEPA_DIST" => "", "JEPA_SHUFFLE" => "0", "LYAP" => "", "RESUME" => "", "VOLUME" => "", "JEPA_RATIO" => "0.10", "WR" => "0", "DESTINY_T" => "0.01", "PAIRS" => "", "PERTURB" => "", "PERTURB_IN" => "", "ROWPROBE" => "", "GIT_COMMIT" => "", "ALPHA" => "0.15", "QUANT" => "8", "QUANT_GRAN" => "",
     "ALPHABET_FILE" => "", "QUANT_SCOPE" => "", "RATE" => "3e-4", "SAVE" => "", "SAY" => "", "SEED" => "11", "SOLVE" => "",
     "LOWRANK" => "", "PRUNE" => "", "BLOCK" => "16", "ALLOCS" => "", "HALLUC" => "", "CONF" => "", "ZEROS" => "", "BOOTS" => "0", "CALIB_CHARS" => "4000", "SOLVE_TARGET" => "", "SOLVE_WORDS" => "20000", "SCHED" => "", "SCHED_END" => "0.1", "TOTAL" => "0", "SPACEWORD" => "1", "SPAN" => "12", "PRICE_WORDS" => "0", "WEIGHTPRICE" => "", "WEIGHTWINDOW" => "0", "LAMBDAWORD" => "0", "LAMBDANORM" => "0", "FROZENCOUNTER" => "0", "COUNTCUT" => "0", "LAYERS" => "1", "MIXSTEP" => "0.02", "ORDONLINE" => "0", "HALF" => "0", "ESCAPE" => "0", "EXCLMODE" => "0", "STEPS" => "0", "TIE" => "0", "TIEAVG" => "",
@@ -4216,8 +4216,26 @@ fn price_with_keys(
     let mut counted = 0usize;
     let mut covered = 0usize;
     let mut firings = 0usize;
-    walk_positions(w, words, d, alphabet, max_len, |logits, flat, skip, _| {
-        let mut t = skip.max(orders).max(1);
+    // **The same slices as the price, for the same reason.** `EVAL_CHUNK` words a slice with `EVAL_WARM` words walked in
+    // front of it, so a text too big to hold is read a slice at a time and the bits still sum.
+    let chunk = labeed::knobs::number("EVAL_CHUNK", 0);
+    let warm = labeed::knobs::number("EVAL_WARM", 8);
+    let mut slices: Vec<(usize, usize, usize)> = Vec::new();
+    if chunk == 0 {
+        slices.push((0, words.len(), 0));
+    } else {
+        let mut start = 0usize;
+        while start < words.len() {
+            let end = (start + chunk).min(words.len());
+            let first = start.saturating_sub(warm);
+            let warm_positions: usize = words[first..start].iter().map(|word| word.symbols.len()).sum();
+            slices.push((first, end, warm_positions));
+            start = end;
+        }
+    }
+    for &(first, end, warm_positions) in &slices {
+    walk_positions(w, &words[first..end], d, alphabet, max_len, |logits, flat, skip, _| {
+        let mut t = skip.max(orders).max(1) + warm_positions;
         while t < flat.len() {
             let mut consumed = 1usize;
             if t + orders <= flat.len() {
@@ -4260,6 +4278,7 @@ fn price_with_keys(
             t += consumed;
         }
     });
+    }
     (bits, counted, covered, firings)
 }
 
@@ -4272,14 +4291,40 @@ fn price_stats(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len: 
     let mut bits = 0.0f64;
     let mut squares = 0.0f64;
     let mut counted = 0usize;
-    walk_positions(w, words, d, alphabet, max_len, |logits, flat, skip, _| {
-        for i in skip.saturating_sub(1)..logits.len().saturating_sub(1) {
-            let at = position_cost(&logits[i], flat[i + 1]);
-            bits += at;
-            squares += at * at;
-            counted += 1;
+    // **The eval in slices, because the walk holds a row of logits a position and a big text does not fit.** `EVAL_CHUNK`
+    // is the number of words a slice carries, and a slice is read with `EVAL_WARM` words in front of it that are walked
+    // and not priced: the word-level attention sees eight words back, so a slice that started cold would price its first
+    // words with a shorter window than the same words had in the whole-text walk. The channel's carry is the one state
+    // that cannot be carried across a slice boundary, and it decays by `LAMBDA` a position.
+    let chunk = labeed::knobs::number("EVAL_CHUNK", 0);
+    let warm = labeed::knobs::number("EVAL_WARM", 8);
+    if chunk == 0 {
+        walk_positions(w, words, d, alphabet, max_len, |logits, flat, skip, _| {
+            for i in skip.saturating_sub(1)..logits.len().saturating_sub(1) {
+                let at = position_cost(&logits[i], flat[i + 1]);
+                bits += at;
+                squares += at * at;
+                counted += 1;
+            }
+        });
+    } else {
+        let mut start = 0usize;
+        while start < words.len() {
+            let end = (start + chunk).min(words.len());
+            let first = start.saturating_sub(warm);
+            let warm_positions: usize = words[first..start].iter().map(|word| word.symbols.len()).sum();
+            walk_positions(w, &words[first..end], d, alphabet, max_len, |logits, flat, skip, _| {
+                let from = skip.saturating_sub(1) + warm_positions;
+                for i in from..logits.len().saturating_sub(1) {
+                    let at = position_cost(&logits[i], flat[i + 1]);
+                    bits += at;
+                    squares += at * at;
+                    counted += 1;
+                }
+            });
+            start = end;
         }
-    });
+    }
     let n = counted.max(1) as f64;
     let mean = bits / n;
     let spread = (squares / n - mean * mean).max(0.0).sqrt();
