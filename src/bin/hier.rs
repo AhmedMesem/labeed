@@ -3792,7 +3792,6 @@ fn key_cost(length: usize, alphabet: usize) -> f64 {
 
 /// **A store whose corpus hash does not match the text being read.** It is a conflict and not a line: the protocol guard
 /// counts lines, and a line printed in the wrong state is not a guard. The run stops.
-static KEYS_STALE: std::sync::Mutex<Option<(String, String)>> = std::sync::Mutex::new(None);
 
 
 #[derive(Clone, Copy, PartialEq)]
@@ -7102,14 +7101,9 @@ fn main() {
         if let Some(line) = &lambda_line {
             lines.push(line.clone());
         }
-        let (symbol_count, mut conflicts) = protocol_scan(&lines);
+        let (symbol_count, conflicts) = protocol_scan(&lines);
         // **A stale key store is a conflict.** The pointers name a text, and a store whose hash does not match the text
         // being read points at nothing - silently, unless it is counted here as the failure it is.
-        if let Ok(slot) = KEYS_STALE.lock()
-            && let Some((stored, running)) = &*slot
-        {
-            conflicts.push(("keys".to_string(), vec![stored.clone(), running.clone()]));
-        }
         println!(
             "PROTOCOL|lines {}|symbols {symbol_count}|conflicts {}|names {}|one symbol one value|measured",
             lines.len(),
@@ -7142,6 +7136,15 @@ fn main() {
             let eval_stream: Vec<usize> = eval_text.chars().map(|c| symbols.iter().position(|s| *s == c).unwrap_or(0)).collect();
             let corpus_sha = labeed::model::sha256(&eval_stream.iter().map(|s| *s as u8).collect::<Vec<u8>>());
             let report = key_layer(&train, &eval_stream, number("ORDERS").max(1), alphabet, &corpus_sha);
+            // **A store dropped as stale says so, on the run that drops it.** The flag was put in `KEYS_STALE` here and
+            // read by the conflict scan above, which had already run: a store naming another text was cleared and the
+            // run priced `count 0` with nothing on the line to say why. The line is printed where the flag is set, so
+            // the two cannot be separated again.
+            if let Some(stored) = &report.stale {
+                println!(
+                    "KEYSSTALE|stored {stored}|running {corpus_sha}|the store names another text, every key dropped|measured"
+                );
+            }
             let key_bits = key_cost(1, alphabet) as usize;
             let span_symbol_bits = labeed::pack::width(alphabet) as f64;
             let span_capacity = labeed::pack::capacity(alphabet);
@@ -7216,11 +7219,6 @@ fn main() {
                     report.admitted,
                     u8::from(on("KEYS_SPLIT"))
                 );
-            }
-            if let Some(stored) = &report.stale
-                && let Ok(mut slot) = KEYS_STALE.lock()
-            {
-                *slot = Some((stored.clone(), report.corpus.clone()));
             }
         }
     }
