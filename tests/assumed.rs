@@ -14,7 +14,7 @@ use std::path::Path;
 /// picked has nothing to measure, and a `const ASSUMED` that nothing reads is a list the compiler warns about; so the
 /// label is written here, once, with the file and the name. A constant added anywhere in the tree and named neither in
 /// its file's lists nor here fails the test below.
-const REGISTRY: [&str; 24] = [
+const REGISTRY: [&str; 31] = [
     "src/bin/coverage/main.rs::BASE",
     "src/bin/commits/main.rs::LABELS",
     // The collector's fold table: a reading of what a character means, and not a quantity a run picked. What the run
@@ -28,12 +28,23 @@ const REGISTRY: [&str; 24] = [
     // The five names the five clocks are indexed by: a list of names, not a quantity the run reads.
     "src/compute.rs::SLOTS",
     "src/bin/hier.rs::KEPT_CHARACTERS",
+    // A search's own shape, declared inside the function that reads it: the support bins and the edge buckets are
+    // chosen and not measured, and the six `u` values the online experts are weighted on are a grid, not a fit.
+    "src/bin/hier.rs::GRID",
+    "src/bin/hier.rs::EDGES",
+    "src/bin/hier.rs::ONLINE_US",
+    // SHA-256's round constants: a constant of the standard, and nothing here picked it.
+    "src/lib.rs::K",
+    // Fixtures: the text a parser test reads, not a quantity any run reads.
+    "src/bin/commits/main.rs::FULL",
+    "src/bin/laws.rs::BROKEN",
+    "src/bin/laws.rs::BARE",
+    "src/bin/laws.rs::COLUMNS",
     "src/bin/hier.rs::PACKED_FIELDS",
     // The count table's own layout: the empty marker and the hash multiplier, a format and not a value a run picked.
     "src/bin/hier.rs::COUNT_EMPTY",
     "src/bin/hier.rs::COUNT_GOLD",
     "src/bin/hier.rs::KEPT_CONTEXT",
-    "src/bin/hier.rs::SPAN",
     // The count table's empty mark and its hash multiplier: a format and a spread, not a quantity a run reads.
     "src/bin/refmix.rs::EMPTY",
     "src/bin/refmix.rs::GOLD",
@@ -108,6 +119,7 @@ fn every_named_constant_is_measured_or_assumed() {
     let lists: BTreeSet<String> = ["CLAIMS", "ASSUMED", "KNOBS"].iter().map(|s| s.to_string()).collect();
     let registry: BTreeSet<String> = REGISTRY.iter().map(|s| s.to_string()).collect();
     let mut counted = 0usize;
+    let mut found: BTreeSet<String> = BTreeSet::new();
     let mut unlabelled: Vec<String> = Vec::new();
     let mut both: Vec<String> = Vec::new();
     for path in &files {
@@ -117,15 +129,21 @@ fn every_named_constant_is_measured_or_assumed() {
         for line in source.lines() {
             // `pub const` is a constant of the tree as much as a private one, and a rule that reads only `const ` would
             // let every value in the library through unlabelled.
+            // **A constant declared inside a function is a constant of the tree.** The scan read only a line that
+            // started at column zero, so `GRID`, `EDGES` and `ONLINE_US` - three numbers a search is built on, declared
+            // inside the function that reads them - were never counted and never labelled. The line is trimmed first,
+            // and the name is what is checked, so where it is written stops being the question.
             let rest = line
+                .trim_start()
                 .strip_prefix("pub const ")
-                .or_else(|| line.strip_prefix("const "));
+                .or_else(|| line.trim_start().strip_prefix("const "));
             let Some(rest) = rest else { continue };
             let name: String = rest.chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
             if name.is_empty() || lists.contains(&name) {
                 continue;
             }
             counted += 1;
+            found.insert(format!("{}::{name}", path.display()));
             if registry.contains(&format!("{}::{name}", path.display())) {
                 continue;
             }
@@ -137,6 +155,11 @@ fn every_named_constant_is_measured_or_assumed() {
         }
     }
     assert!(counted >= 5, "the constants were not found: {counted} read");
+    // **A registry line that names no constant is a line that guards nothing.** `hier.rs::SPAN` sat in the list and
+    // `SPAN` is a function, so the entry read as a covered number while the number it named was a knob read inside
+    // `span()` - a guard that says it looked where it did not.
+    let ghosts: Vec<&String> = registry.iter().filter(|entry| !found.contains(*entry)).collect();
+    assert!(ghosts.is_empty(), "these registry lines name no constant in the tree: {ghosts:#?}");
     assert!(
         unlabelled.is_empty(),
         "these constants carry neither label, so the counter counts them as measured: {unlabelled:#?}"
