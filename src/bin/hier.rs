@@ -3437,6 +3437,76 @@ fn histogram(w: &Weights, d: usize, ff: usize) -> (usize, usize, f64, f64, f64, 
     (weights, rows, pi, entropy, per_row, one_sigma, 0.0)
 }
 
+/// **The cycle of the state the model walks on itself.** The states are the products of the last `order` symbol matrices,
+/// which is the same key the count table uses (`state_key`); the transition is the table's own argmax; and the walk is the
+/// one the instrument walks - from a state take the row's winner, shift the window, and the next state is the product of the
+/// new window. `lambda` is the longest cycle over `starts` sampled states, and it is an **upper bound on the state and not a
+/// measure of the model**: the counters carry information the state does not.
+///
+/// The number is read off a deterministic map, so a cycle is a cycle: the same state returns and the walk repeats it for
+/// ever. A stochastic decode has no cycle at all, and the gap between two repeats of a state is not one.
+fn state_cycle(stream: &[usize], orders: usize, alphabet: usize, starts: usize, seed: u64) -> (usize, usize, usize) {
+    let mut rows: std::collections::HashMap<u64, Vec<(usize, u32)>> = std::collections::HashMap::new();
+    let mut window: std::collections::HashMap<u64, Vec<usize>> = std::collections::HashMap::new();
+    let mut hist: Vec<usize> = Vec::with_capacity(orders);
+    for &symbol in stream {
+        if hist.len() == orders {
+            let key = state_key(&hist, orders, alphabet);
+            window.entry(key).or_insert_with(|| hist.clone());
+            let row = rows.entry(key).or_default();
+            let c = symbol;
+            match row.iter_mut().find(|(s, _)| *s == c) {
+                Some((_, n)) => *n += 1,
+                None => row.push((c, 1)),
+            }
+        }
+        hist.push(symbol);
+        if hist.len() > orders {
+            hist.remove(0);
+        }
+    }
+    let states: Vec<u64> = rows.keys().copied().collect();
+    let mut pick = seed | 1;
+    let mut order: Vec<usize> = (0..states.len()).collect();
+    for i in (1..order.len()).rev() {
+        pick ^= pick << 13;
+        pick ^= pick >> 7;
+        pick ^= pick << 17;
+        let j = (pick as usize) % (i + 1);
+        order.swap(i, j);
+    }
+    let mut longest = 0usize;
+    let mut cycles: std::collections::HashSet<u64> = std::collections::HashSet::new();
+    for &index in order.iter().take(starts) {
+        let start = states[index];
+        let Some(first_window) = window.get(&start) else { continue };
+        let mut w = first_window.clone();
+        let mut seen: std::collections::HashMap<u64, usize> = std::collections::HashMap::new();
+        let mut key = start;
+        let mut t = 0usize;
+        loop {
+            if let Some(&first) = seen.get(&key) {
+                longest = longest.max(t - first);
+                cycles.insert(key);
+                break;
+            }
+            seen.insert(key, t);
+            // **A state the corpus never realized has no row, and the walk ends there** rather than reading a row that does
+            // not exist: the shift can produce a product no window of the text ever made.
+            let Some(row) = rows.get(&key) else { break };
+            let a = row.iter().max_by_key(|(_, n)| *n).map(|(s, _)| *s).unwrap_or(0);
+            w.remove(0);
+            w.push(a);
+            key = state_key(&w, orders, alphabet);
+            t += 1;
+            if t > 4 * states.len() + 1000 {
+                break;
+            }
+        }
+    }
+    (states.len(), longest, cycles.len())
+}
+
 fn price_stats(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len: usize) -> (f64, usize, f64, f64) {
     let (logits, _) = forward(w, words, d, alphabet, max_len);
     let flat: Vec<usize> = words.iter().flat_map(|word| word.symbols.iter().cloned()).collect();
@@ -6032,10 +6102,36 @@ fn main() {
             u8::from(counts)
         );
         println!("{j_line}");
+        // **`lambda`, beside `H` and `J`, and labelled as the bound it is.** The state is the product of the last `ORDERS`
+        // symbol matrices; its longest cycle is what the state can carry, `log2(lambda)` bits of it, and `log2(lambda)/H` is
+        // the positions that memory covers. The counters carry information the state does not, so this is an upper bound on
+        // the state and not a measurement of the model. `lambda` and `beta` both move against quality - a better model has a
+        // more concentrated table, and a concentrated table has shorter cycles - which is why it is a diagnostic and not a
+        // term in `J`.
+        let lambda_line = if std::env::var("LAMBDA").map(|v| v != "0" && !v.is_empty()).unwrap_or(false) {
+            let stream: Vec<usize> = words.iter().flat_map(|word| word.symbols.iter().copied()).collect();
+            let orders = number("ORDERS").max(1);
+            let starts = std::env::var("LAMBDA_STARTS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(1000).max(1);
+            let began = std::time::Instant::now();
+            let (states, longest, distinct) =
+                state_cycle(&stream, orders, alphabet, starts, std::env::var("LAMBDA_SEED").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0) + 11);
+            let log2lambda = (longest.max(1) as f64).log2();
+            Some(format!(
+                "LAMBDA|orders {orders}|symbols {}|states {states}|starts {starts}|distinct cycles {distinct}|lambda {longest}|log2lambda {log2lambda:.4}|H {h_text}|positions {:.4}|seconds {:.2}|upper bound on the state, not a measure of the model|diagnostic|measured",
+                stream.len(),
+                log2lambda / mean.max(1e-9),
+                began.elapsed().as_secs_f64()
+            ))
+        } else {
+            None
+        };
         // **One symbol, one value, in one run.** `V` printed the cells on `LOSS` and the bytes on `J` in the same run and
         // both were read as the same `V`. The guard is not a warning: a name that comes back with two different numbers is
         // a failed run, and it stops here rather than printing a number nobody can charge.
-        let lines = [loss_line, j_line];
+        let mut lines = vec![loss_line, j_line];
+        if let Some(line) = &lambda_line {
+            lines.push(line.clone());
+        }
         let (symbols, conflicts) = protocol_scan(&lines);
         println!(
             "PROTOCOL|lines {}|symbols {symbols}|conflicts {}|names {}|one symbol one value|measured",
@@ -6044,6 +6140,9 @@ fn main() {
             conflicts.iter().map(|(name, values)| format!("{name}:{}", values.join("/"))).collect::<Vec<_>>().join(",")
         );
         assert!(conflicts.is_empty(), "a symbol printed two values in one run: {conflicts:?}");
+        if let Some(line) = lambda_line {
+            println!("{line}");
+        }
     }
 }
 
