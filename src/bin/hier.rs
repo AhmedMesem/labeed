@@ -68,7 +68,7 @@ knobs! {
     "LOWRANK" => "", "PRUNE" => "", "BLOCK" => "16", "ALLOCS" => "", "HALLUC" => "", "CONF" => "", "ZEROS" => "", "BOOTS" => "0", "CALIB_CHARS" => "4000", "SOLVE_TARGET" => "", "SOLVE_WORDS" => "20000", "SCHED" => "", "SCHED_END" => "0.1", "TOTAL" => "0", "SPACEWORD" => "1", "SPAN" => "12", "MIXSTEP" => "0.02", "ORDONLINE" => "0", "HALF" => "0", "ESCAPE" => "0", "EXCLMODE" => "0", "LIFTFILL" => "0", "STEPS" => "0", "TIE" => "0", "TIEAVG" => "",
     "HEADOUT" => "", "TOPN" => "0", "TRAIN_CHARS" => "4000000", "TRAIN_OUT" => "", "WINDOW" => "8", "TEMPERATURE" => "1.2", "BLOCKS" => "0",
     "SHARE" => "0", "CONV" => "0", "GATE" => "0", "LEAK" => "0", "CALLS" => "0", "SENS" => "0", "HISTO" => "0", "SHAPE" => "0", "BATCH" => "1", "AGREE" => "0",
-    "MIX" => "0.8", "ORDERS" => "4", "SLOTSLOG" => "20", "CURVE" => "0", "MIXGATE" => "0", "MIXGATEWIN" => "1024", "MIXTABLE" => "", "MIXFORGET" => "0", "MIXRHO" => "0.999", "MIXU" => "0.2", "MIXONLINE" => "0", "MIXETA" => "0.2", "MIXALPHA" => "0.001",
+    "MATP" => "61", "MATSPEC" => "2,4,1,0,3,2,1,-1,-1,1,-1,13,54,18,15", "MIX" => "0.8", "ORDERS" => "4", "SLOTSLOG" => "20", "CURVE" => "0", "MIXGATE" => "0", "MIXGATEWIN" => "1024", "MIXTABLE" => "", "MIXFORGET" => "0", "MIXRHO" => "0.999", "MIXU" => "0.2", "MIXONLINE" => "0", "MIXETA" => "0.2", "MIXALPHA" => "0.001",
 }
 
 /// **A count from the environment, or the value its declaration names.**
@@ -1184,7 +1184,7 @@ impl Counts {
         let mut per_order = vec![0.0f64; orders + 1];
         let mut mixed = vec![0.0f64; alphabet];
         for at in 0..stream.len() {
-            Self::contexts(&hist, &mut context, orders);
+            Self::contexts(&hist, &mut context, orders, alphabet);
             for order in 0..=orders {
                 totals[order] = tables[order].get(context[order]) as f64;
             }
@@ -1220,25 +1220,21 @@ impl Counts {
 
     /// **The context of every order at a history.** The same hash `count_logprobs` builds, and the same sentinel for an
     /// order the history is too short to fill.
-    fn contexts(hist: &[usize], context: &mut [u64], orders: usize) {
-        for order in 1..=orders {
-            if hist.len() < order {
-                context[order] = u64::MAX - order as u64;
-                continue;
-            }
-            let mut h = 0xcbf2_9ce4_8422_2325u64 ^ order as u64;
-            for &symbol in hist[hist.len() - order..].iter() {
-                h ^= symbol as u64 + 0x100;
-                h = h.wrapping_mul(0x1000_0000_01b3);
-            }
-            context[order] = h;
+    fn contexts(hist: &[usize], context: &mut [u64], orders: usize, alphabet: usize) {
+        for (order, slot) in context.iter_mut().enumerate().take(orders + 1).skip(1) {
+            *slot = if hist.len() < order {
+                u64::MAX - order as u64
+            } else {
+                state_key(hist, order, alphabet)
+            };
         }
+        context[0] = state_key(hist, 0, alphabet);
     }
 
     /// **The mixed distribution for the next symbol**, with the weights the walk ended on and the tables it filled.
     fn mixed(&self, hist: &[usize], alphabet: usize) -> Vec<f64> {
         let mut context = vec![0u64; self.orders + 1];
-        Self::contexts(hist, &mut context, self.orders);
+        Self::contexts(hist, &mut context, self.orders, alphabet);
         let norm: f64 = self.weights.iter().sum();
         let mut totals = vec![0.0f64; self.orders + 1];
         for order in 0..=self.orders {
@@ -1609,6 +1605,96 @@ fn det(matrix: &[Vec<f64>]) -> f64 {
 // The count, mixed into the logits.
 // ---------------------------------------------------------------------------------------------------------------
 
+
+/// **The map, and the one place the state is computed.** A symbol's five bits become a 2x2 matrix over `F_p`, and a
+/// window's state is their ordered product packed into one key. One copy, so the price and the generation cannot key
+/// differently. The declared map has 28 distinct matrices over the 28-symbol alphabet and none singular: a singular
+/// factor makes every product after it rank at most one, which is what froze the first map after 74 positions.
+static MAT_MAP: std::sync::OnceLock<Vec<[u8; 4]>> = std::sync::OnceLock::new();
+static MAT_P: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+
+fn mat_p() -> u64 {
+    *MAT_P.get_or_init(|| number("MATP").max(2) as u64)
+}
+
+fn mat_map(alphabet: usize) -> &'static Vec<[u8; 4]> {
+    MAT_MAP.get_or_init(|| {
+        let p = mat_p();
+        let text = match std::env::var("MATSPEC") {
+            Ok(value) if !value.is_empty() => value,
+            _ => declared_default("MATSPEC").to_string(),
+        };
+        let spec: Vec<i64> = text.split(',').filter_map(|part| part.trim().parse::<i64>().ok()).collect();
+        assert!(spec.len() >= 15, "MATSPEC needs fifteen integers, got {spec:?}");
+        let dbl = spec[0] as usize;
+        let perm = [spec[1] as usize, spec[2] as usize, spec[3] as usize, spec[4] as usize, spec[5] as usize];
+        let signs = [spec[6], spec[7], spec[8], spec[9], spec[10]];
+        let c = [spec[11], spec[12], spec[13], spec[14]];
+        let mut out: Vec<[u8; 4]> = Vec::new();
+        for n in 0..alphabet {
+            let b: [i64; 5] = [
+                (n & 1) as i64,
+                ((n >> 1) & 1) as i64,
+                ((n >> 2) & 1) as i64,
+                ((n >> 3) & 1) as i64,
+                ((n >> 4) & 1) as i64,
+            ];
+            let mut e = c;
+            for i in 0..4 {
+                e[i] += signs[i] * b[perm[i]];
+            }
+            e[dbl] += signs[4] * 2 * b[perm[4]];
+            let pp = p as i64;
+            out.push([
+                e[0].rem_euclid(pp) as u8,
+                e[1].rem_euclid(pp) as u8,
+                e[2].rem_euclid(pp) as u8,
+                e[3].rem_euclid(pp) as u8,
+            ]);
+        }
+        let mut distinct: Vec<[u8; 4]> = Vec::new();
+        for m in &out {
+            if !distinct.contains(m) {
+                distinct.push(*m);
+            }
+        }
+        let singular = out
+            .iter()
+            .filter(|m| ((m[0] as u64 * m[3] as u64 + p * p - m[1] as u64 * m[2] as u64) % p).is_multiple_of(p))
+            .count();
+        println!(
+            "MATKEY|p {p}|spec {text}|symbols {}|distinct {}|singular {singular}|first {:?}|measured",
+            out.len(),
+            distinct.len(),
+            out[0]
+        );
+        out
+    })
+}
+
+/// **The state of a window: the ordered product of its matrices, packed.** `order` symbols ending at the end of
+/// `hist`, and the empty window is the identity, so order zero is a state like any other and not a special case.
+#[inline]
+fn state_key(hist: &[usize], order: usize, alphabet: usize) -> u64 {
+    let p = mat_p();
+    if order == 0 {
+        return p * p * p;
+    }
+    let map = mat_map(alphabet);
+    let mut st: [u8; 4] = [1, 0, 0, 1];
+    // Backwards, because each step prepends: the first symbol of the window ends up on the left.
+    for j in (0..order).rev() {
+        let m = map[hist[hist.len() - order + j]];
+        st = [
+            ((m[0] as u64 * st[0] as u64 + m[1] as u64 * st[2] as u64) % p) as u8,
+            ((m[0] as u64 * st[1] as u64 + m[1] as u64 * st[3] as u64) % p) as u8,
+            ((m[2] as u64 * st[0] as u64 + m[3] as u64 * st[2] as u64) % p) as u8,
+            ((m[2] as u64 * st[1] as u64 + m[3] as u64 * st[3] as u64) % p) as u8,
+        ];
+    }
+    ((st[0] as u64 * p + st[1] as u64) * p + st[2] as u64) * p + st[3] as u64
+}
+
 /// One open-addressed table of counts: a key is either a context's own total or one context-and-symbol count.
 struct CountTable {
     keys: Vec<u64>,
@@ -1894,18 +1980,14 @@ fn count_logprobs(stream: &[usize], orders: usize, alphabet: usize, mix: &Mix, l
     let mut znet = vec![0.0f64; alphabet];
     let mut lnet = vec![0.0f64; alphabet];
     for at in 0..n {
-        for order in 1..=orders {
-            if hist.len() < order {
-                context[order] = u64::MAX - order as u64;
-                continue;
-            }
-            let mut h = 0xcbf2_9ce4_8422_2325u64 ^ order as u64;
-            for &symbol in hist[hist.len() - order..].iter() {
-                h ^= symbol as u64 + 0x100;
-                h = h.wrapping_mul(0x1000_0000_01b3);
-            }
-            context[order] = h;
+        for (order, slot) in context.iter_mut().enumerate().take(orders + 1).skip(1) {
+            *slot = if hist.len() < order {
+                u64::MAX - order as u64
+            } else {
+                state_key(&hist, order, alphabet)
+            };
         }
+        context[0] = state_key(&hist, 0, alphabet);
         if at >= 1 && at - 1 < logits.len() {
             znet.copy_from_slice(&logits[at - 1][..alphabet]);
         }
@@ -2279,18 +2361,14 @@ fn count_logprobs(stream: &[usize], orders: usize, alphabet: usize, mix: &Mix, l
     // is added the same way it is added above. **The price never reads this row:** `price` counts `0..len - 1` and the loss
     // prices a position only when it has a successor, so no measured number moves and only the generation path sees it.
     if n >= 1 && n - 1 < logits.len() && (mix.lambda != 0.0 || mix.alone) {
-        for order in 1..=orders {
-            if hist.len() < order {
-                context[order] = u64::MAX - order as u64;
-                continue;
-            }
-            let mut h = 0xcbf2_9ce4_8422_2325u64 ^ order as u64;
-            for &symbol in hist[hist.len() - order..].iter() {
-                h ^= symbol as u64 + 0x100;
-                h = h.wrapping_mul(0x1000_0000_01b3);
-            }
-            context[order] = h;
+        for (order, slot) in context.iter_mut().enumerate().take(orders + 1).skip(1) {
+            *slot = if hist.len() < order {
+                u64::MAX - order as u64
+            } else {
+                state_key(&hist, order, alphabet)
+            };
         }
+        context[0] = state_key(&hist, 0, alphabet);
         for order in 0..=orders {
             totals[order] = counts[order].get(context[order]) as f64;
         }
