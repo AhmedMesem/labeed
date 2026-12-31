@@ -68,7 +68,7 @@ knobs! {
     "KEYS_FILE" => "keys.bin", "KEYS_SAVE" => "0", "KEYS_CAP" => "5.0", "KEYS_MAX" => "0", "LOAD" => "",
     "MAXLEN" => "36", "UNKNOWN" => "1", "JEPA" => "0", "JEPA_DIST" => "", "JEPA_SHUFFLE" => "0", "LYAP" => "", "RESUME" => "", "VOLUME" => "", "JEPA_RATIO" => "0.10", "WR" => "0", "DESTINY_T" => "0.01", "PAIRS" => "", "PERTURB" => "", "PERTURB_IN" => "", "ROWPROBE" => "", "GIT_COMMIT" => "", "ALPHA" => "0.15", "QUANT" => "8", "QUANT_GRAN" => "",
     "ALPHABET_FILE" => "", "QUANT_SCOPE" => "", "RATE" => "3e-4", "SAVE" => "", "SAY" => "", "SEED" => "11", "SOLVE" => "",
-    "LOWRANK" => "", "PRUNE" => "", "BLOCK" => "16", "ALLOCS" => "", "HALLUC" => "", "CONF" => "", "ZEROS" => "", "BOOTS" => "0", "CALIB_CHARS" => "4000", "SOLVE_TARGET" => "", "SOLVE_WORDS" => "20000", "SCHED" => "", "SCHED_END" => "0.1", "TOTAL" => "0", "SPACEWORD" => "1", "SPAN" => "12", "PRICE_WORDS" => "0", "WEIGHTPRICE" => "", "WEIGHTWINDOW" => "0", "LAMBDAWORD" => "0", "LAMBDANORM" => "0", "FROZENCOUNTER" => "0", "LAYERS" => "1", "MIXSTEP" => "0.02", "ORDONLINE" => "0", "HALF" => "0", "ESCAPE" => "0", "EXCLMODE" => "0", "STEPS" => "0", "TIE" => "0", "TIEAVG" => "",
+    "LOWRANK" => "", "PRUNE" => "", "BLOCK" => "16", "ALLOCS" => "", "HALLUC" => "", "CONF" => "", "ZEROS" => "", "BOOTS" => "0", "CALIB_CHARS" => "4000", "SOLVE_TARGET" => "", "SOLVE_WORDS" => "20000", "SCHED" => "", "SCHED_END" => "0.1", "TOTAL" => "0", "SPACEWORD" => "1", "SPAN" => "12", "PRICE_WORDS" => "0", "WEIGHTPRICE" => "", "WEIGHTWINDOW" => "0", "LAMBDAWORD" => "0", "LAMBDANORM" => "0", "FROZENCOUNTER" => "0", "COUNTCUT" => "0", "LAYERS" => "1", "MIXSTEP" => "0.02", "ORDONLINE" => "0", "HALF" => "0", "ESCAPE" => "0", "EXCLMODE" => "0", "STEPS" => "0", "TIE" => "0", "TIEAVG" => "",
     "HEADOUT" => "", "TOPN" => "0", "TRAIN_CHARS" => "4000000", "TRAIN_OUT" => "", "WINDOW" => "8", "TEMPERATURE" => "1.2", "BLOCKS" => "0",
     "SHARE" => "0", "CONV" => "0", "GATE" => "0", "LEAK" => "0", "CALLS" => "0", "SENS" => "0", "HISTO" => "0", "SHAPE" => "0", "BATCH" => "1", "AGREE" => "0",
     "LAMORDERS" => "", "PRECISE" => "0", "MATP" => "61", "MATSPEC" => "2,4,1,0,3,2,1,-1,-1,1,-1,13,54,18,15", "MIX" => "0.8", "ORDERS" => "4", "SLOTSLOG" => "20", "CURVE" => "0", "MIXGATE" => "0", "MIXGATEWIN" => "1024", "MIXTABLE" => "", "MIXFORGET" => "0", "MIXRHO" => "0.999", "MIXU" => "0.2", "MIXONLINE" => "0", "MIXETA" => "0.2", "MIXALPHA" => "0.001",
@@ -1502,6 +1502,20 @@ fn forward_mixed(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len
                 let mut dummy: Vec<Vec<f64>> = vec![vec![0.0f64; alphabet]; train.len().max(1)];
                 count_logprobs(train, alphabet, &mix, &mut dummy, &mut state, false, true);
             }
+            // **The cut, between the walk that fills the table and the price that reads it.** Only here is the table
+            // closed before it is read, which is what makes a cell's count final and its `n` known.
+            let cut = real("COUNTCUT");
+            if cut > 0.0 {
+                let before: usize = state.counts.iter().map(|table| table.occupied()).sum();
+                let mut removed = 0usize;
+                for table in state.counts.iter_mut() {
+                    removed += table.prune(alphabet, cut);
+                }
+                let after: usize = state.counts.iter().map(|table| table.occupied()).sum();
+                println!(
+                    "COUNTCUT|threshold {cut}|cells {before} -> {after}|removed {removed}|the cells whose own bits are below the price of a cell|measured"
+                );
+            }
             COUNTER_FROZEN.store(true, std::sync::atomic::Ordering::Relaxed);
         }
         count_logprobs(&stream, alphabet, &mix, &mut logits, &mut state, true, !number("FROZENCOUNTER").eq(&1));
@@ -1754,6 +1768,45 @@ impl CountTable {
                 at = (at + 1) & (self.slots - 1);
             }
         }
+    }
+
+    /// **The cells that do not pay for themselves.** A cell that has been seen `c` times in a context seen `n` times
+    /// contributes `c * log2(n/c)` bits to that context's own entropy, and that is the bits it saves: a cell below the
+    /// price of a cell is a cell the model pays for and does not use. Zeroing it leaves the key in place, so probing is
+    /// untouched and the symbol simply becomes one the context has not seen - which is the escape path it would take.
+    fn prune(&mut self, alphabet: usize, threshold: f64) -> usize {
+        let contexts: Vec<u64> = self.dkeys.iter().filter(|key| **key != COUNT_EMPTY).copied().collect();
+        let mut dead: Vec<u64> = Vec::new();
+        for context in contexts {
+            let mut total = 0.0f64;
+            for a in 0..alphabet {
+                total += self.get(context ^ ((a as u64 + 1).wrapping_mul(COUNT_GOLD))) as f64;
+            }
+            if total <= 0.0 {
+                continue;
+            }
+            for a in 0..alphabet {
+                let cell = context ^ ((a as u64 + 1).wrapping_mul(COUNT_GOLD));
+                let c = self.get(cell) as f64;
+                if c > 0.0 && c * (total / c).log2() < threshold {
+                    dead.push(cell);
+                }
+            }
+        }
+        for cell in &dead {
+            let mut at = self.home(*cell);
+            loop {
+                if self.keys[at] == *cell {
+                    self.vals[at] = 0;
+                    break;
+                }
+                if self.keys[at] == COUNT_EMPTY {
+                    break;
+                }
+                at = (at + 1) & (self.slots - 1);
+            }
+        }
+        dead.len()
     }
 
     #[inline]
