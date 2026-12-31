@@ -3778,9 +3778,10 @@ struct Key {
     context: u64,
     symbol: usize,
     span: u64,
-    /// The symbols the key returns, in order. One is the degenerate case and the cap is `KEYS_SPAN`. The span is packed
-    /// at six bits a symbol in a `u64`, which holds ten of them, and the length travels beside it: a span whose first
-    /// symbol is zero packs to a smaller number, so a length read back from the packed value would have called it short.
+    /// The symbols the key returns, in order. One is the degenerate case and the cap is `KEYS_SPAN`, which cannot pass
+    /// what a packed word holds at this alphabet: `ceil(log2(alphabet))` bits a symbol and `pack::capacity` symbols in a
+    /// `u64` - nine at a 95-symbol alphabet, eight at 150. The length travels beside the packed value: a span whose first
+    /// symbol is zero packs to a smaller number, so a length read back from it would have called the span short.
     length: usize,
 }
 
@@ -3853,7 +3854,10 @@ struct KeyReport {
     best_firing: f64,
     mean_length: f64,
     max_length: usize,
-    span_counts: [usize; 8],
+    /// How many admitted keys there are at each span length, one symbol to what a packed word holds at this alphabet.
+    /// A fixed eight was the width of the array and not of the word: at a 95-symbol alphabet a word holds nine symbols,
+    /// and a nine-symbol span counted past the end of it.
+    span_counts: Vec<usize>,
     best_net: f64,
     median_net: f64,
     corpus: String,
@@ -3870,14 +3874,16 @@ struct KeyReport {
 }
 
 fn key_layer(train: &[usize], eval: &[usize], orders: usize, alphabet: usize, corpus: &str) -> KeyReport {
-    let mut report = KeyReport { proposed: 0, psig: 0, tsig: 0, esig: 0, train_len: 0, eval_len: 0, admitted: 0, dropped: 0, fired: 0, saved: 0.0, best_firing: 0.0, mean_length: 0.0, max_length: 0, span_counts: [0; 8], best_net: 0.0, median_net: 0.0, corpus: corpus.to_string(), stale: None, entries_before: 0, covered: 0, covered_bits: 0.0, key_bits_total: 0.0, kept: std::collections::HashMap::new() };
+    let mut report = KeyReport { proposed: 0, psig: 0, tsig: 0, esig: 0, train_len: 0, eval_len: 0, admitted: 0, dropped: 0, fired: 0, saved: 0.0, best_firing: 0.0, mean_length: 0.0, max_length: 0, span_counts: vec![0; labeed::pack::capacity(alphabet)], best_net: 0.0, median_net: 0.0, corpus: corpus.to_string(), stale: None, entries_before: 0, covered: 0, covered_bits: 0.0, key_bits_total: 0.0, kept: std::collections::HashMap::new() };
     // **The row the price would read**, built here from the training stream: `(seen + alpha) / (total + alpha*A)`. The
     // layer carries its own table so that it can be measured on the held-out without borrowing the price pass's state.
     let alpha = 0.15;
-    // **How long a span may be, and it is a choice.** `KEYS_SPAN=1` is the version that returns one symbol, `3` is the
-    // longest span the packed key can hold. The cap is printed with the line as a choice and not a measurement, because
-    // three was picked for what fits in the key and not for what the held-out prefers.
-    let span_cap = number("KEYS_SPAN").clamp(1, 8);
+    // **How long a span may be: the packed word is the ceiling, and the number under it is a choice.** `KEYS_SPAN=1` is
+    // the version that returns one symbol; the most the word holds is `pack::capacity(alphabet)` - nine symbols at a
+    // 95-symbol alphabet, eight at 150 - and a longer span is not a span the key can carry, so the clamp is the
+    // capacity and not a number. Within it the count is a choice, printed as one: three was picked for what fits in the
+    // key and not for what the held-out prefers.
+    let span_cap = number("KEYS_SPAN").clamp(1, labeed::pack::capacity(alphabet));
     let mut rows: std::collections::HashMap<u64, std::collections::HashMap<usize, u32>> = std::collections::HashMap::new();
     let mut totals: std::collections::HashMap<u64, u32> = std::collections::HashMap::new();
     let mut hist: Vec<usize> = Vec::with_capacity(orders);
@@ -3911,10 +3917,7 @@ fn key_layer(train: &[usize], eval: &[usize], orders: usize, alphabet: usize, co
                     if at + length > train.len() {
                         break;
                     }
-                    let mut packed: u64 = 0;
-                    for j in 0..length {
-                        packed = packed * 64 + train[at + j] as u64;
-                    }
+                    let packed = labeed::pack::pack(&train[at..at + length], alphabet);
                     *seen_spans.entry(context).or_default().entry((packed, length)).or_insert(0) += 1;
                 }
             }
@@ -3952,13 +3955,8 @@ fn key_layer(train: &[usize], eval: &[usize], orders: usize, alphabet: usize, co
             (b.0, b.2, std::cmp::Reverse(b.1)).cmp(&(a.0, a.2, std::cmp::Reverse(a.1)))
         });
         for (length, packed, _) in candidates.into_iter().take(per_context) {
-            let mut symbol = packed;
-            let mut divisor = 1u64;
-            for _ in 1..length {
-                divisor *= 64;
-            }
-            symbol /= divisor;
-            proposed.push(Key { context: *context, symbol: symbol as usize, span: packed, length });
+            let symbol = labeed::pack::head(packed, length, alphabet);
+            proposed.push(Key { context: *context, symbol, span: packed, length });
         }
     }
     let mut tsig = 0u64;
@@ -4011,21 +4009,7 @@ fn key_layer(train: &[usize], eval: &[usize], orders: usize, alphabet: usize, co
                         if at + length > stream.len() {
                             continue;
                         }
-                        let mut divisor = 1u64;
-                        for _ in 1..length {
-                            divisor *= 64;
-                        }
-                        let mut rest = packed;
-                        let mut matches = true;
-                        for j in 0..length {
-                            if rest / divisor != stream[at + j] as u64 {
-                                matches = false;
-                                break;
-                            }
-                            rest %= divisor;
-                            divisor /= 64;
-                        }
-                        if matches {
+                        if labeed::pack::matches(packed, length, alphabet, &stream[at..at + length]) {
                             let mut saved = 0.0f64;
                             for j in 0..length {
                                 let q = q_of(context, stream[at + j]).max(1e-12);
@@ -4103,8 +4087,8 @@ fn key_layer(train: &[usize], eval: &[usize], orders: usize, alphabet: usize, co
     if !scored.is_empty() {
         report.mean_length = scored.iter().map(|entry| entry.0.length as f64).sum::<f64>() / scored.len() as f64;
         report.max_length = scored.iter().map(|entry| entry.0.length).max().unwrap_or(1);
-        report.span_counts = [0usize; 8].map(|_| 0);
-        for len in 1..=8usize {
+        report.span_counts = vec![0usize; labeed::pack::capacity(alphabet)];
+        for len in 1..=report.span_counts.len() {
             report.span_counts[len - 1] = scored.iter().filter(|entry| entry.0.length == len).count();
         }
         let mut nets: Vec<f64> = scored.iter().map(|entry| entry.3).collect();
@@ -4133,19 +4117,8 @@ fn key_layer(train: &[usize], eval: &[usize], orders: usize, alphabet: usize, co
                     if at + length > train.len() {
                         return None;
                     }
-                    let mut divisor = 1u64;
-                    for _ in 1..length {
-                        divisor *= 64;
-                    }
-                    let mut rest = packed;
-                    for j in 0..length {
-                        if rest / divisor != train[at + j] as u64 {
-                            return None;
-                        }
-                        rest %= divisor;
-                        divisor /= 64;
-                    }
-                    Some((packed, length))
+                    labeed::pack::matches(packed, length, alphabet, &train[at..at + length])
+                        .then_some((packed, length))
                 })
             });
             if let Some((_packed, length)) = hit {
@@ -4256,21 +4229,7 @@ fn price_with_keys(
                         if t + length > flat.len() {
                             continue;
                         }
-                        let mut divisor = 1u64;
-                        for _ in 1..length {
-                            divisor *= 64;
-                        }
-                        let mut rest = packed;
-                        let mut matches = true;
-                        for j in 0..length {
-                            if rest / divisor != flat[t + j] as u64 {
-                                matches = false;
-                                break;
-                            }
-                            rest %= divisor;
-                            divisor /= 64;
-                        }
-                        if matches {
+                        if labeed::pack::matches(packed, length, alphabet, &flat[t..t + length]) {
                             consumed = length;
                             covered += length;
                             firings += 1;
@@ -7047,17 +7006,18 @@ fn main() {
             let report = key_layer(&train, &eval_stream, number("ORDERS").max(1), alphabet, &corpus_sha);
             let key_bits = key_cost(1, alphabet) as usize;
             let span_symbol_bits = (alphabet as f64).log2();
-            let span_cap = number("KEYS_SPAN").clamp(1, 8);
+            let span_capacity = labeed::pack::capacity(alphabet);
+            let span_cap = number("KEYS_SPAN").clamp(1, span_capacity);
             let per_context = number("KEYS_M").clamp(1, 64);
             // **The store is the keys' own cost, and a span's key is not a symbol's.** The admission rule prices a key at
             // `KEY_BITS + length*log2(A)` and this line charged every admitted key 41 bits, so a three-symbol span was
             // priced at two symbols' worth less than the rule that admitted it. The sum below is the rule, per key.
-            let span_symbols: usize = (1..=8usize).map(|len| len * report.span_counts[len - 1]).sum();
+            let span_symbols: usize = (1..=span_capacity).map(|len| len * report.span_counts[len - 1]).sum();
             let total_bits = report.admitted as f64 * KEY_BITS as f64 + span_symbols as f64 * span_symbol_bits;
             let cap_share = std::env::var("KEYS_CAP").ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(5.0);
             let cap_bits = (cap_share / 100.0 * w.store_bits_full() as f64) as usize;
             println!(
-                "KEYS|held-out {}|count {}|bits per key {key_bits}|span bits per symbol {span_symbol_bits:.3}|total bits {total_bits}|fired {}|saved {:.1} bits|net {:.1} bits|cap share {cap_share:.2}|cap bits {cap_bits}|over cap {}|cap not enforced, per-key net is the bound|span cap {span_cap} chosen not measured|spans per context {per_context} chosen not measured|split {}|max per firing {:.2} bits|mean span {:.2}|max span {}|spans 1..8 {}/{}/{}/{}/{}/{}/{}/{}|best net {:.1}|median net {:.1}|entries {}|covered {}|covered bits {:.0}|key bits {:.0}|store delta {:.0}|proposed {}|psig {:#x}|train {}|eval {}|tsig {:#x}|esig {:#x}|dropped {}|q below 0.50|repeat at least 2|thresholds chosen not measured|measured",
+                "KEYS|held-out {}|count {}|bits per key {key_bits}|span bits per symbol {span_symbol_bits:.3}|total bits {total_bits}|fired {}|saved {:.1} bits|net {:.1} bits|cap share {cap_share:.2}|cap bits {cap_bits}|over cap {}|cap not enforced, per-key net is the bound|span cap {span_cap} chosen not measured|spans per context {per_context} chosen not measured|split {}|max per firing {:.2} bits|mean span {:.2}|max span {}|spans 1..{span_capacity} {}|best net {:.1}|median net {:.1}|entries {}|covered {}|covered bits {:.0}|key bits {:.0}|store delta {:.0}|proposed {}|psig {:#x}|train {}|eval {}|tsig {:#x}|esig {:#x}|dropped {}|q below 0.50|repeat at least 2|thresholds chosen not measured|measured",
                 &report.corpus[..12.min(report.corpus.len())],
                 report.admitted,
                 report.fired,
@@ -7068,14 +7028,7 @@ fn main() {
                 report.best_firing,
                 report.mean_length,
                 report.max_length,
-                report.span_counts[0],
-                report.span_counts[1],
-                report.span_counts[2],
-                report.span_counts[3],
-                report.span_counts[4],
-                report.span_counts[5],
-                report.span_counts[6],
-                report.span_counts[7],
+                report.span_counts.iter().map(usize::to_string).collect::<Vec<_>>().join("/"),
                 report.best_net,
                 report.median_net,
                 report.entries_before,
