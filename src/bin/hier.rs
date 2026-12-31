@@ -68,7 +68,7 @@ knobs! {
     // was a number that decided nothing and a line that said `cap not enforced` about it.
     "KEYS_FILE" => "keys.bin", "KEYS_SAVE" => "0", "KEYS_MAX" => "0", "KEYS_SPAN" => "3", "KEYS_M" => "2", "KEYS_APPLY" => "0", "KEYS_SPLIT" => "0", "EVAL_CHUNK" => "0", "EVAL_WARM" => "8", "KEYS_DUMP" => "", "CAL_DUMP" => "", "LOAD" => "",
     "MAXLEN" => "36", "UNKNOWN" => "1", "JEPA" => "0", "JEPA_DIST" => "", "JEPA_SHUFFLE" => "0", "LYAP" => "", "RESUME" => "", "VOLUME" => "", "JEPA_RATIO" => "0.10", "WR" => "0", "DESTINY_T" => "0.01", "PAIRS" => "", "PERTURB" => "", "PERTURB_IN" => "", "ROWPROBE" => "", "GIT_COMMIT" => "", "ALPHA" => "0.15", "QUANT" => "8", "QUANT_GRAN" => "",
-    "ALPHABET_FILE" => "", "QUANT_SCOPE" => "", "RATE" => "3e-4", "SAVE" => "", "SAY" => "", "SEED" => "11", "SOLVE" => "",
+    "ALPHABET" => "28", "ALPHABET_FILE" => "", "QUANT_SCOPE" => "", "RATE" => "3e-4", "SAVE" => "", "SAY" => "", "SEED" => "11", "SOLVE" => "",
     "LOWRANK" => "", "PRUNE" => "", "BLOCK" => "16", "ALLOCS" => "", "HALLUC" => "", "CONF" => "", "ZEROS" => "", "BOOTS" => "0", "CALIB_CHARS" => "4000", "SOLVE_TARGET" => "", "SOLVE_WORDS" => "20000", "SCHED" => "", "SCHED_END" => "0.1", "TOTAL" => "0", "SPACEWORD" => "1", "SPAN" => "12", "PRICE_WORDS" => "0", "WEIGHTPRICE" => "", "WEIGHTWINDOW" => "0", "LAMBDAWORD" => "0", "LAMBDANORM" => "0", "FROZENCOUNTER" => "0", "COUNTCUT" => "0", "LAYERS" => "1", "MIXSTEP" => "0.02", "ORDONLINE" => "0", "HALF" => "0", "ESCAPE" => "0", "EXCLMODE" => "0", "STEPS" => "0", "TIE" => "0", "TIEAVG" => "",
     "HEADOUT" => "", "TOPN" => "0", "TRAIN_CHARS" => "4000000", "TRAIN_OUT" => "", "WINDOW" => "8", "TEMPERATURE" => "1.2", "BLOCKS" => "0",
     "SHARE" => "0", "CONV" => "0", "GATE" => "0", "LEAK" => "0", "CALLS" => "0", "SENS" => "0", "HISTO" => "0", "SHAPE" => "0", "BATCH" => "1", "AGREE" => "0",
@@ -784,6 +784,17 @@ impl Weights {
             }
         }
         bits
+    }
+
+    /// **The bytes the store carries, which is what `V` is.** Every cell no quantizer touched at eight bytes, plus the
+    /// values and the scales a quantizer wrote: the same sum the `PACK` line prints as the whole store, so the two lines
+    /// cannot disagree. It is one function because the price of a cell was written four times in this tree - eight bits
+    /// in `store_bits_full`, six or eight in `cells_bits`, eight bytes here, and a fourth in `tools/verify_store.py` -
+    /// and a `V` read off the wrong one is 8.5 times the store it names. The `J` line and `matrix` both read this.
+    fn store_bytes(&self) -> usize {
+        let (_, values, scales, _) = self.packed_size();
+        let loose: usize = self.fields_ref().iter().filter(|field| field.packed.is_none()).map(|field| field.data.len()).sum();
+        values + scales + loose * 8
     }
 
     /// **The whole store, not the packed part of it.** `store_bits` counts the fields the quantizer wrote; a field with no
@@ -6084,6 +6095,11 @@ const BUILT: &str = env!("LABEED_BUILT");
 /// **Whether the tree had changes when it was built** - `yes`, `no`, or `unknown` where there is no git to ask.
 const DIRTY: &str = env!("LABEED_DIRTY");
 
+// **The variable table, in its own file**: the module path is written because a binary at `src/bin/hier.rs`
+// looks for its modules in `src/bin/`, and this one sits beside its binary in `src/bin/hier/`.
+#[path = "hier/matrix.rs"]
+mod matrix;
+
 fn main() {
     let command = std::env::args().nth(1).unwrap_or_default();
     match command.as_str() {
@@ -6093,6 +6109,7 @@ fn main() {
         "streamcheck" => return stream_check(),
         "unk" => return unk(),
         "destiny" => return destiny(),
+        "matrix" => return matrix::run(number("ALPHABET")),
         _ => {}
     }
     let max_len = number("MAXLEN");
@@ -7176,8 +7193,7 @@ fn main() {
     // it writes is 54,240 bytes, and every `J` in the record was charged 8x less than the store it describes. `V` is now
     // the packed part the quantizer wrote plus the loose cells at eight bytes each - the same sum `PACK` prints as the
     // whole store, so the two lines cannot disagree.
-    let (_, packed_values_bytes, packed_scales_bytes, _) = w.packed_size();
-    let v_bytes = packed_values_bytes + packed_scales_bytes + loose_cells * 8;
+    let v_bytes = w.store_bytes();
     let store_term = 8.0 * v_bytes as f64;
     let loss_line = format!(
         "LOSS|H {h_text}|N {counted}|k {live}|k active {active}|cells {cells_bits} bits naive|packed {packed_values} bytes values {packed_scales} bytes scales|loose {} cells {} bits|{cell_bits}k {}|{cell_bits}k active {}|L {:.1} bits|L active {:.1} bits|L packed {:.1} bits|L per position {:.6}|L active per position {:.6}|mode SPACEWORD={} ESCAPE={} K {}|LAMORDERS {}|commit {}|measured",

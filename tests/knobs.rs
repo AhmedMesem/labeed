@@ -77,6 +77,8 @@ fn value_of(key: &str) -> Option<&'static str> {
         | "CODE5" => return None,
         // A declaration is a path, so the gate writes one before it sets the key: `a`, `b` and the space, and the corpus's
         // own `c` and `d` fall to the unknown class, which is the path this key exists to exercise.
+        // The alphabet the matrix prices a shape at, when no corpus names one.
+        "ALPHABET" => "28",
         "ALPHABET_FILE" => DECLARED,
         "KEYS_FILE" => DECLARED,
         "ATTN" | "CHARMASK" | "GRADCHECK" | "PERTURB" | "TIE" | "TIEAVG" | "TOPN" => "1",
