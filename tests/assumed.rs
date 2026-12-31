@@ -14,7 +14,7 @@ use std::path::Path;
 /// picked has nothing to measure, and a `const ASSUMED` that nothing reads is a list the compiler warns about; so the
 /// label is written here, once, with the file and the name. A constant added anywhere in the tree and named neither in
 /// its file's lists nor here fails the test below.
-const REGISTRY: [&str; 14] = [
+const REGISTRY: [&str; 15] = [
     "src/bin/coverage/main.rs::BASE",
     "src/bin/commits/main.rs::LABELS",
     "src/compute.rs::HANDOFF",
@@ -36,6 +36,10 @@ const REGISTRY: [&str; 14] = [
     // The odd multiplier the stream and the per-seed offset are built on: a constant of the generator, not a quantity a
     // run reads.
     "src/bin/verdict.rs::GOLD",
+    // The width of a pointer: a key, its symbol and the length it carries, added up from the store's own layout. It is
+    // the shape of the entry and not a number a run picked - the run that would pick it is a measurement of the store's
+    // real size, and the line prints the cost it is charged at so the shape is never read as a measurement.
+    "src/bin/hier.rs::KEY_BITS",
 ];
 
 /// The names in a `const NAME: [&str; N] = [ ... ];` array of strings, or the empty set when the file has none.
