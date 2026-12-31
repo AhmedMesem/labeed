@@ -395,6 +395,11 @@ struct Weights {
     turned: bool,      // the input is the point of the symbol turned by its place in the word
     quad: bool,        // the input is the point at `1 + e`, the place times the first coordinate as the fourth number
     both: bool,
+    /// **The symbol's bits on the triangle's three directions, and the determinant as its own number.** `INPUT=bits`:
+    /// the bits decide a sign on each of the three vertices of the fundamental triangle, the pair of vectors those signs
+    /// build has a determinant, and that determinant is the only coordinate in the row that changes sign when the two
+    /// sides are swapped - the norm is symmetric and cannot carry it.
+    bits: bool,
     place_off: bool,
     code_place: bool,
     code5: bool,        // the table and the point at `1 + e` together
@@ -684,6 +689,7 @@ impl Weights {
             turned: false,
             quad: false,
             both: false,
+            bits: false,
             place_off: false,
             code_place: false,
             code5: false,
@@ -1006,6 +1012,29 @@ fn lift_from_table(w: &Weights, d: usize) -> Vec<f64> {
     }
 }
 
+/// **The symbol's bits on the triangle, and the determinant beside them.** The three vertices of the fundamental triangle
+/// in the lattice's own basis are `1`, `w` and `-1-w`; a bit is a sign on one of them, so the first three bits are a point
+/// `(a, b)` in the lattice and the last two are a second vector `(c, e)`. The determinant `a*e - b*c` is the fourth number:
+/// it is the one coordinate that flips sign when the two sides are swapped, so it carries the parity the norm cannot, and
+/// it is a number of its own in the row and not a function of `a` and `b` the way `a*a + a*b + b*b` was. The place is
+/// folded into the fourth slot as `place * a`. One definition, read by the forward (`row_of`) and by the backward
+/// (`price_and_grads`), so the two cannot disagree about what the input was.
+fn bits_point(symbol: usize, place: usize) -> [f64; 4] {
+    const VERTEX: [[f64; 2]; 3] = [[1.0, 0.0], [0.0, 1.0], [-1.0, -1.0]];
+    let sign = |m: usize| if (symbol >> m) & 1 == 1 { 1.0 } else { -1.0 };
+    let (mut a, mut b) = (0.0f64, 0.0f64);
+    for (m, vertex) in VERTEX.iter().enumerate() {
+        a += sign(m) * vertex[0];
+        b += sign(m) * vertex[1];
+    }
+    let (mut c, mut e) = (0.0f64, 0.0f64);
+    for (m, vertex) in VERTEX.iter().take(2).enumerate() {
+        c += sign(3 + m) * vertex[0];
+        e += sign(3 + m) * vertex[1];
+    }
+    [a, b, a * e - b * c, place as f64 * a]
+}
+
 fn row_of(w: &Weights, symbol: usize, place: usize, d: usize, max_len: usize, bound: i64) -> Vec<f64> {
     // **The two tables apart.** `PLACEOFF` keeps the character's row and drops the place's, and `CODEPLACE` takes the
     // character from the rule and keeps the place's row, so what each of the two tables buys is read on its own.
@@ -1093,6 +1122,10 @@ fn row_of(w: &Weights, symbol: usize, place: usize, d: usize, max_len: usize, bo
         let a = ((symbol as i64 / side) - half) as f64;
         let b = ((symbol as i64 % side) - half) as f64;
         let point = [a, b, a * a + a * b + b * b, place as f64 * a];
+        return (0..d).map(|k| (0..4).map(|m| lift[k * 4 + m] * point[m]).sum::<f64>()).collect();
+    }
+    if w.bits {
+        let point = bits_point(symbol, place);
         return (0..d).map(|k| (0..4).map(|m| lift[k * 4 + m] * point[m]).sum::<f64>()).collect();
     }
     if w.turned {
@@ -1208,7 +1241,7 @@ fn rows_of_block(w: &Weights, symbols: &[usize], d: usize, max_len: usize) -> Ve
     // `PLACEOFF`, `CODEPLACE` and `CODE5` are read, and this branch was taken only when `INPUT` named one of its three
     // modes, so a run that set any of the other three fell through to the table's own rows and the key did nothing. The
     // branch is the union now: a run with all six off takes the same fast path it took before.
-    if w.both || w.quad || w.turned || w.place_off || w.code_place || w.code5 {
+    if w.both || w.quad || w.turned || w.bits || w.place_off || w.code_place || w.code5 {
         for (t, symbol) in symbols.iter().enumerate() {
             block[t * d..t * d + d].copy_from_slice(&row_of(w, *symbol, t, d, max_len, w.bound));
         }
@@ -3481,10 +3514,12 @@ fn price_and_grads(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_l
         }
     }
     for i in 0..flat.len() {
-        if w.turned || w.quad || w.both {
+        if w.turned || w.quad || w.both || w.bits {
             // The input row is the projection of the point, so the gradient lands on the projection and not on a table the
             // input does not read.
-            let point = if w.quad || w.both {
+            let point = if w.bits {
+                bits_point(flat[i], position[i])
+            } else if w.quad || w.both {
                 let side = w.bound + 1;
                 let half = w.bound / 2;
                 let a = ((flat[i] as i64 / side) - half) as f64;
@@ -4869,6 +4904,7 @@ fn set_input(w: &mut Weights) {
     w.turned = input == "point";
     w.quad = input == "quad";
     w.both = input == "both";
+    w.bits = input == "bits";
 }
 
 /// **Whether the input is built from the point alone.** `row_of` reads `lift` and the place in the two geometric branches
@@ -4876,7 +4912,7 @@ fn set_input(w: &mut Weights) {
 /// table it cannot read. Read by value on the same rule as `set_input`, and from one place so the two cannot disagree
 /// about which branches are geometric.
 fn geometric_input() -> bool {
-    matches!(std::env::var("INPUT").unwrap_or_default().as_str(), "point" | "quad")
+    matches!(std::env::var("INPUT").unwrap_or_default().as_str(), "point" | "quad" | "bits")
 }
 
 fn ground() -> (Weights, Vec<char>, usize) {
@@ -6026,7 +6062,7 @@ fn main() {
     );
     println!(
         "INPUT|{}|bound {}|measured",
-        if w.both { "the table and the point at 1 + e" } else if w.quad { "the point at 1 + e" } else if w.turned { "the turned point" } else { "the learned table" },
+        if w.both { "the table and the point at 1 + e" } else if w.quad { "the point at 1 + e" } else if w.bits { "the bits on the triangle and the determinant" } else if w.turned { "the turned point" } else { "the learned table" },
         w.bound
     );
     if on("GRADCHECK") {
@@ -6055,6 +6091,13 @@ fn main() {
             probe.turned = w.turned;
             probe.quad = w.quad;
             probe.both = w.both;
+            // **Every switch the row builder reads.** The probe is a copy of the walk, and a switch left behind is a
+            // probe that prices a different input: `bits` was off here, so the finite difference read the table's path
+            // with the table sized to nothing and the check panicked instead of measuring.
+            probe.bits = w.bits;
+            probe.place_off = w.place_off;
+            probe.code_place = w.code_place;
+            probe.code5 = w.code5;
             probe.bound = w.bound;
             for (to, from) in probe.fields_mut().iter_mut().zip(w.fields_mut().iter_mut()) {
                 to.copy_from_slice(from);
