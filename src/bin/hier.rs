@@ -62,7 +62,7 @@ macro_rules! knobs {
 
 knobs! {
     "CHARMASK" => "0", "CORPUS" => "", "CUT" => "", "D" => "16", "EVAL" => "", "EVAL_AT" => "",
-    "FOLD" => "0", "PLACEOFF" => "0", "CODEPLACE" => "0", "CODE5" => "0", "EVAL_CHARS" => "20000", "EVAL_OUT" => "", "FF" => "128", "FFSTAT" => "0", "GRADCHECK" => "", "GROUND_D" => "20", "INPUT" => "", "LAMBDA" => "0.0", "LAMBDA_STARTS" => "1000", "LAMBDA_SEED" => "0", "LOAD" => "",
+    "FOLD" => "0", "PLACEOFF" => "0", "CODEPLACE" => "0", "CODE5" => "0", "EVAL_CHARS" => "20000", "EVAL_OUT" => "", "FF" => "128", "FFSTAT" => "0", "GRADCHECK" => "", "GROUND_D" => "20", "INPUT" => "", "LAMBDA" => "0.0", "CYCLE" => "0", "CYCLE_STARTS" => "1000", "CYCLE_SEED" => "0", "LOAD" => "",
     "MAXLEN" => "36", "UNKNOWN" => "1", "JEPA" => "0", "JEPA_DIST" => "", "JEPA_SHUFFLE" => "0", "LYAP" => "", "RESUME" => "", "VOLUME" => "", "JEPA_RATIO" => "0.10", "WR" => "0", "DESTINY_T" => "0.01", "PAIRS" => "", "PERTURB" => "", "PERTURB_IN" => "", "ROWPROBE" => "", "GIT_COMMIT" => "", "ALPHA" => "0.15", "QUANT" => "8", "QUANT_GRAN" => "",
     "ALPHABET_FILE" => "", "QUANT_SCOPE" => "", "RATE" => "3e-4", "SAVE" => "", "SAY" => "", "SEED" => "11", "SOLVE" => "",
     "LOWRANK" => "", "PRUNE" => "", "BLOCK" => "16", "ALLOCS" => "", "HALLUC" => "", "CONF" => "", "ZEROS" => "", "BOOTS" => "0", "CALIB_CHARS" => "4000", "SOLVE_TARGET" => "", "SOLVE_WORDS" => "20000", "SCHED" => "", "SCHED_END" => "0.1", "TOTAL" => "0", "SPACEWORD" => "1", "SPAN" => "12", "LAYERS" => "1", "MIXSTEP" => "0.02", "ORDONLINE" => "0", "HALF" => "0", "ESCAPE" => "0", "EXCLMODE" => "0", "LIFTFILL" => "0", "STEPS" => "0", "TIE" => "0", "TIEAVG" => "",
@@ -2453,12 +2453,21 @@ fn count_logprobs(stream: &[usize], orders: usize, alphabet: usize, mix: &Mix, l
     }
     let held: Vec<usize> = counts.iter().map(|table| table.occupied()).collect();
     let sparse = held.iter().sum::<usize>() * 12;
+    // **The counter's price as information, beside `J` and not inside it.** An entry is a symbol and a count of `N`
+    // positions, so its information is `log2(A) + log2(N)` at most. The bytes are a shape's choice and the information is
+    // not, so the two are printed: their ratio says how much of the store is waste, and that ratio is the same in every
+    // version and so never the thing that decides between them. What decides is the **entry count**, which moves.
+    let entries: usize = held.iter().sum();
+    let per_entry = (alphabet as f64).log2().ceil() as usize + (n.max(2) as f64).log2().ceil() as usize;
+    let info_bits = entries * per_entry;
     println!(
-        "COUNT|orders {orders}|slots 2^{}|occupied {}|sparse bytes {sparse}|reserved bytes {}|bits per position {:.4}|measured",
+        "COUNT|orders {orders}|slots 2^{}|occupied {}|sparse bytes {sparse}|reserved bytes {}|bits per position {:.4}|entries {entries}|bits per entry {per_entry}|info {info_bits} bits|info bytes {}|sparse over info {:.2}|measured",
         mix.slots_log,
         held.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(","),
         (orders + 1) * slots * 12,
-        bits / n.max(1) as f64
+        bits / n.max(1) as f64,
+        info_bits.div_ceil(8),
+        sparse as f64 / (info_bits as f64 / 8.0).max(1.0)
     );
     if mix.curve {
         let priced = n.saturating_sub(1).max(1) as f64;
@@ -6108,16 +6117,16 @@ fn main() {
         // the state and not a measurement of the model. `lambda` and `beta` both move against quality - a better model has a
         // more concentrated table, and a concentrated table has shorter cycles - which is why it is a diagnostic and not a
         // term in `J`.
-        let lambda_line = if std::env::var("LAMBDA").map(|v| v != "0" && !v.is_empty()).unwrap_or(false) {
+        let lambda_line = if on("CYCLE") {
             let stream: Vec<usize> = words.iter().flat_map(|word| word.symbols.iter().copied()).collect();
             let orders = number("ORDERS").max(1);
-            let starts = std::env::var("LAMBDA_STARTS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(1000).max(1);
+            let starts = number("CYCLE_STARTS").max(1);
             let began = std::time::Instant::now();
             let (states, longest, distinct) =
-                state_cycle(&stream, orders, alphabet, starts, std::env::var("LAMBDA_SEED").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0) + 11);
+                state_cycle(&stream, orders, alphabet, starts, number("CYCLE_SEED") as u64 + 11);
             let log2lambda = (longest.max(1) as f64).log2();
             Some(format!(
-                "LAMBDA|orders {orders}|symbols {}|states {states}|starts {starts}|distinct cycles {distinct}|lambda {longest}|log2lambda {log2lambda:.4}|H {h_text}|positions {:.4}|seconds {:.2}|upper bound on the state, not a measure of the model|diagnostic|measured",
+                "CYCLE|orders {orders}|symbols {}|states {states}|starts {starts}|distinct cycles {distinct}|lambda {longest}|log2lambda {log2lambda:.4}|H {h_text}|positions {:.4}|seconds {:.2}|upper bound on the state, not a measure of the model|diagnostic|measured",
                 stream.len(),
                 log2lambda / mean.max(1e-9),
                 began.elapsed().as_secs_f64()
