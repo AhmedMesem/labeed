@@ -15,7 +15,8 @@
 #   Anything in the reference line can be overridden by exporting it: D FF MAXLEN MIX ORDERS
 #   SPACEWORD ESCAPE QUANT CONV LAMBDA KEYS HALLUC GROUND_D PRICE_WORDS STEPS SAY
 #
-# Exit codes: 2 on a missing argument or a missing file, 1 when the run printed no J line.
+# Exit codes: 2 on a missing argument or a missing file, 3 when the training text is missing or
+# empty so the leakage cannot be measured, 1 when the run printed no J line.
 
 set -euo pipefail
 
@@ -33,15 +34,29 @@ CKPT="$1"; EVAL="$2"; TRAIN="${3:-}"
 
 [ -f "$CKPT" ] || die "no checkpoint at $CKPT"
 [ -f "$EVAL" ] || die "no evaluation text at $EVAL"
-if [ -n "$TRAIN" ]; then [ -f "$TRAIN" ] || die "no training text at $TRAIN"; fi
 
 ALPHABET_FILE="${ALPHABET_FILE:-corpus/alphabet_book.txt}"
 CORPUS="${CORPUS:-${TRAIN:-}}"
 [ -n "$CORPUS" ] || die "no training text: pass it as the third argument or set CORPUS"
 
 EVAL_CHARS="$(wc -c < "$EVAL" | tr -d ' ')"
-TRAIN_CHARS="$(wc -c < "$CORPUS" | tr -d ' ')"
+TRAIN_CHARS=0
+if [ -f "$CORPUS" ]; then TRAIN_CHARS="$(wc -c < "$CORPUS" | tr -d ' ')"; fi
 CKPT_BYTES="$(wc -c < "$CKPT" | tr -d ' ')"
+
+# --- 0. no training text: nothing to measure the leakage against ----------------------------
+# A guard that prints 0 when it measured nothing says "no leakage" about a comparison that
+# never happened, which is worse than no guard. So it says so and stops before the run.
+if [ "$TRAIN_CHARS" -eq 0 ]; then
+  cat <<EOF
+MEASURE
+  held-out        $(basename "$EVAL") — $EVAL_CHARS char, the held-out text and not trained on
+  checkpoint      $(basename "$CKPT") — $CKPT_BYTES byte
+  leakage         TRAIN_CHARS=0 — not measured: no training text at $CORPUS (missing or empty), so the leakage is unknown
+  stopped         no evaluation number is printed: a number without a leakage measure is not a number
+EOF
+  exit 3
+fi
 
 # --- 1. leakage, before any number from the run ----------------------------------------------
 LEAK="$(python3 - "$CORPUS" "$EVAL" <<'PY'
