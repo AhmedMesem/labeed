@@ -107,6 +107,8 @@ fn value_of(key: &str) -> Option<&'static str> {
         "CYCLE_STARTS" => "20",
         "CYCLE_SEED" => "1",
         "FROZENCOUNTER" => "1",
+        // The cut needs a frozen table to be final before the price reads it, so the suite runs the two together.
+        "COUNTCUT" => "10.083",
         "ENTRY_BITS" => "26",
         // **The cycle measurement's two keys.** `LAMBDA_STARTS` is how many states the walk starts from and `LAMBDA_SEED`
         // offsets the seed the walk is taken with; both are counts with a declared fallback, so they are set to a small
