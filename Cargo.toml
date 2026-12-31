@@ -1,5 +1,5 @@
 [package]
-name = "rutrix"
+name = "labeed"
 version = "0.1.0"
 edition = "2024"
 # The compiler this tree is built and tested with. Nothing older has been run,
@@ -11,7 +11,7 @@ license = "MIT"
 publish = false
 
 [lib]
-name = "rutrix"
+name = "labeed"
 path = "src/lib.rs"
 
 [profile.release]

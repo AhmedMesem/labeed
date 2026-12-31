@@ -1,4 +1,4 @@
-# Rutrix model line: the measurement log
+# labeed model line: the measurement log
 
 
 ## 31 December 2026 — the structure law: what it measures, and why it does not enter J
@@ -24,7 +24,7 @@ Two directions closed by the same measurement: **no new arm that increases the s
 situations and no longer behaviour. The one arm still open is the context, because it changes the map itself rather than
 its size.
 **Two things a reader needs before the numbers below.** First, the model binary that produced every
-number in this log up to 31 December 2026 (`src/bin/rutrix.rs`, with `geom`, `eisen`, `omega`, `state`
+number in this log up to 31 December 2026 (`src/bin/labeed.rs`, with `geom`, `eisen`, `omega`, `state`
 and `bpe` beside it) is deleted from the tree in the unification commit: those numbers are no longer
 reproducible from the tree, and the code is recoverable from history at `88cea42`. Second, the count
 table as it stands is sparse and pays twelve bytes for every occupied cell, so its memory tracks the
@@ -2345,7 +2345,7 @@ of a weight into an exponent and the twelve-bit scale all left, 222 lines with t
 back to 1,443,907 positions a second for two ten-thousandths of a bit (entries 75 to 78). Tables: nothing in the price
 is read from a table, and the hash is gone from depths one to three, which are a direct array and a compact index now;
 only depth four keeps the hash, because its array would need 2,998,219,536 bytes. The old binaries - counter, crawl,
-html, fetch, train - are out of the tree, and the lock file carries rutrix alone.
+html, fetch, train - are out of the tree, and the lock file carries labeed alone.
 
 **The rules the measurement made, and they are what a next step must obey.**
 - Powers of `w` are **units**: they carry a sign and a turn, never a size. Sizes live in the ring's coefficients.
@@ -2690,7 +2690,7 @@ on one character at a time, each one the highest-priced symbol, the state taking
 price is the stream's own - the deepest row the state holds, its discounted counts, the removed mass given back through the
 symbol's own share.
 The command, the prompt and the answer, on the corpus (slice24 sha256 e5059a34..., 23,900,000 bytes):
-`printf 'وقال إن' | CORPUS=... rutrix talk` answers `SAID| المعنى المعنى المعنى ...` and goes on saying the same word. The
+`printf 'وقال إن' | CORPUS=... labeed talk` answers `SAID| المعنى المعنى المعنى ...` and goes on saying the same word. The
 answer repeats because the model is deterministic: the highest-priced symbol after its own text is the same one every time,
 and a four-symbol state closes the loop after one word. That is the model's own answer, not a fault of the command.
 **The ring's softmax, priced.** `W=1`: the score is the row's count times the aggregate's product with the symbol's own
@@ -2719,9 +2719,9 @@ is there, no action is taken and the model replies on its own. Whatever comes ba
 command's stdout - is appended to the context, and the model speaks from the whole of it: the same state and the same price
 as `talk`, one definition.
 The command, the request and what it did, on the corpus (slice24 sha256 e5059a34..., 23,900,000 bytes):
-`printf 'اقرأ /tmp/corpus/w100k24.txt' | CORPUS=... rutrix agent` prints
+`printf 'اقرأ /tmp/corpus/w100k24.txt' | CORPUS=... labeed agent` prints
 `STEP|1|the rule read the file /tmp/corpus/w100k24.txt|100002 bytes came back, 2000 characters kept` and then `SAID|ما`.
-And `printf 'شغّل ls /tmp/corpus' | CORPUS=... rutrix agent` prints
+And `printf 'شغّل ls /tmp/corpus' | CORPUS=... labeed agent` prints
 `STEP|1|the rule ran the command ls /tmp/corpus|40 bytes came back, 40 of them stdout` and then `SAID|مممم...`.
 The words are the model's and they are poor, because a four-symbol character state cannot answer a question; what the loop
 adds is the action: the rule reads and runs, the result lands in the context, and the reply is the model's continuation of
@@ -2888,7 +2888,7 @@ Rule: three things the owner asked for. The memory is written to disk with the m
 the start of the next run, so what was learned is not learned again, and a row older than three days that does not pay for
 itself is dropped at the read while a row that pays stays with its date. The file is to be small. And `WINDOW`, which had been
 left accepted and ignored, is to be read rather than swallowed.
-**What was built.** `MEMORY_PATH`, `/tmp/rutrix-memory.bin`, or the path the run is given in `MEMORY`; `load_memory` checks the
+**What was built.** `MEMORY_PATH`, `/tmp/labeed-memory.bin`, or the path the run is given in `MEMORY`; `load_memory` checks the
 four bytes and the version and reads the state back; `save_memory` writes it, stamping a row that carries no time with the
 moment of the write; `NOW` lets a run be shown a later day; and `price_of_a_day` reads `CHARACTERS_A_DAY`, or `WINDOW` as a
 price of a day - `WINDOW=90000` is a day of 30,000 - and the run prints which of the three it used.
@@ -3264,7 +3264,7 @@ holdout size and the same settings.
 that is missing, short, or not this model's header is refused with the file and the reason, and the run leaves by **exit code
 two**. Three refusals checked on the built binary: a file whose header promises three weights and has five bytes after it
 (`/tmp/bad.bin: 3 weights want 24 bytes and the file has 5 after the header`), a file that is not there (`No such file or
-directory`), and a file whose header is not this model's (`"HELLO" is not a RUTRIX1 header of four fields`). All three exit 2.
+directory`), and a file whose header is not this model's (the file said `"HELLO"` and the reader wanted its own four-field header). All three exit 2.
 **Checked.** Build, `cargo clippy --all-targets -- -D warnings` 0 errors, the three test lines, the three refusals, and the run
 above.
 
@@ -3522,7 +3522,7 @@ way, and it is a teacher here and not an initialisation: its own numbers are sma
 the block with nothing to move. The derivative of the divergence against the logits is `p (ln p - ln q)` less the
 row's own mean, so the two terms step through one softmax.
 
-**The corpus, and the command that cuts it.** `rutrix corpus` reads the pairs file and writes the two texts, `CUT`
+**The corpus, and the command that cuts it.** `labeed corpus` reads the pairs file and writes the two texts, `CUT`
 pairs in a hundred to the learning and the rest to the price, each pair's two sides on their own line. The text is
 Tatoeba English-Portuguese, `por.txt` sha `8f6ccaf1f12d26d8c36ebac3b606d05a79831fdf6ae87fced9bab77fa58e8563`,
 28,836,971 bytes, **197,147 pairs**; at 90 in a hundred the learning text is 177,432 pairs, **10,556,329 bytes**, sha
@@ -3556,7 +3556,7 @@ mean absolute weight is **0.0204** after one cycle's 40,000 positions against **
 
 **Checked.** `cargo build --release`, `cargo clippy --all-targets -- -D warnings` 0 errors and no `#[allow(`, and
 `cargo test --release`: three tests, one of them the gradient against the derivative by central differences on all
-seven parameter groups at 1e-5, one of them the first price being the uniform price exactly, and `rutrix corpus`
+seven parameter groups at 1e-5, one of them the first price being the uniform price exactly, and `labeed corpus`
 reproducing both shas above from `por.txt` byte for byte.
 
 **Still open.** The Duolingo en_pt download; a longer run than 40,000 positions, since the arms are still moving at

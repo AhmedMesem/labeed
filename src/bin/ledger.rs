@@ -20,7 +20,7 @@
 //! cargo run --release --bin ledger -- table "FF 128->32" -3936 0.0647 199999 1192559
 //! ```
 
-use rutrix::model::sha256;
+use labeed::model::sha256;
 /// **Which letters the walk speaks.** `latin` is the alphabet every number in the log was measured on and it must stay
 /// byte for byte what it was; `arabic` adds the Arabic letters with the hamza forms folded onto alef and the diacritics
 /// dropped; `both` keeps either. Everything that is not a letter of the chosen alphabet becomes one space, so a digit,

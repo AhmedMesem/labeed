@@ -39,7 +39,7 @@ fn row_times_t_into(w: &[f64], dy: &[f64], inn: usize, out: usize, y: &mut [f64]
     matvec_t(&Floats(w), dy, 1, inn, out, y);
 }
 
-use rutrix::compute::{Bytes, Floats, Six, matvec, matvec_t, outer_add};
+use labeed::compute::{Bytes, Floats, Six, matvec, matvec_t, outer_add};
 /// **The keys this run reads, written once.** A key is declared with the value it falls back to, and that declaration is
 /// the registration: the table is built from the same line that names the default, so a key cannot be added to the run and
 /// left out of the list, and `number` or `real` meeting an undeclared key stops instead of reading a fallback nobody wrote
@@ -74,22 +74,22 @@ knobs! {
 /// **A count from the environment, or the value its declaration names.**
 fn number(name: &str) -> usize {
     let fallback = declared_default(name);
-    rutrix::knobs::number(name, fallback.parse().expect("a count's declared fallback is a count"))
+    labeed::knobs::number(name, fallback.parse().expect("a count's declared fallback is a count"))
 }
 
 /// **A switch, read by value.** A key that is set and set to `0` is off: existence is not a value. `HALLUC=0` used to
 /// build the whole hallucination pass, call `forward` over the whole text and hold 1.35 GB, and it said `0` while it did it.
 /// The declared default of every key read here is empty, so empty and `0` are both off and anything else is on.
 fn on(name: &str) -> bool {
-    rutrix::knobs::flag(name)
+    labeed::knobs::flag(name)
 }
 
 /// **A real from the environment, or the value its declaration names**, on the same rule as `number`.
 fn real(name: &str) -> f64 {
     let fallback = declared_default(name);
-    rutrix::knobs::real(name, fallback.parse().expect("a real's declared fallback is a real"))
+    labeed::knobs::real(name, fallback.parse().expect("a real's declared fallback is a real"))
 }
-use rutrix::model::{required, sha256};
+use labeed::model::{required, sha256};
 
 /// **What one step allocates.** A count and not a duration: a duration depends on the machine, the load and the compiler,
 /// and two runs of the same tree disagree on it. An allocation count is a property of the code, so it can be compared
@@ -381,7 +381,7 @@ fn zeros() {
     let d = number("GROUND_D");
     let max_len = number("MAXLEN");
     let alphabet = symbols.len();
-    let path = rutrix::knobs::path_of("EVAL", "corpus/eval.txt");
+    let path = labeed::knobs::path_of("EVAL", "corpus/eval.txt");
     let take = number("EVAL_CHARS");
     let text: String = std::fs::read_to_string(&path).unwrap_or_default().chars().take(take).collect();
     let codes: Vec<usize> = text
@@ -3973,7 +3973,7 @@ fn learning_slice(path: &str, take: usize) -> (String, Vec<char>) {
     // **The declared alphabet is a file, and the key says so.** `ALPHABET` was this path here and a name that
     // `Alphabet::named` resolves (`latin`) in `ledger`: one key, two meanings, two fallbacks, and no line that could see
     // both. The name keeps `ALPHABET` because a name is what a run writes; the file is `ALPHABET_FILE`.
-    let declared = rutrix::knobs::path_of("ALPHABET_FILE", "");
+    let declared = labeed::knobs::path_of("ALPHABET_FILE", "");
     let mut symbols: Vec<char> = Vec::new();
     if declared.is_empty() {
         for character in text.chars() {
@@ -4044,10 +4044,10 @@ fn set_input(w: &mut Weights) {
 }
 
 fn ground() -> (Weights, Vec<char>, usize) {
-    let corpus_path = rutrix::knobs::path_of("CORPUS", "corpus/train.txt");
+    let corpus_path = labeed::knobs::path_of("CORPUS", "corpus/train.txt");
     // **`LOAD` is a path and not a presence.** `LOAD=0` used to read a file named `0`, and an unreadable checkpoint is a
     // walk that starts from zeros: a run that meant to continue one and quietly started fresh.
-    let state_path = rutrix::knobs::path_of("LOAD", "");
+    let state_path = labeed::knobs::path_of("LOAD", "");
     let d = number("GROUND_D");
     let max_len = number("MAXLEN");
     let take = number("TRAIN_CHARS");
@@ -4071,7 +4071,7 @@ fn ground() -> (Weights, Vec<char>, usize) {
                 std::process::exit(2);
             }
         }
-    } else if !rutrix::knobs::path_of("SAVE", "").is_empty() {
+    } else if !labeed::knobs::path_of("SAVE", "").is_empty() {
         // **A walk that starts from nothing and is about to be written.** `SAVE` with no `LOAD` is a training run from the
         // zero table, so the ground is not an error: it says so and hands the table back to be walked and saved.
         eprintln!("FROMSCRATCH|no LOAD, the table starts at zero and SAVE will write it");
@@ -4111,7 +4111,7 @@ fn ground() -> (Weights, Vec<char>, usize) {
 /// the price reads and walks it once: a table built inside the generation loop is a table that has seen only the symbols it
 /// was meant to mix in, and a mixture of ten symbols is not a mixture of the corpus.
 fn corpus_counts(symbols: &[char]) -> Counts {
-    let path = rutrix::knobs::path_of("CORPUS", "corpus/train.txt");
+    let path = labeed::knobs::path_of("CORPUS", "corpus/train.txt");
     let (text, _) = learning_slice(&path, number("TRAIN_CHARS"));
     let alphabet = symbols.len();
     let codes: Vec<usize> = text.chars().map(|c| symbols.iter().position(|s| *s == c).unwrap_or(alphabet - 1)).collect();
@@ -4476,7 +4476,7 @@ fn conf() {
     let d = number("GROUND_D");
     let max_len = number("MAXLEN");
     let alphabet = symbols.len();
-    let path = rutrix::knobs::path_of("EVAL", "corpus/eval.txt");
+    let path = labeed::knobs::path_of("EVAL", "corpus/eval.txt");
     let take = number("EVAL_CHARS");
     let text: String = std::fs::read_to_string(&path).unwrap_or_default().chars().take(take).collect();
     let codes: Vec<usize> = text
@@ -4536,7 +4536,7 @@ fn halluc() {
     let prompts = ["the ", "in the ", "she said ", "and then ", "the world "];
     let code = |character: char| symbols.iter().position(|s| *s == character).unwrap_or(alphabet - 1);
 
-    let (train, _) = learning_slice(&rutrix::knobs::path_of("CORPUS", "corpus/train.txt"), number("TRAIN_CHARS"));
+    let (train, _) = learning_slice(&labeed::knobs::path_of("CORPUS", "corpus/train.txt"), number("TRAIN_CHARS"));
     let train_codes: Vec<usize> = train.chars().map(code).collect();
     let mut sets: Vec<(usize, std::collections::HashSet<u64>)> = Vec::new();
     for n in [5usize, 10] {
@@ -4547,7 +4547,7 @@ fn halluc() {
         sets.push((n, seen));
     }
 
-    let eval_text = std::fs::read_to_string(rutrix::knobs::path_of("EVAL", "corpus/eval.txt")).unwrap_or_default();
+    let eval_text = std::fs::read_to_string(labeed::knobs::path_of("EVAL", "corpus/eval.txt")).unwrap_or_default();
     let take: usize = std::env::var("CALIB_CHARS").ok().and_then(|v| v.parse().ok()).unwrap_or(4000);
     let eval_text: String = eval_text.chars().take(take).collect();
     let eval_codes: Vec<usize> = eval_text.chars().map(code).collect();
@@ -4598,7 +4598,7 @@ fn halluc() {
     println!(
         "MIXLINE|MIX {}|orders {orders}|the table walked once from {} over {} symbols|occupied {}|measured",
         real("MIX"),
-        rutrix::knobs::path_of("CORPUS", "corpus/train.txt"),
+        labeed::knobs::path_of("CORPUS", "corpus/train.txt"),
         train_codes.len(),
         counts.occupied().iter().map(|n| n.to_string()).collect::<Vec<_>>().join(",")
     );
@@ -5036,8 +5036,8 @@ fn main() {
     let rate = real("RATE");
     let seed = number("SEED") as u64;
     let window = number("WINDOW").max(2);
-    let corpus_path = rutrix::knobs::path_of("CORPUS", "corpus/train.txt");
-    let eval_path = rutrix::knobs::path_of("EVAL", "corpus/eval.txt");
+    let corpus_path = labeed::knobs::path_of("CORPUS", "corpus/train.txt");
+    let eval_path = labeed::knobs::path_of("EVAL", "corpus/eval.txt");
     // **The default is the slice every number in the log was measured on.** It was `0`, which reads the whole file, and the
     // file carries 150 symbols against the 120 of the 4,000,000-character slice: a run that named no `TRAIN_CHARS` priced a
     // different alphabet than the one the walk speaks, and two numbers that look comparable were not. `TRAIN_CHARS=0` still
@@ -5135,7 +5135,7 @@ fn main() {
     let mut held: Option<Weights> = None;
     let mut step_offset = 0usize;
     let mut cursor_offset = 0usize;
-    let resume = rutrix::knobs::path_of("RESUME", "");
+    let resume = labeed::knobs::path_of("RESUME", "");
     if !resume.is_empty() {
         let mut path = resume.clone();
         // **A path that names the optimiser's own file.** `SAVE` writes the walk and, beside it, the optimiser as
@@ -5389,7 +5389,7 @@ fn main() {
     }
     // **A checkpoint is read before the walk, not after it.** With the read in front of the loop the same `LOAD`
     // continues a run instead of overwriting its end, which is what a two-arm comparison from one starting state needs.
-    let load_path = rutrix::knobs::path_of("LOAD", "");
+    let load_path = labeed::knobs::path_of("LOAD", "");
     if !load_path.is_empty() {
         match load_weights(&load_path, &mut w, alphabet, d, max_len) {
             Ok(()) => {
@@ -5547,7 +5547,7 @@ fn main() {
     }
     // **The walk's own clocks.** `TIME=1` puts one on each of the five calls in `compute` and the report at the end of the walk
     // says what each took; the counters are zeroed here so the reading before the walk is not in the numbers.
-    rutrix::compute::timing_reset();
+    labeed::compute::timing_reset();
     let mut at = cursor_offset;
     // **The walk's own count, beside the one step the `CALLS` line prices.** That line takes `words[..window]`, the first
     // window of the slice, and the slice it takes is not the slice a step walks: `at` moves, and a step's positions are the
@@ -5759,7 +5759,7 @@ fn main() {
             after / counted.max(1) as f64
         );
     }
-    let save_path = rutrix::knobs::path_of("SAVE", "");
+    let save_path = labeed::knobs::path_of("SAVE", "");
     if !save_path.is_empty() {
         match save_weights(&save_path, &mut w, alphabet, d, max_len) {
             Ok(()) => {
@@ -5826,7 +5826,7 @@ fn main() {
         reset_calls();
     }
     // The five calls' shares of the walk, printed before the price so the price's own reading is not in them.
-    rutrix::compute::timing_report();
+    labeed::compute::timing_report();
     let price_began = std::time::Instant::now();
     if number("AGREE") > 0 {
         // **Two implementations of one function, read against each other.** `price_stats` walks `forward` and `price_and_grads`
@@ -6444,8 +6444,8 @@ mod jepa_tests {
 /// outside the alphabet is a position the model cannot get right except by falling to the unknown class, and the price is
 /// where that shows up.
 fn unk() {
-    let corpus_path = rutrix::knobs::path_of("CORPUS", "corpus/train.txt");
-    let eval_path = rutrix::knobs::path_of("EVAL", "corpus/eval.txt");
+    let corpus_path = labeed::knobs::path_of("CORPUS", "corpus/train.txt");
+    let eval_path = labeed::knobs::path_of("EVAL", "corpus/eval.txt");
     let train_chars = number("TRAIN_CHARS");
     let eval_chars = number("EVAL_CHARS");
     let max_len = number("MAXLEN");

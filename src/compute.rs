@@ -34,14 +34,14 @@
 
 use std::sync::OnceLock;
 
-/// **How many threads the layer is allowed to use.** `RUTRIX_THREADS` says it, and otherwise it is the machine's own count.
+/// **How many threads the layer is allowed to use.** `LABEED_THREADS` says it, and otherwise it is the machine's own count.
 /// One is a legitimate answer and means the work runs on the calling thread with no handoff at all.
 pub fn threads() -> usize {
     static COUNT: OnceLock<usize> = OnceLock::new();
     *COUNT.get_or_init(|| {
-        // The value is parsed first, so the key is a number and not a presence: `RUTRIX_THREADS=0` reads as one thread
+        // The value is parsed first, so the key is a number and not a presence: `LABEED_THREADS=0` reads as one thread
         // through `count.max(1)` and a key that does not parse falls back to the machine's own count.
-        let named = std::env::var("RUTRIX_THREADS").ok().and_then(|text| text.parse::<usize>().ok());
+        let named = std::env::var("LABEED_THREADS").ok().and_then(|text| text.parse::<usize>().ok());
         if let Some(count) = named {
             return count.max(1);
         }
@@ -49,14 +49,14 @@ pub fn threads() -> usize {
     })
 }
 
-/// **Which arm of the column loops is in use**: the machine's own answer, or `RUTRIX_SIMD=0` to measure the scalar loop
+/// **Which arm of the column loops is in use**: the machine's own answer, or `LABEED_SIMD=0` to measure the scalar loop
 /// beside it. The eight-lane arm was measured here and is not in the tree: at `d` 20 the four-lane kernel reads the same
 /// numbers in the same time (6.28 against 6.59 thousand million a second, best of six), so a wider register bought nothing
 /// and the arm is not carried.
 pub fn avx2() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        if std::env::var("RUTRIX_SIMD").as_deref() == Ok("0") {
+        if std::env::var("LABEED_SIMD").as_deref() == Ok("0") {
             return false;
         }
         #[cfg(target_arch = "x86_64")]
