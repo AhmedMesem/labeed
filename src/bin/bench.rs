@@ -10,7 +10,7 @@
 use std::hint::black_box;
 use std::time::Instant;
 
-use rutrix::compute::{Floats, Repr, dot, matvec, matvec_t};
+use labeed::compute::{Floats, Repr, dot, matvec, matvec_t};
 
 /// **Multiply-adds per second**, over the same shape the model's matrices have: rows of `d` and a matrix of `rows` of them.
 fn macs(d: usize, rows: usize, rounds: usize) -> f64 {

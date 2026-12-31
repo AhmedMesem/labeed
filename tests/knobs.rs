@@ -12,7 +12,7 @@ const SOURCE: &str = "src/bin/hier.rs";
 
 /// The alphabet the gate hands `ALPHABET_FILE`, written before the loop because a declaration is a path and a path
 /// has to exist.
-const DECLARED: &str = "/tmp/rutrix-knobs-alphabet.txt";
+const DECLARED: &str = "/tmp/labeed-knobs-alphabet.txt";
 
 /// **The table the macro builds, read out of the source.** The binary is the only place the declarations exist, so this
 /// reads them instead of keeping a second copy: every `"KEY" => "fallback"` inside the `knobs!` block is a key the run
@@ -177,7 +177,7 @@ fn value_of(key: &str) -> Option<&'static str> {
 
 #[test]
 fn every_key_runs() {
-    let dir = std::env::temp_dir().join("rutrix-knobs-hier");
+    let dir = std::env::temp_dir().join("labeed-knobs-hier");
     std::fs::create_dir_all(&dir).expect("a directory for the ground");
     let corpus = dir.join("train.txt");
     let eval = dir.join("eval.txt");

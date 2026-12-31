@@ -9,7 +9,7 @@ name: verify
 # build is seconds, and a cache that goes stale is a way for a green run to be
 # about something other than the commit it names.
 #
-# Nothing here reads a corpus. The binaries under src/bin do - `rutrix` and its
+# Nothing here reads a corpus. The binaries under src/bin do - `labeed` and its
 # `block` command - and they need a text on disk, which is not in this repository
 # and is not on a runner. The suite does not: no test reads a file, an
 # environment variable or a socket, so `cargo test` is the whole suite and not a

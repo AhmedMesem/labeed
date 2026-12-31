@@ -119,7 +119,7 @@ fn missing(body: &str, exists: &dyn Fn(&str) -> bool, holds: &dyn Fn(&str, &str)
 fn clean(token: &str) -> String {
     let quoting = |c: char| matches!(c, '`' | '"' | '\'' | '(' | ')' | '[' | ']' | '<' | '>');
     let trimmed = token.trim().trim_matches(quoting);
-    // The possessive is a word around the path and not the path: `rutrix.rs`'s counts path is about `rutrix.rs`.
+    // The possessive is a word around the path and not the path: `labeed.rs`'s counts path is about `labeed.rs`.
     let trimmed = trimmed.strip_suffix("'s").unwrap_or(trimmed);
     trimmed
         .trim_matches(quoting)
@@ -152,7 +152,7 @@ mod tests {
     const FULL: &str = "\
 the subject
 
-ORIGIN: `src/bin/rutrix.rs`::main - the subcommand dispatch this command is written like
+ORIGIN: `src/bin/labeed.rs`::main - the subcommand dispatch this command is written like
 REASON: the dispatch is one match and every arm calls a `run`, so a new command costs one arm
 DROPPED: the model commands read a corpus from the environment; this one reads only the repository
 ";
@@ -200,7 +200,7 @@ DROPPED: the model commands read a corpus from the environment; this one reads o
     fn a_file_that_is_not_in_the_tree_fails_and_the_token_is_named() {
         let said = missing(FULL, &nothing, &holds_everything);
         assert_eq!(said.len(), 1, "{said:?}");
-        assert!(said[0].contains("src/bin/rutrix.rs") && said[0].contains("not in this tree"), "{said:?}");
+        assert!(said[0].contains("src/bin/labeed.rs") && said[0].contains("not in this tree"), "{said:?}");
     }
 
     #[test]
@@ -213,8 +213,8 @@ DROPPED: the model commands read a corpus from the environment; this one reads o
     #[test]
     fn a_backticked_path_with_a_comma_after_it_is_read_as_the_path() {
         let body = FULL.replace(
-            "ORIGIN: `src/bin/rutrix.rs`::main - the subcommand dispatch this command is written like",
-            "ORIGIN: `src/bin/rutrix.rs`::main, and the coverage command is written the same way",
+            "ORIGIN: `src/bin/labeed.rs`::main - the subcommand dispatch this command is written like",
+            "ORIGIN: `src/bin/labeed.rs`::main, and the coverage command is written the same way",
         );
         assert!(missing(&body, &everything, &holds_everything).is_empty(), "{:?}", missing(&body, &everything, &holds_everything));
     }
@@ -222,15 +222,15 @@ DROPPED: the model commands read a corpus from the environment; this one reads o
     #[test]
     fn only_the_first_of_several_paths_is_read() {
         let body = FULL.replace(
-            "ORIGIN: `src/bin/rutrix.rs`::main - the subcommand dispatch this command is written like",
-            "ORIGIN: src/bin/rutrix.rs::main, src/bin/nowhere.rs::gone - the dispatch",
+            "ORIGIN: `src/bin/labeed.rs`::main - the subcommand dispatch this command is written like",
+            "ORIGIN: src/bin/labeed.rs::main, src/bin/nowhere.rs::gone - the dispatch",
         );
         assert!(missing(&body, &everything, &holds_everything).is_empty(), "{:?}", missing(&body, &everything, &holds_everything));
     }
 
     #[test]
     fn a_path_with_no_function_named_fails() {
-        let body = FULL.replace("ORIGIN: `src/bin/rutrix.rs`::main - the", "ORIGIN: src/bin/rutrix.rs - the");
+        let body = FULL.replace("ORIGIN: `src/bin/labeed.rs`::main - the", "ORIGIN: src/bin/labeed.rs - the");
         let said = missing(&body, &everything, &holds_everything);
         assert_eq!(said.len(), 1, "{said:?}");
         assert!(said[0].contains("no `::<fn>`"), "{said:?}");
@@ -239,7 +239,7 @@ DROPPED: the model commands read a corpus from the environment; this one reads o
     #[test]
     fn a_standard_origin_names_the_reference_it_is() {
         let body = FULL.replace(
-            "ORIGIN: `src/bin/rutrix.rs`::main - the subcommand dispatch this command is written like",
+            "ORIGIN: `src/bin/labeed.rs`::main - the subcommand dispatch this command is written like",
             "ORIGIN: standard - the Rust API guidelines on error messages, C-GOOD-ERR",
         );
         assert!(missing(&body, &nothing, &holds_nothing).is_empty(), "{:?}", missing(&body, &nothing, &holds_nothing));
@@ -253,7 +253,7 @@ DROPPED: the model commands read a corpus from the environment; this one reads o
     #[test]
     fn the_token_reported_is_the_path_after_the_quotes_and_the_possessive() {
         let body = FULL.replace(
-            "ORIGIN: `src/bin/rutrix.rs`::main - the subcommand dispatch this command is written like",
+            "ORIGIN: `src/bin/labeed.rs`::main - the subcommand dispatch this command is written like",
             "ORIGIN: `src/bin/nowhere.rs`'s counts path, which the dispatch is written like",
         );
         let said = missing(&body, &nothing, &holds_nothing);

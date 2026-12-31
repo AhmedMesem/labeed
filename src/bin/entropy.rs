@@ -36,12 +36,12 @@
 
 use std::cmp::Ordering;
 
-use rutrix::model::{required, sha256};
+use labeed::model::{required, sha256};
 
 /// **A count from the environment, or the fallback the call names.** A missing key is a shape and not an error: this run
 /// has no input file it can default, and every other number it reads is a length.
 fn number(name: &str, fallback: usize) -> usize {
-    rutrix::knobs::number(name, fallback)
+    labeed::knobs::number(name, fallback)
 }
 
 /// **Positions sorted by the `order` symbols in front of them.** A stable counting sort per symbol, from the symbol
