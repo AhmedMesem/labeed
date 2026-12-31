@@ -4568,3 +4568,45 @@ prove the choice of rules: six bits a packed cell, one group a row, a scale at 6
 tool applies them as they are written. A rule that is wrong would be wrong in both places and this check would not see it.
 
 `ORIGIN: src/bin/hier.rs::store_bits_full, and the packing rules in quantize.`
+
+## 156 - the cycle of the model's own state, printed as a diagnostic, and the rule that makes it one
+
+**What is printed.** `LAMBDA=1` walks the state the model induces on itself: the states are the products of the last
+`ORDERS` symbol matrices, which is the key the count table already uses (`state_key`); the transition is the table's own
+argmax; and from a state the walk takes the row's winner, shifts the window, and the next state is the product of the new
+window. `lambda` is the longest cycle over 1,000 sampled states, `log2lambda` is what the state can carry, and
+`log2(lambda)/H` is the positions that memory covers.
+
+```text
+LAMBDA|orders 4|symbols 1137205|states 20009|starts 1000|distinct cycles 9|lambda 17|log2lambda 4.0875|H 2.1024|positions 1.9442|seconds 0.12|upper bound on the state, not a measure of the model|diagnostic|measured
+LAMBDA|orders 6|symbols 1137205|states 140723|starts 1000|distinct cycles 11|lambda 17|log2lambda 4.0875|H 2.0775|positions 1.9675|seconds 0.20|upper bound on the state, not a measure of the model|diagnostic|measured
+```
+
+`book_eval`, `N = 1,192,559`, `ESCAPE=2`, `ckpt/bw4.bin`, 1,000 starts. The cost is **0.12 seconds** at `ORDERS=4` and
+**0.20** at `ORDERS=6`, over 20,009 and 140,723 states, and the line joins the protocol scan (three lines, 21 symbols, no
+conflicts). 1,000 starts is where the number stops moving: on the instrument, 10 starts read 12 to 14, 100 read 15 to 24,
+1,000 read 24 to 25 and all 37,659 read 26.
+
+**A cycle needs a deterministic map, and this is the correction that matters.** A stochastic decode has no cycle: the walk
+stops at the first repeated state, and a repeat does not make the next step repeat. The first reading of sampling was
+`187` against the argmax's `12`, and it was written up as the argmax collapsing the walk by 15x. It is not: `187` is the
+longest **gap** between two repeats inside one stochastic trajectory. The correct comparison draws one symbol per state
+from its own row once and walks that fixed map: `11 / 45 / 38` at `theta 0` and `46 / 60 / 34` at `theta 3`, against the
+argmax's `12` and `26`. **The same range, so the argmax is not the constraint.**
+
+**What is.** A map drawn from the corpus's own statistics gives 11 to 60 where a uniform random map on the same states
+gives 702 to 833. **A concentrated table gives short cycles whatever the decode is**, and the concentration is the model
+being good at this text. So `lambda` is an upper bound on the state and it is bounded by the model's own quality: no decode
+of this table reaches past tens of states, and the only road to a longer cycle is a weaker model, which costs bits.
+
+**The rule, and this is the third time tonight.** `sigma_phi_hat` in `specs/bodies.md` was the first, `beta` the second,
+`lambda` the third: **a number that looks like a measurement but moves against quality is a diagnostic, and it does not
+enter `J`.** Before any number enters the objective it answers one question: as the model gets better, which way does it
+move? `lambda` moves down. So it is a column in the report, it is labelled `diagnostic`, and no arm is aimed at it. An arm
+that lengthened the cycle at the cost of `H` would be buying the worse of the two.
+
+**What remains of the fate law**: the bound. A map on a finite state, with no forgetting, closes on an orbit, so the memory
+a state carries is bounded by the structure of its orbit - and on this text the bound is the table's concentration, which is
+to say the model's own prediction. `beta` and `lambda` are the two readings of that bound and neither is a target.
+
+`ORIGIN: src/bin/hier.rs::state_cycle, called from price_stats.`
