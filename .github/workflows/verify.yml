@@ -15,6 +15,27 @@ name: verify
 # environment variable or a socket, so `cargo test` is the whole suite and not a
 # subset chosen to fit.
 
+# **The protection on `main`, and the one setting that is not optional.** The branch is protected: a pull request is
+# required, `build, suite, clippy` and `the identity the commits carry` must pass, the branch must be up to date, and
+# force-push and deletion are refused. A required check is named after the JOB that reports it, which is why the identity
+# check below is a job of its own and not a step inside the build one: a required check no job sends is a pull request
+# that waits forever.
+#
+# `enforce_admins` is `true`, and it stays `true`. It was set on 1 January 2027 after a test rather than a reading of the
+# settings: with it `false`, a push straight at `main` went through, and GitHub said so in the same breath -
+#
+#   remote: Bypassed rule violations for refs/heads/main:
+#   remote: - 2 of 2 required status checks are expected.
+#
+# The account that owns the rules is the account that pushes here, so with that flag off the rules applied to nobody.
+# With it `true` the same push is refused with `protected branch hook declined`, and a pull request whose check is still
+# running cannot be merged either. Turning the flag back to `false` reads like relaxing a rule for yourself; it makes
+# everything above advisory for the only account that ever writes to this repository.
+#
+# The one exception is a history rewrite, which needs force-push: the protection is lifted for the length of the rewrite
+# and put back the moment it is pushed, after the tree is verified unchanged, the commit count is the same, and a tag is
+# pushed to the remote. The tags those rewrites left behind are the way back, and they are not deleted.
+
 on:
   pull_request:
   # **The queue's own commit.** A pull request's merge ref is built against the main of the moment the run starts, so a
