@@ -1942,6 +1942,24 @@ struct MixState {
     context: Vec<u64>,
 }
 
+/// **The counter's line.** One place, so the single call and a walk over windows print the same fields from the same
+/// state: the tables are the walk's own and `n` and `bits` are the whole slice's, whichever path filled them.
+fn print_count(held: &[usize], orders: usize, mix: &Mix, alphabet: usize, n: usize, bits: f64) {
+    let sparse = held.iter().sum::<usize>() * 12;
+    let entries: usize = held.iter().sum();
+    let per_entry = (alphabet as f64).log2().ceil() as usize + (n.max(2) as f64).log2().ceil() as usize;
+    let info_bits = entries * per_entry;
+    println!(
+        "COUNT|orders {orders}|slots 2^{}|occupied {}|sparse bytes {sparse}|reserved bytes {}|bits per position {:.4}|entries {entries}|bits per entry {per_entry}|info {info_bits} bits|info bytes {}|sparse over info {:.2}|measured",
+        mix.slots_log,
+        held.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(","),
+        (orders + 1) * (1usize << mix.slots_log) * 12,
+        bits / n.max(1) as f64,
+        info_bits.div_ceil(8),
+        sparse as f64 / (info_bits as f64 / 8.0).max(1.0)
+    );
+}
+
 /// **The mixture's settings, read once.** The price pass and the walk over windows build the same `Mix` from the same keys,
 /// so a window is priced by the mixture the single call would have used.
 fn mix_from_env() -> Mix {
@@ -2431,9 +2449,14 @@ fn count_logprobs(stream: &[usize], orders: usize, alphabet: usize, mix: &Mix, l
                 forget[order].bump(context[order] ^ ((stream[at] as u64 + 1).wrapping_mul(COUNT_GOLD)), at);
             }
         }
-        hist.push(stream[at]);
-        if hist.len() > orders {
-            hist.remove(0);
+        // **The history moves with the count, not with the position.** The last symbol of a window is left for the next
+        // window: it is counted there, and it enters the context there. Pushing it here would price the next window's
+        // first position against a context that already held the symbol it is pricing.
+        if bump_last || at + 1 < n {
+            hist.push(stream[at]);
+            if hist.len() > orders {
+                hist.remove(0);
+            }
         }
         if half_split && at + 1 == n {
             let first_n = (n / 2).max(1) as f64;
@@ -2483,24 +2506,9 @@ fn count_logprobs(stream: &[usize], orders: usize, alphabet: usize, mix: &Mix, l
         }
     }
     let held: Vec<usize> = counts.iter().map(|table| table.occupied()).collect();
-    let sparse = held.iter().sum::<usize>() * 12;
-    // **The counter's price as information, beside `J` and not inside it.** An entry is a symbol and a count of `N`
-    // positions, so its information is `log2(A) + log2(N)` at most. The bytes are a shape's choice and the information is
-    // not, so the two are printed: their ratio says how much of the store is waste, and that ratio is the same in every
-    // version and so never the thing that decides between them. What decides is the **entry count**, which moves.
-    let entries: usize = held.iter().sum();
-    let per_entry = (alphabet as f64).log2().ceil() as usize + (n.max(2) as f64).log2().ceil() as usize;
-    let info_bits = entries * per_entry;
     if report {
-    println!(
-        "COUNT|orders {orders}|slots 2^{}|occupied {}|sparse bytes {sparse}|reserved bytes {}|bits per position {:.4}|entries {entries}|bits per entry {per_entry}|info {info_bits} bits|info bytes {}|sparse over info {:.2}|measured",
-        mix.slots_log,
-        held.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(","),
-        (orders + 1) * slots * 12,
-        bits / n.max(1) as f64,
-        info_bits.div_ceil(8),
-        sparse as f64 / (info_bits as f64 / 8.0).max(1.0)
-    );
+        print_count(&held, orders, mix, alphabet, n, bits);
+    }
     if mix.curve {
         let priced = n.saturating_sub(1).max(1) as f64;
         let line: Vec<String> = curve_bits.iter().map(|b| format!("{:.4}", b / priced)).collect();
@@ -2635,8 +2643,9 @@ fn count_logprobs(stream: &[usize], orders: usize, alphabet: usize, mix: &Mix, l
             n - 1
         );
     }
-    }
-    bits / n.max(1) as f64
+    // **The sum, not the mean.** A walk over windows adds the windows up, and a mean cannot be added: the caller divides
+    // by the positions it priced, which for the single call is the whole slice and for a walk is the sum of its windows.
+    bits
 }
 
 /// **How much of the space the states actually fill.** `sqrt(det(XtX))` over the states of a slice is the volume they span,
@@ -3327,6 +3336,7 @@ where
     };
     let mut at = 0usize;
     let mut base = 0usize;
+    let mut mix_bits = 0.0f64;
     while at < words.len() {
         let from = at.saturating_sub(overlap);
         let end = (at + chunk).min(words.len());
@@ -3334,17 +3344,26 @@ where
         let (mut logits, _) = forward_mixed(w, slice, d, alphabet, max_len, false);
         let flat: Vec<usize> = slice.iter().flat_map(|word| word.symbols.iter().cloned()).collect();
         let skip: usize = slice[..at - from].iter().map(|word| word.symbols.len()).sum();
+        if std::env::var("PRICE_DUMP").is_ok() {
+            println!("WINDOW|at {at}|from {from}|skip {skip}|base {base}|symbols {}", flat.len());
+        }
         if mixing {
             // The mixture walks the symbols this window owns, from the one the overlap ends on: that position is priced
             // here and not counted again, and every symbol after it is new.
             let start = skip.saturating_sub(1);
             let mut rows: Vec<Vec<f64>> = logits.drain(start..).collect();
-            count_logprobs(&flat[start..], orders, alphabet, &mix, &mut rows, &mut state, false, false);
+            mix_bits += count_logprobs(&flat[start..], orders, alphabet, &mix, &mut rows, &mut state, false, false);
             logits.extend(rows);
         }
         f(&logits, &flat, skip, base);
         base += flat.len();
         at = end;
+    }
+    // **The counter's line once, from the state the walk filled.** The tables are the whole stream's; the positions and
+    // the bits are the walk's own, added up, so the line is the one the single call printed.
+    if mixing {
+        let held: Vec<usize> = state.counts.iter().map(|table| table.occupied()).collect();
+        print_count(&held, orders, &mix, alphabet, base, mix_bits);
     }
 }
 
@@ -3358,14 +3377,26 @@ fn position_cost(row: &[f64], target: usize) -> f64 {
 fn price(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len: usize) -> (f64, usize) {
     let mut bits = 0.0f64;
     let mut counted = 0usize;
-    walk_positions(w, words, d, alphabet, max_len, |logits, flat, skip, _| {
+    // **One line a position, when asked.** The window's boundary is a claim about which position was priced with which
+    // context, and a total cannot settle it: `PRICE_DUMP` writes every position's cost so two runs can be diffed by index.
+    let dump = std::env::var("PRICE_DUMP").ok();
+    let mut rows: Vec<(usize, f64)> = Vec::new();
+    walk_positions(w, words, d, alphabet, max_len, |logits, flat, skip, base| {
         // Position `i` prices the symbol `flat[i + 1]`, so a position is kept when the symbol it prices is inside the
         // words this window owns - the first kept word included, whose prediction reads the overlap before it.
         for i in skip.saturating_sub(1)..logits.len().saturating_sub(1) {
-            bits += position_cost(&logits[i], flat[i + 1]);
+            let cost = position_cost(&logits[i], flat[i + 1]);
+            bits += cost;
             counted += 1;
+            if dump.is_some() {
+                rows.push((base + i, cost));
+            }
         }
     });
+    if let Some(path) = dump {
+        let text: String = rows.iter().map(|(at, cost)| format!("{at} {cost:.9}\n")).collect();
+        let _ = std::fs::write(path, text);
+    }
     (bits, counted)
 }
 
