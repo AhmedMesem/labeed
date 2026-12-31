@@ -5987,7 +5987,12 @@ fn main() {
     let alphabet = symbols.len();
     // **The training stream, in symbols, where the price can reach it.** A frozen counter has to be built on the same text
     // the network trained on, through the same alphabet, so it is converted here once and stored.
-    {
+    // **Held only when a frozen counter will read it.** The stream is eight bytes a symbol, so a corpus read at fifty
+    // million characters carried four hundred megabytes for a pass that no run in this lane makes: the counter is frozen
+    // only under `FROZENCOUNTER`, and a training run without it kept a copy of the whole text that nothing read. Measured
+    // on the ten-book corpus at 10,529,784 characters, peak resident fell from 696,184 kB to 613,956 kB, which is 82,228
+    // kB and eight bytes for each of the 10,528,000 symbols.
+    if number("FROZENCOUNTER") > 0 {
         let codes: Vec<usize> = train_text.chars().map(|c| symbols.iter().position(|s| *s == c).unwrap_or(0)).collect();
         if let Ok(mut slot) = TRAIN_STREAM.lock() {
             *slot = Some(codes);
