@@ -65,7 +65,7 @@ knobs! {
     "FOLD" => "0", "EVAL_CHARS" => "20000", "EVAL_OUT" => "", "FF" => "128", "FFSTAT" => "0", "GRADCHECK" => "", "GROUND_D" => "20", "LAMBDA" => "0.0", "K" => "1", "PROFILE" => "0", "DIAG" => "0", "CLIP" => "0", "WARMUP" => "0", "DECAY" => "0.01", "RELBIAS" => "0", "CYCLE" => "0", "CYCLE_STARTS" => "1000", "CYCLE_SEED" => "0", "COUNTDUMP" => "", "PRICE_DUMP" => "", "ENTRY_BITS" => "26.0",
     // **The key layer.** `KEYS_FILE` is where the store lives, `KEYS_SAVE` writes it back, and `KEYS_CAP` is the share of
     // the model's store the keys are allowed - a declared number, printed with `cap declared not measured` beside it.
-    "KEYS_FILE" => "keys.bin", "KEYS_SAVE" => "0", "KEYS_CAP" => "5.0", "KEYS_MAX" => "0", "KEYS_SPAN" => "3", "KEYS_SPLIT" => "0", "LOAD" => "",
+    "KEYS_FILE" => "keys.bin", "KEYS_SAVE" => "0", "KEYS_CAP" => "5.0", "KEYS_MAX" => "0", "KEYS_SPAN" => "3", "KEYS_M" => "2", "KEYS_APPLY" => "0", "KEYS_SPLIT" => "0", "LOAD" => "",
     "MAXLEN" => "36", "UNKNOWN" => "1", "JEPA" => "0", "JEPA_DIST" => "", "JEPA_SHUFFLE" => "0", "LYAP" => "", "RESUME" => "", "VOLUME" => "", "JEPA_RATIO" => "0.10", "WR" => "0", "DESTINY_T" => "0.01", "PAIRS" => "", "PERTURB" => "", "PERTURB_IN" => "", "ROWPROBE" => "", "GIT_COMMIT" => "", "ALPHA" => "0.15", "QUANT" => "8", "QUANT_GRAN" => "",
     "ALPHABET_FILE" => "", "QUANT_SCOPE" => "", "RATE" => "3e-4", "SAVE" => "", "SAY" => "", "SEED" => "11", "SOLVE" => "",
     "LOWRANK" => "", "PRUNE" => "", "BLOCK" => "16", "ALLOCS" => "", "HALLUC" => "", "CONF" => "", "ZEROS" => "", "BOOTS" => "0", "CALIB_CHARS" => "4000", "SOLVE_TARGET" => "", "SOLVE_WORDS" => "20000", "SCHED" => "", "SCHED_END" => "0.1", "TOTAL" => "0", "SPACEWORD" => "1", "SPAN" => "12", "PRICE_WORDS" => "0", "WEIGHTPRICE" => "", "WEIGHTWINDOW" => "0", "LAMBDAWORD" => "0", "LAMBDANORM" => "0", "FROZENCOUNTER" => "0", "COUNTCUT" => "0", "LAYERS" => "1", "MIXSTEP" => "0.02", "ORDONLINE" => "0", "HALF" => "0", "ESCAPE" => "0", "EXCLMODE" => "0", "STEPS" => "0", "TIE" => "0", "TIEAVG" => "",
@@ -3777,8 +3777,10 @@ static KEYS_STALE: std::sync::Mutex<Option<(String, String)>> = std::sync::Mutex
 struct Key {
     context: u64,
     symbol: usize,
-    span: u32,
-    /// The symbols the key returns, in order. One is the degenerate case and three is what the run proposes.
+    span: u64,
+    /// The symbols the key returns, in order. One is the degenerate case and the cap is `KEYS_SPAN`. The span is packed
+    /// at six bits a symbol in a `u64`, which holds ten of them, and the length travels beside it: a span whose first
+    /// symbol is zero packs to a smaller number, so a length read back from the packed value would have called it short.
     length: usize,
 }
 
@@ -3792,15 +3794,15 @@ fn keys_path() -> String {
 fn keys_load(_corpus: &str) -> (Vec<Key>, Option<String>) {
     let path = keys_path();
     let Ok(bytes) = std::fs::read(&path) else { return (Vec::new(), None) };
-    if bytes.len() < 48 || &bytes[..8] != b"LABEEDK3" {
+    if bytes.len() < 48 || &bytes[..8] != b"LABEEDK4" {
         return (Vec::new(), Some("header".to_string()));
     }
     let stored: String = String::from_utf8_lossy(&bytes[12..44]).trim_end_matches('\0').to_string();
     let count = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
     let mut keys = Vec::with_capacity(count);
     for i in 0..count {
-        let at = 44 + i * 14;
-        if at + 14 > bytes.len() {
+        let at = 44 + i * 18;
+        if at + 18 > bytes.len() {
             break;
         }
         let mut eight = [0u8; 8];
@@ -3808,7 +3810,7 @@ fn keys_load(_corpus: &str) -> (Vec<Key>, Option<String>) {
         keys.push(Key {
             context: u64::from_le_bytes(eight),
             symbol: bytes[at + 8] as usize,
-            span: u32::from_le_bytes([bytes[at + 10], bytes[at + 11], bytes[at + 12], bytes[at + 13]]),
+            span: u64::from_le_bytes([bytes[at + 10], bytes[at + 11], bytes[at + 12], bytes[at + 13], bytes[at + 14], bytes[at + 15], bytes[at + 16], bytes[at + 17]]),
             length: bytes[at + 9] as usize,
         });
     }
@@ -3816,8 +3818,8 @@ fn keys_load(_corpus: &str) -> (Vec<Key>, Option<String>) {
 }
 
 fn keys_save(keys: &[Key], corpus: &str) -> std::io::Result<()> {
-    let mut out = Vec::with_capacity(44 + keys.len() * 14);
-    out.extend_from_slice(b"LABEEDK3");
+    let mut out = Vec::with_capacity(44 + keys.len() * 18);
+    out.extend_from_slice(b"LABEEDK4");
     out.extend_from_slice(&(keys.len() as u32).to_le_bytes());
     let mut hash = [0u8; 32];
     let text = corpus.as_bytes();
@@ -3851,7 +3853,7 @@ struct KeyReport {
     best_firing: f64,
     mean_length: f64,
     max_length: usize,
-    span_counts: [usize; 3],
+    span_counts: [usize; 8],
     best_net: f64,
     median_net: f64,
     corpus: String,
@@ -3862,17 +3864,20 @@ struct KeyReport {
     covered: usize,
     covered_bits: f64,
     key_bits_total: f64,
+    /// **The keys the admission half kept, ready to be applied.** The price pass reads this and skips the symbols a key
+    /// covers, so the layer's saving is measured end to end and not only summed key by key.
+    kept: std::collections::HashMap<u64, Vec<(u64, usize)>>,
 }
 
 fn key_layer(train: &[usize], eval: &[usize], orders: usize, alphabet: usize, corpus: &str) -> KeyReport {
-    let mut report = KeyReport { proposed: 0, psig: 0, tsig: 0, esig: 0, train_len: 0, eval_len: 0, admitted: 0, dropped: 0, fired: 0, saved: 0.0, best_firing: 0.0, mean_length: 0.0, max_length: 0, span_counts: [0; 3], best_net: 0.0, median_net: 0.0, corpus: corpus.to_string(), stale: None, entries_before: 0, covered: 0, covered_bits: 0.0, key_bits_total: 0.0 };
+    let mut report = KeyReport { proposed: 0, psig: 0, tsig: 0, esig: 0, train_len: 0, eval_len: 0, admitted: 0, dropped: 0, fired: 0, saved: 0.0, best_firing: 0.0, mean_length: 0.0, max_length: 0, span_counts: [0; 8], best_net: 0.0, median_net: 0.0, corpus: corpus.to_string(), stale: None, entries_before: 0, covered: 0, covered_bits: 0.0, key_bits_total: 0.0, kept: std::collections::HashMap::new() };
     // **The row the price would read**, built here from the training stream: `(seen + alpha) / (total + alpha*A)`. The
     // layer carries its own table so that it can be measured on the held-out without borrowing the price pass's state.
     let alpha = 0.15;
     // **How long a span may be, and it is a choice.** `KEYS_SPAN=1` is the version that returns one symbol, `3` is the
     // longest span the packed key can hold. The cap is printed with the line as a choice and not a measurement, because
     // three was picked for what fits in the key and not for what the held-out prefers.
-    let span_cap = number("KEYS_SPAN").clamp(1, 3);
+    let span_cap = number("KEYS_SPAN").clamp(1, 8);
     let mut rows: std::collections::HashMap<u64, std::collections::HashMap<usize, u32>> = std::collections::HashMap::new();
     let mut totals: std::collections::HashMap<u64, u32> = std::collections::HashMap::new();
     let mut hist: Vec<usize> = Vec::with_capacity(orders);
@@ -3896,7 +3901,7 @@ fn key_layer(train: &[usize], eval: &[usize], orders: usize, alphabet: usize, co
     // **A span, not a symbol.** The continuation of a context is proposed at length three when it repeats, then two, then
     // one: the longer the span the more bits it can save, and the saving is the sum of the surprises of the symbols it
     // covers. The threshold `repeat at least 2` is the same one the symbol version used and is printed with the line.
-    let mut seen_spans: std::collections::HashMap<u64, std::collections::HashMap<u32, u32>> = std::collections::HashMap::new();
+    let mut seen_spans: std::collections::HashMap<u64, std::collections::HashMap<(u64, usize), u32>> = std::collections::HashMap::new();
     let mut hist: Vec<usize> = Vec::with_capacity(orders);
     for at in 0..train.len() {
         if hist.len() == orders {
@@ -3906,11 +3911,11 @@ fn key_layer(train: &[usize], eval: &[usize], orders: usize, alphabet: usize, co
                     if at + length > train.len() {
                         break;
                     }
-                    let mut packed: u32 = 0;
+                    let mut packed: u64 = 0;
                     for j in 0..length {
-                        packed = packed * 64 + train[at + j] as u32;
+                        packed = packed * 64 + train[at + j] as u64;
                     }
-                    *seen_spans.entry(context).or_default().entry(packed).or_insert(0) += 1;
+                    *seen_spans.entry(context).or_default().entry((packed, length)).or_insert(0) += 1;
                 }
             }
         }
@@ -3919,35 +3924,30 @@ fn key_layer(train: &[usize], eval: &[usize], orders: usize, alphabet: usize, co
             hist.remove(0);
         }
     }
+    // **More than one span to a context, and the best of them by the only currency there is.** A context whose row is
+    // wrong about a symbol is usually wrong about more than one, and the rule that kept the longest threw the others
+    // away: raising the cap then replaced a short span that fires with a longer one that fires less, which is why the
+    // curve turned down at three. `KEYS_M` keeps up to that many spans a context, ordered by the length they cover and
+    // cut to the cap, and the admission pass below then keeps the ones that pay. The order is by length because that is
+    // the order the walk consumes them in - the longest match wins the position, as a greedy parse does - and the choice
+    // among them is by net, which is measured on the admission half and not guessed.
+    let per_context = number("KEYS_M").clamp(1, 8);
     let mut proposed: Vec<Key> = Vec::new();
     for (context, spans) in &seen_spans {
-        // The longest span that repeats wins; its first symbol is the one the row would have predicted.
+        let mut candidates: Vec<(usize, u64, u32)> = spans
+            .iter()
+            .filter(|(_, count)| **count >= 2)
+            .map(|(&(packed, length), &count)| (length, packed, count))
+            .collect();
         // **The longest, then the most seen, then the smallest** - the third key is what makes the run repeat: without it
         // two spans of the same length were chosen by hash order, and the same text proposed 3,800 keys on one run and
         // 3,826 on the next.
-        let mut best: Option<(usize, u32, u32)> = None;
-        for (&packed, &count) in spans {
-            if count < 2 {
-                continue;
-            }
-            let length = if packed >= 64 * 64 { 3 } else if packed >= 64 { 2 } else { 1 };
-            // The tuple is `(length, packed, count)` in that order, so the comparison names the fields it means: the
-            // first cut read `packed` as the count and the count as the packed value, which is not a transitive order
-            // and made the same text propose a different span on every run.
-            let better = match best {
-                None => true,
-                Some((l, best_packed, best_count)) => {
-                    (length, count, std::cmp::Reverse(packed))
-                        > (l, best_count, std::cmp::Reverse(best_packed))
-                }
-            };
-            if better {
-                best = Some((length, packed, count));
-            }
-        }
-        if let Some((length, packed, _)) = best {
+        candidates.sort_by(|a, b| {
+            (b.0, b.2, std::cmp::Reverse(b.1)).cmp(&(a.0, a.2, std::cmp::Reverse(a.1)))
+        });
+        for (length, packed, _) in candidates.into_iter().take(per_context) {
             let mut symbol = packed;
-            let mut divisor = 1u32;
+            let mut divisor = 1u64;
             for _ in 1..length {
                 divisor *= 64;
             }
@@ -3970,53 +3970,67 @@ fn key_layer(train: &[usize], eval: &[usize], orders: usize, alphabet: usize, co
     report.proposed = proposed.len();
     for key in &proposed {
         // Order-independent: the fold below visits a `HashMap`'s contents, so a chained hash changed with the iteration.
-        let one = key.context.wrapping_mul(0x9E3779B97F4A7C15) ^ (key.span as u64) << 32 ^ key.length as u64;
+        let one = key.context.wrapping_mul(0x9E3779B97F4A7C15) ^ key.span << 32 ^ key.length as u64;
         report.psig = report.psig.wrapping_add(one);
     }
     let mut by_context: std::collections::HashMap<u64, usize> = std::collections::HashMap::new();
     for key in &proposed {
         by_context.insert(key.context, key.symbol);
     }
-    let spans: std::collections::HashMap<u64, (u32, usize)> =
-        proposed.iter().map(|key| (key.context, (key.span, key.length))).collect();
+    let mut spans: std::collections::HashMap<u64, Vec<(u64, usize)>> = std::collections::HashMap::new();
+    for key in &proposed {
+        spans.entry(key.context).or_default().push((key.span, key.length));
+    }
+    for list in spans.values_mut() {
+        list.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    }
     // **The admission, on the held-out, and the span is consumed.** A key that fires reads its whole span off the text:
     // the symbols it covers are the ones it pays for and the ones the coder would otherwise price one at a time, so the
     // walk steps past them. A firing whose second or third symbol does not match is not a firing.
-    let walk = |stream: &[usize]| -> std::collections::HashMap<u64, (usize, f64)> {
-        let mut paid: std::collections::HashMap<u64, (usize, f64)> = std::collections::HashMap::new();
+    let walk = |stream: &[usize], list: &std::collections::HashMap<u64, Vec<(u64, usize)>>|
+        -> std::collections::HashMap<(u64, u64), (usize, f64)> {
+        let mut paid: std::collections::HashMap<(u64, u64), (usize, f64)> = std::collections::HashMap::new();
         let mut hist: Vec<usize> = Vec::with_capacity(orders);
         let mut at = 0usize;
         while at < stream.len() {
             let mut consumed = 1usize;
             if hist.len() == orders {
                 let context = state_key(&hist, orders, alphabet);
-                if let Some(&(packed, length)) = spans.get(&context)
-                    && at + length <= stream.len()
-                {
-                    let mut matches = true;
-                    let mut divisor = 1u32;
-                    for _ in 1..length {
-                        divisor *= 64;
-                    }
-                    let mut rest = packed;
-                    for j in 0..length {
-                        if rest / divisor != stream[at + j] as u32 {
-                            matches = false;
+                if let Some(candidates) = list.get(&context) {
+                    // **The longest match wins the position.** A context can carry several spans now, and the walk tries
+                    // them in the order they were built - longest first - and the first one that matches consumes its
+                    // length. A shorter span that also matches at that position is not counted, because the position was
+                    // already taken: counting it would price a saving the coder never gets to make.
+                    for &(packed, length) in candidates {
+                        if at + length > stream.len() {
+                            continue;
+                        }
+                        let mut divisor = 1u64;
+                        for _ in 1..length {
+                            divisor *= 64;
+                        }
+                        let mut rest = packed;
+                        let mut matches = true;
+                        for j in 0..length {
+                            if rest / divisor != stream[at + j] as u64 {
+                                matches = false;
+                                break;
+                            }
+                            rest %= divisor;
+                            divisor /= 64;
+                        }
+                        if matches {
+                            let mut saved = 0.0f64;
+                            for j in 0..length {
+                                let q = q_of(context, stream[at + j]).max(1e-12);
+                                saved += -q.log2();
+                            }
+                            let entry = paid.entry((context, packed)).or_insert((0, 0.0));
+                            entry.0 += 1;
+                            entry.1 += saved;
+                            consumed = length;
                             break;
                         }
-                        rest %= divisor;
-                        divisor /= 64;
-                    }
-                    if matches {
-                        let mut saved = 0.0f64;
-                        for j in 0..length {
-                            let q = q_of(context, stream[at + j]).max(1e-12);
-                            saved += -q.log2();
-                        }
-                        let entry = paid.entry(context).or_insert((0, 0.0));
-                        entry.0 += 1;
-                        entry.1 += saved;
-                        consumed = length;
                     }
                 }
             }
@@ -4041,25 +4055,38 @@ fn key_layer(train: &[usize], eval: &[usize], orders: usize, alphabet: usize, co
     } else {
         (eval, eval)
     };
-    let paid_admit = walk(admit_text);
-    let paid = if split { walk(measure_text) } else { paid_admit.clone() };
+    let paid_admit = walk(admit_text, &spans);
+    // **The keys the admission half keeps, and nothing else, are the list the second half is walked with.** A span that
+    // does not pay on the half that selected it is not carried into the half that prices it.
+    let mut kept: std::collections::HashMap<u64, Vec<(u64, usize)>> = std::collections::HashMap::new();
+    let mut selected: std::collections::HashSet<(u64, u64)> = std::collections::HashSet::new();
+    for key in &proposed {
+        let (fired, saved) = paid_admit.get(&(key.context, key.span)).copied().unwrap_or((0, 0.0));
+        if fired > 0 && saved - key_cost(key.length, alphabet) > 0.0 {
+            selected.insert((key.context, key.span));
+            kept.entry(key.context).or_default().push((key.span, key.length));
+        }
+    }
+    for list in kept.values_mut() {
+        list.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    }
+    let paid = if split { walk(measure_text, &kept) } else { paid_admit.clone() };
+    report.kept = kept.clone();
     // **Every key's own arithmetic.** The bound on the layer is the per-key rule and nothing else: a key lives while
     // `fired * h` beats its 41 bits, and the sum of the living keys' nets is positive by construction. A declared cap on
     // the total was a guess laid on top of a rule that already bounds, and it is gone; `KEYS_MAX` exists only to read the
     // curve of `net` against the number of keys.
     let mut scored: Vec<(Key, usize, f64, f64)> = Vec::new();
     for key in &proposed {
-        let (fired, saved) = paid_admit.get(&key.context).copied().unwrap_or((0, 0.0));
-        let net = saved - key_cost(key.length, alphabet);
-        if fired > 0 && net > 0.0 {
-            // **Admitted on one text, priced on the other.** The rule that keeps a key is the admission half's; the
-            // numbers it is kept on are the half it never saw, so a key that stops paying there keeps its negative net
-            // in the sum instead of being quietly re-selected.
-            let (fired, saved) = paid.get(&key.context).copied().unwrap_or((0, 0.0));
-            scored.push((*key, fired, saved, saved - key_cost(key.length, alphabet)));
-        } else {
+        if !selected.contains(&(key.context, key.span)) {
             report.dropped += 1;
+            continue;
         }
+        // **Admitted on one text, priced on the other.** The rule that keeps a key is the admission half's; the numbers
+        // it is kept on are the half it never saw, so a key that stops paying there keeps its negative net in the sum
+        // instead of being quietly re-selected.
+        let (fired, saved) = paid.get(&(key.context, key.span)).copied().unwrap_or((0, 0.0));
+        scored.push((*key, fired, saved, saved - key_cost(key.length, alphabet)));
     }
     scored.sort_by(|a, b| b.3.partial_cmp(&a.3).unwrap_or(std::cmp::Ordering::Equal));
     let limit = std::env::var("KEYS_MAX").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
@@ -4070,7 +4097,10 @@ fn key_layer(train: &[usize], eval: &[usize], orders: usize, alphabet: usize, co
     if !scored.is_empty() {
         report.mean_length = scored.iter().map(|entry| entry.0.length as f64).sum::<f64>() / scored.len() as f64;
         report.max_length = scored.iter().map(|entry| entry.0.length).max().unwrap_or(1);
-        report.span_counts = [1usize, 2, 3].map(|len| scored.iter().filter(|entry| entry.0.length == len).count());
+        report.span_counts = [0usize; 8].map(|_| 0);
+        for len in 1..=8usize {
+            report.span_counts[len - 1] = scored.iter().filter(|entry| entry.0.length == len).count();
+        }
         let mut nets: Vec<f64> = scored.iter().map(|entry| entry.3).collect();
         nets.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
         report.best_net = nets[nets.len() - 1];
@@ -4092,24 +4122,28 @@ fn key_layer(train: &[usize], eval: &[usize], orders: usize, alphabet: usize, co
         let mut consumed = 1usize;
         if hist.len() == orders {
             let context = state_key(&hist, orders, alphabet);
-            if let Some(&(packed, length)) = spans.get(&context)
-                && at + length <= train.len()
-            {
-                let mut divisor = 1u32;
-                for _ in 1..length {
-                    divisor *= 64;
-                }
-                let mut rest = packed;
-                let mut matches = true;
-                for j in 0..length {
-                    if rest / divisor != train[at + j] as u32 {
-                        matches = false;
-                        break;
+            let hit = spans.get(&context).and_then(|candidates| {
+                candidates.iter().find_map(|&(packed, length)| {
+                    if at + length > train.len() {
+                        return None;
                     }
-                    rest %= divisor;
-                    divisor /= 64;
-                }
-                if matches {
+                    let mut divisor = 1u64;
+                    for _ in 1..length {
+                        divisor *= 64;
+                    }
+                    let mut rest = packed;
+                    for j in 0..length {
+                        if rest / divisor != train[at + j] as u64 {
+                            return None;
+                        }
+                        rest %= divisor;
+                        divisor /= 64;
+                    }
+                    Some((packed, length))
+                })
+            });
+            if let Some((_packed, length)) = hit {
+                {
                     // The contexts along the span are the windows the stream itself passes through, so they are read
                     // from the stream and not rebuilt from a hash that cannot be inverted.
                     let mut window: Vec<usize> = hist.clone();
@@ -4164,6 +4198,69 @@ fn key_layer(train: &[usize], eval: &[usize], orders: usize, alphabet: usize, co
         let _ = keys_save(&live, &report.corpus);
     }
     report
+}
+
+/// **The price with the keys working.** The same walk as `price_stats`, and the symbols a firing key covers are not
+/// priced: the key's bits were paid in its store, and the coder that holds it writes nothing for the span. A position a
+/// key covers still counts as a position, so the mean is bits a position and reads against `H` directly.
+fn price_with_keys(
+    w: &Weights,
+    words: &[Word],
+    d: usize,
+    alphabet: usize,
+    max_len: usize,
+    keys: &std::collections::HashMap<u64, Vec<(u64, usize)>>,
+    orders: usize,
+) -> (f64, usize, usize, usize) {
+    let mut bits = 0.0f64;
+    let mut counted = 0usize;
+    let mut covered = 0usize;
+    let mut firings = 0usize;
+    walk_positions(w, words, d, alphabet, max_len, |logits, flat, skip, _| {
+        let mut t = skip.max(orders).max(1);
+        while t < flat.len() {
+            let mut consumed = 1usize;
+            if t + orders <= flat.len() {
+                let context = state_key(&flat[t - orders..t], orders, alphabet);
+                if let Some(candidates) = keys.get(&context) {
+                    for &(packed, length) in candidates {
+                        if t + length > flat.len() {
+                            continue;
+                        }
+                        let mut divisor = 1u64;
+                        for _ in 1..length {
+                            divisor *= 64;
+                        }
+                        let mut rest = packed;
+                        let mut matches = true;
+                        for j in 0..length {
+                            if rest / divisor != flat[t + j] as u64 {
+                                matches = false;
+                                break;
+                            }
+                            rest %= divisor;
+                            divisor /= 64;
+                        }
+                        if matches {
+                            consumed = length;
+                            covered += length;
+                            firings += 1;
+                            break;
+                        }
+                    }
+                }
+            }
+            if consumed == 1 && t < logits.len() {
+                bits += position_cost(&logits[t - 1], flat[t]);
+            }
+            // **Every position counts, covered or not.** A span of three is three positions the text has and the price
+            // is read a position at a time: counting the span as one put a different denominator under a numerator that
+            // had lost those symbols, and the mean came out above the price without the keys.
+            counted += consumed;
+            t += consumed;
+        }
+    });
+    (bits, counted, covered, firings)
 }
 
 fn price_stats(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len: usize, _chars: &[char]) -> (f64, usize, f64, f64) {
@@ -6856,16 +6953,17 @@ fn main() {
             let report = key_layer(&train, &eval_stream, number("ORDERS").max(1), alphabet, &corpus_sha);
             let key_bits = key_cost(1, alphabet) as usize;
             let span_symbol_bits = (alphabet as f64).log2();
-            let span_cap = number("KEYS_SPAN").clamp(1, 3);
+            let span_cap = number("KEYS_SPAN").clamp(1, 8);
+            let per_context = number("KEYS_M").clamp(1, 8);
             // **The store is the keys' own cost, and a span's key is not a symbol's.** The admission rule prices a key at
             // `KEY_BITS + length*log2(A)` and this line charged every admitted key 41 bits, so a three-symbol span was
             // priced at two symbols' worth less than the rule that admitted it. The sum below is the rule, per key.
-            let span_symbols = report.span_counts[0] + 2 * report.span_counts[1] + 3 * report.span_counts[2];
+            let span_symbols: usize = (1..=8usize).map(|len| len * report.span_counts[len - 1]).sum();
             let total_bits = report.admitted as f64 * KEY_BITS as f64 + span_symbols as f64 * span_symbol_bits;
             let cap_share = std::env::var("KEYS_CAP").ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(5.0);
             let cap_bits = (cap_share / 100.0 * w.store_bits_full() as f64) as usize;
             println!(
-                "KEYS|held-out {}|count {}|bits per key {key_bits}|span bits per symbol {span_symbol_bits:.3}|total bits {total_bits}|fired {}|saved {:.1} bits|net {:.1} bits|cap share {cap_share:.2}|cap bits {cap_bits}|over cap {}|cap not enforced, per-key net is the bound|span cap {span_cap} chosen not measured|split {}|max per firing {:.2} bits|mean span {:.2}|max span {}|spans 1/2/3 {}/{}/{}|best net {:.1}|median net {:.1}|entries {}|covered {}|covered bits {:.0}|key bits {:.0}|store delta {:.0}|proposed {}|psig {:#x}|train {}|eval {}|tsig {:#x}|esig {:#x}|dropped {}|q below 0.50|repeat at least 2|thresholds chosen not measured|measured",
+                "KEYS|held-out {}|count {}|bits per key {key_bits}|span bits per symbol {span_symbol_bits:.3}|total bits {total_bits}|fired {}|saved {:.1} bits|net {:.1} bits|cap share {cap_share:.2}|cap bits {cap_bits}|over cap {}|cap not enforced, per-key net is the bound|span cap {span_cap} chosen not measured|spans per context {per_context} chosen not measured|split {}|max per firing {:.2} bits|mean span {:.2}|max span {}|spans 1..8 {}/{}/{}/{}/{}/{}/{}/{}|best net {:.1}|median net {:.1}|entries {}|covered {}|covered bits {:.0}|key bits {:.0}|store delta {:.0}|proposed {}|psig {:#x}|train {}|eval {}|tsig {:#x}|esig {:#x}|dropped {}|q below 0.50|repeat at least 2|thresholds chosen not measured|measured",
                 &report.corpus[..12.min(report.corpus.len())],
                 report.admitted,
                 report.fired,
@@ -6879,6 +6977,11 @@ fn main() {
                 report.span_counts[0],
                 report.span_counts[1],
                 report.span_counts[2],
+                report.span_counts[3],
+                report.span_counts[4],
+                report.span_counts[5],
+                report.span_counts[6],
+                report.span_counts[7],
                 report.best_net,
                 report.median_net,
                 report.entries_before,
@@ -6894,6 +6997,43 @@ fn main() {
                 report.esig,
                 report.dropped
             );
+            if number("KEYS_APPLY") > 0 {
+                // **The same text, the same walk, and the keys working.** This is the number `J` takes: the summed
+                // saving a key claims is what it would save if it fired on every position the count row called wrong,
+                // and the price of the text with the keys in it is what it does save.
+                // **The half the keys were not admitted on.** The split that admitted them was the first half of the
+                // stream, so the price that says what they do is read on the second, and the words are split at the same
+                // place the symbols are.
+                // `KEYS_APPLY=1` prices the half the keys were not admitted on; `2` prices the whole text, which is the
+                // reading a store paid once and a text read once gives.
+                let priced_words: &[Word] = if on("KEYS_SPLIT") && number("KEYS_APPLY") != 2 {
+                    &eval_words[eval_words.len() / 2..]
+                } else {
+                    &eval_words
+                };
+                let (with_keys, counted, covered, firings) = price_with_keys(
+                    &w,
+                    priced_words,
+                    d,
+                    alphabet,
+                    max_len,
+                    &report.kept,
+                    number("ORDERS").max(1),
+                );
+                // **The same half with no keys at all**, so the difference is the layer and not the slice.
+                let empty: std::collections::HashMap<u64, Vec<(u64, usize)>> = std::collections::HashMap::new();
+                let (without_keys, same_counted, _, _) =
+                    price_with_keys(&w, priced_words, d, alphabet, max_len, &empty, number("ORDERS").max(1));
+                println!(
+                    "KEYSAPPLY|H without keys {:.4}|H with keys {:.4}|difference {:.4} bits a position|difference {:.1} bits|positions {counted}|positions without keys {same_counted}|covered {covered}|firings {firings}|keys {}|span cap {span_cap}|spans per context {per_context}|split {}|measured",
+                    without_keys / same_counted.max(1) as f64,
+                    with_keys / counted.max(1) as f64,
+                    without_keys / same_counted.max(1) as f64 - with_keys / counted.max(1) as f64,
+                    without_keys - with_keys,
+                    report.admitted,
+                    u8::from(on("KEYS_SPLIT"))
+                );
+            }
             if let Some(stored) = &report.stale
                 && let Ok(mut slot) = KEYS_STALE.lock()
             {
