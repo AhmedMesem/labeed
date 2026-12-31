@@ -68,7 +68,7 @@ knobs! {
     "LOWRANK" => "", "PRUNE" => "", "BLOCK" => "16", "ALLOCS" => "", "HALLUC" => "", "CONF" => "", "ZEROS" => "", "BOOTS" => "0", "CALIB_CHARS" => "4000", "SOLVE_TARGET" => "", "SOLVE_WORDS" => "20000", "SCHED" => "", "SCHED_END" => "0.1", "TOTAL" => "0", "SPACEWORD" => "1", "SPAN" => "12", "LAYERS" => "1", "MIXSTEP" => "0.02", "ORDONLINE" => "0", "HALF" => "0", "ESCAPE" => "0", "EXCLMODE" => "0", "LIFTFILL" => "0", "STEPS" => "0", "TIE" => "0", "TIEAVG" => "",
     "HEADOUT" => "", "TOPN" => "0", "TRAIN_CHARS" => "4000000", "TRAIN_OUT" => "", "WINDOW" => "8", "TEMPERATURE" => "1.2", "BLOCKS" => "0",
     "SHARE" => "0", "CONV" => "0", "GATE" => "0", "LEAK" => "0", "CALLS" => "0", "SENS" => "0", "HISTO" => "0", "SHAPE" => "0", "BATCH" => "1", "AGREE" => "0",
-    "LAMORDERS" => "", "MATP" => "61", "MATSPEC" => "2,4,1,0,3,2,1,-1,-1,1,-1,13,54,18,15", "MIX" => "0.8", "ORDERS" => "4", "SLOTSLOG" => "20", "CURVE" => "0", "MIXGATE" => "0", "MIXGATEWIN" => "1024", "MIXTABLE" => "", "MIXFORGET" => "0", "MIXRHO" => "0.999", "MIXU" => "0.2", "MIXONLINE" => "0", "MIXETA" => "0.2", "MIXALPHA" => "0.001",
+    "LAMORDERS" => "", "PRECISE" => "0", "MATP" => "61", "MATSPEC" => "2,4,1,0,3,2,1,-1,-1,1,-1,13,54,18,15", "MIX" => "0.8", "ORDERS" => "4", "SLOTSLOG" => "20", "CURVE" => "0", "MIXGATE" => "0", "MIXGATEWIN" => "1024", "MIXTABLE" => "", "MIXFORGET" => "0", "MIXRHO" => "0.999", "MIXU" => "0.2", "MIXONLINE" => "0", "MIXETA" => "0.2", "MIXALPHA" => "0.001",
 }
 
 /// **A count from the environment, or the value its declaration names.**
@@ -5946,8 +5946,12 @@ fn main() {
     // cells at their width plus the scales at theirs; a `V` that counts the cells alone is a store nobody built.
     let store = w.store_bits();
     let cells_bits = cell_bits * live;
+    // **The price at the resolution a finite difference needs.** Four decimals is 1e-4 and the parameters this tree can
+    // tune move H by 1e-5, so a paired difference read at four decimals is quantization, not a slope. `PRECISE=1` prints
+    // H at eight decimals; unset leaves the line exactly as it was, so every parser and every recorded number is unmoved.
+    let h_text = if number("PRECISE") > 0 { format!("{mean:.8}") } else { format!("{mean:.4}") };
     println!(
-        "LOSS|H {mean:.4}|N {counted}|V {live}|V active {active}|cells {cells_bits} bits|scales {} bits|{cell_bits}V {}|{cell_bits}V active {}|L {:.1} bits|L active {:.1} bits|L per position {:.4}|L active per position {:.4}|mode SPACEWORD={} ESCAPE={}|LAMORDERS {}|commit {}|measured",
+        "LOSS|H {h_text}|N {counted}|V {live}|V active {active}|cells {cells_bits} bits|scales {} bits|{cell_bits}V {}|{cell_bits}V active {}|L {:.1} bits|L active {:.1} bits|L per position {:.4}|L active per position {:.4}|mode SPACEWORD={} ESCAPE={}|LAMORDERS {}|commit {}|measured",
         store.saturating_sub(cells_bits),
         cells_bits,
         cell_bits * active,
