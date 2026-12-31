@@ -62,7 +62,7 @@ macro_rules! knobs {
 
 knobs! {
     "CHARMASK" => "0", "CORPUS" => "", "CUT" => "", "D" => "16", "EVAL" => "", "EVAL_AT" => "",
-    "FOLD" => "0", "PLACEOFF" => "0", "CODEPLACE" => "0", "CODE5" => "0", "EVAL_CHARS" => "20000", "EVAL_OUT" => "", "FF" => "128", "FFSTAT" => "0", "GRADCHECK" => "", "GROUND_D" => "20", "INPUT" => "", "LAMBDA" => "0.0", "K" => "1", "CYCLE" => "0", "CYCLE_STARTS" => "1000", "CYCLE_SEED" => "0",
+    "FOLD" => "0", "PLACEOFF" => "0", "CODEPLACE" => "0", "CODE5" => "0", "EVAL_CHARS" => "20000", "EVAL_OUT" => "", "FF" => "128", "FFSTAT" => "0", "GRADCHECK" => "", "GROUND_D" => "20", "INPUT" => "", "LAMBDA" => "0.0", "K" => "1", "PROFILE" => "0", "CYCLE" => "0", "CYCLE_STARTS" => "1000", "CYCLE_SEED" => "0",
     // **The key layer.** `KEYS_FILE` is where the store lives, `KEYS_SAVE` writes it back, and `KEYS_CAP` is the share of
     // the model's store the keys are allowed - a declared number, printed with `cap declared not measured` beside it.
     "KEYS_FILE" => "keys.bin", "KEYS_SAVE" => "0", "KEYS_CAP" => "5.0", "KEYS_MAX" => "0", "LOAD" => "",
@@ -99,7 +99,7 @@ use labeed::model::{required, sha256};
 /// across arms, and it is the number the pass over the hot path is judged by. `ALLOCS=1` prints it for the first step of a
 /// run and costs nothing when the key is unset but an atomic read.
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 /// **How often the compute layer is called, and how many rows each call is handed.** A position given to a product alone
 /// costs one call, one `Vec` and one pass over a twenty-long vector; the count says whether a change batched the positions
@@ -124,6 +124,69 @@ fn calls_on() -> bool {
 }
 
 /// One product: one call into `matvec` or `matvec_t`, `rows` rows, `inn * out` products a row.
+/// **Where a step's seconds go.** `PROFILE=1` puts a clock on the boundaries of the step and prints the split at the end
+/// of the run. It reads the clock and nothing else: the walk's numbers are the same with it on, and what it measures is
+/// the code, not the model.
+static PROF_LAST: AtomicU64 = AtomicU64::new(0);
+static PROF_SLOTS: [AtomicU64; 9] = [
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+];
+
+fn prof_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| number("PROFILE") > 0)
+}
+
+fn prof_mark(slot: usize) {
+    if !prof_on() {
+        return;
+    }
+    static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let now = EPOCH.get_or_init(std::time::Instant::now).elapsed().as_nanos() as u64;
+    let last = PROF_LAST.swap(now, Ordering::Relaxed);
+    if slot > 0 {
+        PROF_SLOTS[slot - 1].fetch_add(now.saturating_sub(last), Ordering::Relaxed);
+    }
+}
+
+fn prof_print(positions: usize) {
+    let names = [
+        "rows and the slice",
+        "q k v and the convolution",
+        "attention forward",
+        "feed-forward forward",
+        "price and exponentials",
+        "backward through the head",
+        "convolution backward",
+        "channel backward",
+        "the mixture and the window walk",
+    ];
+    let total: u64 = PROF_SLOTS.iter().map(|s| s.load(Ordering::Relaxed)).sum();
+    let seconds = total as f64 / 1e9;
+    let mut line = format!(
+        "PROFILE|positions {positions}|seconds {seconds:.3}|positions per second {:.0}",
+        positions as f64 / seconds.max(1e-9)
+    );
+    for (i, name) in names.iter().enumerate() {
+        let slot = PROF_SLOTS[i].load(Ordering::Relaxed);
+        line.push_str(&format!(
+            "|{name} {:.3} s {:.1}%",
+            slot as f64 / 1e9,
+            100.0 * slot as f64 / total.max(1) as f64
+        ));
+    }
+    line.push_str("|the step's own split, not the model's numbers|measured");
+    println!("{line}");
+}
+
 fn note_product(rows: usize, inn: usize, out: usize) {
     if !calls_on() {
         return;
@@ -2809,6 +2872,7 @@ fn price_and_grads(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_l
     let mut carry_row = vec![0.0f64; d];
     let mut projected_all = vec![vec![0.0f64; d]; flat.len()];
     // **The query, the key and the value of every position, built once per word.** The convolution runs over a word's own
+    prof_mark(1);
     // sequence, so the arrays are per word and the attention below reads them instead of projecting again at every pair.
     let taps = number("CONV");
     let gated = number("GATE") > 0;
@@ -2836,6 +2900,7 @@ fn price_and_grads(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_l
         keys[begin..end].clone_from_slice(&k);
         values[begin..end].clone_from_slice(&v);
     }
+    prof_mark(2);
     for i in 0..flat.len() {
         let t = position[i];
         let wi = word_of[i];
@@ -2873,6 +2938,7 @@ fn price_and_grads(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_l
         }
         alpha[i] = a;
     }
+    prof_mark(3);
     // The feed-forward, and the residual kept so the backward can pass the gradient through it.
     let residual: Vec<Vec<f64>> = out.clone();
     let ff = w.w1.len() / d;
@@ -2962,6 +3028,7 @@ fn price_and_grads(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_l
     let mut bits = 0.0f64;
     let mut counted = 0usize;
     let mut dlogits = vec![vec![0.0f64; alphabet]; flat.len()];
+    prof_mark(4);
     // **One row of exponentials for the whole walk.** The price is read a position at a time and each position's row is
     // `alphabet` wide, so a buffer beside the loop is the same sum in the same order with one `Vec` per position taken out
     // of the step - and the step is taken on every position of the text.
@@ -3103,6 +3170,7 @@ fn price_and_grads(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_l
             dout[last][k] += work_row[k];
         }
     }
+    prof_mark(5);
     // The feed-forward back into the attention's residual: `dy` feeds `w2`, `c2`, `c1`, `w1` and the residual.
     let mut dres = dout.clone();
     // **The backward's two rows, allocated once for the walk.** `pre` and `hidden` are the forward's own numbers for this
@@ -3282,6 +3350,7 @@ fn price_and_grads(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_l
             dq_all[i][a] += delta;
         }
     }
+    prof_mark(6);
     // **The convolution's backward, per word, then the three projections.** A tap never crosses a word's boundary, so the
     // walk is one slice per word over the sequence the taps were given.
     if taps > 0 {
@@ -3316,6 +3385,7 @@ fn price_and_grads(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_l
             drow[i][k] += dq_row[k] + dk_row[k] + dv_row[k];
         }
     }
+    prof_mark(7);
     // **The channel, walked backwards.** `c_i = lambda*c_{i-1} + (1-lambda)*g*row_i`: the carry's gradient arrives from
     // every later position, multiplied by lambda at each step, and the gain splits it between the matrix and the row.
     if lambda > 0.0 {
@@ -3392,14 +3462,17 @@ fn walk_positions<F>(w: &Weights, words: &[Word], d: usize, alphabet: usize, max
 where
     F: FnMut(&[Vec<f64>], &[usize], usize, usize),
 {
+    prof_mark(8);
     let chunk = number("PRICE_WORDS");
     if chunk == 0 || words.len() <= chunk || real("LAMBDA") > 0.0 {
         let (logits, _) = forward(w, words, d, alphabet, max_len);
         let flat: Vec<usize> = words.iter().flat_map(|word| word.symbols.iter().cloned()).collect();
         f(&logits, &flat, 0, 0);
+        prof_mark(9);
         return;
     }
     let overlap = span().max(number("ORDERS") + 1);
+    prof_mark(8);
     // **The mixture carries from one window to the next.** The tables are built as the walk goes - a position is priced
     // from the counts before it and bumped after - so a window that built its own table would price its first positions
     // against nothing. The state below is the one the single call would have had at that point in the stream, and the
@@ -6281,6 +6354,9 @@ fn main() {
                 work as f64 / train_positions.max(1) as f64,
                 if steps >= turn { "whole orbit" } else { "partial orbit" }
             );
+        }
+        if step + 1 == steps && prof_on() {
+            prof_print(train_positions);
         }
         if counting {
             COUNTING_ALLOCATIONS.store(false, Ordering::Relaxed);
