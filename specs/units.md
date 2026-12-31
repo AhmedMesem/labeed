@@ -83,9 +83,18 @@ destiny law, which is about the cycles and tails of a deterministic map and is a
 it.** It is the text `EVAL` names when a number is published, and the reference line above is the run
 every arm is compared against.
 
-`corpus/book_train.txt` is the training text. `corpus/alphabet_book.txt` is the declared alphabet, 27
-lines of `U+XXXX` in order of first appearance, and it is read as declared rather than rebuilt from the
+`corpus/book_train.txt` is the training text. `corpus/alphabet_book.txt` is the declared alphabet, one
+`U+XXXX` a line in order of first appearance, and it is read as declared rather than rebuilt from the
 corpus: a different alphabet on the same weights gives a different number.
+
+**One declaration for every slice of the corpus.** `ledger alphabet TEXT OUT.txt` writes the declaration
+from a text, and it is written from the **largest** text and passed to every slice: a slice carries fewer
+symbols than the whole, so an alphabet generated per slice would make the small end of a curve a model
+with a different input. A symbol a slice does not carry is a row with a zero count, which is the right
+number and not a missing one. The corpus of 31 December 2026 declares **95 symbols** - 161 distinct
+characters in the books, 150 after the typographic fold, 95 after the letters with a diacritic, the
+pilcrow and the pound sign are folded to ASCII - and at 95 symbols a span packs at `ceil(log2 95) = 7`
+bits a symbol, nine symbols to a `u64`.
 
 ## What is not here
 
