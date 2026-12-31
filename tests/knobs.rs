@@ -78,6 +78,7 @@ fn value_of(key: &str) -> Option<&'static str> {
         // A declaration is a path, so the gate writes one before it sets the key: `a`, `b` and the space, and the corpus's
         // own `c` and `d` fall to the unknown class, which is the path this key exists to exercise.
         "ALPHABET_FILE" => DECLARED,
+        "KEYS_FILE" => DECLARED,
         "ATTN" | "CHARMASK" | "GRADCHECK" | "PERTURB" | "TIE" | "TIEAVG" | "TOPN" => "1",
         "PERTURB_IN" => "0.001",
         "BLOCKS" => "4",
@@ -100,6 +101,8 @@ fn value_of(key: &str) -> Option<&'static str> {
         "FOLD" => "0",
         "LAMBDA" => "0.9",
         "CYCLE" => "1",
+        "KEYS_SAVE" => "0",
+        "KEYS_CAP" => "5.0",
         "CYCLE_STARTS" => "20",
         "CYCLE_SEED" => "1",
         // **The cycle measurement's two keys.** `LAMBDA_STARTS` is how many states the walk starts from and `LAMBDA_SEED`

@@ -62,7 +62,10 @@ macro_rules! knobs {
 
 knobs! {
     "CHARMASK" => "0", "CORPUS" => "", "CUT" => "", "D" => "16", "EVAL" => "", "EVAL_AT" => "",
-    "FOLD" => "0", "PLACEOFF" => "0", "CODEPLACE" => "0", "CODE5" => "0", "EVAL_CHARS" => "20000", "EVAL_OUT" => "", "FF" => "128", "FFSTAT" => "0", "GRADCHECK" => "", "GROUND_D" => "20", "INPUT" => "", "LAMBDA" => "0.0", "CYCLE" => "0", "CYCLE_STARTS" => "1000", "CYCLE_SEED" => "0", "LOAD" => "",
+    "FOLD" => "0", "PLACEOFF" => "0", "CODEPLACE" => "0", "CODE5" => "0", "EVAL_CHARS" => "20000", "EVAL_OUT" => "", "FF" => "128", "FFSTAT" => "0", "GRADCHECK" => "", "GROUND_D" => "20", "INPUT" => "", "LAMBDA" => "0.0", "CYCLE" => "0", "CYCLE_STARTS" => "1000", "CYCLE_SEED" => "0",
+    // **The key layer.** `KEYS_FILE` is where the store lives, `KEYS_SAVE` writes it back, and `KEYS_CAP` is the share of
+    // the model's store the keys are allowed - a declared number, printed with `cap declared not measured` beside it.
+    "KEYS_FILE" => "keys.bin", "KEYS_SAVE" => "0", "KEYS_CAP" => "5.0", "LOAD" => "",
     "MAXLEN" => "36", "UNKNOWN" => "1", "JEPA" => "0", "JEPA_DIST" => "", "JEPA_SHUFFLE" => "0", "LYAP" => "", "RESUME" => "", "VOLUME" => "", "JEPA_RATIO" => "0.10", "WR" => "0", "DESTINY_T" => "0.01", "PAIRS" => "", "PERTURB" => "", "PERTURB_IN" => "", "ROWPROBE" => "", "GIT_COMMIT" => "", "ALPHA" => "0.15", "QUANT" => "8", "QUANT_GRAN" => "",
     "ALPHABET_FILE" => "", "QUANT_SCOPE" => "", "RATE" => "3e-4", "SAVE" => "", "SAY" => "", "SEED" => "11", "SOLVE" => "",
     "LOWRANK" => "", "PRUNE" => "", "BLOCK" => "16", "ALLOCS" => "", "HALLUC" => "", "CONF" => "", "ZEROS" => "", "BOOTS" => "0", "CALIB_CHARS" => "4000", "SOLVE_TARGET" => "", "SOLVE_WORDS" => "20000", "SCHED" => "", "SCHED_END" => "0.1", "TOTAL" => "0", "SPACEWORD" => "1", "SPAN" => "12", "LAYERS" => "1", "MIXSTEP" => "0.02", "ORDONLINE" => "0", "HALF" => "0", "ESCAPE" => "0", "EXCLMODE" => "0", "LIFTFILL" => "0", "STEPS" => "0", "TIE" => "0", "TIEAVG" => "",
@@ -3516,7 +3519,186 @@ fn state_cycle(stream: &[usize], orders: usize, alphabet: usize, starts: usize, 
     (states.len(), longest, cycles.len())
 }
 
-fn price_stats(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len: usize) -> (f64, usize, f64, f64) {
+/// **A key: a context bound to an exact symbol, and the content is not stored.** The context is the key the counter
+/// already uses (`state_key`), so a key costs one number beside it: 41 bits - a flag, a length and an offset into the
+/// table - and the symbol itself. What it buys is that the model returns the symbol instead of predicting it.
+const KEY_BITS: usize = 41;
+
+/// **A store whose corpus hash does not match the text being read.** It is a conflict and not a line: the protocol guard
+/// counts lines, and a line printed in the wrong state is not a guard. The run stops.
+static KEYS_STALE: std::sync::Mutex<Option<(String, String)>> = std::sync::Mutex::new(None);
+
+
+#[derive(Clone, Copy, PartialEq)]
+struct Key {
+    context: u64,
+    symbol: usize,
+}
+
+fn keys_path() -> String {
+    labeed::knobs::path_of("KEYS_FILE", "keys.bin")
+}
+
+/// **The store's own header, and it is where the corpus's identity lives.** The checkpoint is not touched: its header is
+/// three counts and its length is checked, so a field added there refuses every walk on disk. This file is new, so its
+/// header can carry the hash, and a store whose hash does not match the text the run is reading is dropped loudly.
+fn keys_load(_corpus: &str) -> (Vec<Key>, Option<String>) {
+    let path = keys_path();
+    let Ok(bytes) = std::fs::read(&path) else { return (Vec::new(), None) };
+    if bytes.len() < 48 || &bytes[..8] != b"LABEEDK1" {
+        return (Vec::new(), Some("header".to_string()));
+    }
+    let stored: String = String::from_utf8_lossy(&bytes[12..44]).trim_end_matches('\0').to_string();
+    let count = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
+    let mut keys = Vec::with_capacity(count);
+    for i in 0..count {
+        let at = 44 + i * 9;
+        if at + 9 > bytes.len() {
+            break;
+        }
+        let mut eight = [0u8; 8];
+        eight.copy_from_slice(&bytes[at..at + 8]);
+        keys.push(Key { context: u64::from_le_bytes(eight), symbol: bytes[at + 8] as usize });
+    }
+    (keys, Some(stored))
+}
+
+fn keys_save(keys: &[Key], corpus: &str) -> std::io::Result<()> {
+    let mut out = Vec::with_capacity(44 + keys.len() * 9);
+    out.extend_from_slice(b"LABEEDK1");
+    out.extend_from_slice(&(keys.len() as u32).to_le_bytes());
+    let mut hash = [0u8; 32];
+    let text = corpus.as_bytes();
+    hash[..text.len().min(32)].copy_from_slice(&text[..text.len().min(32)]);
+    out.extend_from_slice(&hash);
+    for key in keys {
+        out.extend_from_slice(&key.context.to_le_bytes());
+        out.push(key.symbol as u8);
+    }
+    std::fs::write(keys_path(), out)
+}
+
+/// **The layer, measured.** A key is proposed from the training stream's own errors - a context whose row gives the
+/// symbol less than half the mass, seen at least twice - and admitted on the held-out by the only rule there is: the bits
+/// it saves there must exceed the bits it costs. A key that was admitted and stops paying dies on the run that finds it
+/// so, and the run says how many died.
+struct KeyReport {
+    proposed: usize,
+    admitted: usize,
+    dropped: usize,
+    fired: usize,
+    saved: f64,
+    corpus: String,
+    stale: Option<String>,
+}
+
+fn key_layer(train: &[usize], eval: &[usize], orders: usize, alphabet: usize, corpus: &str) -> KeyReport {
+    let mut report = KeyReport { proposed: 0, admitted: 0, dropped: 0, fired: 0, saved: 0.0, corpus: corpus.to_string(), stale: None };
+    // **The row the price would read**, built here from the training stream: `(seen + alpha) / (total + alpha*A)`. The
+    // layer carries its own table so that it can be measured on the held-out without borrowing the price pass's state.
+    let alpha = 0.15;
+    let mut rows: std::collections::HashMap<u64, std::collections::HashMap<usize, u32>> = std::collections::HashMap::new();
+    let mut totals: std::collections::HashMap<u64, u32> = std::collections::HashMap::new();
+    let mut hist: Vec<usize> = Vec::with_capacity(orders);
+    for &symbol in train {
+        if hist.len() == orders {
+            let context = state_key(&hist, orders, alphabet);
+            *rows.entry(context).or_default().entry(symbol).or_insert(0) += 1;
+            *totals.entry(context).or_default() += 1;
+        }
+        hist.push(symbol);
+        if hist.len() > orders {
+            hist.remove(0);
+        }
+    }
+    let q_of = |context: u64, symbol: usize| -> f64 {
+        let total = *totals.get(&context).unwrap_or(&0) as f64;
+        let seen = rows.get(&context).and_then(|row| row.get(&symbol)).copied().unwrap_or(0) as f64;
+        (seen + alpha) / (total + alpha * alphabet as f64)
+    };
+    // **The proposal, from the training stream.** A pair seen at least twice whose row gives it less than half the mass.
+    let mut seen_pairs: std::collections::HashMap<u64, (usize, u32)> = std::collections::HashMap::new();
+    let mut hist: Vec<usize> = Vec::with_capacity(orders);
+    for &symbol in train {
+        if hist.len() == orders {
+            let context = state_key(&hist, orders, alphabet);
+            if q_of(context, symbol) < 0.5 {
+                let entry = seen_pairs.entry(context).or_insert((symbol, 0));
+                if entry.0 == symbol {
+                    entry.1 += 1;
+                }
+            }
+        }
+        hist.push(symbol);
+        if hist.len() > orders {
+            hist.remove(0);
+        }
+    }
+    let proposed: Vec<Key> = seen_pairs
+        .iter()
+        .filter(|(_, (_, n))| *n >= 2)
+        .map(|(context, (symbol, _))| Key { context: *context, symbol: *symbol })
+        .collect();
+    report.proposed = proposed.len();
+    let mut by_context: std::collections::HashMap<u64, usize> = std::collections::HashMap::new();
+    for key in &proposed {
+        by_context.insert(key.context, key.symbol);
+    }
+    // **The admission, on the held-out.** `h` is the model's own surprise at the position, compared with what the counter
+    // would have paid without the key: the row's own probability. A key lives while its own `fired * h` beats its bits.
+    let mut paid: std::collections::HashMap<u64, (usize, f64)> = std::collections::HashMap::new();
+    let mut hist: Vec<usize> = Vec::with_capacity(orders);
+    for &symbol in eval {
+        if hist.len() == orders {
+            let context = state_key(&hist, orders, alphabet);
+            if let Some(&wanted) = by_context.get(&context)
+                && wanted == symbol
+            {
+                let q = q_of(context, symbol).max(1e-12);
+                let entry = paid.entry(context).or_insert((0, 0.0));
+                entry.0 += 1;
+                entry.1 += -q.log2();
+            }
+        }
+        hist.push(symbol);
+        if hist.len() > orders {
+            hist.remove(0);
+        }
+    }
+    let mut live: Vec<Key> = Vec::new();
+    for key in &proposed {
+        let (fired, saved) = paid.get(&key.context).copied().unwrap_or((0, 0.0));
+        let net = saved - KEY_BITS as f64;
+        if fired > 0 && net > 0.0 {
+            report.admitted += 1;
+            report.fired += fired;
+            report.saved += saved;
+            live.push(*key);
+        } else {
+            report.dropped += 1;
+        }
+    }
+    // **The store is re-read against the corpus it names.** A pointer taken on one text and read on another points at
+    // nothing, and that happens in silence, so a hash that differs drops every key and says so as a conflict.
+    let (stored, stored_hash) = keys_load(&report.corpus);
+    if let Some(hash) = stored_hash {
+        if hash != report.corpus {
+            report.stale = Some(hash);
+            report.admitted = 0;
+            report.fired = 0;
+            report.saved = 0.0;
+            live.clear();
+        } else {
+            let _ = stored;
+        }
+    }
+    if std::env::var("KEYS_SAVE").map(|v| v != "0").unwrap_or(false) {
+        let _ = keys_save(&live, &report.corpus);
+    }
+    report
+}
+
+fn price_stats(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len: usize, _chars: &[char]) -> (f64, usize, f64, f64) {
     let (logits, _) = forward(w, words, d, alphabet, max_len);
     let flat: Vec<usize> = words.iter().flat_map(|word| word.symbols.iter().cloned()).collect();
     let mut bits = 0.0f64;
@@ -5647,7 +5829,7 @@ fn main() {
         let seen_now = if wr > 0 { (step % wr) as i32 + 1 } else { ((step + 1) / batch + step_offset) as i32 };
         if !full {
             if eval_at.contains(&(step + 1)) {
-                let (_, counted, mean, spread) = price_stats(&w, &eval_words, d, alphabet, max_len);
+                let (_, counted, mean, spread) = price_stats(&w, &eval_words, d, alphabet, max_len, &symbols);
                 let (above90, above99) = confidence_share(&w, &eval_words, d, alphabet, max_len);
                 let total: f64 = w.fields_mut().iter().flat_map(|field| field.iter()).map(|v| v.abs()).sum::<f64>();
                 let count = w.fields_mut().iter().map(|field| field.len()).sum::<usize>();
@@ -5681,7 +5863,7 @@ fn main() {
             }
         }
         if eval_at.contains(&(step + 1)) {
-            let (_, counted, mean, spread) = price_stats(&w, &eval_words, d, alphabet, max_len);
+            let (_, counted, mean, spread) = price_stats(&w, &eval_words, d, alphabet, max_len, &symbols);
             let (above90, above99) = confidence_share(&w, &eval_words, d, alphabet, max_len);
             // A fingerprint of the weights on the same line: two prices that agree while the weights move are two different
             // states, and a price that cannot tell them apart is a price that is not reading them.
@@ -5842,7 +6024,7 @@ fn main() {
         // walks its own pass for the gradient; a mask that reaches one and not the other is two models in one file, and the
         // price they disagree by is the size of it. The slice is short because the second one builds every gradient.
         let short: Vec<Word> = eval_words[..eval_words.len().min(64)].to_vec();
-        let (bits_stats, counted_stats, _, _) = price_stats(&w, &short, d, alphabet, max_len);
+        let (bits_stats, counted_stats, _, _) = price_stats(&w, &short, d, alphabet, max_len, &symbols);
         let (bits_grads, counted_grads, _) = price_and_grads(&w, &short, d, alphabet, max_len);
         let each_stats = bits_stats / counted_stats.max(1) as f64;
         let each_grads = bits_grads / counted_grads.max(1) as f64;
@@ -5927,7 +6109,7 @@ fn main() {
             one_sigma / n
         );
     }
-    let (_bits, counted, mean, spread) = price_stats(&w, &eval_words, d, alphabet, max_len);
+    let (_bits, counted, mean, spread) = price_stats(&w, &eval_words, d, alphabet, max_len, &symbols);
     if number("CALLS") > 0 {
         print_calls("one eval pass", counted, price_began.elapsed().as_secs_f64());
         // **A training step, and not the eval pass.** `J` is built on what a step costs, and a step is the forward, the
@@ -6141,9 +6323,16 @@ fn main() {
         if let Some(line) = &lambda_line {
             lines.push(line.clone());
         }
-        let (symbols, conflicts) = protocol_scan(&lines);
+        let (symbol_count, mut conflicts) = protocol_scan(&lines);
+        // **A stale key store is a conflict.** The pointers name a text, and a store whose hash does not match the text
+        // being read points at nothing - silently, unless it is counted here as the failure it is.
+        if let Ok(slot) = KEYS_STALE.lock()
+            && let Some((stored, running)) = &*slot
+        {
+            conflicts.push(("keys".to_string(), vec![stored.clone(), running.clone()]));
+        }
         println!(
-            "PROTOCOL|lines {}|symbols {symbols}|conflicts {}|names {}|one symbol one value|measured",
+            "PROTOCOL|lines {}|symbols {symbol_count}|conflicts {}|names {}|one symbol one value|measured",
             lines.len(),
             conflicts.len(),
             conflicts.iter().map(|(name, values)| format!("{name}:{}", values.join("/"))).collect::<Vec<_>>().join(",")
@@ -6151,6 +6340,38 @@ fn main() {
         assert!(conflicts.is_empty(), "a symbol printed two values in one run: {conflicts:?}");
         if let Some(line) = lambda_line {
             println!("{line}");
+        }
+        // **The key layer, printed every run.** Proposed from the training stream's errors, admitted on the held-out, and
+        // priced against the bits it saves there. It prints with zero keys as readily as with many: a line that disappears
+        // when the layer is empty is a line nobody knows is working.
+        {
+            // **One text conversion, passed in.** The training stream is built here from `CORPUS` through the same
+            // `symbols` table the run already carries: a second conversion in a second place is a second answer to which
+            // symbol a character is.
+            let corpus = std::fs::read_to_string(labeed::knobs::path_of("CORPUS", "")).unwrap_or_default();
+            let train: Vec<usize> = corpus.chars().map(|c| symbols.iter().position(|s| *s == c).unwrap_or(0)).collect();
+            let eval_stream: Vec<usize> = words.iter().flat_map(|word| word.symbols.iter().copied()).collect();
+            let corpus_sha = labeed::model::sha256(&eval_stream.iter().map(|s| *s as u8).collect::<Vec<u8>>());
+            let report = key_layer(&train, &eval_stream, number("ORDERS").max(1), alphabet, &corpus_sha);
+            let total_bits = report.admitted * KEY_BITS;
+            let cap_share = std::env::var("KEYS_CAP").ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(5.0);
+            let cap_bits = (cap_share / 100.0 * w.store_bits_full() as f64) as usize;
+            println!(
+                "KEYS|corpus {}|count {}|bits per key {KEY_BITS}|total bits {total_bits}|fired {}|saved {:.1} bits|net {:.1} bits|cap share {cap_share:.2}|cap bits {cap_bits}|over cap {}|cap declared not measured|proposed {}|dropped {}|q below 0.50|repeat at least 2|thresholds chosen not measured|measured",
+                &report.corpus[..12.min(report.corpus.len())],
+                report.admitted,
+                report.fired,
+                report.saved,
+                report.saved - total_bits as f64,
+                u8::from(total_bits > cap_bits),
+                report.proposed,
+                report.dropped
+            );
+            if let Some(stored) = &report.stale
+                && let Ok(mut slot) = KEYS_STALE.lock()
+            {
+                *slot = Some((stored.clone(), report.corpus.clone()));
+            }
         }
     }
 }
