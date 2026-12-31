@@ -20,13 +20,17 @@ tree carries none.
 
 Every change is judged by one number:
 
-    J = H·N + 8·V
+    J = H·N + (k/2)·log2(N)
 
-H is bits per byte on the data, N the bytes of data, V the bytes of model. H is the prediction cost, so lower H is more knowledge; V is the cost of stating the model, at eight bits a byte. The multiplier is not a tuned weight - it is the unit conversion from bytes to bits, and it is fixed.
+H is bits a position, N the positions the price was taken over, and k the live cells of the store. H is the prediction cost, so lower H is more knowledge; the second term is what it takes to describe k free parameters at the resolution N positions can distinguish.
 
-A change earns its place only if J falls. A model that lowers H by growing V more than the bits it saves is a loss, and so is one that shrinks V and pays for it in H.
+The run also prints the other estimate of that same term, `8V` with V the store in bytes, beside it as `J store`. The two are estimates of one cost and are never added: adding them would charge the model twice.
 
-Every model is a bet on N. A table of V bytes has to save 8·V/N bits a byte to pay for itself, so an idea that loses on a 24 KB document can win on a gigabyte one. Quote the break-even N with the number, not the number alone.
+`specs/units.md` is the letter-by-letter table of what the binary prints, with one reference run quoted whole and its run line. The units there are the units of the printed line, not of this paragraph.
+
+A change earns its place only if J falls. A model that lowers H by growing k more than the bits it saves is a loss, and so is one that shrinks k and pays for it in H.
+
+Every model is a bet on N. A store of 8·V bits has to save 8·V/N bits a position to pay for itself, so an idea that loses on a 24 KB document can win on a gigabyte one. Quote the break-even N with the number, not the number alone.
 
 ## Build and test
 
