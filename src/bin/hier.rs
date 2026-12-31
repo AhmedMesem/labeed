@@ -68,7 +68,7 @@ knobs! {
     "LOWRANK" => "", "PRUNE" => "", "BLOCK" => "16", "ALLOCS" => "", "HALLUC" => "", "CONF" => "", "ZEROS" => "", "BOOTS" => "0", "CALIB_CHARS" => "4000", "SOLVE_TARGET" => "", "SOLVE_WORDS" => "20000", "SCHED" => "", "SCHED_END" => "0.1", "TOTAL" => "0", "SPACEWORD" => "1", "SPAN" => "12", "LAYERS" => "1", "MIXSTEP" => "0.02", "ORDONLINE" => "0", "HALF" => "0", "ESCAPE" => "0", "EXCLMODE" => "0", "LIFTFILL" => "0", "STEPS" => "0", "TIE" => "0", "TIEAVG" => "",
     "HEADOUT" => "", "TOPN" => "0", "TRAIN_CHARS" => "4000000", "TRAIN_OUT" => "", "WINDOW" => "8", "TEMPERATURE" => "1.2", "BLOCKS" => "0",
     "SHARE" => "0", "CONV" => "0", "GATE" => "0", "LEAK" => "0", "CALLS" => "0", "SENS" => "0", "HISTO" => "0", "SHAPE" => "0", "BATCH" => "1", "AGREE" => "0",
-    "MATP" => "61", "MATSPEC" => "2,4,1,0,3,2,1,-1,-1,1,-1,13,54,18,15", "MIX" => "0.8", "ORDERS" => "4", "SLOTSLOG" => "20", "CURVE" => "0", "MIXGATE" => "0", "MIXGATEWIN" => "1024", "MIXTABLE" => "", "MIXFORGET" => "0", "MIXRHO" => "0.999", "MIXU" => "0.2", "MIXONLINE" => "0", "MIXETA" => "0.2", "MIXALPHA" => "0.001",
+    "LAMORDERS" => "", "MATP" => "61", "MATSPEC" => "2,4,1,0,3,2,1,-1,-1,1,-1,13,54,18,15", "MIX" => "0.8", "ORDERS" => "4", "SLOTSLOG" => "20", "CURVE" => "0", "MIXGATE" => "0", "MIXGATEWIN" => "1024", "MIXTABLE" => "", "MIXFORGET" => "0", "MIXRHO" => "0.999", "MIXU" => "0.2", "MIXONLINE" => "0", "MIXETA" => "0.2", "MIXALPHA" => "0.001",
 }
 
 /// **A count from the environment, or the value its declaration names.**
@@ -2045,6 +2045,17 @@ fn count_logprobs(stream: &[usize], orders: usize, alphabet: usize, mix: &Mix, l
             for value in mixed.iter_mut() {
                 *value = 0.0;
             }
+            // **A learned scale per rank on the chain's shares.** `LAMORDERS` is `orders+1` numbers, one per rank, and a
+            // rank's share of the row is multiplied by its own. Unset is every scale 1.0 and the row is not renormalised,
+            // so the untrained path is bit-identical to the chain without this. With any scale set the row is divided by
+            // its own total, because a distribution times scales is not one. The scales are the parameters; the counts
+            // are untouched, and the escape chain keeps its own shares.
+            let lam: Vec<f64> = std::env::var("LAMORDERS")
+                .ok()
+                .filter(|v| !v.is_empty())
+                .map(|v| v.split(',').filter_map(|part| part.trim().parse::<f64>().ok()).collect())
+                .unwrap_or_default();
+            let lam_on = lam.len() == orders + 1;
             let mut excluded = vec![false; alphabet];
             let mut carry = 1.0f64;
             for order in (0..=orders).rev() {
@@ -2066,9 +2077,10 @@ fn count_logprobs(stream: &[usize], orders: usize, alphabet: usize, mix: &Mix, l
                         mass += seen;
                     }
                 }
+                let share = if lam_on { lam[order] } else { 1.0 };
                 if mass > 0.0 {
                     for &(a, seen) in seen_here.iter() {
-                        mixed[a] += carry * (1.0 - esc) * (seen / mass);
+                        mixed[a] += carry * (1.0 - esc) * (seen / mass) * share;
                         excluded[a] = true;
                     }
                 }
@@ -2082,6 +2094,14 @@ fn count_logprobs(stream: &[usize], orders: usize, alphabet: usize, mix: &Mix, l
             } else if carry > 0.0 {
                 for value in mixed.iter_mut() {
                     *value += carry / alphabet as f64;
+                }
+            }
+            if lam_on {
+                let total: f64 = mixed.iter().sum();
+                if total > 0.0 {
+                    for value in mixed.iter_mut() {
+                        *value /= total;
+                    }
                 }
             }
             for order in 0..=orders {

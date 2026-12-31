@@ -126,6 +126,7 @@ fn value_of(key: &str) -> Option<&'static str> {
         // The count mixed into the logit: a weight, four orders, a table of a million slots, and the curve off.
         // **The state's map.** `MATP` is the field the matrices live over and `MATSPEC` is the fifteen integers that
         // place the symbol's five bits on the four entries; the declared pair is the one the model runs.
+        "LAMORDERS" => "1,1,1,1,1",
         "MATP" => "61",
         "MATSPEC" => "2,4,1,0,3,2,1,-1,-1,1,-1,13,54,18,15",
         "MIX" => "0.8",
