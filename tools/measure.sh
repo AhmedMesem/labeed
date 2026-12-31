@@ -21,11 +21,13 @@
 set -euo pipefail
 
 # --- leakage thresholds: declared here, not measured -----------------------------------------
-# A warning is printed when any of the three is crossed. The numbers are a choice and are written
-# as one, so a later reader can move them and know what they moved.
-LCS_WARN=100          # characters
-N8_SHARE_WARN=5.0     # per cent of the eval text's 8-grams that also occur in the training text
-N16_SHARE_WARN=0.5    # per cent, same, at n = 16
+# **A share of n-grams is meaningless without the baseline the text sets against itself.** Two
+# unrelated English books share about 58 per cent of their 8-byte windows, because eight bytes is
+# a short word and a space; a fixed threshold there fires on every pair of texts. So the share is
+# judged at n = 16 and the warning is a comparison: the cross-text figure against the higher of
+# the two same-text figures, each text's first half against its second. Only the longest common
+# substring keeps a fixed threshold, because 256 bytes verbatim is a copy and not a turn of phrase.
+LCS_WARN=100          # characters; a fixed threshold, and the only one left fixed
 
 die() { printf 'measure: %s\n' "$1" >&2; exit 2; }
 
@@ -65,7 +67,7 @@ import sys
 train_path, eval_path = sys.argv[1], sys.argv[2]
 B = 131
 M = (1 << 61) - 1
-CAP = 256          # the longest common substring is searched up to this length
+CAP = 4096         # the longest common substring is searched up to this length
 
 def load(p):
     with open(p, 'rb') as f:
@@ -128,27 +130,71 @@ def ngram_share(train, ev, n):
             hit += 1
     return 100.0 * hit / total if total else 0.0
 
-train = load(train_path)
-ev = load(eval_path)
+HEAD = b"start of the project gutenberg ebook"
+TAIL = b"updated editions will replace the previous one"
+
+def strip_boilerplate(data):
+    cut = 0
+    if data.startswith(b"the project gutenberg ebook"):
+        at = data.find(HEAD)
+        if at != -1:
+            cut += at + len(HEAD)
+            data = data[at + len(HEAD):]
+    at = data.find(TAIL)
+    if at != -1:
+        cut += len(data) - at
+        data = data[:at]
+    return data, cut
+
+def halves_share(data, n):
+    if len(data) < 2 * n:
+        return 0.0
+    half = len(data) // 2
+    return ngram_share(data[:half], data[half:], n)
+
+train, cut_tr = strip_boilerplate(load(train_path))
+ev, cut_ev = strip_boilerplate(load(eval_path))
 lcs = longest_common_substring(train, ev, CAP)
 s8 = ngram_share(train, ev, 8)
 s16 = ngram_share(train, ev, 16)
-print("%d|%.2f|%.2f|%d" % (lcs, s8, s16, CAP))
+b_ev = halves_share(ev, 16)
+b_tr = halves_share(train, 16)
+hit = 1 if lcs >= CAP else 0
+print("%d|%.2f|%.2f|%.2f|%.2f|%d|%d|%d|%d" % (lcs, s8, s16, b_ev, b_tr, CAP, hit, cut_ev, cut_tr))
 PY
 )" || die "the leakage measurement failed"
 
-LCS="${LEAK%%|*}"; REST="${LEAK#*|}"; S8="${REST%%|*}"; REST="${REST#*|}"; S16="${REST%%|*}"; CAP_USED="${REST#*|}"
+LCS="${LEAK%%|*}"; REST="${LEAK#*|}"
+S8="${REST%%|*}"; REST="${REST#*|}"
+S16="${REST%%|*}"; REST="${REST#*|}"
+B_EV="${REST%%|*}"; REST="${REST#*|}"
+B_TR="${REST%%|*}"; REST="${REST#*|}"
+CAP_USED="${REST%%|*}"; REST="${REST#*|}"
+CAP_HIT="${REST%%|*}"; REST="${REST#*|}"
+CUT_EV="${REST%%|*}"; CUT_TR="${REST#*|}"
 
-WARN="$(awk -v a="$LCS" -v b="$S8" -v c="$S16" -v la="$LCS_WARN" -v lb="$N8_SHARE_WARN" -v lc="$N16_SHARE_WARN" 'BEGIN { if (a+0 >= la+0 || b+0 >= lb+0 || c+0 >= lc+0) print "WARNING: leakage over the declared threshold"; }')"
+# **The baseline is the higher of the two same-text figures**, so a text that repeats itself a
+# lot does not make its own neighbour look leaked.
+BASELINE="$(awk -v a="$B_EV" -v b="$B_TR" 'BEGIN { printf "%.2f", (a+0 > b+0 ? a+0 : b+0) }')"
+
+CAPMSG=""
+if [ "$CAP_HIT" = "1" ]; then
+  CAPMSG=" — lcs reached the search cap of $CAP_USED, so it is at least that long"
+fi
+
+WARN="$(awk -v a="$LCS" -v b="$S16" -v c="$BASELINE" -v la="$LCS_WARN" 'BEGIN {
+  if (a+0 >= la+0) print "WARNING: longest common substring at or over the declared threshold";
+  else if (b+0 > c+0) print "WARNING: 16-gram share above the text own baseline";
+}')"
 
 # --- 2. the run, through the existing path ----------------------------------------------------
 : "${D:=20}"; : "${FF:=20}"; : "${MAXLEN:=12}"; : "${MIX:=0}"; : "${ORDERS:=4}"
 : "${SPACEWORD:=1}"; : "${ESCAPE:=2}"; : "${QUANT:=0}"; : "${CONV:=3}"; : "${LAMBDA:=0.9}"
 : "${KEYS:=0}"; : "${HALLUC:=0}"; : "${GROUND_D:=20}"; : "${PRICE_WORDS:=2000}"
-: "${STEPS:=0}"; : "${SAY:=0}"
+: "${STEPS:=0}"; : "${SAY:=0}"; : "${SPAN:=12}"
 EXTRA="${EXTRA:-}"
 
-RUNLINE="KEYS=$KEYS HALLUC=$HALLUC GROUND_D=$GROUND_D CORPUS=$CORPUS TRAIN_CHARS=$TRAIN_CHARS ALPHABET_FILE=$ALPHABET_FILE EVAL=$EVAL EVAL_CHARS=$EVAL_CHARS D=$D FF=$FF MAXLEN=$MAXLEN MIX=$MIX ORDERS=$ORDERS SPACEWORD=$SPACEWORD STEPS=$STEPS LOAD=$CKPT SAY=$SAY ESCAPE=$ESCAPE QUANT=$QUANT PRICE_WORDS=$PRICE_WORDS CONV=$CONV LAMBDA=$LAMBDA $EXTRA"
+RUNLINE="KEYS=$KEYS HALLUC=$HALLUC GROUND_D=$GROUND_D CORPUS=$CORPUS TRAIN_CHARS=$TRAIN_CHARS ALPHABET_FILE=$ALPHABET_FILE EVAL=$EVAL EVAL_CHARS=$EVAL_CHARS D=$D FF=$FF MAXLEN=$MAXLEN MIX=$MIX ORDERS=$ORDERS SPACEWORD=$SPACEWORD STEPS=$STEPS LOAD=$CKPT SAY=$SAY ESCAPE=$ESCAPE QUANT=$QUANT PRICE_WORDS=$PRICE_WORDS CONV=$CONV LAMBDA=$LAMBDA SPAN=$SPAN $EXTRA"
 
 OUT="$(env $RUNLINE cargo run --release --quiet --bin hier 2>&1)" || die "the run failed: $OUT"
 
@@ -167,7 +213,10 @@ cat <<EOF
 MEASURE
   held-out        $(basename "$EVAL") — $EVAL_CHARS char, the held-out text and not trained on
   checkpoint      $(basename "$CKPT") — $CKPT_BYTES byte
-  leakage         lcs $LCS char (searched to $CAP_USED) | 8-gram $S8 per cent | 16-gram $S16 per cent${WARN:+ — $WARN}
+  leakage         lcs $LCS char (searched to $CAP_USED) | 16-gram $S16 per cent against a baseline of $BASELINE per cent${WARN:+ — $WARN}
+  baseline        same text, halves, at n = 16: eval $B_EV per cent | train $B_TR per cent
+  n-grams         8-gram $S8 per cent, printed and not judged
+  boilerplate     stripped before the measurement: eval $CUT_EV byte | train $CUT_TR byte${CAPMSG}
   H               $H bit / position
   N               $N position
   k               $K cell
