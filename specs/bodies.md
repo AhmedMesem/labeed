@@ -117,14 +117,49 @@ it: `lambda_leak >= 1` prints `inf`, never a negative number.
 ## The acceptance rows
 
 - lorenz: `phi = 0.99857`, `resid_var = 1.7869e-01`, `acf1 = +0.9930`, `J_C = 10147.6`, `J_RW = 4734.5`,
-  `sigma_phi_hat = 0.01`, `sigma_phi*N = 126`, `lambda = 0.8501`, `t_div(1e-8) = 28.48`
+  `sigma_phi_hat = 0.01`, `sigma_phi*N = 126`, `lambda = 0.8501`, `t_div(1e-8) = 29.83`
 - van der Pol: `phi = 0.99991`, `resid_var = 2.0632e-04`, `acf1 = +0.9998`, `J_C = -51330.4`, `J_RW = -56068.1`,
   `sigma_phi_hat = 0.001`, `sigma_phi*N = 12.6`, `lambda = 0.0033`, `t_div(1e-8)` no crossing
-- figure eight: closure at or below `4e-8` with `dt' = T/n`
+- figure eight: closure at or below `4e-8` with `dt' = T/n`, `lambda = 0.0354`, `t_div(1e-8)` no crossing
+- burrau: `lambda = 0.0660`, `t_div(1e-8)` no crossing, floor `180 * 0.0660 / ln 2 = 17.1` bits
 - **the control**: a real `AR(1)` with `sigma_phi = 0`, at `phi = 0.5` and `phi = 0.999`, must read **`0/60`** "moving" at
   both, seeds `1000..1059`. **The claim is a false-alarm rate below 5 per cent at 95 per cent confidence, not zero.**
 - the `sigma` ladder: `sigma_phi*N = 58.5, 51.9, 46.5` at `sigma = 0.03, 0.1, 0.4` (`N = 10,000`, 40 seeds, 90 per cent
   crossing), exponent `-0.089`
+
+### What the run contradicted, and by how much
+
+The prediction above is the record of what was expected before the run and it is not edited. Two of its rows came back
+against it:
+
+| predicted | measured | how far |
+| --- | --- | --- |
+| burrau `lambda > 0.3` | `0.0660` over 200 units | **five times low**, and the floor moves with it: `17.1` bits over 180 units, not `> 77.9` |
+| figure eight `lambda` about zero | `0.0354` over 200 units | not zero, though it is an order below lorenz |
+| van der Pol `0.003 +- 0.01` | `0.0033` | inside the band |
+| lorenz `0.850 +- 0.05` | `0.8501` | inside the band |
+
+`burrau` is the one that matters: the floor is the number a model is judged against, and a floor five times too high
+judges a model against an entropy the system does not have.
+
+### The window moves the exponent, and it moves it in both directions
+
+Measured at the same `dt = 0.002` and `delta_0 = 1e-8`, over three windows:
+
+| system | 200 units | 1,000 units | 5,000 units |
+| --- | --- | --- | --- |
+| lorenz | `0.8501` | `0.8935` | `0.9036` |
+| burrau | `0.0660` | `0.0148` | `0.0033` |
+| figure eight | `0.0354` | `0.0084` | `0.0020` |
+
+`lorenz` climbs with the window and has not settled at `5,000`: the recorded `0.8501` is a `200`-unit estimate and it is
+`5.9` per cent under the `5,000`-unit value. `burrau` and the figure eight fall instead, so `burrau`'s `0.0660` is not a
+short window reading a chaotic system - a longer window reads it lower, and over `5,000` units it is a regular orbit. That
+is consistent with the encounter resolving into a binary and an escaper, whose motion carries no positive exponent; the
+reading is an interpretation and not a measurement here. `t_div` for `burrau` is `none` for the same reason: the
+separation never reaches one over `200` units at `1e-8`.
+
+Every `lambda` in this document is therefore stated with its window, and `0.8501` is a `200`-unit number.
 
 ## Checks before acceptance
 
