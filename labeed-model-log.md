@@ -4880,19 +4880,24 @@ level index of the same weights under two steps:
 
 | step | bits a weight | over 11,108 |
 | --- | --- | --- |
-| one step over the table's whole range | 3.0587 | 33,976 |
-| one step per row of 20 cells | 5.8018 | 64,447 |
+| one step over the table's whole range | 3.058708 | 33,976.1 |
+| one step per row of 20 cells | 5.801850 | 64,446.9 |
 
-Those are the record's two numbers to 5% and 0.8%. So the 28,046 is `11,108 * (5.80 - 3.06) = 30,450` on this table:
+Those are the record's two numbers to 5% and 0.8%. So the 28,046 is `11,108 * (5.80 - 3.06) = 30,471` on this table:
 **the price of normalising every row.** A per-row step divides each row by its own range, which removes the scale and
 leaves the index nearly uniform over 64 levels - 5.8 bits - while one step for the whole table puts everything into 35
 levels and costs 3.06.
 
-*The arithmetic, from the two figures in the table above:* `5.8018 - 3.0587 = 2.7431`, and `11,108 * 2.7431 = 30,470`,
-and `64,447 - 33,976 = 30,471`. The sentence above quotes 30,450, twenty bits lower than its own two numbers give. The
-conclusion does not move - the 28,046 is still the per-row step and 35,889 is still the wrong quantiser - but the
-subtraction needs the executor's exact per-weight figures before the 30,450 can be carried, and this line is here so the
-number is not read as checked.
+*The arithmetic, from the executor's exact figures on the 6,860 weights of `ckpt/C20.bin`, six decimals:*
+`5.801850 - 3.058708 = 2.743142`, and over `n = 11,108` that is `64,446.9 - 33,976.1 = 30,470.8`, so the difference is
+**30,471** bits. The first draft of this entry quoted 30,450, twenty-one bits lower, and that was a slip from
+multiplying a rounded 2.74; the number the figures give is 30,471 and the conclusion does not move - the 28,046 is still
+the per-row step and 35,889 is still the wrong quantiser.
+
+**Which `n` each figure is on, so a later reader does not have to guess.** The two per-weight figures are measured on the
+checkpoint's own **6,860** weights, and `n = 11,108` is the record's table; the difference scales with the `n` it is
+applied to, so on `n = 6,860` the same 2.743142 bits a weight is **18,818** bits. The record's 35,889 and the 30,471
+beside it are both on 11,108.
 
 **The correction to the record is therefore the other way round.** 28,046 is not a gap to explain: it is information
 the store really carries, and **35,889 is the number that is wrong**, because it prices a quantiser the store does not
