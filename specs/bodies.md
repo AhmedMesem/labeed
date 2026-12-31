@@ -157,12 +157,12 @@ verdict. Measured on lorenz and van der Pol: the verdict is `RW` in every cell o
 
 ## State of the run
 
-**The runner is built.** It is `src/bin/bodies.rs`, and the run prints the table; the recorded numbers live in the docs.
+**The runner is built.** It is `src/bin/bodies.rs`, and the run prints the table; the recorded numbers live in `instinct-memory` beside the law files.
 The runner prints, per system: `phi`, `resid_var`, `acf1`, `sigma_phi_hat`, `J_C`, `J_RW`, the verdict, `lambda`,
 `t_div`, `lambda_data`, `traj_bits_180`, and the three integration columns `worst_local_dE`, `max_substeps` and
 `capped_steps`; then the window rows, then a sampling-rate sweep. No copy of that table is kept in the source file,
-because a table written into a header goes stale on its own and this specification is the only document that carries
-these numbers. The previous executor stopped at its limit, and the
+because a table written into a header goes stale on its own, and this specification is the document that states the
+prediction those numbers are read against. The previous executor stopped at its limit, and the
 three-loop diagnosis (the sample grid, the energy measurement, the state layout) is recorded in the change that carries
 the systems code; that diagnosis is what the runner was built against.
 
