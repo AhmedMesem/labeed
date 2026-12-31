@@ -63,7 +63,7 @@ const FOLD: &[(char, &str)] = &[
     ('\u{00fd}', "y"), ('\u{00ff}', "y"), ('\u{00df}', "ss"), ('\u{00fe}', "th"), ('\u{00f0}', "d"),
     ('\u{0142}', "l"), ('\u{0111}', "d"),
     ('\u{00c0}', "A"), ('\u{00c1}', "A"), ('\u{00c2}', "A"), ('\u{00c4}', "A"),
-    ('\u{00c7}', "C"), ('\u{00c9}', "E"), ('\u{00ca}', "E"), ('\u{00cb}', "E"),
+    ('\u{00c7}', "C"), ('\u{0106}', "C"), ('\u{00c9}', "E"), ('\u{00ca}', "E"), ('\u{00cb}', "E"),
     ('\u{00cd}', "I"), ('\u{00cf}', "I"), ('\u{00d1}', "N"),
     ('\u{00d2}', "O"), ('\u{00d3}', "O"), ('\u{00d4}', "O"), ('\u{00d5}', "O"), ('\u{00d6}', "O"),
     ('\u{00d9}', "U"), ('\u{00da}', "U"), ('\u{00db}', "U"), ('\u{00dc}', "U"),
@@ -317,6 +317,31 @@ fn main() {
                 sha256(body.as_bytes())
             );
         }
+        Some("fold") => {
+            // **The mapping, written out for every symbol a text carries.** The collector's table is a constant in this
+            // file, and a reader who wants the same text outside this tree needs the constant as a file: one line a
+            // symbol, the symbol and what `squeeze` writes in its place. The file is printed by the code that applies it,
+            // so the file and the collector cannot drift apart.
+            let Some(text_path) = args.get(1) else {
+                eprintln!("ledger fold TEXT");
+                std::process::exit(2);
+            };
+            let text = read(text_path);
+            println!("# labeed fold table, printed by `ledger fold`: the symbol, and what `ledger squeeze` writes for it");
+            println!("# one character to one character is U+XXXX<TAB>U+YYYY; a longer replacement is the text itself;");
+            println!("# `--` is dropped. A symbol that is not in this table is kept when it is a letter and is one space otherwise.");
+            for symbol in symbols_of(&text) {
+                let (written, _) = normalize(&symbol.to_string());
+                let to = if written.is_empty() {
+                    "--".to_string()
+                } else if written.chars().count() == 1 {
+                    format!("U+{:04X}", written.chars().next().unwrap() as u32)
+                } else {
+                    written
+                };
+                println!("U+{:04X}\t{to}", symbol as u32);
+            }
+        }
         Some("pack") => {
             // **The packer, read back over the whole text.** A key carries a span packed into one `u64`, and the width of
             // a symbol in that word is `ceil(log2(alphabet))`; this run packs every character of the text at that width,
@@ -536,6 +561,7 @@ fn main() {
             eprintln!("ledger squeeze OUT.txt IN1.txt [IN2.txt ...]");
             eprintln!("ledger alphabet TEXT OUT.txt");
             eprintln!("ledger pack TEXT [ALPHABET.txt]");
+            eprintln!("ledger fold TEXT");
             eprintln!("ledger table NAME dV dH N1 [N2 ...]");
             std::process::exit(2);
         }
