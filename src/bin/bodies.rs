@@ -238,16 +238,18 @@ fn verdict_row(y: &[f64]) -> (f64, f64, String) {
     (jc, jrw, v.to_string())
 }
 
-fn benettin(name: &str, b: &Body, y0: &[f64]) -> (f64, Option<f64>) {
-    let delta0 = 1e-6;
+fn benettin(name: &str, b: &Body, y0: &[f64]) -> f64 {
+    // **The separation is started at the constant this document names.** It was `1e-6` while `specs/bodies.md` said
+    // `1e-8` and recorded `lambda = 0.8501`, which is the value at `1e-8`: the run that produced the recorded number
+    // was not the run this code makes. Measured on lorenz, `1e-6` gives `0.8511` and `1e-8` gives `0.8501`.
+    let delta0 = 1e-8;
     let mut y = y0.to_vec();
     let mut d = y0.to_vec();
     d[0] += delta0;
     let seg = 10.0;
     let nseg = 20usize;
     let mut tot = 0.0;
-    let mut tdiv = None;
-    for k in 0..nseg {
+    for _ in 0..nseg {
         let steps = (seg / 0.002) as usize;
         for _ in 0..steps {
             y = rk4(name, b, &y, 0.002);
@@ -259,9 +261,6 @@ fn benettin(name: &str, b: &Body, y0: &[f64]) -> (f64, Option<f64>) {
             s += dd * dd;
         }
         let sep = s.sqrt();
-        if tdiv.is_none() && sep > 1.0 {
-            tdiv = Some((k as f64 + 1.0) * seg);
-        }
         if sep > 0.0 {
             tot += (sep / delta0).ln();
             let f = delta0 / sep;
@@ -270,7 +269,33 @@ fn benettin(name: &str, b: &Body, y0: &[f64]) -> (f64, Option<f64>) {
             }
         }
     }
-    (tot / (seg * nseg as f64), tdiv)
+    tot / (seg * nseg as f64)
+}
+
+/// **When a separation of `delta0` reaches one.** The crossing was looked for inside the Benettin loop, and that loop
+/// renormalises the separation back to `delta0` at the end of every ten-unit segment: it can never reach one, so `t_div`
+/// printed `none` for every system at every `delta0`. The crossing needs the separation left alone, so it is its own
+/// pass, over the same 200 units and the same `dt` the exponent is measured at.
+fn divergence_time(name: &str, b: &Body, y0: &[f64], delta0: f64) -> Option<f64> {
+    let mut y = y0.to_vec();
+    let mut d = y0.to_vec();
+    d[0] += delta0;
+    let dt = 0.002;
+    let mut t = 0.0;
+    while t < 200.0 {
+        y = rk4(name, b, &y, dt);
+        d = rk4(name, b, &d, dt);
+        t += dt;
+        let mut s = 0.0;
+        for i in 0..y.len() {
+            let dd = d[i] - y[i];
+            s += dd * dd;
+        }
+        if s.sqrt() > 1.0 {
+            return Some(t);
+        }
+    }
+    None
 }
 
 fn lambda_data(y: &[f64], m: usize, exclude: usize) -> (f64, usize) {
@@ -381,7 +406,8 @@ fn main() {
         let jc = f.nll_c / 2f64.ln() + 0.5 * (t as f64).log2();
         let jrw = f.nll_rw / 2f64.ln() + 1.0 * (t as f64).log2();
         let v = if jrw < jc { "RW" } else { "C" };
-        let (lam, tdiv) = benettin(name, b, y0);
+        let lam = benettin(name, b, y0);
+        let tdiv = divergence_time(name, b, y0, 1e-8);
         let (ld, _) = lambda_data(y, 10, 500);
         let bits = 180.0 * ld / 2f64.ln();
         println!(
