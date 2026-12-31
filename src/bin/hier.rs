@@ -65,7 +65,7 @@ knobs! {
     "FOLD" => "0", "PLACEOFF" => "0", "CODEPLACE" => "0", "CODE5" => "0", "EVAL_CHARS" => "20000", "EVAL_OUT" => "", "FF" => "128", "FFSTAT" => "0", "GRADCHECK" => "", "GROUND_D" => "20", "INPUT" => "", "LAMBDA" => "0.0", "CYCLE" => "0", "CYCLE_STARTS" => "1000", "CYCLE_SEED" => "0",
     // **The key layer.** `KEYS_FILE` is where the store lives, `KEYS_SAVE` writes it back, and `KEYS_CAP` is the share of
     // the model's store the keys are allowed - a declared number, printed with `cap declared not measured` beside it.
-    "KEYS_FILE" => "keys.bin", "KEYS_SAVE" => "0", "KEYS_CAP" => "5.0", "LOAD" => "",
+    "KEYS_FILE" => "keys.bin", "KEYS_SAVE" => "0", "KEYS_CAP" => "5.0", "KEYS_MAX" => "0", "LOAD" => "",
     "MAXLEN" => "36", "UNKNOWN" => "1", "JEPA" => "0", "JEPA_DIST" => "", "JEPA_SHUFFLE" => "0", "LYAP" => "", "RESUME" => "", "VOLUME" => "", "JEPA_RATIO" => "0.10", "WR" => "0", "DESTINY_T" => "0.01", "PAIRS" => "", "PERTURB" => "", "PERTURB_IN" => "", "ROWPROBE" => "", "GIT_COMMIT" => "", "ALPHA" => "0.15", "QUANT" => "8", "QUANT_GRAN" => "",
     "ALPHABET_FILE" => "", "QUANT_SCOPE" => "", "RATE" => "3e-4", "SAVE" => "", "SAY" => "", "SEED" => "11", "SOLVE" => "",
     "LOWRANK" => "", "PRUNE" => "", "BLOCK" => "16", "ALLOCS" => "", "HALLUC" => "", "CONF" => "", "ZEROS" => "", "BOOTS" => "0", "CALIB_CHARS" => "4000", "SOLVE_TARGET" => "", "SOLVE_WORDS" => "20000", "SCHED" => "", "SCHED_END" => "0.1", "TOTAL" => "0", "SPACEWORD" => "1", "SPAN" => "12", "LAYERS" => "1", "MIXSTEP" => "0.02", "ORDONLINE" => "0", "HALF" => "0", "ESCAPE" => "0", "EXCLMODE" => "0", "LIFTFILL" => "0", "STEPS" => "0", "TIE" => "0", "TIEAVG" => "",
@@ -3588,12 +3588,16 @@ struct KeyReport {
     dropped: usize,
     fired: usize,
     saved: f64,
+    /// The most one firing of one key ever saved, and the net of the best and the median living key.
+    best_firing: f64,
+    best_net: f64,
+    median_net: f64,
     corpus: String,
     stale: Option<String>,
 }
 
 fn key_layer(train: &[usize], eval: &[usize], orders: usize, alphabet: usize, corpus: &str) -> KeyReport {
-    let mut report = KeyReport { proposed: 0, admitted: 0, dropped: 0, fired: 0, saved: 0.0, corpus: corpus.to_string(), stale: None };
+    let mut report = KeyReport { proposed: 0, admitted: 0, dropped: 0, fired: 0, saved: 0.0, best_firing: 0.0, best_net: 0.0, median_net: 0.0, corpus: corpus.to_string(), stale: None };
     // **The row the price would read**, built here from the training stream: `(seen + alpha) / (total + alpha*A)`. The
     // layer carries its own table so that it can be measured on the held-out without borrowing the price pass's state.
     let alpha = 0.15;
@@ -3665,18 +3669,42 @@ fn key_layer(train: &[usize], eval: &[usize], orders: usize, alphabet: usize, co
             hist.remove(0);
         }
     }
-    let mut live: Vec<Key> = Vec::new();
+    // **Every key's own arithmetic.** The bound on the layer is the per-key rule and nothing else: a key lives while
+    // `fired * h` beats its 41 bits, and the sum of the living keys' nets is positive by construction. A declared cap on
+    // the total was a guess laid on top of a rule that already bounds, and it is gone; `KEYS_MAX` exists only to read the
+    // curve of `net` against the number of keys.
+    let mut scored: Vec<(Key, usize, f64, f64)> = Vec::new();
     for key in &proposed {
         let (fired, saved) = paid.get(&key.context).copied().unwrap_or((0, 0.0));
         let net = saved - KEY_BITS as f64;
         if fired > 0 && net > 0.0 {
-            report.admitted += 1;
-            report.fired += fired;
-            report.saved += saved;
-            live.push(*key);
+            scored.push((*key, fired, saved, net));
         } else {
             report.dropped += 1;
         }
+    }
+    scored.sort_by(|a, b| b.3.partial_cmp(&a.3).unwrap_or(std::cmp::Ordering::Equal));
+    let limit = std::env::var("KEYS_MAX").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
+    if limit > 0 && scored.len() > limit {
+        report.dropped += scored.len() - limit;
+        scored.truncate(limit);
+    }
+    if !scored.is_empty() {
+        let mut nets: Vec<f64> = scored.iter().map(|entry| entry.3).collect();
+        nets.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        report.best_net = nets[nets.len() - 1];
+        report.median_net = nets[nets.len() / 2];
+        report.best_firing = scored
+            .iter()
+            .map(|entry| entry.2 / entry.1.max(1) as f64)
+            .fold(0.0f64, f64::max);
+    }
+    let mut live: Vec<Key> = Vec::new();
+    for (key, fired, saved, _) in &scored {
+        report.admitted += 1;
+        report.fired += *fired;
+        report.saved += *saved;
+        live.push(*key);
     }
     // **The store is re-read against the corpus it names.** A pointer taken on one text and read on another points at
     // nothing, and that happens in silence, so a hash that differs drops every key and says so as a conflict.
@@ -6357,13 +6385,16 @@ fn main() {
             let cap_share = std::env::var("KEYS_CAP").ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(5.0);
             let cap_bits = (cap_share / 100.0 * w.store_bits_full() as f64) as usize;
             println!(
-                "KEYS|corpus {}|count {}|bits per key {KEY_BITS}|total bits {total_bits}|fired {}|saved {:.1} bits|net {:.1} bits|cap share {cap_share:.2}|cap bits {cap_bits}|over cap {}|cap declared not measured|proposed {}|dropped {}|q below 0.50|repeat at least 2|thresholds chosen not measured|measured",
+                "KEYS|corpus {}|count {}|bits per key {KEY_BITS}|total bits {total_bits}|fired {}|saved {:.1} bits|net {:.1} bits|cap share {cap_share:.2}|cap bits {cap_bits}|over cap {}|cap not enforced, per-key net is the bound|max per firing {:.2} bits|best net {:.1}|median net {:.1}|proposed {}|dropped {}|q below 0.50|repeat at least 2|thresholds chosen not measured|measured",
                 &report.corpus[..12.min(report.corpus.len())],
                 report.admitted,
                 report.fired,
                 report.saved,
                 report.saved - total_bits as f64,
                 u8::from(total_bits > cap_bits),
+                report.best_firing,
+                report.best_net,
+                report.median_net,
                 report.proposed,
                 report.dropped
             );

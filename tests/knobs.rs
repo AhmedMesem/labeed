@@ -103,6 +103,7 @@ fn value_of(key: &str) -> Option<&'static str> {
         "CYCLE" => "1",
         "KEYS_SAVE" => "0",
         "KEYS_CAP" => "5.0",
+        "KEYS_MAX" => "10",
         "CYCLE_STARTS" => "20",
         "CYCLE_SEED" => "1",
         // **The cycle measurement's two keys.** `LAMBDA_STARTS` is how many states the walk starts from and `LAMBDA_SEED`
