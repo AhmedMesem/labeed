@@ -1933,19 +1933,34 @@ struct Mix {
 /// `curve` prices the eleven members of the family this mixture belongs to, `p ∝ p_net · p_count^lambda`, and the best of
 /// them at each position: a ceiling for this family, and not for a linear mixture, which is a different set of
 /// distributions.
+/// **The mixture's state, in one place.** The tables, the rank weights and the two pieces of history are what a walk over
+/// a stream carries: the tables are built as the walk goes, one `bump` per position after that position was priced, so the
+/// state and the walk order are the same thing. Extracting it changes no number; it is what lets a walk over windows carry
+/// the mixture from one window to the next instead of building a fresh table per window.
+struct MixState {
+    counts: Vec<CountTable>,
+    weights: Vec<f64>,
+    hist: Vec<usize>,
+    context: Vec<u64>,
+}
+
 fn count_logprobs(stream: &[usize], orders: usize, alphabet: usize, mix: &Mix, logits: &mut [Vec<f64>]) -> f64 {
     const GRID: usize = 11;
     let n = stream.len();
     let slots = 1usize << mix.slots_log;
-    let mut counts: Vec<CountTable> = (0..=orders)
-        .map(|_| CountTable::new(slots, number("ESCAPE") > 0))
-        .collect();
-    let mut weights = vec![1.0f64; orders + 1];
+    let mut state = MixState {
+        counts: (0..=orders).map(|_| CountTable::new(slots, number("ESCAPE") > 0)).collect(),
+        weights: vec![1.0f64; orders + 1],
+        hist: Vec::with_capacity(orders),
+        context: vec![0u64; orders + 1],
+    };
+    let counts = &mut state.counts;
+    let weights = &mut state.weights;
     let escape_mode = number("ESCAPE");
     let ord_eta = real("ORDONLINE");
     let escape_c = escape_mode > 0;
-    let mut hist: Vec<usize> = Vec::with_capacity(orders);
-    let mut context = vec![0u64; orders + 1];
+    let hist = &mut state.hist;
+    let context = &mut state.context;
     let mut bits = 0.0f64;
     let half_split = number("HALF") > 0;
     let mut half_first = 0.0f64;
