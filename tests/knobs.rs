@@ -160,6 +160,7 @@ fn value_of(key: &str) -> Option<&'static str> {
         // adds were counted by the packer and left out of the save, so the walk was written at one row width and read at
         // another. Set at two, so the run exercises the layers rather than the default.
         "LAYERS" => "2",
+        "PRECISE" => "1",
         "LOWRANK" => "2",
         "PRUNE" => "0.25",
         "BLOCK" => "4",
