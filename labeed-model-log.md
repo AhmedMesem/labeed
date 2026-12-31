@@ -4811,3 +4811,53 @@ carried neither: its log ended at 159, so the two are appended as 160 and 161 in
 text is otherwise unchanged.
 
 `ORIGIN: src/bin/hier.rs::CountTable::prune, and the `FROZENCOUNTER` branch of `forward_mixed`.`
+
+## 162 - the 28,046 bits is the price of normalising every row, and the number it was measured against is the wrong quantiser
+
+**The record's two objects, as stated.** The table is the weight vector, `n = 11,108`; the 64 levels are the 6-bit
+quantisation alphabet; `H = 63,935` bits is 5.7558 bits a weight; and 35,889 is `n*log2(k*sigma/Delta)` with
+`k = sqrt(2*pi*e)` and one sigma for the whole table. The gap is 28,046 bits.
+
+**Three mechanisms were tried and all three are dead.**
+
+- **The tail.** Dead by the sign: at a matched variance a heavy tail lowers the entropy, so it makes a Gaussian formula
+  overcharge and cannot produce a deficit.
+- **The spread of the coding error.** 303 bits at the cell level and 1,890 at the row level, on the checkpoint's own
+  weights, against 28,046. Fifteen to ninety times too small.
+- **The spread between the fields.** `sum_f n_f*log2(sigma_f/sigma)` over the 28 fields is **-4,074 bits**: the single
+  global sigma *overcharges* the table, so this mechanism has the wrong sign too.
+
+**The 381 times figure is not the quantity.** It is the spread of the quantiles of the weight distribution - the
+narrowest and widest equal-count bin of the whole vector - and it measures the shape of the distribution, not the
+coding error, whose spread inside the real levels is 2.3 times. It must not be re-used as if it were the gap's cause.
+
+**What does close it: the two numbers price two different quantisers.** Measured on `ckpt/C20.bin`, the entropy of the
+level index of the same weights under two steps:
+
+| step | bits a weight | over 11,108 |
+| --- | --- | --- |
+| one step over the table's whole range | 3.0587 | 33,976 |
+| one step per row of 20 cells | 5.8018 | 64,447 |
+
+Those are the record's two numbers to 5% and 0.8%. So the 28,046 is `11,108 * (5.80 - 3.06) = 30,450` on this table:
+**the price of normalising every row.** A per-row step divides each row by its own range, which removes the scale and
+leaves the index nearly uniform over 64 levels - 5.8 bits - while one step for the whole table puts everything into 35
+levels and costs 3.06.
+
+*The arithmetic, from the two figures in the table above:* `5.8018 - 3.0587 = 2.7431`, and `11,108 * 2.7431 = 30,470`,
+and `64,447 - 33,976 = 30,471`. The sentence above quotes 30,450, twenty bits lower than its own two numbers give. The
+conclusion does not move - the 28,046 is still the per-row step and 35,889 is still the wrong quantiser - but the
+subtraction needs the executor's exact per-weight figures before the 30,450 can be carried, and this line is here so the
+number is not read as checked.
+
+**The correction to the record is therefore the other way round.** 28,046 is not a gap to explain: it is information
+the store really carries, and **35,889 is the number that is wrong**, because it prices a quantiser the store does not
+use. The store's own price is the per-row entropy plus the scales it needs to be read - `63,935 + 188*64 = 75,967` bits -
+and that is the number to carry.
+
+**`8V` is untouched by this.** It is the shipped file's size in bytes, and the store is what it is; what was wrong is
+the analysis that priced the table at 35,889 bits, not the objective and not the file.
+
+`ORIGIN: ckpt/C20.bin read directly, and src/bin/hier.rs::quantize (the step is per row).`
+
+**The number on this entry.** The executor wrote it as 164, after 160 to 163 in its own log. This tree carries 160 (the `8V` repricing) and 161 (the counter cut), so the correction is appended as 162; two entries of the executor's series, the counter's 64-bit hash and `CONV=3` on two seeds, are not in this tree and are named here rather than invented.
