@@ -6075,6 +6075,15 @@ fn depth_for(n: usize) -> usize {
     d
 }
 
+/// **The tree this binary was built from, and not the tree it is run in.** `build.rs` reads all three when cargo runs
+/// it, so a stale binary reports the commit it was built at: a `git rev-parse HEAD` at run time answers with whatever
+/// the checkout says now, which is the one way a number is attributed to code it never ran.
+const HEAD: &str = env!("LABEED_HEAD");
+/// **When this build was linked**, in seconds since the epoch, from the same script.
+const BUILT: &str = env!("LABEED_BUILT");
+/// **Whether the tree had changes when it was built** - `yes`, `no`, or `unknown` where there is no git to ask.
+const DIRTY: &str = env!("LABEED_DIRTY");
+
 fn main() {
     let command = std::env::args().nth(1).unwrap_or_default();
     match command.as_str() {
@@ -6176,9 +6185,12 @@ fn main() {
     let total: usize = w.fields().iter().map(|field| field.len()).sum();
     let dormant_cells = dormant(&w);
     println!(
-        "CONFIG|A {alphabet}|d {d}|FF {}|maxlen {max_len}|k {total}|k active {}|dormant {dormant_cells}|measured",
+        "CONFIG|A {alphabet}|d {d}|FF {}|maxlen {max_len}|k {total}|k active {}|dormant {dormant_cells}|head={}|built={}|dirty={}|measured",
         number("FF"),
-        total - dormant_cells
+        total - dormant_cells,
+        HEAD,
+        BUILT,
+        DIRTY
     );
     // **V as the run carries it.** A tied run carries one table, so its V is the count less `alphabet * d`.
     let w_count = weight_count(&w) - if tied() { alphabet * d } else { 0 };
