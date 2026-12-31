@@ -1,30 +1,23 @@
 // Four deterministic systems: lorenz, van der Pol, the figure eight, Burrau.
 //
-// Built to specs/bodies.md. This supersedes that file's closing line ("The runner is not built"):
-// it is built, and this is its output on 31 December 2026.
+// Built to specs/bodies.md. This supersedes that file's closing line ("The runner is not built").
 //
-//   system      phi      resid_var  acf1     sigphi J_C        J_RW       verdict lambda lambda_data bits/180
-//   lorenz      0.99996  8.35e-3    +0.9965  1e-3   -17699.0   -24755.2   RW      0.8511 0.357        92.8
-//   vanderpol   0.99991  2.063e-4   +0.9999  1e-3   -51330.4   -56074.0   RW      0.0033 0.0007       0.2
-//   figure8     0.99997  6.046e-5   +0.9999  1e-3   -62486.4   -67828.0   RW      0.0354 0.0087       2.2
-//   burrau      1.00009  1.017e-6   +1.0000  0      -99619.1   -99590.6   C       0.0660 -0.000       -0.0
-//
-// Window rows: burrau 40..63.75 C by 26.0 bits; burrau 40..100 C by 26.8; figure8 over twenty exact
-// periods RW by 3768.4. Energy drift: figure8 4.7e-14, burrau 4.5e-13.
-//
-// lambda_data is the column that replaces phi: phi = 1 - c*h^2 is the sampling rate and cannot
-// separate a chaotic orbit from a periodic one. lambda_data (Rosenstein nearest-neighbour
-// divergence on the scalar series) separates them by two to three orders of magnitude, and it is
-// the quantity the capacity law (§2) already uses: the trajectory's price over T units is T*lambda/ln2.
+// Every step is taken by the halving loop in `step`: it refines until the full step and two half
+// steps agree to `1e-10` AND, for the Hamiltonian systems, until the local energy drift over the
+// grid step is at or below `1e-12` relative. Both conditions are applied on both branches; the
+// energy condition is only meaningful where an energy exists. A step that reaches the refinement
+// cap without satisfying them is counted and printed, so a run that fails says so.
 //
 // No dependencies. Run: rustc -O bodies.rs && ./bodies
-//
 
 use std::f64::consts::PI;
 
 const H: f64 = 0.01;
 const TRANSIENT: f64 = 40.0;
 const NSAMP: usize = 18_000;
+const TOL: f64 = 1e-10;
+const E_TOL: f64 = 1e-12;
+const CAP: usize = 4096;
 
 #[derive(Clone, Copy)]
 struct Body {
@@ -48,7 +41,7 @@ fn deriv(name: &str, b: &Body, y: &[f64]) -> Vec<f64> {
                 r[i][0] = y[2 * i];
                 r[i][1] = y[2 * i + 1];
                 out[2 * i] = y[6 + 2 * i];
-                out[2 * i + 1] = y[6 + 2 * i + 1];
+                out[2 * i + 1] = y[7 + 2 * i];
             }
             for i in 0..3 {
                 let mut a = [0.0f64; 2];
@@ -85,63 +78,6 @@ fn rk4(name: &str, b: &Body, y: &[f64], h: f64) -> Vec<f64> {
         .collect()
 }
 
-/// one grid step of h, refined by step doubling until full and two half steps agree
-fn step(name: &str, b: &Body, y: &[f64], h: f64, tol: f64, e0: Option<f64>) -> (Vec<f64>, usize) {
-    let mut n = 1usize;
-    loop {
-        let hs = h / n as f64;
-        let big = rk4(name, b, y, hs);
-        let mut y1 = y.to_vec();
-        y1 = rk4(name, b, &y1, hs / 2.0);
-        y1 = rk4(name, b, &y1, hs / 2.0);
-        let mut err: f64 = 0.0;
-        let mut scale: f64 = 1.0;
-        for i in 0..y.len() {
-            err = err.max((y1[i] - big[i]).abs());
-            scale = scale.max(y[i].abs());
-        }
-        let eok = match e0 {
-            None => true,
-            Some(e) => ((energy(b, &big) - e) / e).abs() <= 1e-9,
-        };
-        if (err / scale <= tol && eok) || n > 8192 {
-            return (big, n);
-        }
-        n *= 2;
-    }
-}
-
-fn integrate(name: &str, b: &Body, y0: &[f64], nsteps: usize) -> Vec<f64> {
-    let ham = name != "lorenz" && name != "vanderpol";
-    let sub = if ham { 20usize } else { 1usize };
-    let _e0 = if ham { Some(energy(b, y0)) } else { None };
-    let adv = |y: &Vec<f64>| -> Vec<f64> {
-        if ham {
-            let mut z = y.clone();
-            for _ in 0..sub {
-                z = rk4(name, b, &z, H / sub as f64);
-            }
-            z
-        } else {
-            let (zn, _) = step(name, b, y, H, 1e-10, None);
-            zn
-        }
-    };
-    // returns the series: first coordinate at every grid point after the transient
-    let mut y = y0.to_vec();
-    let nt = (TRANSIENT / H).round() as usize;
-    for _ in 0..nt {
-        y = adv(&y);
-    }
-    let mut out = Vec::with_capacity(nsteps + 1);
-    out.push(y[0]);
-    for _ in 0..nsteps {
-        y = adv(&y);
-        out.push(y[0]);
-    }
-    out
-}
-
 fn energy(b: &Body, y: &[f64]) -> f64 {
     let mut k = 0.0;
     for i in 0..3 {
@@ -156,6 +92,81 @@ fn energy(b: &Body, y: &[f64]) -> f64 {
         }
     }
     k + u
+}
+
+/// one grid step of h: halve until full and two half steps agree to `tol`
+/// and, when `e_tol` is Some, until the local energy drift over this step is at or below it.
+/// returns (state at the end of the step, substeps used, hit the cap)
+fn step(name: &str, b: &Body, y: &[f64], h: f64, tol: f64, e_tol: Option<f64>) -> (Vec<f64>, usize, bool) {
+    let e_before = e_tol.map(|_| energy(b, y));
+    let mut n = 1usize;
+    loop {
+        let hs = h / n as f64;
+        let big = rk4(name, b, y, hs);
+        let mut y1 = y.to_vec();
+        y1 = rk4(name, b, &y1, hs / 2.0);
+        y1 = rk4(name, b, &y1, hs / 2.0);
+        let mut err: f64 = 0.0;
+        let mut scale: f64 = 1.0;
+        for i in 0..y.len() {
+            err = err.max((y1[i] - big[i]).abs());
+            scale = scale.max(y[i].abs());
+        }
+        let eok = match (e_tol, e_before) {
+            (Some(t), Some(e0)) => {
+                let e1 = energy(b, &big);
+                ((e1 - e0) / e0.abs().max(1e-300)).abs() <= t
+            }
+            _ => true,
+        };
+        if err / scale <= tol && eok {
+            return (big, n, false);
+        }
+        if n >= CAP {
+            return (big, n, true);
+        }
+        n *= 2;
+    }
+}
+
+struct Path {
+    series: Vec<f64>,
+    max_sub: usize,
+    capped: usize,
+    worst_local_de: f64,
+}
+
+fn integrate(name: &str, b: &Body, y0: &[f64], nsteps: usize) -> Path {
+    let ham = name != "lorenz" && name != "vanderpol";
+    let e_tol = if ham { Some(E_TOL) } else { None };
+    let mut y = y0.to_vec();
+    let mut max_sub = 1usize;
+    let mut capped = 0usize;
+    let mut worst = 0.0f64;
+    let advance = |y: &Vec<f64>, max_sub: &mut usize, capped: &mut usize, worst: &mut f64| -> Vec<f64> {
+        let e_before = if ham { Some(energy(b, y)) } else { None };
+        let (yn, n, cap) = step(name, b, y, H, TOL, e_tol);
+        *max_sub = (*max_sub).max(n);
+        if cap {
+            *capped += 1;
+        }
+        if let Some(e0) = e_before {
+            let e1 = energy(b, &yn);
+            *worst = (*worst).max(((e1 - e0) / e0.abs().max(1e-300)).abs());
+        }
+        yn
+    };
+    let nt = (TRANSIENT / H).round() as usize;
+    for _ in 0..nt {
+        y = advance(&y, &mut max_sub, &mut capped, &mut worst);
+    }
+    let mut series = Vec::with_capacity(nsteps + 1);
+    series.push(y[0]);
+    for _ in 0..nsteps {
+        y = advance(&y, &mut max_sub, &mut capped, &mut worst);
+        series.push(y[0]);
+    }
+    Path { series, max_sub, capped, worst_local_de: worst }
 }
 
 struct Fit {
@@ -193,7 +204,6 @@ fn fit(y: &[f64], t: usize) -> Fit {
     }
     let acf1 = a / (b.sqrt() * c.sqrt());
     let nll_c = 0.5 * ((2.0 * PI * s2).ln() * t as f64 + ss / s2);
-    // Kalman: phi_t = phi_{t-1} + w, y_t = phi_t y_{t-1} + v
     let grid = [0.0, 1e-4, 3e-4, 1e-3, 3e-3, 1e-2, 2e-2, 4e-2, 8e-2, 1.5e-1, 3e-1];
     let mut best_q = 0.0;
     let mut best_ll = f64::NEG_INFINITY;
@@ -234,11 +244,12 @@ fn benettin(name: &str, b: &Body, y0: &[f64]) -> (f64, Option<f64>) {
     let mut d = y0.to_vec();
     d[0] += delta0;
     let seg = 10.0;
-    let nseg = 20;
+    let nseg = 20usize;
     let mut tot = 0.0;
     let mut tdiv = None;
     for k in 0..nseg {
-        for _ in 0..(seg / 0.002) as usize {
+        let steps = (seg / 0.002) as usize;
+        for _ in 0..steps {
             y = rk4(name, b, &y, 0.002);
             d = rk4(name, b, &d, 0.002);
         }
@@ -262,11 +273,9 @@ fn benettin(name: &str, b: &Body, y0: &[f64]) -> (f64, Option<f64>) {
     (tot / (seg * nseg as f64), tdiv)
 }
 
-/// lambda from the series: Rosenstein nearest-neighbour divergence
 fn lambda_data(y: &[f64], m: usize, exclude: usize) -> (f64, usize) {
     let n = y.len() - m + 1;
-    let stride = 1usize;
-    let idx: Vec<usize> = (0..n).step_by(stride).collect();
+    let idx: Vec<usize> = (0..n).collect();
     let mut nn: Vec<usize> = Vec::with_capacity(idx.len());
     for &i in &idx {
         let mut best = usize::MAX;
@@ -312,7 +321,6 @@ fn lambda_data(y: &[f64], m: usize, exclude: usize) -> (f64, usize) {
             div[t] = acc / cnt as f64;
         }
     }
-    // least squares over t in [0.5, 5.0] units
     let (mut sx, mut sy, mut sxx, mut sxy, mut cnt) = (0.0, 0.0, 0.0, 0.0, 0usize);
     for (t, d) in div.iter().enumerate().take(maxt) {
         let tt = t as f64 * H;
@@ -329,52 +337,55 @@ fn lambda_data(y: &[f64], m: usize, exclude: usize) -> (f64, usize) {
     ((cnt as f64 * sxy - sx * sy) / den, cnt)
 }
 
+fn fig8_ic() -> Vec<f64> {
+    let x = 0.97000436;
+    let yv = -0.24308753;
+    let vx = 0.4662036850;
+    let vy = 0.4323657300;
+    vec![x, yv, -x, -yv, 0.0, 0.0, vx, vy, vx, vy, -2.0 * vx, -2.0 * vy]
+}
+
+fn burrau_ic() -> Vec<f64> {
+    vec![1.0, 3.0, -2.0, -1.0, 1.0, -1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+}
+
+fn acf1_raw(y: &[f64]) -> f64 {
+    let n = y.len() as f64;
+    let mean = y.iter().sum::<f64>() / n;
+    let mut num = 0.0;
+    let mut den = 0.0;
+    for i in 0..y.len() {
+        let a = y[i] - mean;
+        den += a * a;
+        if i + 1 < y.len() {
+            num += a * (y[i + 1] - mean);
+        }
+    }
+    num / den
+}
+
 fn main() {
-    let fig8 = {
-        let x = 0.97000436;
-        let yv = -0.24308753;
-        let vx = 0.4662036850;
-        let vy = 0.4323657300;
-        vec![x, yv, -x, -yv, 0.0, 0.0, vx, vy, vx, vy, -2.0 * vx, -2.0 * vy]
-    };
-    let burrau = vec![1.0, 3.0, -2.0, -1.0, 1.0, -1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
     let systems: [(&str, Body, Vec<f64>, bool); 4] = [
         ("lorenz", Body { m: [0.0; 3] }, vec![1.0, 1.0, 1.0], false),
         ("vanderpol", Body { m: [0.0; 3] }, vec![2.0, 0.0], false),
-        ("figure8", Body { m: [1.0, 1.0, 1.0] }, fig8, true),
-        ("burrau", Body { m: [3.0, 4.0, 5.0] }, burrau, true),
+        ("figure8", Body { m: [1.0, 1.0, 1.0] }, fig8_ic(), true),
+        ("burrau", Body { m: [3.0, 4.0, 5.0] }, burrau_ic(), true),
     ];
-    println!("system,N,phi,resid_var,acf1,sigma_phi_hat,J_C,J_RW,verdict,lambda,t_div,lambda_data,traj_bits_180,dE_rel_max");
-    for (name, b, y0, ham) in systems.iter() {
-        let y = integrate(name, b, y0, NSAMP);
+    println!("# systems");
+    println!("system,N,phi,resid_var,acf1,sigma_phi_hat,J_C,J_RW,verdict,lambda,t_div,lambda_data,traj_bits_180,worst_local_dE,max_substeps,capped_steps");
+    for (name, b, y0, _ham) in systems.iter() {
+        let p = integrate(name, b, y0, NSAMP);
+        let y = &p.series;
         let t = (0.7 * y.len() as f64) as usize;
-        let f = fit(&y, t);
+        let f = fit(y, t);
         let jc = f.nll_c / 2f64.ln() + 0.5 * (t as f64).log2();
         let jrw = f.nll_rw / 2f64.ln() + 1.0 * (t as f64).log2();
         let v = if jrw < jc { "RW" } else { "C" };
         let (lam, tdiv) = benettin(name, b, y0);
-        let (ld, _) = lambda_data(&y, 10, 500);
+        let (ld, _) = lambda_data(y, 10, 500);
         let bits = 180.0 * ld / 2f64.ln();
-        let de = if *ham {
-            // energy on the recorded path
-            let mut yy = y0.to_vec();
-            let nt = (TRANSIENT / H).round() as usize;
-            for _ in 0..nt {
-                for _ in 0..20 { yy = rk4(name, b, &yy, H / 20.0); }
-            }
-            let e0 = energy(b, &yy);
-            let mut worst: f64 = 0.0;
-            for _ in 0..NSAMP {
-                for _ in 0..20 { yy = rk4(name, b, &yy, H / 20.0); }
-                let e = energy(b, &yy);
-                worst = worst.max(((e - e0) / e0).abs());
-            }
-            worst
-        } else {
-            f64::NAN
-        };
         println!(
-            "{},{},{:.5},{:.6e},{:+.4},{},{:.1},{:.1},{},{:.4},{},{:.4},{:.1},{:.2e}",
+            "{},{},{:.5},{:.6e},{:+.4},{},{:.1},{:.1},{},{:.4},{},{:.4},{:.1},{:.2e},{},{}",
             name,
             y.len(),
             f.phi,
@@ -388,27 +399,51 @@ fn main() {
             tdiv.map(|v| format!("{:.2}", v)).unwrap_or_else(|| "none".into()),
             ld,
             bits,
-            de
+            p.worst_local_de,
+            p.max_sub,
+            p.capped
         );
     }
-    // window rows
-    let bur = vec![1.0, 3.0, -2.0, -1.0, 1.0, -1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+    println!("# windows");
+    println!("label,J_C,J_RW,verdict,margin_bits,max_substeps,capped_steps");
     let b3 = Body { m: [3.0, 4.0, 5.0] };
-    for (label, n) in [("burrau_encounter_40_63.75", 2375usize), ("burrau_40_100", 6000)] {
-        let y = integrate("burrau", &b3, &bur, n);
-        let (jc, jrw, v) = verdict_row(&y);
-        println!("# {},{:.1},{:.1},{},{:.1}", label, jc, jrw, v, (jrw - jc).abs());
-    }
     let f8b = Body { m: [1.0, 1.0, 1.0] };
-    let y8 = integrate("figure8", &f8b, &fig8_ic(), 12_651);
-    let (jc, jrw, v) = verdict_row(&y8);
-    println!("# figure8_20_periods,{:.1},{:.1},{},{:.1}", jc, jrw, v, (jrw - jc).abs());
-}
-
-fn fig8_ic() -> Vec<f64> {
-    let x = 0.97000436;
-    let yv = -0.24308753;
-    let vx = 0.4662036850;
-    let vy = 0.4323657300;
-    vec![x, yv, -x, -yv, 0.0, 0.0, vx, vy, vx, vy, -2.0 * vx, -2.0 * vy]
+    for (label, name, body, ic, n) in [
+        ("burrau_encounter_40_63.75", "burrau", b3, burrau_ic(), 2375usize),
+        ("burrau_40_100", "burrau", b3, burrau_ic(), 6000usize),
+        ("figure8_20_periods", "figure8", f8b, fig8_ic(), 12_651usize),
+    ] {
+        let p = integrate(name, &body, &ic, n);
+        let (jc, jrw, v) = verdict_row(&p.series);
+        println!(
+            "{},{:.1},{:.1},{},{:.1},{},{}",
+            label,
+            jc,
+            jrw,
+            v,
+            (jrw - jc).abs(),
+            p.max_sub,
+            p.capped
+        );
+    }
+    println!("# sampling rate: phi = 1 - c*h^2");
+    println!("system,h,acf1,(1-acf1)/h^2");
+    for name in ["lorenz", "vanderpol"] {
+        let (body, ic) = match name {
+            "lorenz" => (Body { m: [0.0; 3] }, vec![1.0, 1.0, 1.0]),
+            _ => (Body { m: [0.0; 3] }, vec![2.0, 0.0]),
+        };
+        for h in [0.01, 0.005, 0.002] {
+            let mut y = ic.clone();
+            let mut series = Vec::new();
+            let n = (60.0 / h) as usize;
+            for _ in 0..n {
+                let (yn, _, _) = step(name, &body, &y, h, TOL, None);
+                y = yn;
+                series.push(y[0]);
+            }
+            let a = acf1_raw(&series);
+            println!("{},{},{:.6},{:.3}", name, h, a, (1.0 - a) / (h * h));
+        }
+    }
 }
