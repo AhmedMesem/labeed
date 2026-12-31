@@ -73,6 +73,11 @@ knobs! {
     "HEADOUT" => "", "TOPN" => "0", "TRAIN_CHARS" => "4000000", "TRAIN_OUT" => "", "WINDOW" => "8", "TEMPERATURE" => "1.2", "BLOCKS" => "0",
     "SHARE" => "0", "CONV" => "0", "GATE" => "0", "LEAK" => "0", "CALLS" => "0", "SENS" => "0", "HISTO" => "0", "SHAPE" => "0", "BATCH" => "1", "AGREE" => "0",
     "LAMORDERS" => "", "PRECISE" => "0", "MATP" => "61", "MATSPEC" => "2,4,1,0,3,2,1,-1,-1,1,-1,13,54,18,15", "MIX" => "0.8", "ORDERS" => "4", "SLOTSLOG" => "20", "CURVE" => "0", "MIXGATE" => "0", "MIXGATEWIN" => "1024", "MIXTABLE" => "", "MIXFORGET" => "0", "MIXRHO" => "0.999", "MIXU" => "0.2", "MIXONLINE" => "0", "MIXETA" => "0.2", "MIXALPHA" => "0.001",
+    // **The three keys the table reads, and nothing else does.** `PREDICT` prints the store and the `ΔH` bar for every
+    // knob at the end of a run; `STORE_ONLY` is the same binary asked for one shape and nothing else, which is how a
+    // variant is counted through the same `zeros` and the same quantizer the run uses; `A_COUNT` is the alphabet that
+    // shape is built at, since the alphabet is read from a file and a child that counts a shape never reads a text.
+    "PREDICT" => "0", "STORE_ONLY" => "0", "A_COUNT" => "0",
 }
 
 /// **A count from the environment, or the value its declaration names.**
@@ -502,8 +507,13 @@ fn weight_count(w: &Weights) -> usize {
 
 /// **The cells that are carried and not read.** A field is dormant when the term that reads it is off: the predictor with
 /// no prediction mode set, the channel at `LAMBDA = 0`. They sit in the walk's file and in the optimiser's state, so a run
-/// that carries them is the same run the day it starts reading them; what they are not is part of the price, so `V` counts
-/// what the forward reads and the file's own length is a separate number.
+/// that carries them is the same run the day it starts reading them.
+///
+/// **What they are not is part of `k active`.** `V` charges every cell the file carries, dormant ones included, because
+/// `V` is the bytes the file takes and the file carries them; `k active` is the count with them taken out, and it is
+/// printed on `LOSS` beside `k`. `L active` is the same price with the dormant cells removed. Two numbers, two names, and
+/// the pair of them is the whole difference: `V` is the store, `k active` is what the price reads, and a `V` built out of
+/// `k - dormant` is a store nobody ships.
 fn dormant(w: &Weights) -> usize {
     // The prediction term is read from the knob as well as from the mode: a run sets the mode from `JEPA` after it has
     // built the walk, so a count taken at the top would say the predictor is dormant in a run that goes on to train it.
@@ -516,6 +526,141 @@ fn dormant_of(pred: usize, chan: usize, jepa: bool, channel: bool) -> usize {
     let predictor = if jepa { 0 } else { pred };
     let carry = if channel { 0 } else { chan };
     predictor + carry
+}
+
+/// **The store, counted from the struct.** `k` is every cell the file carries and `V` is the bytes it takes: the packed
+/// cells at their width, the scales at eight bytes each, and every cell with no byte form at eight bits. The `J` line and
+/// the table `PREDICT` prints read this one function, so the number a change is priced at cannot drift from the number a
+/// run prints.
+fn store_of(w: &Weights) -> (usize, usize) {
+    let live: usize = w.fields().iter().map(|field| field.len()).sum();
+    (live, w.store_bytes())
+}
+
+/// **The store of a shape, with no text and no step.** `Weights::zeros` builds the walk at the knobs this process was
+/// given and the quantizer is the one the run would have used, so `k` and `V` are the numbers a run at this shape prints
+/// before it reads a single symbol: the cells a file carries and the bytes it takes are properties of the shape.
+fn store_at(alphabet: usize, d: usize, max_len: usize) -> (usize, usize) {
+    let mut w = Weights::zeros(alphabet, d, max_len);
+    if number("QUANT") > 0 && number("STEPS") == 0 {
+        quantize_walk(&mut w, d);
+    }
+    store_of(&w)
+}
+
+/// One row of the table: the label, the kind of arm that makes the change, and the knobs the child is run with.
+type Variant = (String, labeed::floors::Kind, Vec<(&'static str, String)>);
+
+/// **The decision before the run: what a change costs in the store, and the `ΔH` it has to beat.**
+///
+/// `J = H·N + 8·V`, so a change pays only when `ΔH < -8·ΔV/N`, and that boundary is the whole of what is computable
+/// before the run. `V` is a property of the shape and is counted here from the struct the run builds; `H` is the mean of
+/// a softmax over weights that do not exist until the walk has been trained, so the line prints the bar and never a
+/// predicted `ΔH` - a predicted `ΔH` is a number with nothing behind it.
+///
+/// **The floor is a property of the arm and not of the ground.** A change to the shape makes the run itself more variable
+/// than a change to a value inside the same shape, so the two kinds carry the two floors `labeed::floors` names, and the
+/// bar is `-2σ - 8ΔV/N`. A change whose store term is under its own floor cannot move the decision by itself, and the last
+/// cell of the line says which of the two it is instead of printing a number that looks like a verdict.
+fn predict(n: usize, alphabet: usize, d: usize, max_len: usize) {
+    let (k0, v0) = store_at(alphabet, d, max_len);
+    println!(
+        "PREDICT|base|k {k0}|V {v0} bytes|N {n}|alphabet {alphabet}|d {d}|maxlen {max_len}|J formula H*N+8V|measured"
+    );
+    for (label, kind, vars) in variants(alphabet, d, max_len) {
+        let Some((k, v)) = store_in_child(alphabet, d, max_len, &vars) else {
+            println!("PREDICT|{label}|no-store|the child run answered nothing|refused");
+            continue;
+        };
+        let dk = k as i64 - k0 as i64;
+        let dv = v as i64 - v0 as i64;
+        let per = 8.0 * dv as f64 / n.max(1) as f64;
+        let sigma = labeed::floors::of(kind);
+        let bar = sigma.map(|s| -2.0 * s - per);
+        let verdict = match sigma {
+            Some(s) if per.abs() > s => "store-term-alone-decides",
+            Some(_) => "store-term-under-its-floor",
+            None => "no-floor-measured",
+        };
+        println!(
+            "PREDICT|{label}|k {k}|V {v} bytes|dk {dk:+}|dV {dv:+} bytes|N {n}|8dV/N {per:+.5}|kind {kind:?}|sigma {}|bar dH {}|{verdict}",
+            sigma.map(|s| format!("{s:.4}")).unwrap_or_else(|| "none".to_string()),
+            bar.map(|b| format!("{b:+.5}")).unwrap_or_else(|| "none".to_string()),
+        );
+    }
+}
+
+/// **The changes worth pricing, one knob at a time, from where this run has them.** Every key that can move the store is
+/// here, up and down from the run's own value; `ORDERS`, `SEED` and `STEPS` are here with a `Δk` of zero, because a line
+/// that leaves them out leaves a reader to assume they cost something.
+fn variants(alphabet: usize, d: usize, max_len: usize) -> Vec<Variant> {
+    use labeed::floors::Kind::{Architectural, Value};
+    let ff = number("FF").max(1);
+    let taps = number("CONV");
+    let mut out: Vec<Variant> = Vec::new();
+    let mut one = |label: String, kind: labeed::floors::Kind, key: &'static str, value: String| {
+        out.push((label, kind, vec![(key, value)]));
+    };
+    one(format!("D {d}->{}", d * 2), Architectural, "D", (d * 2).max(1).to_string());
+    one(format!("D {d}->{}", (d / 2).max(1)), Architectural, "D", (d / 2).max(1).to_string());
+    one(format!("A {alphabet}->{}", alphabet * 2), Architectural, "A_COUNT", (alphabet * 2).max(1).to_string());
+    // **The byte door.** One alphabet holds a byte, so a text, a sample and a pixel are the same symbol and the same
+    // counter: this row is what that door costs in the store, and it is the whole cost of it - the extra symbols carry no
+    // tax on the price (measured: 228 of them moved `H` by -0.0086 +- 0.012 at 20,000 steps).
+    if alphabet < 256 {
+        one(format!("A {alphabet}->256 the byte door"), Architectural, "A_COUNT", "256".to_string());
+    }
+    one(format!("FF {ff}->{}", ff * 2), Architectural, "FF", (ff * 2).to_string());
+    one(format!("FF {ff}->{}", (ff / 2).max(1)), Architectural, "FF", (ff / 2).max(1).to_string());
+    one(format!("MAXLEN {max_len}->{}", max_len * 2), Architectural, "MAXLEN", (max_len * 2).max(1).to_string());
+    one(format!("CONV {taps}->{}", taps + 5), Architectural, "CONV", (taps + 5).to_string());
+    one(format!("CONV {taps}->0"), Architectural, "CONV", "0".to_string());
+    for (key, on_now) in [("GATE", number("GATE") > 0), ("SHARE", number("SHARE") > 0), ("TIE", number("TIE") > 0), ("RELBIAS", number("RELBIAS") > 0)] {
+        one(
+            format!("{key} {}->{}", u8::from(on_now), u8::from(!on_now)),
+            Architectural,
+            key,
+            u8::from(!on_now).to_string(),
+        );
+    }
+    let layers = if number("LAYERS") > 1 { 2 } else { 1 };
+    one(format!("LAYERS {layers}->{}", if layers == 1 { 2 } else { 1 }), Architectural, "LAYERS", if layers == 1 { 2 } else { 1 }.to_string());
+    let orders = number("ORDERS").max(1);
+    one(format!("ORDERS {orders}->{}", orders + 2), Value, "ORDERS", (orders + 2).to_string());
+    one(format!("SEED {}->{}", number("SEED"), number("SEED") + 1), Value, "SEED", (number("SEED") + 1).to_string());
+    let steps_next = number("STEPS").max(1) * 2;
+    one(format!("STEPS {}->{steps_next}", number("STEPS")), Value, "STEPS", steps_next.to_string());
+    out
+}
+
+/// **The store of a shape this process cannot build**, because `SHARE` and `TIE` are read once and held for the run. The
+/// child is this same binary with the variant's knobs and `STORE_ONLY` set, so the number comes from the same `zeros` and
+/// the same quantizer a run uses and not from a second copy of the arithmetic: a table that prices a change with a
+/// formula of its own is the defect the table exists to catch.
+fn store_in_child(alphabet: usize, d: usize, max_len: usize, vars: &[(&'static str, String)]) -> Option<(usize, usize)> {
+    let exe = std::env::current_exe().ok()?;
+    let mut command = std::process::Command::new(exe);
+    command
+        .env("STORE_ONLY", "1")
+        .env("A_COUNT", alphabet.to_string())
+        .env("D", d.to_string())
+        .env("MAXLEN", max_len.to_string());
+    for (key, value) in vars {
+        command.env(key, value);
+    }
+    let out = command.output().ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let line = text.lines().find(|line| line.starts_with("STORE|"))?;
+    let field = |name: &str| -> Option<usize> {
+        for cell in line.split('|') {
+            let mut words = cell.split_whitespace();
+            if words.next() == Some(name) {
+                return words.next().and_then(|value| value.parse().ok());
+            }
+        }
+        None
+    };
+    Some((field("k")?, field("V")?))
 }
 
 /// **Whether the head is the table, and it is off by default.** `TIE=1` reads the head as the embedding itself, so the two
@@ -1090,6 +1235,39 @@ fn packed_inn(index: usize, d: usize, ff: usize) -> usize {
         10 => ff,
         _ => d,
     }
+}
+
+/// **The quantizer's pass, in one place.** The steps, the scope and the row widths a run quantizes with, so a store
+/// counted anywhere - the `J` line, and the table `PREDICT` prints - is the store this run ships. It reads the shape and
+/// the knobs and touches no text: the bytes a walk takes are a property of the shape, and a table that counted them
+/// through a second copy of this loop would be pricing a walk nobody built.
+fn quantize_walk(w: &mut Weights, d: usize) -> (u32, bool, String) {
+    let bits: u32 = number("QUANT") as u32;
+    let per_row = std::env::var("QUANT_GRAN").map(|v| v == "row").unwrap_or(true);
+    let scope = std::env::var("QUANT_SCOPE").unwrap_or_else(|_| "all".to_string());
+    let steps = (1u32 << (bits.saturating_sub(1))) as f64 - 1.0;
+    let hidden = number("FF").max(1);
+    let rows = [d, 0, d, d, d, d, d, d, hidden, 0, d, 0, hidden, d, 0, 0, d, d, d, d, d, d, d, d, d, number("CONV"), number("CONV"), number("CONV"), d];
+    for (index, field) in w.fields_all().iter_mut().enumerate() {
+        if index == 9 || index == 11 {
+            continue;
+        }
+        if scope == "ff" && index != 8 && index != 10 {
+            continue;
+        }
+        // The symbol's own table and the head that reads it out are the one path the owner has not decided on, so
+        // `nosym` prices a quantized walk with that path left at full precision.
+        if scope == "nosym" && (index == 0 || index == 16) {
+            continue;
+        }
+        let width = if per_row { rows[index] } else { 0 };
+        // **A field is packed only where the quantizer's group is the product's row.** The step is one number for a
+        // group, so a group that is not a row would hand a row of the product the wrong step; `w1` is cut into `ff` and
+        // read `d` at a time and stays floats, and a field quantized as one group has one step for every row.
+        let inn = packed_inn(index, d, hidden);
+        quantize(field, steps, width, inn, PACKED_FIELDS.contains(&index));
+    }
+    (bits, per_row, scope)
 }
 
 /// **A weight with a step.** Every number is snapped to the nearest multiple of `high / steps`, where `high` is the
@@ -6112,6 +6290,15 @@ fn main() {
         "matrix" => return matrix::run(number("ALPHABET")),
         _ => {}
     }
+    // **One shape and nothing else.** `STORE_ONLY` answers with the cells and the bytes of the walk this binary would
+    // build at these knobs, and returns before a corpus, a checkpoint or a step is named: `k` and `V` are properties of
+    // the shape, and the table below asks for a shape it cannot build in this process because `SHARE` and `TIE` are read
+    // once and held for the run.
+    if on("STORE_ONLY") {
+        let (k, v) = store_at(number("A_COUNT").max(1), number("D").max(1), number("MAXLEN").max(1));
+        println!("STORE|k {k}|V {v} bytes|measured");
+        return;
+    }
     let max_len = number("MAXLEN");
     let steps = number("STEPS");
     // **A probe does not train.** `TOPN` cuts an attention row to its `n` largest weights, and which `n` those are is a
@@ -6620,31 +6807,7 @@ fn main() {
     };
     pack(&w);
     if number("QUANT") > 0 && number("STEPS") == 0 {
-        let bits: u32 = number("QUANT") as u32;
-        let per_row = std::env::var("QUANT_GRAN").map(|v| v == "row").unwrap_or(true);
-        let scope = std::env::var("QUANT_SCOPE").unwrap_or_else(|_| "all".to_string());
-        let steps = (1u32 << (bits.saturating_sub(1))) as f64 - 1.0;
-        let hidden = number("FF").max(1);
-        let rows = [d, 0, d, d, d, d, d, d, hidden, 0, d, 0, hidden, d, 0, 0, d, d, d, d, d, d, d, d, d, number("CONV"), number("CONV"), number("CONV"), d];
-        for (index, field) in w.fields_all().iter_mut().enumerate() {
-            if index == 9 || index == 11 {
-                continue;
-            }
-            if scope == "ff" && index != 8 && index != 10 {
-                continue;
-            }
-            // The symbol's own table and the head that reads it out are the one path the owner has not decided on, so
-            // `nosym` prices a quantized walk with that path left at full precision.
-            if scope == "nosym" && (index == 0 || index == 16) {
-                continue;
-            }
-            let width = if per_row { rows[index] } else { 0 };
-            // **A field is packed only where the quantizer's group is the product's row.** The step is one number for a
-            // group, so a group that is not a row would hand a row of the product the wrong step; `w1` is cut into `ff` and
-            // read `d` at a time and stays floats, and a field quantized as one group has one step for every row.
-            let inn = packed_inn(index, d, hidden);
-            quantize(field, steps, width, inn, PACKED_FIELDS.contains(&index));
-        }
+        let (bits, per_row, scope) = quantize_walk(&mut w, d);
         pack(&w);
         let (quantized, counted) = price(&w, &eval_words, d, alphabet, max_len);
         println!(
@@ -7193,7 +7356,11 @@ fn main() {
     // it writes is 54,240 bytes, and every `J` in the record was charged 8x less than the store it describes. `V` is now
     // the packed part the quantizer wrote plus the loose cells at eight bytes each - the same sum `PACK` prints as the
     // whole store, so the two lines cannot disagree.
-    let v_bytes = w.store_bytes();
+    // **One count of the store, and the table below reads it too.** `store_of` is the cells and the bytes in one place,
+    // so the `V` a run prints and the `V` a change is priced at are the same arithmetic and cannot drift apart. It asks
+    // `Weights::store_bytes` for the bytes rather than writing the sum a second time: the two patches that met here both
+    // wanted one count, and one count means one place.
+    let v_bytes = store_of(&w).1;
     let store_term = 8.0 * v_bytes as f64;
     let loss_line = format!(
         "LOSS|H {h_text}|N {counted}|k {live}|k active {active}|cells {cells_bits} bits naive|packed {packed_values} bytes values {packed_scales} bytes scales|loose {} cells {} bits|{cell_bits}k {}|{cell_bits}k active {}|L {:.1} bits|L active {:.1} bits|L packed {:.1} bits|L per position {:.6}|L active per position {:.6}|mode SPACEWORD={} ESCAPE={} K {}|LAMORDERS {}|commit {}|measured",
@@ -7300,6 +7467,11 @@ fn main() {
         assert!(conflicts.is_empty(), "a symbol printed two values in one run: {conflicts:?}");
         if let Some(line) = lambda_line {
             println!("{line}");
+        }
+        // **The decision before the run.** What every knob costs in the store, and the `ΔH` it has to beat - the one
+        // half of `ΔJ` that is a property of the shape, printed where the run's own `N` and alphabet are in hand.
+        if on("PREDICT") {
+            predict(counted, alphabet, d, max_len);
         }
         // **The key layer, printed every run.** Proposed from the training stream's errors, admitted on the held-out, and
         // priced against the bits it saves there. It prints with zero keys as readily as with many: a line that disappears
