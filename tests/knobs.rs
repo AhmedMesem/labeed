@@ -99,6 +99,11 @@ fn value_of(key: &str) -> Option<&'static str> {
         "INPUT" => "1",
         "FOLD" => "0",
         "LAMBDA" => "0.9",
+        // **The cycle measurement's two keys.** `LAMBDA_STARTS` is how many states the walk starts from and `LAMBDA_SEED`
+        // offsets the seed the walk is taken with; both are counts with a declared fallback, so they are set to a small
+        // number here rather than to their defaults, which would exercise nothing.
+        "LAMBDA_STARTS" => "8",
+        "LAMBDA_SEED" => "1",
         "LYAP" => "1",
         "MAXLEN" => "8",
         "RATE" => "0.01",
