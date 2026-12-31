@@ -14,12 +14,14 @@ use std::path::Path;
 /// picked has nothing to measure, and a `const ASSUMED` that nothing reads is a list the compiler warns about; so the
 /// label is written here, once, with the file and the name. A constant added anywhere in the tree and named neither in
 /// its file's lists nor here fails the test below.
-const REGISTRY: [&str; 21] = [
+const REGISTRY: [&str; 22] = [
     "src/bin/coverage/main.rs::BASE",
     "src/bin/commits/main.rs::LABELS",
     "src/compute.rs::HANDOFF",
     // The five names the five clocks are indexed by: a list of names, not a quantity the run reads.
     "src/compute.rs::SLOTS",
+    // The fold table: one character to the ASCII it is written as. A table of names, not a quantity a run reads.
+    "src/bin/ledger.rs::FOLD",
     "src/bin/hier.rs::KEPT_CHARACTERS",
     "src/bin/hier.rs::PACKED_FIELDS",
     // The count table's own layout: the empty marker and the hash multiplier, a format and not a value a run picked.
