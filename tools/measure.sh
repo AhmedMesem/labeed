@@ -16,7 +16,8 @@
 #   SPACEWORD ESCAPE QUANT CONV LAMBDA KEYS HALLUC GROUND_D PRICE_WORDS STEPS SAY
 #
 # Exit codes: 2 on a missing argument or a missing file, 3 when the training text is missing or
-# empty so the leakage cannot be measured, 1 when the run printed no J line.
+# empty so the leakage cannot be measured, 4 when the run's J line has a field with no value, 1 when
+# the run printed no J line.
 
 set -euo pipefail
 
@@ -206,7 +207,19 @@ field() { printf '%s' "$1" | tr '|' '\n' | awk -v k="$2" '$1==k && NF>=2 {print 
 
 H="$(field "$JLINE" H)"; N="$(field "$JLINE" N)"; K="$(field "$JLINE" k)"
 V="$(field "$JLINE" V)"; JBITS="$(field "$JLINE" J)"; LOG2N="$(field "$JLINE" log2N)"
-JSTORE="$(printf '%s' "$JLINE" | tr '|' '\n' | awk '$1=="J" && $2=="store" {print $3; exit}')"
+JBIC="$(printf '%s' "$JLINE" | tr '|' '\n' | awk '$1=="J" && $2=="bic" {print $3; exit}')"
+
+# **A field with no value stops the block.** An empty column reads as a number that was not needed,
+# and it is the one kind of wrong a reader never catches: `J store` became `J bic` upstream and this
+# script printed an empty cell for as long as nobody looked.
+missing=""
+for pair in "H:$H" "N:$N" "k:$K" "V:$V" "J:$JBITS" "log2 N:$LOG2N" "J bic:$JBIC"; do
+  if [ -z "${pair#*:}" ]; then missing="$missing ${pair%%:*}"; fi
+done
+if [ -n "$missing" ]; then
+  printf 'measure: the run printed no value for:%s\nthe J line it printed was:\n%s\n' "$missing" "$JLINE" >&2
+  exit 4
+fi
 
 # --- 3. one block, every number with its unit -------------------------------------------------
 cat <<EOF
@@ -223,7 +236,7 @@ MEASURE
   V               $V byte
   J               $JBITS bit
   log2 N          $LOG2N bit
-  J store         $JSTORE bit (the other estimate of the model term, never added to J)
+  J bic           $JBIC bit (the capacity estimate of the model term, never added to J)
   run line        $RUNLINE
 EOF
 if [ -n "$LOSS" ]; then
