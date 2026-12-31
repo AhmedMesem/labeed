@@ -1572,17 +1572,15 @@ fn forward_mixed(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len
     let lambda = real("MIX");
     if mix_on && (lambda != 0.0 || number("CURVE") > 0) {
         let stream: Vec<usize> = words.iter().flat_map(|word| word.symbols.iter().copied()).collect();
-        let mix = Mix {
-            alpha: real("ALPHA"),
-            step: real("MIXSTEP"),
-            slots_log: number("SLOTSLOG").max(10),
-            lambda: lambda.abs(),
-            alone: lambda < 0.0,
-            curve: number("CURVE") > 0,
-            gate: number("MIXGATE"),
-            gate_window: number("MIXGATEWIN").max(16),
+        let mix = mix_from_env();
+        let orders = number("ORDERS").max(1);
+        let mut state = MixState {
+            counts: (0..=orders).map(|_| CountTable::new(1usize << mix.slots_log, number("ESCAPE") > 0)).collect(),
+            weights: vec![1.0f64; orders + 1],
+            hist: Vec::with_capacity(orders),
+            context: vec![0u64; orders + 1],
         };
-        count_logprobs(&stream, number("ORDERS").max(1), alphabet, &mix, &mut logits);
+        count_logprobs(&stream, orders, alphabet, &mix, &mut logits, &mut state, true, true);
     }
     let states: Vec<Vec<f64>> = states.chunks(d.max(1)).map(|row| row.to_vec()).collect();
     (logits, states)
@@ -1944,16 +1942,26 @@ struct MixState {
     context: Vec<u64>,
 }
 
-fn count_logprobs(stream: &[usize], orders: usize, alphabet: usize, mix: &Mix, logits: &mut [Vec<f64>]) -> f64 {
+/// **The mixture's settings, read once.** The price pass and the walk over windows build the same `Mix` from the same keys,
+/// so a window is priced by the mixture the single call would have used.
+fn mix_from_env() -> Mix {
+    let lambda = real("MIX");
+    Mix {
+        alpha: real("ALPHA"),
+        step: real("MIXSTEP"),
+        slots_log: number("SLOTSLOG").max(10),
+        lambda: lambda.abs(),
+        alone: lambda < 0.0,
+        curve: number("CURVE") > 0,
+        gate: number("MIXGATE"),
+        gate_window: number("MIXGATEWIN").max(16),
+    }
+}
+
+fn count_logprobs(stream: &[usize], orders: usize, alphabet: usize, mix: &Mix, logits: &mut [Vec<f64>], state: &mut MixState, report: bool, bump_last: bool) -> f64 {
     const GRID: usize = 11;
     let n = stream.len();
     let slots = 1usize << mix.slots_log;
-    let mut state = MixState {
-        counts: (0..=orders).map(|_| CountTable::new(slots, number("ESCAPE") > 0)).collect(),
-        weights: vec![1.0f64; orders + 1],
-        hist: Vec::with_capacity(orders),
-        context: vec![0u64; orders + 1],
-    };
     let counts = &mut state.counts;
     let weights = &mut state.weights;
     let escape_mode = number("ESCAPE");
@@ -2410,9 +2418,14 @@ fn count_logprobs(stream: &[usize], orders: usize, alphabet: usize, mix: &Mix, l
                 }
             }
         }
+        // **The last symbol is left for the next window.** Each window prices the positions that predict the symbols it
+        // owns and counts every symbol but its last: the next window starts one symbol back, prices that position with the
+        // state as it stands, and counts it. One price and one count per position, in the order the single call had them.
         for order in 0..=orders {
-            counts[order].bump(context[order]);
-            counts[order].bump_cell(context[order], context[order] ^ ((stream[at] as u64 + 1).wrapping_mul(COUNT_GOLD)));
+            if bump_last || at + 1 < n {
+                counts[order].bump(context[order]);
+                counts[order].bump_cell(context[order], context[order] ^ ((stream[at] as u64 + 1).wrapping_mul(COUNT_GOLD)));
+            }
             if forget_on {
                 forget[order].bump(context[order], at);
                 forget[order].bump(context[order] ^ ((stream[at] as u64 + 1).wrapping_mul(COUNT_GOLD)), at);
@@ -2478,6 +2491,7 @@ fn count_logprobs(stream: &[usize], orders: usize, alphabet: usize, mix: &Mix, l
     let entries: usize = held.iter().sum();
     let per_entry = (alphabet as f64).log2().ceil() as usize + (n.max(2) as f64).log2().ceil() as usize;
     let info_bits = entries * per_entry;
+    if report {
     println!(
         "COUNT|orders {orders}|slots 2^{}|occupied {}|sparse bytes {sparse}|reserved bytes {}|bits per position {:.4}|entries {entries}|bits per entry {per_entry}|info {info_bits} bits|info bytes {}|sparse over info {:.2}|measured",
         mix.slots_log,
@@ -2620,6 +2634,7 @@ fn count_logprobs(stream: &[usize], orders: usize, alphabet: usize, mix: &Mix, l
             shares.join(","),
             n - 1
         );
+    }
     }
     bits / n.max(1) as f64
 }
@@ -3297,15 +3312,36 @@ where
         return;
     }
     let overlap = span().max(number("ORDERS") + 1);
+    // **The mixture carries from one window to the next.** The tables are built as the walk goes - a position is priced
+    // from the counts before it and bumped after - so a window that built its own table would price its first positions
+    // against nothing. The state below is the one the single call would have had at that point in the stream, and the
+    // reporting stays on the single call: a window's COUNT line is a slice of a table, not the table.
+    let orders = number("ORDERS").max(1);
+    let mix = mix_from_env();
+    let mixing = real("MIX") != 0.0 || number("CURVE") > 0;
+    let mut state = MixState {
+        counts: (0..=orders).map(|_| CountTable::new(1usize << mix.slots_log, number("ESCAPE") > 0)).collect(),
+        weights: vec![1.0f64; orders + 1],
+        hist: Vec::with_capacity(orders),
+        context: vec![0u64; orders + 1],
+    };
     let mut at = 0usize;
     let mut base = 0usize;
     while at < words.len() {
         let from = at.saturating_sub(overlap);
         let end = (at + chunk).min(words.len());
         let slice = &words[from..end];
-        let (logits, _) = forward(w, slice, d, alphabet, max_len);
+        let (mut logits, _) = forward_mixed(w, slice, d, alphabet, max_len, false);
         let flat: Vec<usize> = slice.iter().flat_map(|word| word.symbols.iter().cloned()).collect();
         let skip: usize = slice[..at - from].iter().map(|word| word.symbols.len()).sum();
+        if mixing {
+            // The mixture walks the symbols this window owns, from the one the overlap ends on: that position is priced
+            // here and not counted again, and every symbol after it is new.
+            let start = skip.saturating_sub(1);
+            let mut rows: Vec<Vec<f64>> = logits.drain(start..).collect();
+            count_logprobs(&flat[start..], orders, alphabet, &mix, &mut rows, &mut state, false, false);
+            logits.extend(rows);
+        }
         f(&logits, &flat, skip, base);
         base += flat.len();
         at = end;
