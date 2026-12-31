@@ -80,6 +80,63 @@ jobs:
           fi
           RANGE="$BASE..$TIP" cargo run --locked --bin commits
 
+      # **The file this step exists because of.** `/etc/gitconfig` in this image is root-owned, dated 23 December, and
+      # declares `Instinct Agent <agent@instinct.com>` as the default user - so any clone whose owner has no
+      # `~/.gitconfig` commits under a name that is not the account. Four commits on this history were written that way
+      # before anyone looked, and the first of them was found by reading the log, not by a check. A sandbox has no root
+      # and cannot edit that file, so the two defences are the global config each agent sets in its own home and this
+      # step, which is the one that does not depend on anyone remembering. The `safe.directory` line beside it is the
+      # image's own, and the LFS block above it is not ours either.
+      #
+      # **The three addresses that are the account, and the rule for a fourth.** `ahmedabdulrasul777@gmail.com` is the
+      # verified mailbox; `54547158+AhmedMesem@users.noreply.github.com` and `ahmedmesem@users.noreply.github.com` are
+      # the two noreply forms GitHub gave this account, and both link to it. Any other address is red - not a warning
+      # and not a judgement call. Adding a fourth is a change to this line and nothing else, and the banned list below
+      # is what makes that change deliberate rather than a reading of the last commit that carried a wrong one.
+      #
+      # **Who wrote the commit, checked before it can merge.** Two rewrites of this history were spent on an author of
+      # `agent@instinct.local`, and a rewrite is the treatment of that, not the prevention: the next commit carries the
+      # same author unless something refuses it. The account has two addresses - the verified mailbox, and the noreply
+      # address GitHub gives a private one - and a merge commit GitHub writes carries `noreply@github.com` as its
+      # committer, so the rule names those three and refuses everything else. It sits beside the protocol and runs
+      # before anything is compiled, because both are facts about the commits and not about the code they carry.
+      - name: the identity the commits carry
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          TIP: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          if [ -z "$BASE" ] || [ "$BASE" = "0000000000000000000000000000000000000000" ]; then
+            echo "no base commit to compare against, so there is no range to check"
+            exit 0
+          fi
+          # **The addresses this repository has already been wrong about.** They are refused before the account list is
+          # read, so adding one to that list by mistake does not let it back in: `agent@instinct.local` was authored on
+          # four commits and `agent@instinct.com` is the image's own default, and `ahmed@mesem.dev` was invented by an
+          # agent on 31 December - eleven commits, no verification, no user behind it.
+          banned='^(agent@instinct\.(local|com)|ahmed@mesem\.dev|a@b)$'
+          account='^(ahmedabdulrasul777@gmail\.com|54547158\+AhmedMesem@users\.noreply\.github\.com|ahmedmesem@users\.noreply\.github\.com)$'
+          bad=0
+          commits=0
+          while IFS=$'\t' read -r sha author committer; do
+            [ -n "$sha" ] || continue
+            commits=$((commits + 1))
+            if printf '%s' "$author" | grep -Eq "$banned" || printf '%s' "$committer" | grep -Eq "$banned"; then
+              echo "::error::$sha carries a banned identity: $author / $committer"
+              bad=$((bad + 1))
+              continue
+            fi
+            if ! printf '%s' "$author" | grep -Eq "$account"; then
+              echo "::error::$sha is authored by $author, which is not the account"
+              bad=$((bad + 1))
+            fi
+            if ! printf '%s' "$committer" | grep -Eq "$account" && [ "$committer" != "noreply@github.com" ]; then
+              echo "::error::$sha is committed by $committer, which is not the account"
+              bad=$((bad + 1))
+            fi
+          done < <(git log --format='%H%x09%ae%x09%ce' "$BASE..$TIP")
+          echo "identity|$BASE..$TIP|$commits commits|$bad not the account"
+          [ "$bad" -eq 0 ]
+
       - name: a fresh clone builds every target
         run: cargo build --all-targets --locked
 
