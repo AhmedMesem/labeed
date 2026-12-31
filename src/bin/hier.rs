@@ -62,7 +62,7 @@ macro_rules! knobs {
 
 knobs! {
     "CHARMASK" => "0", "CORPUS" => "", "CUT" => "", "D" => "16", "EVAL" => "", "EVAL_AT" => "",
-    "FOLD" => "0", "PLACEOFF" => "0", "CODEPLACE" => "0", "CODE5" => "0", "EVAL_CHARS" => "20000", "EVAL_OUT" => "", "FF" => "128", "FFSTAT" => "0", "GRADCHECK" => "", "GROUND_D" => "20", "INPUT" => "", "LAMBDA" => "0.0", "CYCLE" => "0", "CYCLE_STARTS" => "1000", "CYCLE_SEED" => "0",
+    "FOLD" => "0", "PLACEOFF" => "0", "CODEPLACE" => "0", "CODE5" => "0", "EVAL_CHARS" => "20000", "EVAL_OUT" => "", "FF" => "128", "FFSTAT" => "0", "GRADCHECK" => "", "GROUND_D" => "20", "INPUT" => "", "LAMBDA" => "0.0", "K" => "1", "CYCLE" => "0", "CYCLE_STARTS" => "1000", "CYCLE_SEED" => "0",
     // **The key layer.** `KEYS_FILE` is where the store lives, `KEYS_SAVE` writes it back, and `KEYS_CAP` is the share of
     // the model's store the keys are allowed - a declared number, printed with `cap declared not measured` beside it.
     "KEYS_FILE" => "keys.bin", "KEYS_SAVE" => "0", "KEYS_CAP" => "5.0", "KEYS_MAX" => "0", "LOAD" => "",
@@ -1546,8 +1546,18 @@ fn forward_mixed(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len
     // α=0.1 and 34.6286 at α=0.001, while λ keeps the state bounded and still gives `dh'/dh = λ`. The sum over `k` is taken
     // in `k` order, one position at a time: it is the price's own sum and `matvec` would round it differently.
     let lambda = real("LAMBDA");
+    // **`K` rounds of the same channel, and every round reads the state the last one wrote.** Nothing here is a
+    // parameter, so `L` is the same to the bit at every `K` and each bit `H` moves is a bit `J` moves. `K = 1` is the
+    // walk as it was. The loop is the price's walk and not the trainer's: the gradient is one round, so a training run
+    // with `K > 1` is refused rather than priced by a derivative of a different function.
+    let rounds = number("K").max(1);
+    if number("STEPS") > 0 && rounds > 1 {
+        eprintln!("K|{rounds}|more than one round is the price's walk and the walk's gradient is one round|refused");
+        std::process::exit(2);
+    }
     if lambda > 0.0 {
         let gain = 1.0 - lambda;
+        for round in 0..rounds {
         let mut carry = vec![0.0f64; d];
         // **The state the channel carries, and what it is carried from.** `LAMBDAWORD=0` reads the character's own row and
         // moves at every position; `LAMBDAWORD=1` moves once a word, from the state that word ended on, so the carry is a
@@ -1568,19 +1578,20 @@ fn forward_mixed(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len
                 // undo; scaled to unit length it is a direction, and the channel's own weights say how far to go.
                 if number("LAMBDANORM") > 0 {
                     let norm = word_state.iter().map(|v| v * v).sum::<f64>().sqrt().max(1e-9);
-                    for c in 0..d {
-                        word_state[c] /= norm;
+                    for value in word_state.iter_mut() {
+                        *value /= norm;
                     }
                 }
                 for a in 0..d {
                     let mut moved = 0.0;
                     for k in 0..d {
-                        let source = if per_word { word_state[k] } else { rows_flat[i][k] };
+                        let source = if round > 0 || per_word { word_state[k] } else { rows_flat[i][k] };
                         moved += w.chan[a * d + k] * source;
                     }
                     carry[a] = lambda * carry[a] + gain * moved;
                 }
             }
+        }
         }
     }
     // **The head over the whole slice in one product.** Every position's state against the head, in one call with as many
@@ -6722,7 +6733,7 @@ fn main() {
     let v_bytes = full_store.div_ceil(8);
     let store_term = 8.0 * v_bytes as f64;
     let loss_line = format!(
-        "LOSS|H {h_text}|N {counted}|k {live}|k active {active}|cells {cells_bits} bits naive|packed {packed_values} bytes values {packed_scales} bytes scales|loose {} cells {} bits|{cell_bits}k {}|{cell_bits}k active {}|L {:.1} bits|L active {:.1} bits|L packed {:.1} bits|L per position {:.6}|L active per position {:.6}|mode SPACEWORD={} ESCAPE={}|LAMORDERS {}|commit {}|measured",
+        "LOSS|H {h_text}|N {counted}|k {live}|k active {active}|cells {cells_bits} bits naive|packed {packed_values} bytes values {packed_scales} bytes scales|loose {} cells {} bits|{cell_bits}k {}|{cell_bits}k active {}|L {:.1} bits|L active {:.1} bits|L packed {:.1} bits|L per position {:.6}|L active per position {:.6}|mode SPACEWORD={} ESCAPE={} K {}|LAMORDERS {}|commit {}|measured",
         loose_cells,
         loose_cells * 8,
         cells_bits,
@@ -6739,6 +6750,7 @@ fn main() {
         mean + store_term * active as f64 / live.max(1) as f64 / counted.max(1) as f64,
         if std::env::var("SPACEWORD").map(|value| value != "0").unwrap_or(true) { "1" } else { "0" },
         number("ESCAPE"),
+        number("K").max(1),
         // **A key that moves a number says so on the line the number is on.** Unset is not blank: it prints the scales
         // the chain actually ran with, so a reader can tell an untrained chain from a chain whose scales are all one.
         {
