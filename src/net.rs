@@ -16,7 +16,7 @@ pub const STEPS: usize = 6;
 
 /// The hidden units. **Two**, because the weights are paid for at eight bits a byte and a model that costs more than the
 /// problems it answers is a model that loses on `J` however well it answers them.
-pub const HIDDEN: usize = 8;
+pub const HIDDEN: usize = 2;
 
 /// **How many bits a weight costs.** Eight: one byte each, which is what the model is paid for, and not the eight bytes a
 /// float would cost. The file holds one byte per weight and the run reads exactly what it wrote.
