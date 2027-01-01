@@ -67,7 +67,7 @@ rate     price    range    J        against the 8-bit Markov's J of 3.6458   aga
 range across seeds (`0.0381`), so neither rate is a bottom and the two are one level. The same sweep on the source has
 not reached that plateau at `0.00125`: there the model's `J` is `3.3191` against the 8-bit Markov's `4.0898` and the
 16-bit one's `3.5895`, so it is ahead of the opponent on `J` while the price itself is still falling with the rate.
-Both corpora are in the section below.
+Both corpora are named above.
 
 So the rate the code shipped with is ten to forty times the plateau on the book, and on the tree the difference between `0.05` and
 `0.01` was `1.66` bits a pixel (`4.8319` against `3.1665`). Every number in this file measured at `0.05` is a number
@@ -135,7 +135,8 @@ units   price at six epochs   price at three epochs   range at three
 32      3.0971                3.1042                  0.0042
 ```
 
-Every difference is inside the range across seeds, so the epoch count is not a variable in this range: a sweep buys
-more points by spending its time on units rather than on epochs. The per-doubling fall in price at three epochs goes
-`-0.1017` then `-0.0761` while the bytes cost `0.0062` then `0.0124`, so `32` is still buying `0.0637` of `J` for its
-doubling and nothing measured here has bent.
+Two of the three differences are inside the range across seeds; the third, `0.0071` at `32` units against a range of
+`0.0042`, is a tenth of the `0.0761` the doubling from `16` to `32` buys. So the epoch count is not a variable in this
+range: a sweep buys more points by spending its time on units rather than on epochs. The per-doubling fall in price at
+three epochs goes `-0.1017` then `-0.0761` while the bytes cost `0.0062` then `0.0124`, so `32` is still buying
+`0.0637` of `J` for its doubling and nothing measured here has bent.
