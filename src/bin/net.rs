@@ -31,10 +31,11 @@ fn solve(
     tries: usize,
     seed: u64,
     rate: f64,
-) -> (Option<Vec<Action>>, usize, f64) {
+) -> (Option<Vec<Action>>, usize, f64, usize) {
     let mut best: Option<Vec<Action>> = None;
     let mut work = 0usize;
     let mut moved = 0.0;
+    let mut raised = 0usize;
     for attempt in 0..tries {
         let mut model = net.clone();
         if attempt > 0 {
@@ -43,6 +44,7 @@ fn solve(
         // **Every one-move chain is tried before the model's opinion is followed**: a single action either lands on the
         // output or it does not, and asking the model first throws away the answer when the model is wrong about it. The
         // actions are counted like every other action the search spends.
+        let mut reached: Option<Vec<Action>> = None;
         for var in 0..VARS {
             for up in [true, false] {
                 for times in 1..=REPEATS as i64 {
@@ -52,14 +54,14 @@ fn solve(
                         let chain = vec![action];
                         let cheaper = best.as_ref().map(|held| cost(&chain) < cost(held)).unwrap_or(true);
                         if cheaper {
-                            best = Some(chain);
+                            best = Some(chain.clone());
+                        }
+                        if reached.is_none() {
+                            reached = Some(chain);
                         }
                     }
                 }
             }
-        }
-        if best.is_some() {
-            break;
         }
         // **A few chains at a time and not one**: the model's top actions at each step are followed in parallel, so the
         // search is the model's opinion widened and not a single guess.
@@ -91,6 +93,9 @@ fn solve(
                         if cheaper {
                             best = Some(grown.clone());
                         }
+                        if reached.is_none() {
+                            reached = Some(grown.clone());
+                        }
                     }
                     next_open.push((grown, next));
                 }
@@ -102,23 +107,30 @@ fn solve(
             if best.is_some() {
                 break;
             }
-            // **The local signal**: a move is learned from by whether the chain it is part of reached. The attempt's chains
-            // are walked at the end of the step, and the actions of the ones that reached are raised while the actions of
-            // the ones that did not are lowered. Nothing here reads the output at the moment of the move.
-            let reached = open.iter().any(|(_, state)| *state == *output);
-            for (chain, _) in &open {
-                let mut walk = *input;
-                for (step, action) in chain.iter().enumerate() {
-                    let sign = if reached { 1.0 } else { -1.0 };
-                    moved += net.learn(&walk, step, action, rate * sign);
-                    walk = run(&[*action], &walk);
-                }
-            }
+
         }
-        // What the attempts learned goes back into the model the next attempt starts from.
-        *net = model;
+        // **The credit is on the chain and not on the distance.** The attempt is over, the chain is whole, and only then
+        // does the model hear about it: a chain that reached has every one of its moves raised once by a fixed amount, and
+        // a chain that did not reach leaves the weights exactly as they were. Nothing reads the output while a move is
+        // being chosen - the answer is looked at once, at the end, to say whether the chain arrived.
+        if let Some(chain) = &reached {
+            let mut walk = *input;
+            for (step, action) in chain.iter().enumerate() {
+                moved += model.learn(&walk, step, action, rate);
+                raised += 1;
+                walk = run(&[*action], &walk);
+            }
+            // **Only a chain that reached is carried forward.** An attempt that did not reach leaves the model exactly as
+            // it found it: the noise it tried is thrown away with the chain it built.
+            *net = model;
+        }
+        // An attempt that reached ends the search for this problem: the answer is in hand and the actions that would find
+        // it again are actions nobody needs to spend.
+        if best.is_some() {
+            break;
+        }
     }
-    (best, work, moved)
+    (best, work, moved, raised)
 }
 
 /// **Whether a chain of one or two moves exists at all**, by trying every one of them. This is the question a problem
@@ -223,11 +235,11 @@ fn set(count: usize) -> (Vec<Problem>, Vec<Problem>) {
 /// The line a solved problem prints: its steps and variables, the three terms of `J-PROBLEM`, the weights' size, and the
 /// ratio between what the model costs and what the answer costs - because a `J` the model's size owns is a `J` that says
 /// nothing about the answer.
-fn line(tag: &str, name: &str, chain: &[Action], work: usize, net: &Net, sha: &str) -> f64 {
+fn line(tag: &str, name: &str, chain: &[Action], work: usize, raised: usize, net: &Net, sha: &str) -> f64 {
     let (steps, vars) = cost(chain);
     let (price, weights, selection, j) = judge(steps, vars, net.bytes() * 8, work);
     println!(
-        "{tag}|{name}|{steps} steps|{vars} vars|{}|actions {work}|width {BEAM}|params {params}|V {bytes} bytes|8V {bits} bits|at limit {limit}|min {low:.3}|max {high:.3}|price {price:.4}|8V {weights:.4}|log2M {selection:.4}|J-PROBLEM {j:.4}|8V/price {ratio:.1}x|sha {sha}|measured",
+        "{tag}|{name}|{steps} steps|{vars} vars|{}|actions {work}|raised {raised} moves|width {BEAM}|params {params}|V {bytes} bytes|8V {bits} bits|at limit {limit}|min {low:.3}|max {high:.3}|price {price:.4}|8V {weights:.4}|log2M {selection:.4}|J-PROBLEM {j:.4}|8V/price {ratio:.1}x|sha {sha}|measured",
         describe(chain),
         params = net.params(),
         bytes = net.bytes(),
@@ -287,10 +299,10 @@ fn main() -> ExitCode {
     let mut prices: Vec<f64> = Vec::new();
     let mut selections: Vec<f64> = Vec::new();
     for (index, problem) in train.iter().enumerate() {
-        let (found, work, moved) = solve(&mut net, &problem.input, &problem.output, tries, seed, rate);
+        let (found, work, moved, raised) = solve(&mut net, &problem.input, &problem.output, tries, seed, rate);
         match &found {
             Some(chain) => {
-                let j = line("RUN", problem.name, chain, work, &net, sha);
+                let j = line("RUN", problem.name, chain, work, raised, &net, sha);
                 per_problem.push(j);
                 let (steps, vars) = cost(chain);
                 let (price, _, selection, _) = judge(steps, vars, net.bytes() * 8, work);
@@ -315,7 +327,7 @@ fn main() -> ExitCode {
             None => {
                 let short = short_chain(&problem.input, &problem.output);
                 println!(
-                    "RUN|{}|NOTFOUND|actions {work}|short chain {}|weights moved {moved:.4}|sha {sha}|measured",
+                    "RUN|{}|NOTFOUND|actions {work}|raised {raised} moves|short chain {}|weights moved {moved:.4}|sha {sha}|measured",
                     problem.name,
                     match &short {
                         Some(chain) => format!("{} steps", chain.len()),
@@ -399,8 +411,8 @@ fn main() -> ExitCode {
     let (mut wins, mut ties, mut losses) = (0usize, 0usize, 0usize);
     let (mut learned_failed, mut plain_failed) = (0usize, 0usize);
     for problem in &held {
-        let (learned, learned_work, _) = solve(&mut net.clone(), &problem.input, &problem.output, tries, seed, 0.0);
-        let (plain, plain_work, _) = solve(&mut fresh, &problem.input, &problem.output, tries, seed, 0.0);
+        let (learned, learned_work, _, _) = solve(&mut net.clone(), &problem.input, &problem.output, tries, seed, 0.0);
+        let (plain, plain_work, _, _) = solve(&mut fresh, &problem.input, &problem.output, tries, seed, 0.0);
         let one = match &learned {
             Some(chain) => {
                 let (steps, vars) = cost(chain);
@@ -489,6 +501,24 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_problem_that_does_not_reach_does_not_raise_a_weight() {
+        let mut net = Net::new(0x5eed);
+        let before = net.w2.clone();
+        // Nothing can reach this: the output is a hundred away and the longest chain is six moves of three.
+        let (found, _, moved, raised) = solve(&mut net, &[2, 3, 0, 0], &[102, 3, 0, 0], 20, 0x5eed, 1.0);
+        assert!(found.is_none(), "no chain reaches it");
+        assert_eq!(raised, 0, "and no move was raised for it");
+        assert_eq!(moved, 0.0, "so the weights did not move");
+        assert_eq!(net.w2, before, "a problem that did not reach leaves the weights as they were");
+        // The distortion: a problem that does reach raises every move of the chain that reached.
+        let (found, _, moved, raised) = solve(&mut net, &[2, 3, 0, 0], &[5, 3, 0, 0], 20, 0x5eed, 1.0);
+        assert!(found.is_some(), "this one is one move away");
+        assert!(raised > 0, "a chain that reached raises its moves");
+        assert!(moved > 0.0, "and the weights moved");
+        assert_ne!(net.w2, before, "which is what learning is here");
+    }
 
     #[test]
     fn the_held_out_problems_are_not_in_the_set() {
