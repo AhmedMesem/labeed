@@ -99,6 +99,7 @@ pub mod compute;
 
 /// **The run's readers of the environment**, one copy for every binary that reads a knob.
 pub mod knobs;
+pub mod world;
 
 /// **The floor a difference is read against, by the kind of arm that made it.** One number for every arm is how a spread
 /// measured on a structural change came to be quoted for a change that does not touch the shape: the two are not the same

@@ -14,7 +14,7 @@ use std::path::Path;
 /// picked has nothing to measure, and a `const ASSUMED` that nothing reads is a list the compiler warns about; so the
 /// label is written here, once, with the file and the name. A constant added anywhere in the tree and named neither in
 /// its file's lists nor here fails the test below.
-const REGISTRY: [&str; 25] = [
+const REGISTRY: [&str; 45] = [
     "src/bin/commits/main.rs::LABELS",
     // The build's own identity: the commit, the time and the dirty flag that `build.rs` bakes in. A format, and not a
     // number a run picked.
@@ -54,6 +54,34 @@ const REGISTRY: [&str; 25] = [
     // the shape of the entry and not a number a run picked - the run that would pick it is a measurement of the store's
     // real size, and the line prints the cost it is charged at so the shape is never read as a measurement.
     "src/bin/hier.rs::KEY_BITS",
+    // **The worlds and moves that came in from the bench.** Their constants are the design of a world and the shape of a
+    // search, not quantities a run picked: the bands, the days, the years, the step, the tilt, the two time constants and
+    // the noise are the planet's specification; the powers and the shifts are the grids the extractor may draw from; the
+    // buckets, the range, the step and the time constant are the shape the attention line was run at; `WIDEN` is how far a
+    // node may open before it goes deeper; `FLOOR` keeps a division away from zero. `PROGRAM_BITS` and `ROUTINE_BITS` are
+    // measured byte counts and are named in `kepler.rs`'s own `CLAIMS`, where the measurement that produced them is
+    // written beside them.
+    "src/bin/attention.rs::BUCKETS",
+    "src/bin/attention.rs::RANGE",
+    "src/bin/attention.rs::STEP",
+    "src/bin/attention.rs::TAU",
+    "src/bin/extract.rs::POWERS",
+    "src/bin/extract.rs::SHIFTS",
+    "src/bin/mcts.rs::WIDEN",
+    "src/bin/planet.rs::DAYS",
+    "src/bin/planet.rs::L",
+    "src/bin/planet.rs::SIGMA",
+    "src/bin/planet.rs::STEP",
+    "src/bin/planet.rs::TAU_LAND",
+    "src/bin/planet.rs::TAU_SEA",
+    "src/bin/planet.rs::TILT",
+    "src/bin/planet.rs::YEAR",
+    "src/bin/planet.rs::YEARS",
+    "src/bin/shapes.rs::FLOOR",
+    // The planets' and the moons' names: a label the lines print, not a quantity a run picked.
+    "src/bin/extract.rs::NAMES",
+    "src/bin/kepler.rs::NAMES",
+    "src/bin/kepler.rs::MNAMES",
 ];
 
 /// The names in a `const NAME: [&str; N] = [ ... ];` array of strings, or the empty set when the file has none.
