@@ -177,7 +177,7 @@ fn main() -> ExitCode {
                 let mut trial = model.clone();
                 trial.factors.push(Factor::Power { column, power });
                 let price = trial.bits(&columns, &y, t_step, 1);
-                if round == 1 && std::env::var("CAND").is_ok() {
+                if round == 1 && std::env::var("CAND").map(|value| value != "0").unwrap_or(false) {
                     let c = trial.constant(&columns, &y);
                     println!("CAND|{} ^{power}|constant {c:.6}|bits {price:.1}|worst {:.1}|measured", names[column], trial.worst(&columns, &y));
                 }
