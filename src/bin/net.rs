@@ -4,10 +4,10 @@
 //! chain is built from what it says, and the chain is run. What is printed is the chain, its steps and variables, and how
 //! many actions were actually tried - before learning and after it, on the same model.
 
-use labeed::net::{Action, Net, STEPS, VARS, cost, cumulative, judge, run};
+use labeed::net::{Action, Net, REPEATS, STEPS, VARS, cost, cumulative, judge, run};
 
 /// How many actions the search follows at each step, and how many chains it keeps open.
-const BEAM: usize = 4;
+const BEAM: usize = 8;
 use std::process::ExitCode;
 
 /// How far a state is from the output: the sum of the distances, which is the signal every move is judged by.
@@ -40,6 +40,27 @@ fn solve(
         if attempt > 0 {
             model.perturb(0.5 / ((attempt + 1) as f64).sqrt(), seed.wrapping_add(attempt as u64));
         }
+        // **Every one-move chain is tried before the model's opinion is followed**: a single action either lands on the
+        // output or it does not, and asking the model first throws away the answer when the model is wrong about it. The
+        // actions are counted like every other action the search spends.
+        for var in 0..VARS {
+            for up in [true, false] {
+                for times in 1..=REPEATS as i64 {
+                    let action = Action::new(var, up, times);
+                    work += 1;
+                    if run(&[action], input) == *output {
+                        let chain = vec![action];
+                        let cheaper = best.as_ref().map(|held| cost(&chain) < cost(held)).unwrap_or(true);
+                        if cheaper {
+                            best = Some(chain);
+                        }
+                    }
+                }
+            }
+        }
+        if best.is_some() {
+            break;
+        }
         // **A few chains at a time and not one**: the model's top actions at each step are followed in parallel, so the
         // search is the model's opinion widened and not a single guess.
         let mut open: Vec<(Vec<Action>, [i64; VARS])> = vec![(Vec::new(), *input)];
@@ -51,7 +72,9 @@ fn solve(
                 let ranked = model.ranked(state, step);
                 let mut chosen: Vec<Action> = Vec::new();
                 for var in 0..VARS {
-                    if let Some(action) = ranked.iter().find(|action| action.var == var) {
+                    // **Two per variable and not one**: the model's best and its second best, so a chain that needs a
+                    // second move on the same variable is not starved by a model that is sure about its first.
+                    for action in ranked.iter().filter(|action| action.var == var).take(2) {
                         chosen.push(*action);
                     }
                 }
@@ -93,6 +116,33 @@ fn solve(
         *net = model;
     }
     (best, work, moved)
+}
+
+/// **Whether a chain of one or two moves exists at all**, by trying every one of them. This is the question a problem
+/// with no answer has to be asked: the search missing a chain and the actions being unable to say it are two different
+/// failures, and a count of each is what says which one is in the way.
+fn short_chain(input: &[i64; VARS], output: &[i64; VARS]) -> Option<Vec<Action>> {
+    let mut all = Vec::new();
+    for var in 0..VARS {
+        for up in [true, false] {
+            for times in 1..=REPEATS as i64 {
+                all.push(Action::new(var, up, times));
+            }
+        }
+    }
+    for one in &all {
+        if run(&[*one], input) == *output {
+            return Some(vec![*one]);
+        }
+    }
+    for one in &all {
+        for two in &all {
+            if run(&[*one, *two], input) == *output {
+                return Some(vec![*one, *two]);
+            }
+        }
+    }
+    None
 }
 
 fn describe(chain: &[Action]) -> String {
@@ -221,6 +271,8 @@ fn main() -> ExitCode {
     let mut sum_selection = 0.0f64;
     let mut solved = 0usize;
     let mut per_problem: Vec<f64> = Vec::new();
+    let mut missed: Vec<usize> = Vec::new();
+    let mut unexpressible = 0usize;
     let mut prices: Vec<f64> = Vec::new();
     let mut selections: Vec<f64> = Vec::new();
     for (index, problem) in train.iter().enumerate() {
@@ -249,13 +301,37 @@ fn main() -> ExitCode {
                     ratio = weights / sum_price.max(1.0)
                 );
             }
-            None => println!("RUN|{}|NOTFOUND|actions {work}|weights moved {moved:.4}|sha {sha}|measured", problem.name),
+            None => {
+                let short = short_chain(&problem.input, &problem.output);
+                println!(
+                    "RUN|{}|NOTFOUND|actions {work}|short chain {}|weights moved {moved:.4}|sha {sha}|measured",
+                    problem.name,
+                    match &short {
+                        Some(chain) => format!("{} steps", chain.len()),
+                        None => String::from("none in two"),
+                    }
+                );
+                match short {
+                    Some(chain) => missed.push(chain.len()),
+                    None => unexpressible += 1,
+                }
+            }
         }
         if index % 50 == 0 || index + 1 == train.len() {
             println!("CURVE|{}|steps {}|V {} bytes|weights moved {moved:.4}|sha {sha}|measured", problem.name, found.as_ref().map(|chain| cost(chain).0).map(|value| value.to_string()).unwrap_or_else(|| String::from("none")), net.bytes());
         }
     }
     println!("CURVE-END|first {first_steps} steps|last {last_steps} steps|lower {}|sha {sha}|measured", last_steps < first_steps);
+    // **Why a problem has no answer**: the search missed a chain that is there, or the actions cannot say it at all.
+    if !missed.is_empty() || unexpressible > 0 {
+        println!(
+            "UNSOLVED|{} problems|chain of one or two exists {}|no chain in two {unexpressible}|one step {}|two steps {}|sha {sha}|measured",
+            missed.len() + unexpressible,
+            missed.len(),
+            missed.iter().filter(|steps| **steps == 1).count(),
+            missed.iter().filter(|steps| **steps == 2).count()
+        );
+    }
     // **The set's own J**, with the weights counted once for all of it, beside what it would be if every problem carried
     // the model.
     let (_, weights, _, _) = judge(0, 0, net.bits(), 1);
