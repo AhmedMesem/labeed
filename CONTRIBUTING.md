@@ -19,7 +19,7 @@ to the model:
 tree   held out 3.1665 bits a pixel over three seeds (3.3469 / 3.0558 / 3.0967, range 0.2911), V 512,
        against the blind arm's 4.7456; the mix on the test rows +1.4013 / +1.6158 / +1.5942
 cats   mask IoU 0.5418, middle square 0.5905, all pixels 0.4784, V 496, work 912
-line   the model loses to a first-order Markov on every run: 3.0625 against 3.4560 is -0.58 bits a cell
+line   the model loses to a first-order Markov on every run: 2.8736 against 3.4560 is -0.5824 bits a cell
 ```
 
 ## Numbers

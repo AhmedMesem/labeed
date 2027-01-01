@@ -1638,9 +1638,9 @@ impl PyramidNet {
 /// shared across every position cannot tell the middle of a picture from its corner and answers with the average of both.
 pub const POSITION: usize = 2;
 
-/// **The numbers a painter's filter holds**: a cube of a point's bits and where the point is.
-/// **What a filter holds when it reads this many axes**: `PATCH` cells an axis, each cell its own bits and one place
-/// number an axis. Two axes is the seventy-two numbers an image filter has always had; one axis is twenty-one.
+/// **What a filter holds when it reads this many axes**: `PATCH` cells an axis, each cell its own bits. The place of a
+/// cell is not one of them: it was read here as a number an axis and it never moved a held-out price, so it came out and
+/// the filter is eighteen numbers on one axis and fifty-four on two.
 pub fn pfilter(axes: usize) -> usize {
     PATCH.pow(axes as u32) * PIXEL
 }
