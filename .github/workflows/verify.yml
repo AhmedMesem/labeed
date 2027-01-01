@@ -17,9 +17,12 @@ name: verify
 # about something other than the commit it names.
 #
 # Nothing here reads a corpus. `flip` does - it reads `CORPUS`, and a text is not in
-# this repository and not on a runner - so no step runs it. The suite does not: no
-# test reads a file, an environment variable or a socket, so `cargo test` is the
-# whole suite and not a subset chosen to fit.
+# this repository and not on a runner - so no step runs it. The suite reads one file
+# and sets the variables of one task: `tests/line.rs` spawns the built `net` with
+# `MODE=line` on `tests/line/text.txt`, which is in the tree, and hands it `SEED`,
+# `LINE`, `UNITS`, `EPOCHS` and `RATE`. Nothing else in the suite reads a file, an
+# environment variable or a socket, so `cargo test` is the whole suite and not a
+# subset chosen to fit.
 
 # **The protection on `main`, and the one setting that is not optional.** The branch is protected: a pull request is
 # required, `build, suite, clippy` and `the identity the commits carry` must pass, the branch must be up to date, and

@@ -3893,21 +3893,24 @@ fn pyramid_run(sha: &str) -> ExitCode {
 /// copy, a held-out number far above the trained one is a model that only knows the rows it was shown.
 /// **The line task: a byte string read on one axis.** `MODE=line` runs this. The file is read as cells, a cell is one
 /// byte's top six bits - the six bits a pixel carries - and the model is taught on the first two thirds and measured on the
-/// last third, which it never sees. Nothing here is special-cased for two axes: the window is `[LINE]`, a place is one
-/// number, and the filter is `PATCH^1 * (PIXEL + 1)` = twenty-one numbers.
+/// last third. The weight between the model and the taught rates is chosen on the first half of that third and read once on
+/// the second, so the number the test cells give is the one the weight was not chosen on. Nothing here is special-cased for
+/// two axes: the window is `[LINE]`, a place is one number, and the filter is `PATCH^1 * PIXEL` = eighteen numbers.
 fn line(sha: &str) -> ExitCode {
     let path = std::path::PathBuf::from(std::env::var("TEXT").unwrap_or_else(|_| String::from("corpus.txt")));
+    // **The seed and the rate are read before anything else**, so every line this task prints can be run again: a
+    // price from here is a price from a seeded start at a rate, and a line without them is a number nobody can reproduce.
+    let seed: u64 = std::env::var("SEED").ok().and_then(|value| value.parse().ok()).unwrap_or(0x5eed);
     let Some(bytes) = std::fs::read(&path).ok() else {
-        println!("LINE|nothing to read|{}|sha {sha}|measured", path.display());
+        println!("LINE|nothing to read|{}|seed {seed}|sha {sha}|measured", path.display());
         return ExitCode::FAILURE;
     };
     let side: usize = std::env::var("LINE").ok().and_then(|value| value.parse().ok()).unwrap_or(SIDE);
     let units: usize = std::env::var("UNITS").ok().and_then(|value| value.parse().ok()).unwrap_or(8);
     let epochs: usize = std::env::var("EPOCHS").ok().and_then(|value| value.parse().ok()).unwrap_or(6);
     let rate: f64 = std::env::var("RATE").ok().and_then(|value| value.parse().ok()).unwrap_or(0.05);
-    let seed: u64 = std::env::var("SEED").ok().and_then(|value| value.parse().ok()).unwrap_or(0x5eed);
     if bytes.len() < side * 2 + PATCH {
-        println!("LINE|the file is too short for a window and a held-out part|{} bytes|sha {sha}|measured", bytes.len());
+        println!("LINE|the file is too short for a window and a held-out part|{} bytes|seed {seed}|sha {sha}|measured", bytes.len());
         return ExitCode::FAILURE;
     }
     // **A cell is a byte's top six bits**, which is the six bits a pixel has. The bottom two bits are not modelled, and
@@ -3961,7 +3964,7 @@ fn line(sha: &str) -> ExitCode {
     let mut held_at: Vec<Place> = Vec::new();
     build(split..cells.len(), &mut held, &mut held_at);
     if taught.is_empty() || held.is_empty() {
-        println!("LINE|nothing to teach or nothing to hold out|taught {}|held {}|sha {sha}|measured", taught.len(), held.len());
+        println!("LINE|nothing to teach or nothing to hold out|taught {}|held {}|seed {seed}|sha {sha}|measured", taught.len(), held.len());
         return ExitCode::FAILURE;
     }
     // **The blind arm**: the rates of the taught cells, priced on the held ones. Never the held cells' own rates, which no
@@ -4084,7 +4087,7 @@ fn line(sha: &str) -> ExitCode {
     let mut best = (f64::INFINITY, 0.0f64, 0.0f64);
     for weight in weights {
         let (price, right) = mixed(&carried, tune, tune_at, weight);
-        println!("LINE-TUNE|set {}|weight {weight:.1}|price {price:.4} bits a cell|bits right {right:.4}|sha {sha}|measured", path.display());
+        println!("LINE-TUNE|set {}|weight {weight:.1}|price {price:.4} bits a cell|bits right {right:.4}|rate {rate}|seed {seed}|sha {sha}|measured", path.display());
         if price < best.0 {
             best = (price, weight, right);
         }
@@ -4094,16 +4097,16 @@ fn line(sha: &str) -> ExitCode {
     let taken = started.elapsed().as_secs_f64();
     let bytes_of_model = carried.bytes();
     println!(
-        "LINE-SET|set {}|cells {}|a window is {side} cells on one axis|taught cells {side}..{split} ({} windows)|held cells {split}..{} ({} windows)|a cell is {PIXEL} bits, a byte's top six|sha {sha}|set",
+        "LINE-SET|set {}|cells {}|a window is {side} cells on one axis|taught cells {side}..{split} ({} windows)|held cells {split}..{} ({} windows)|a cell is {PIXEL} bits, a byte's top six|rate {rate}|seed {seed}|sha {sha}|set",
         path.display(),
         cells.len(),
         taught.len(),
         cells.len(),
         held.len()
     );
-    println!("LINE-BLIND|set {}|the rates of the taught cells ({taught_cells} of them), priced on the held {held_cells}|price {blind:.4} bits a cell|bits right {blind_right:.4}|sha {sha}|measured", path.display());
-    println!("LINE-ORACLE|set {}|the held cells' own rates, which no model can know|price {oracle:.4} bits a cell|sha {sha}|measured", path.display());
-    println!("LINE-BIGRAM|set {}|a first-order Markov over the same cells, counted on the taught and priced on the held|price {gram:.4} bits a cell|sha {sha}|measured", path.display());
+    println!("LINE-BLIND|set {}|the rates of the taught cells ({taught_cells} of them), priced on the held {held_cells}|price {blind:.4} bits a cell|bits right {blind_right:.4}|seed {seed}|sha {sha}|measured", path.display());
+    println!("LINE-ORACLE|set {}|the held cells' own rates, which no model can know|price {oracle:.4} bits a cell|seed {seed}|sha {sha}|measured", path.display());
+    println!("LINE-BIGRAM|set {}|a first-order Markov over the same cells, counted on the taught and priced on the held|price {gram:.4} bits a cell|seed {seed}|sha {sha}|measured", path.display());
     println!(
         "LINE|set {}|seed {seed}|units {units}|window {side} cells on one axis|rate {rate}|taught price {taught_price:.4} bits a cell (in-sample, not a result)|taught bits right {taught_right:.4} (in-sample)|held price {held_price:.4} bits a cell|held bits right {held_right:.4}|blind {blind:.4}|bigram {gram:.4}|better than blind on the held {:.4}|better than the bigram {:.4}|V {bytes_of_model} bytes|work {work}|seconds {taken:.1}|sha {sha}|measured",
         path.display(),
@@ -4114,14 +4117,14 @@ fn line(sha: &str) -> ExitCode {
     // the one the tuning half chose and it is not moved here.
     let (all_price, all_right) = mixed(&carried, &held, &held_at, best.1);
     println!(
-        "LINE-MIX-ALL|set {}|weight {:.1} chosen on the tuning half|price {all_price:.4} bits a cell on the whole held-out|bits right {all_right:.4}|blind {blind:.4}|Markov {gram:.4}|better than the blind {:.4}|better than the Markov {:.4}|sha {sha}|measured",
+        "LINE-MIX-ALL|set {}|weight {:.1} chosen on the tuning half|price {all_price:.4} bits a cell on the whole held-out|bits right {all_right:.4}|blind {blind:.4}|Markov {gram:.4}|better than the blind {:.4}|better than the Markov {:.4}|rate {rate}|seed {seed}|sha {sha}|measured",
         path.display(),
         best.1,
         blind - all_price,
         gram - all_price
     );
     println!(
-        "LINE-TEST|set {}|the weight the tuning half chose {:.1}|its price on the tuning half {:.4} bits a cell|test cells {test_start}..{}|price {test_price:.4} bits a cell|bits right {test_right:.4}|blind on the test cells {blind_test:.4}|better than the blind arm on the test cells {:.4}|read once, the weight not moved after|sha {sha}|measured",
+        "LINE-TEST|set {}|the weight the tuning half chose {:.1}|its price on the tuning half {:.4} bits a cell|test cells {test_start}..{}|price {test_price:.4} bits a cell|bits right {test_right:.4}|blind on the test cells {blind_test:.4}|better than the blind arm on the test cells {:.4}|read once, the weight not moved after|rate {rate}|seed {seed}|sha {sha}|measured",
         path.display(),
         best.1,
         best.0,
@@ -4338,7 +4341,7 @@ fn tree(sha: &str) -> ExitCode {
     for weight in weights {
         let (price, right) = mixed(&carried, tune, tune_places, weight);
         println!(
-            "TREE-TUNE|set oak|weight {weight:.1}|tuning rows {split}..{test_start}|price {price:.4} bits a pixel|bits right {right:.4}|the blind arm is 0 and the model is 1|sha {sha}|measured"
+            "TREE-TUNE|set oak|weight {weight:.1}|tuning rows {split}..{test_start}|price {price:.4} bits a pixel|bits right {right:.4}|the blind arm is 0 and the model is 1|rate {rate}|seed {seed}|sha {sha}|measured"
         );
         if price < best.0 {
             best = (price, weight, right);
@@ -4347,7 +4350,7 @@ fn tree(sha: &str) -> ExitCode {
     let (blind_test, blind_test_right) = price_with(&taught_rates, test_start..image.height);
     let (test_price, test_right) = mixed(&carried, test, test_places, best.1);
     println!(
-        "TREE-TEST|set oak|the weight the tuning half chose {:.1}|its price on the tuning half {:.4} bits a pixel|test rows {test_start}..{}|price {test_price:.4} bits a pixel|bits right {test_right:.4}|blind on the test rows {blind_test:.4}|bits right {blind_test_right:.4}|better than the blind arm on the test rows {:.4}|read once, the weight not moved after|sha {sha}|measured",
+        "TREE-TEST|set oak|the weight the tuning half chose {:.1}|its price on the tuning half {:.4} bits a pixel|test rows {test_start}..{}|price {test_price:.4} bits a pixel|bits right {test_right:.4}|blind on the test rows {blind_test:.4}|bits right {blind_test_right:.4}|better than the blind arm on the test rows {:.4}|read once, the weight not moved after|rate {rate}|seed {seed}|sha {sha}|measured",
         best.1,
         best.0,
         image.height,
@@ -4355,7 +4358,7 @@ fn tree(sha: &str) -> ExitCode {
     );
     let bytes = carried.bytes();
     println!(
-        "TREE-SET|set oak|image {}x{} pixels|the block is {side}x{side} up and to the left|taught rows {side}..{split} ({} windows)|held-out rows {split}..{} ({} windows)|a pixel is {PIXEL} bits|sha {sha}|set",
+        "TREE-SET|set oak|image {}x{} pixels|the block is {side}x{side} up and to the left|taught rows {side}..{split} ({} windows)|held-out rows {split}..{} ({} windows)|a pixel is {PIXEL} bits|rate {rate}|seed {seed}|sha {sha}|set",
         image.width,
         image.height,
         pairs.len(),
