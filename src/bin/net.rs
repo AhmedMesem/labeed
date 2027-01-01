@@ -1164,6 +1164,11 @@ fn main() -> ExitCode {
     // **What every state's gap was before the set, and how many lessons landed on it**, so the states the lesson improved
     // can be told from the states it broke. The rule is not changed by this: the same set, the same lessons, the same
     // numbers, and one line that splits them.
+    // **How much movement each row of the output layer receives over the whole run**, and how many lessons land on it.
+    // A row that many states share is dragged by whichever of them is taught hardest, and the total is the number that
+    // says whether the collapse is one row being pulled or every row being pulled a little.
+    let mut row_total = [0.0f64; OUT];
+    let mut row_lessons = [0usize; OUT];
     let gap_start = margins_map(&net, &train, depth);
     let contested_states = contested(&pushes_of(&net, &train, depth));
     let mut taught_states: Vec<(Vec<i64>, usize)> = Vec::new();
@@ -1325,7 +1330,18 @@ fn main() -> ExitCode {
                         let mut sum = 0.0;
                         for (step, action) in chain.iter().enumerate() {
                             let share = if total > 0.0 { weights[step] / total } else { 1.0 / chain.len() as f64 };
+                            let before_row = net.w2.clone();
                             sum += net.learn(&walk, &problem.output, step, action, rate * share);
+                            for (at, row) in net.w2.iter().enumerate() {
+                                let mut moved = 0.0;
+                                for (value, was) in row.iter().zip(before_row[at].iter()) {
+                                    moved += (value - was).abs();
+                                }
+                                if moved > 0.0 {
+                                    row_total[at] += moved;
+                                    row_lessons[at] += 1;
+                                }
+                            }
                             let key = key_of(&walk, &problem.output, step);
                             match taught_states.iter_mut().find(|(other, _)| *other == key) {
                                 Some((_, count)) => *count += 1,
@@ -1664,6 +1680,32 @@ fn main() -> ExitCode {
             })
             .collect::<Vec<String>>()
             .join("|");
+        // **The push each row takes over the run**, and the share of the whole run's movement that lands on the heaviest
+        // one. A row that carries most of it is a row being dragged by the states that share it; a run that spreads the
+        // movement evenly has no such row and the cap has nothing to bind.
+        let whole: f64 = row_total.iter().sum();
+        let mut heaviest = 0usize;
+        for row in 0..OUT {
+            if row_total[row] > row_total[heaviest] {
+                heaviest = row;
+            }
+        }
+        let per_row = (0..OUT)
+            .map(|row| {
+                format!(
+                    "{row} {:.2}/{:.2} {}",
+                    row_total[row],
+                    if whole > 0.0 { row_total[row] / whole } else { 0.0 },
+                    row_lessons[row]
+                )
+            })
+            .collect::<Vec<String>>()
+            .join("|");
+        let above_even = (0..OUT).filter(|row| row_total[*row] > whole / OUT as f64).count();
+        println!(
+            "GAP-PUSH|set {set_name}|rows {OUT}|moved/share/lessons {per_row}|heaviest row {heaviest} share {:.4}|rows above an even share {above_even}|sha {sha}|measured",
+            if whole > 0.0 { row_total[heaviest] / whole } else { 0.0 }
+        );
         println!("GAP-CONTEST|set {set_name}|{counts}|sha {sha}|measured");
         println!("GAP-ROW|set {set_name}|{OUT} rows|up/down {per_row}|contested {contested_rows}|sha {sha}|measured");
         println!(
