@@ -57,8 +57,8 @@ impl Action {
 #[derive(Clone, Debug)]
 pub struct Net {
     pub w1: Vec<[f64; IN]>,
-    pub b1: [f64; HIDDEN],
-    pub w2: Vec<[f64; HIDDEN]>,
+    pub b1: Vec<f64>,
+    pub w2: Vec<Vec<f64>>,
     pub b2: [f64; OUT],
     /// **Which numbers are still carried.** A weight that was pruned is not paid for and not written: it sits at zero
     /// and the mask says so. The model gets smaller as it learns, which is the only way a model that is worth carrying
@@ -90,13 +90,13 @@ impl Net {
             }
             w1.push(row);
         }
-        let mut b1 = [0.0; HIDDEN];
+        let mut b1 = vec![0.0; HIDDEN];
         for value in b1.iter_mut() {
             *value = next() * 0.1;
         }
         let mut w2 = Vec::with_capacity(OUT);
         for _ in 0..OUT {
-            let mut row = [0.0; HIDDEN];
+            let mut row = vec![0.0; HIDDEN];
             for value in row.iter_mut() {
                 *value = next() * 0.5;
             }
@@ -107,6 +107,7 @@ impl Net {
             *value = next() * 0.1;
         }
         let dead = vec![false; w1.len() * IN + b1.len() + w2.len() * HIDDEN + b2.len()];
+        // The mask is one entry for every number the model holds, in the order `each` reads them.
         Net { w1, b1, w2, b2, dead }
     }
 
@@ -121,9 +122,9 @@ impl Net {
     }
 
     /// The hidden layer: `tanh` of the first layer read against the features.
-    pub fn hidden(&self, state: &[i64; VARS], step: usize) -> [f64; HIDDEN] {
+    pub fn hidden(&self, state: &[i64; VARS], step: usize) -> Vec<f64> {
         let f = Net::features(state, step);
-        let mut out = [0.0; HIDDEN];
+        let mut out = vec![0.0; self.b1.len()];
         for (unit, row) in self.w1.iter().enumerate() {
             let mut sum = self.b1[unit];
             for (index, value) in f.iter().enumerate() {
@@ -262,6 +263,49 @@ impl Net {
         self.dead.len()
     }
 
+    /// How many units the hidden layer holds. It starts at `HIDDEN` and it changes: a problem the model cannot answer
+    /// adds one, and a model that cannot grow is a model that stops at the first thing it does not know.
+    pub fn units(&self) -> usize {
+        self.b1.len()
+    }
+
+    /// **Growing**: one more hidden unit, wired to every input and to every action, and the mask grows with it. The unit
+    /// is added at the end, so every number that was carried keeps its place and its byte.
+    pub fn grow(&mut self, seed: u64) -> usize {
+        let mut next = stream(seed);
+        let mut row = [0.0; IN];
+        for value in row.iter_mut() {
+            *value = next() * 0.5;
+        }
+        self.w1.push(row);
+        self.b1.push(next() * 0.1);
+        for unit in self.w2.iter_mut() {
+            unit.push(next() * 0.5);
+        }
+        // The mask is rebuilt in the order `each` reads the numbers, and the new unit is at the end of each group.
+        let mut dead = Vec::with_capacity(self.dead.len() + IN + 1 + OUT);
+        let old_units = self.units() - 1;
+        let mut at = 0usize;
+        for _ in 0..old_units {
+            dead.extend_from_slice(&self.dead[at..at + IN]);
+            at += IN;
+        }
+        dead.extend(std::iter::repeat_n(false, IN));
+        for _ in 0..old_units {
+            dead.push(self.dead[at]);
+            at += 1;
+        }
+        dead.push(false);
+        for _ in 0..OUT {
+            dead.extend_from_slice(&self.dead[at..at + old_units]);
+            at += old_units;
+            dead.push(false);
+        }
+        dead.extend_from_slice(&self.dead[at..at + OUT]);
+        self.dead = dead;
+        self.units()
+    }
+
     /// **Pruning**: a number that is nothing is not carried. It is at zero, it moves no answer, and a byte for it is a
     /// byte the answers pay for. `prune` takes the numbers that quantise to zero and drops them; what is left is what the
     /// model actually uses, and it is what the file holds.
@@ -311,7 +355,7 @@ impl Net {
     /// **What the file that holds them weighs, in bytes**: the magic, the mask, and one byte for every number still
     /// carried. `V` is this and not a part of it: a header that is not counted is a header that is not paid for.
     pub fn bytes(&self) -> usize {
-        4 + self.total().div_ceil(8) + self.bits() / 8
+        4 + 1 + self.total().div_ceil(8) + self.bits() / 8
     }
 
     /// **How far the bytes are pushed**: how many numbers sit at the limit of what a byte holds, and the smallest and
@@ -340,6 +384,7 @@ impl Net {
         use std::io::Write;
         let mut file = std::fs::File::create(path)?;
         file.write_all(MAGIC)?;
+        file.write_all(&[self.units() as u8])?;
         let mut mask = vec![0u8; self.total().div_ceil(8)];
         for (at, dead) in self.dead.iter().enumerate() {
             if *dead {
@@ -365,12 +410,13 @@ impl Net {
         if bytes.len() < 4 || &bytes[..4] != MAGIC {
             return None;
         }
-        let total = HIDDEN * IN + HIDDEN + OUT * HIDDEN + OUT;
-        let mask_bytes = bytes.get(4..4 + total.div_ceil(8))?;
+        let units = *bytes.get(4)? as usize;
+        let total = units * IN + units + OUT * units + OUT;
+        let mask_bytes = bytes.get(5..5 + total.div_ceil(8))?;
         let dead: Vec<bool> = (0..total).map(|at| (mask_bytes[at / 8] >> (at % 8)) & 1 == 1).collect();
         let live = dead.iter().filter(|dead| !**dead).count();
-        let packed = bytes.get(4 + total.div_ceil(8)..4 + total.div_ceil(8) + live * BITS / 8)?;
-        if bytes.len() != 4 + total.div_ceil(8) + live * BITS / 8 {
+        let packed = bytes.get(5 + total.div_ceil(8)..5 + total.div_ceil(8) + live * BITS / 8)?;
+        if bytes.len() != 5 + total.div_ceil(8) + live * BITS / 8 {
             return None;
         }
         let mut read = packed.iter().map(|byte| from_byte(*byte));
@@ -378,21 +424,21 @@ impl Net {
             .map(|at| if dead[at] { 0.0 } else { read.next().unwrap_or(0.0) })
             .collect();
         let mut next = values.into_iter();
-        let mut w1 = Vec::with_capacity(HIDDEN);
-        for _ in 0..HIDDEN {
+        let mut w1 = Vec::with_capacity(units);
+        for _ in 0..units {
             let mut row = [0.0; IN];
             for value in row.iter_mut() {
                 *value = next.next()?;
             }
             w1.push(row);
         }
-        let mut b1 = [0.0; HIDDEN];
+        let mut b1 = vec![0.0; units];
         for value in b1.iter_mut() {
             *value = next.next()?;
         }
         let mut w2 = Vec::with_capacity(OUT);
         for _ in 0..OUT {
-            let mut row = [0.0; HIDDEN];
+            let mut row = vec![0.0; units];
             for value in row.iter_mut() {
                 *value = next.next()?;
             }
