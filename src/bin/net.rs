@@ -1994,6 +1994,11 @@ Some(Scorer::new(seed))
     // model answers on its own are two different counts, and the nodes are a third: a line that prints one under the
     // other's name is a line that lies.
     let mut plan_nodes: Vec<usize> = Vec::new();
+    // **The two arms on the same problem**: the learned planner and the fresh comparison arm, one process, one budget.
+    // The difference is what a paired comparison reads, and its standard error is what says how small an effect this
+    // run can see at all.
+    let mut arm_learned: Vec<f64> = Vec::new();
+    let mut arm_fresh: Vec<f64> = Vec::new();
     // **The model's own count is two counts and not one.** `model_solved` is the problems the model alone reaches at the
     // state the problem is worked in, before its lesson; `model_after` is the same question asked again once the lesson
     // has been applied. Adding them gives a number that is not a number of problems - it was 305 on a set of 300 - so
@@ -2124,6 +2129,8 @@ Some(Scorer::new(seed))
                 let (fresh_chain, fresh_nodes, _fresh_ops) = fresh_run;
                 let fresh_run = (fresh_chain, fresh_nodes);
                 let fresh_j = j_of(&fresh_run.0, fresh_run.1, fresh.bytes());
+                arm_learned.push(plan_work as f64);
+                arm_fresh.push(fresh_run.1 as f64);
                 let won = run_j < fresh_j;
                 let mut h_before = f64::NAN;
                 let mut h_after = f64::NAN;
@@ -2459,6 +2466,31 @@ Some(Scorer::new(seed))
         }
         mark(4, &mut lap);
     }
+    }
+    // **How small an effect this run can see.** The two arms ran on the same problem, at the same budget, in the same
+    // process, so the number to compare is the per-problem difference and not two totals: the pairing takes out the part
+    // of the scatter the problem and the seed carry, and what is left is the spread of the difference. `2.8` is a
+    // two-sided `0.05` at `80%` power, so `readable` is the smallest difference this run could have shown.
+    if arm_learned.len() > 1 {
+        let n = arm_learned.len() as f64;
+        let mean = |values: &[f64]| values.iter().sum::<f64>() / n;
+        let spread = |values: &[f64]| {
+            let m = mean(values);
+            (values.iter().map(|value| (value - m) * (value - m)).sum::<f64>() / (n - 1.0)).sqrt()
+        };
+        let differences: Vec<f64> = arm_learned.iter().zip(arm_fresh.iter()).map(|(learned, fresh)| learned - fresh).collect();
+        let learned_mean = mean(&arm_learned);
+        let paired_se = spread(&differences) / n.sqrt();
+        let alone_se = (spread(&arm_learned).powi(2) + spread(&arm_fresh).powi(2)).sqrt() / n.sqrt();
+        let readable = if learned_mean > 0.0 { 2.8 * paired_se / learned_mean * 100.0 } else { f64::NAN };
+        let taken_out = if paired_se > 0.0 { alone_se / paired_se } else { f64::NAN };
+        println!(
+            "PAIRED|set {set_name}|problems {}|learned mean {learned_mean:.1}|fresh mean {:.1}|mean difference {:.1}|sd of the difference {:.1}|se paired {paired_se:.2}|se unpaired {alone_se:.2}|pairing takes out {taken_out:.2}x|readable at 2.8 se {readable:.2}%|sha {sha}|measured",
+            arm_learned.len(),
+            mean(&arm_fresh),
+            mean(&differences),
+            spread(&differences),
+        );
     }
     profile_line(search_ops, search_nodes, train.len());
     println!("CURVE-END|set {set_name}|first {first_steps} steps|last {last_steps} steps|lower {}|sha {sha}|measured", last_steps < first_steps);
