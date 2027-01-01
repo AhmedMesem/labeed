@@ -359,3 +359,86 @@ impl Value {
         residual
     }
 }
+/// **The scorer's own section of the weights file.** One file is the whole memory, and the model that learns the order
+/// is part of it: a lesson that is never written is a lesson the next run pays for again. The section is the magic, the
+/// three numbers of its shape, and one byte a weight on the same `GRAIN` grid the model's own weights are written on.
+const SECTION: &[u8; 4] = b"LBDS";
+
+impl Scorer {
+    /// **What the section costs on disk**: the magic, three shape bytes, and one byte a number.
+    pub fn section_bytes(&self) -> usize {
+        SECTION.len() + 3 + self.params()
+    }
+
+    /// **What it costs in bits**, which is what `8V` charges.
+    pub fn bits(&self) -> usize {
+        self.params() * BITS
+    }
+
+    /// **How big the model is**, so the same ratio the file is held to can be read on the scorer too.
+    pub fn norm(&self) -> f64 {
+        self.each().iter().map(|value| value * value).sum::<f64>().sqrt()
+    }
+
+    /// **The section as the bytes a file holds**: the shape is checked on the way back, so a section written by a build
+    /// with a different shape is refused instead of read as numbers.
+    pub fn section(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.section_bytes());
+        out.extend_from_slice(SECTION);
+        out.push(HIDDEN as u8);
+        out.push(STATE_IN as u8);
+        out.push(OUT as u8);
+        out.extend(self.each().iter().map(|value| crate::net::as_byte(*value)));
+        out
+    }
+
+    /// **The model a section holds**, or `None` when the section is missing, short, or of another shape.
+    pub fn from_section(bytes: &[u8]) -> Option<Scorer> {
+        if bytes.len() < SECTION.len() + 3 || &bytes[..SECTION.len()] != SECTION {
+            return None;
+        }
+        let shape = &bytes[SECTION.len()..SECTION.len() + 3];
+        if shape[0] as usize != HIDDEN || shape[1] as usize != STATE_IN || shape[2] as usize != OUT {
+            return None;
+        }
+        let total = HIDDEN * STATE_IN + HIDDEN + HIDDEN * OUT + OUT;
+        let packed = bytes.get(SECTION.len() + 3..SECTION.len() + 3 + total)?;
+        let mut read = packed.iter().map(|byte| crate::net::from_byte(*byte));
+        let mut w1 = Vec::with_capacity(HIDDEN);
+        for _ in 0..HIDDEN {
+            let mut row = [0.0; STATE_IN];
+            for value in row.iter_mut() {
+                *value = read.next()?;
+            }
+            w1.push(row);
+        }
+        let b1: Vec<f64> = (0..HIDDEN).map(|_| read.next().unwrap_or(0.0)).collect();
+        let mut w2 = Vec::with_capacity(HIDDEN);
+        for _ in 0..HIDDEN {
+            let mut row = [0.0; OUT];
+            for value in row.iter_mut() {
+                *value = read.next()?;
+            }
+            w2.push(row);
+        }
+        let b2: [f64; OUT] = std::array::from_fn(|_| read.next().unwrap_or(0.0));
+        Some(Scorer { w1, b1, w2, b2 })
+    }
+
+    /// **The model a file holds**, if the file carries a section: the section starts at its own magic, so the model's
+    /// numbers in front of it are skipped rather than parsed.
+    pub fn load_from(path: &std::path::Path) -> Option<Scorer> {
+        let bytes = std::fs::read(path).ok()?;
+        let at = bytes.windows(SECTION.len()).position(|window| window == SECTION)?;
+        Scorer::from_section(&bytes[at..])
+    }
+
+    /// **Writing the section after the model's own numbers**, so one file is the whole memory and not two.
+    pub fn append_to(&self, path: &std::path::Path) -> std::io::Result<usize> {
+        use std::io::Write;
+        let mut file = std::fs::OpenOptions::new().append(true).open(path)?;
+        let section = self.section();
+        file.write_all(&section)?;
+        Ok(section.len())
+    }
+}

@@ -911,6 +911,51 @@ fn contested(pushes: &[(Vec<i64>, [usize; 2], [usize; 2])]) -> Vec<(Vec<i64>, us
 
 /// **The gap a lesson is given in one state**: the score of the move that was taken less the best score among the moves
 /// that were not. Read before a lesson and after it, it says whether that lesson helped the state or hurt it.
+/// **How well a model orders the twenty-four moves on the states the lesson is given.** Three readings of the same
+/// order: the move that came first, the mean place the floor's own move sits in, and the distance between the model's
+/// whole order and the order the moves leave the state in - the pairs the model put the wrong way round, over all `276`
+/// pairs of twenty-four moves. A count of the top is one number a state and its ceiling is `24`; the distance is every
+/// pair, so an order that improves in the middle and not at the top still shows.
+fn order_report(model: &Scorer, pairs: &[([i64; VARS], [i64; VARS], usize, Action)]) -> (usize, f64, f64) {
+    let all = labeed::scorer::moves();
+    let mut top = 0usize;
+    let mut rank_sum = 0.0f64;
+    let mut tau_sum = 0.0f64;
+    for (state, output, step, action) in pairs {
+        let ranked = model.ranked(state, output, *step);
+        if ranked.first() == Some(action) {
+            top += 1;
+        }
+        if let Some(at) = ranked.iter().position(|one| one == action) {
+            rank_sum += (at + 1) as f64;
+        }
+        // **The order the moves themselves leave the state in**: how far each one takes it from the output, and the
+        // move's own place as the tie-break so the two orders are compared on the same twenty-four.
+        let mut truth: Vec<(i64, usize)> = all
+            .iter()
+            .enumerate()
+            .map(|(index, one)| (distance(&run(&[*one], state), output), index))
+            .collect();
+        truth.sort();
+        let truth_order: Vec<usize> = truth.iter().map(|(_, index)| *index).collect();
+        let model_order: Vec<usize> = ranked.iter().map(labeed::scorer::move_index).collect();
+        let mut discordant = 0usize;
+        for left in 0..model_order.len() {
+            for right in (left + 1)..model_order.len() {
+                let a = truth_order.iter().position(|one| *one == model_order[left]).unwrap_or(0);
+                let b = truth_order.iter().position(|one| *one == model_order[right]).unwrap_or(0);
+                if a > b {
+                    discordant += 1;
+                }
+            }
+        }
+        let pairs_of_moves = (model_order.len() * model_order.len().saturating_sub(1) / 2).max(1);
+        tau_sum += discordant as f64 / pairs_of_moves as f64;
+    }
+    let count = pairs.len().max(1) as f64;
+    (top, rank_sum / count, tau_sum / count)
+}
+
 fn gap_here(net: &Net, state: &[i64; VARS], output: &[i64; VARS], step: usize, action: &Action) -> f64 {
     let taken = net.score(state, output, step, action);
     let mut best = f64::NEG_INFINITY;
@@ -1489,7 +1534,8 @@ fn main() -> ExitCode {
     let path = std::path::PathBuf::from(std::env::var("WEIGHTS").unwrap_or_else(|_| String::from("memory.bin")));
     let mut net = match Net::load(&path) {
         Some(loaded) => {
-            println!("WEIGHTS|set {set_name}|loaded|{} bytes|{} bits|{path:?}|sha {sha}|measured", loaded.bytes(), loaded.bits());
+            let on_disk = std::fs::metadata(&path).map(|meta| meta.len() as usize).unwrap_or_else(|_| loaded.bytes());
+            println!("WEIGHTS|set {set_name}|loaded|{on_disk} bytes|{} bits|{path:?}|sha {sha}|measured", loaded.bits());
             loaded
         }
         None => {
@@ -1542,10 +1588,36 @@ fn main() -> ExitCode {
     // **The scorer as the ranker**: `ORDER=score` gives the search the model with no table in it, and the lesson teaches
     // that model. Nothing else changes: the same search, the same budget, the same lesson.
     let mut scorer: Option<Scorer> = if std::env::var("ORDER").map(|value| value != "net").unwrap_or(true) {
-Some(Scorer::new(seed))
+        // **The model that learns the order is in the same file as the model that answers**, so a run that learned it
+        // starts from it instead of from the seed. A file without a section is a fresh scorer and not an error: the
+        // first run of a pair writes it, the second reads it.
+        match Scorer::load_from(&path) {
+            Some(loaded) => {
+                println!(
+                    "SCORER|set {set_name}|loaded|{} bytes|{} bits|norm {:.6}|{path:?}|sha {sha}|measured",
+                    loaded.section_bytes(),
+                    loaded.bits(),
+                    loaded.norm()
+                );
+                Some(loaded)
+            }
+            None => {
+                let fresh = Scorer::new(seed);
+                println!(
+                    "SCORER|set {set_name}|fresh|{} bytes|{} bits|norm {:.6}|{path:?}|sha {sha}|measured",
+                    fresh.section_bytes(),
+                    fresh.bits(),
+                    fresh.norm()
+                );
+                Some(fresh)
+            }
+        }
     } else {
         None
     };
+    // **What the file costs beside the model's own numbers**, charged the same way and not beside it: one file, one
+    // price. A run with no scorer is charged for the model alone.
+    let scorer_bytes = scorer.as_ref().map(|model| model.section_bytes()).unwrap_or(0);
     // **The store the model writes and reads**, off unless `STORE` asks for it: the same run, with and without, is the
     // only way to say whether a block is worth its five bits.
     let mut blocks: Option<Blocks> = if std::env::var("STORE").map(|value| value != "0").unwrap_or(false) {
@@ -1573,7 +1645,12 @@ Some(Scorer::new(seed))
         }
         let steps: usize = std::env::var("STEPS").ok().and_then(|value| value.parse().ok()).unwrap_or(4000);
         let lr: f64 = std::env::var("LR").ok().and_then(|value| value.parse().ok()).unwrap_or(0.05);
+        // **What the lesson does to the order, before and after**, because a size that moved is not an order that
+        // improved: the top one is one number a state, and the whole order is every pair of moves the model put the
+        // wrong way round.
+        let (before_top, before_rank, before_tau) = order_report(model, &pairs);
         let lesson_right = model.learn_batch(&pairs, steps, lr);
+        let (after_top, after_rank, after_tau) = order_report(model, &pairs);
         let lesson_total = pairs.len();
         println!(
             "LESSON|set {set_name}|states {lesson_total}|steps {steps}|lr {lr}|from the floor|top one {lesson_right} ({:.4})|params {}|bytes {}|sha {sha}|measured",
@@ -1581,6 +1658,15 @@ Some(Scorer::new(seed))
             model.params(),
             model.bytes()
         );
+        for (when, top, rank, tau) in [
+            ("before the lesson", before_top, before_rank, before_tau),
+            ("after the lesson", after_top, after_rank, after_tau),
+        ] {
+            println!(
+                "LESSON-ORDER|set {set_name}|{when}|states {lesson_total}|hit@1 {top} ({:.4})|mean rank of the floor's move {rank:.4}|whole order distance {tau:.4}|sha {sha}|measured",
+                top as f64 / lesson_total.max(1) as f64
+            );
+        }
     }
     // **What the store learns from**: the states on the chain the floor found, and the move that was right there. A block
     // is written only where the answer was checked, so nothing the search guessed its way to ends up stored as a fact.
@@ -2154,20 +2240,20 @@ Some(Scorer::new(seed))
             let (price, _, selection, _) = match &teacher {
                 Some(chain) => {
                     let (steps, vars) = cost(chain);
-                    judge(steps, vars, net.bytes() * 8, plan_work)
+                    judge(steps, vars, (net.bytes() + scorer_bytes) * 8, plan_work)
                 }
-                None => judge(depth + 1, VARS, net.bytes() * 8, plan_work),
+                None => judge(depth + 1, VARS, (net.bytes() + scorer_bytes) * 8, plan_work),
             };
             prices.push(price);
             selections.push(selection);
-            sizes.push((net.bytes() * 8) as f64);
+            sizes.push(((net.bytes() + scorer_bytes) * 8) as f64);
             sum_price += price;
             sum_selection += selection;
         }
         match &teacher {
             Some(chain) => {
                 let (plan_steps, plan_vars) = cost(chain);
-                let (price, weights, selection, j) = judge(plan_steps, plan_vars, net.bytes() * 8, plan_work);
+                let (price, weights, selection, j) = judge(plan_steps, plan_vars, (net.bytes() + scorer_bytes) * 8, plan_work);
                 say!(
                     "PLANNER|set {set_name}|{}|{plan_steps} steps|{plan_vars} vars|{}|actions {plan_work}|price {price:.4}|8V {weights:.4}|log2M {selection:.4}|J {j:.4}|sha {sha}|measured",
                     problem.name,
@@ -2326,15 +2412,11 @@ Some(Scorer::new(seed))
                             h_before = net.prior(&problem.input, &problem.output, 0).effective.ln();
                             let gap_before = gap_here(&net, &walk, &problem.output, step, action);
                             let before_row = net.w2.clone();
-                            // **The lesson teaches the model the search is reading.** When the search is ranked by the
-                            // scorer, the scorer is what learns; the same lesson, the same rate.
-                            sum += if scorer.is_some() {
-                                // **The model is not taught by the search.** Its lesson is the floor's, given once
-                                // before the run; the search reads the order and nothing here moves a weight.
-                                0.0
-                            } else {
-                                net.learn(&walk, &problem.output, step, action, rate * share * scale)
-                            };
+                            // **The lesson reaches the weights whether or not a scorer is ranked above them.** The
+                            // model the file carries is the one this line teaches: while the lesson was skipped when a
+                            // scorer was present, `weights moved` was zero on every problem of a run and the file held
+                            // a model that nothing had taught.
+                            sum += net.learn(&walk, &problem.output, step, action, rate * share * scale);
                             lessons += 1;
                             // **The value's lesson is the cost left in this state**: the price of the moves still to be
                             // made, the variables still wrong, and the log2 of the work the search spent - the model's own
@@ -2531,7 +2613,7 @@ Some(Scorer::new(seed))
                     net.params(),
                     net.bytes(),
                     before_bytes * 8,
-                    net.bytes() * 8
+                    (net.bytes() + scorer_bytes) * 8
                 );
             }
             // **The size this problem was answered at**, charged where it happened and not once at the end.
@@ -3251,8 +3333,8 @@ Some(Scorer::new(seed))
     );
     // **The set's own J**, with the weights counted once for all of it, beside what it would be if every problem carried
     // the model.
-    let (_, weights, _, _) = judge(0, 0, net.bytes() * 8, 1);
-    let total = cumulative(&prices, &selections, net.bytes() * 8);
+    let (_, weights, _, _) = judge(0, 0, (net.bytes() + scorer_bytes) * 8, 1);
+    let total = cumulative(&prices, &selections, (net.bytes() + scorer_bytes) * 8);
     let charged_mean = charged / train.len().max(1) as f64;
     let total_charged = cumulative(&prices, &selections, 0) + charged_mean;
     println!(
@@ -3360,23 +3442,23 @@ Some(Scorer::new(seed))
         let one = match &learned {
             Some(chain) => {
                 let (steps, vars) = cost(chain);
-                judge(steps, vars, net.bytes() * 8, learned_work).3
+                judge(steps, vars, (net.bytes() + scorer_bytes) * 8, learned_work).3
             }
             None => {
                 learned_failed += 1;
                 // **A failure is priced, not dropped.** `depth + 1` steps and every variable is the `NOTFOUND` cost the
                 // set already uses, so the two arms' means are over the same problems and a model that fails pays for it.
-                judge(depth + 1, VARS, net.bytes() * 8, learned_work).3
+                judge(depth + 1, VARS, (net.bytes() + scorer_bytes) * 8, learned_work).3
             }
         };
         let two = match &plain {
             Some(chain) => {
                 let (steps, vars) = cost(chain);
-                judge(steps, vars, fresh.bytes() * 8, plain_work).3
+                judge(steps, vars, (fresh.bytes() + scorer_bytes) * 8, plain_work).3
             }
             None => {
                 plain_failed += 1;
-                judge(depth + 1, VARS, fresh.bytes() * 8, plain_work).3
+                judge(depth + 1, VARS, (fresh.bytes() + scorer_bytes) * 8, plain_work).3
             }
         };
         // **The comparison is the two arms on the same problem**: cheaper, the same, or dearer. A problem neither arm
@@ -3529,7 +3611,7 @@ Some(Scorer::new(seed))
         let one = match &learned {
             Some(chain) => {
                 let (steps, vars) = cost(chain);
-                judge(steps, vars, net.bytes() * 8, learned_work).3
+                judge(steps, vars, (net.bytes() + scorer_bytes) * 8, learned_work).3
             }
             None => {
                 cross_learned_failed += 1;
@@ -3539,7 +3621,7 @@ Some(Scorer::new(seed))
         let two = match &plain {
             Some(chain) => {
                 let (steps, vars) = cost(chain);
-                judge(steps, vars, fresh.bytes() * 8, plain_work).3
+                judge(steps, vars, (fresh.bytes() + scorer_bytes) * 8, plain_work).3
             }
             None => {
                 cross_plain_failed += 1;
@@ -3653,8 +3735,23 @@ Some(Scorer::new(seed))
             net.bytes() == fresh.bytes()
         );
     }
+    // **What the pass learned about the order, printed before it is written**, so the file that comes back can be held
+    // against the model the pass ended with and not against the seed.
+    if let Some(model) = scorer.as_ref() {
+        println!("SCORER-END|set {set_name}|norm {:.6}|{} bytes|{} bits|sha {sha}|measured", model.norm(), model.section_bytes(), model.bits());
+    }
     match net.save(&path) {
-        Ok(bytes) => println!("WEIGHTS|set {set_name}|saved|{bytes} bytes|{} bits|{path:?}|sha {sha}|measured", net.bits()),
+        Ok(bytes) => {
+            // **One file is the whole memory**: the model's own numbers, and the scorer's section after them.
+            let mut total = bytes;
+            if let Some(model) = scorer.as_ref() {
+                match model.append_to(&path) {
+                    Ok(more) => total += more,
+                    Err(reason) => println!("SCORER|set {set_name}|not saved|{reason}|sha {sha}|measured"),
+                }
+            }
+            println!("WEIGHTS|set {set_name}|saved|{total} bytes|{} bits|{path:?}|sha {sha}|measured", net.bits());
+        }
         Err(reason) => println!("WEIGHTS|set {set_name}|not saved|{reason}|sha {sha}|measured"),
     }
     ExitCode::SUCCESS

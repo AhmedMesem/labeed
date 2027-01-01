@@ -371,12 +371,12 @@ pub fn forwards() -> usize {
 const MAGIC: &[u8; 4] = b"LBDW";
 
 /// **One weight as the byte it costs**: a whole number of `GRAIN` steps, so what is written is what is carried.
-fn as_byte(value: f64) -> u8 {
+pub(crate) fn as_byte(value: f64) -> u8 {
     (value.clamp(-127.0 / GRAIN, 127.0 / GRAIN) * GRAIN).round() as i8 as u8
 }
 
 /// A weight read back from its byte.
-fn from_byte(byte: u8) -> f64 {
+pub(crate) fn from_byte(byte: u8) -> f64 {
     (byte as i8) as f64 / GRAIN
 }
 
@@ -782,7 +782,13 @@ impl Net {
         let dead: Vec<bool> = (0..total).map(|at| (mask_bytes[at / 8] >> (at % 8)) & 1 == 1).collect();
         let live = dead.iter().filter(|dead| !**dead).count();
         let packed = bytes.get(5 + total.div_ceil(8)..5 + total.div_ceil(8) + live * BITS / 8)?;
-        if bytes.len() != 5 + total.div_ceil(8) + live * BITS / 8 {
+        // **The file may carry a section after the model's own numbers** - the scorer's, written by the same run - so the
+        // model reads what it needs and refuses anything past it that is not a section it knows.
+        let end = 5 + total.div_ceil(8) + live * BITS / 8;
+        if bytes.len() < end {
+            return None;
+        }
+        if bytes.len() > end && !bytes[end..].starts_with(b"LBDS") {
             return None;
         }
         let mut read = packed.iter().map(|byte| from_byte(*byte));
