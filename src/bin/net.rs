@@ -1470,6 +1470,9 @@ Some(Scorer::new(seed))
         && let Some(model) = scorer.as_ref() {
                     let addresses: usize = std::env::var("SLOTS").ok().and_then(|value| value.parse().ok()).unwrap_or(128);
                     let mut values: Vec<Option<usize>> = vec![None; addresses];
+                    // **The clock**: the epoch a block was written in. A block from an older epoch is a block written
+                    // under a rule that may not hold any more, so the model speaks instead.
+                    let mut written_in: Vec<Option<usize>> = vec![None; addresses];
                     let mut used = vec![0usize; addresses];
                     let address_of = |key: &[f64]| -> usize {
                         let mut hash = 0u64;
@@ -1487,6 +1490,10 @@ Some(Scorer::new(seed))
                     let mut second = (0usize, 0usize, 0usize, 0usize);
                     let mut together = 0usize;
                     let mut filled = 0usize;
+                    let mut spoken_model = 0usize;
+                    let mut spoken_store = 0usize;
+                    let mut stale_left = 0usize;
+                    let conf: f64 = std::env::var("CONF").ok().and_then(|value| value.parse().ok()).unwrap_or(0.5);
                     for (epoch, states) in epoch_states.iter().enumerate() {
                         let write_round = if oneshot { 0 } else { 1 };
                         for round in 0..(if oneshot { 2 } else { 3 }) {
@@ -1499,28 +1506,55 @@ Some(Scorer::new(seed))
                                         filled += 1;
                                     }
                                     values[at] = Some(wanted_id);
+                                    written_in[at] = Some(epoch);
                                     used[at] += 1;
                                     continue;
                                 }
                                 let slot = if round == 0 { &mut first } else { &mut second };
                                 slot.0 += 1;
-                                let model_right = model.ranked(state, output, *step).first() == Some(wanted);
+                                // **Who speaks**: the model when it is sure enough of its first move, the store when it is
+                                // not. The confidence is the model's own - the largest share of the twenty-four it puts on
+                                // its top move - and the threshold is the one number that decides the handover.
+                                let ranked = model.ranked(state, output, *step);
+                                let all = labeed::scorer::moves();
+                                let scores: Vec<f64> = all.iter().map(|one| model.score(state, output, *step, one)).collect();
+                                let largest = scores.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+                                let weights: Vec<f64> = scores.iter().map(|score| (score - largest).exp()).collect();
+                                let total: f64 = weights.iter().sum();
+                                let confidence = weights.iter().cloned().fold(0.0f64, f64::max) / total.max(1e-12);
+                                let model_right = ranked.first() == Some(wanted);
                                 if model_right {
                                     slot.1 += 1;
                                 }
+                                let mut store_right = false;
                                 if let Some(held) = values[at] {
                                     slot.2 += 1;
                                     if held == wanted_id {
                                         slot.3 += 1;
-                                        together += 1;
+                                        store_right = true;
                                     }
+                                }
+                                // **The handover by the clock**: the store speaks only when its block was written in the
+                                // epoch the question is being asked in; anything older is left to the model.
+                                let fresh = written_in[at] == Some(epoch);
+                                let speak = if fresh { store_right } else { model_right };
+                                if fresh {
+                                    spoken_store += 1;
+                                } else {
+                                    spoken_model += 1;
+                                    if values[at].is_some() {
+                                        stale_left += 1;
+                                    }
+                                }
+                                if speak {
+                                    together += 1;
                                 }
                             }
                         }
                         let collisions: usize = used.iter().filter(|count| **count > 1).count();
                         let busiest = used.iter().cloned().max().unwrap_or(0);
                         println!(
-                            "ADDRESS|set {set_name}|epoch {}|oneshot {oneshot}|slots {addresses}|filled {filled}|addresses holding more than one state {collisions}|busiest address {busiest}|first visit: model {} of {} memory {} of {} ({:.4})|query pass: model {} of {}|memory {} of {}|together {together}|bits {}|sha {sha}|measured",
+                            "ADDRESS|set {set_name}|epoch {}|oneshot {oneshot}|slots {addresses}|filled {filled}|addresses holding more than one state {collisions}|busiest address {busiest}|first visit: model {} of {} memory {} of {} ({:.4})|query pass: model {} of {}|memory {} of {}|handover {together} ({} spoken by the model, {} by the store)|stale blocks left behind {stale_left}|conf {conf}|bits {}|sha {sha}|measured",
                             epoch + 1,
                             first.1,
                             first.0,
@@ -1531,13 +1565,74 @@ Some(Scorer::new(seed))
                             second.0,
                             second.3,
                             second.2,
+                            spoken_model,
+                            spoken_store,
                             addresses * 5
                         );
                         first = (0, 0, 0, 0);
                         second = (0, 0, 0, 0);
                         together = 0;
+                        spoken_model = 0;
+                        spoken_store = 0;
+                        stale_left = 0;
                     }
 
+            }
+            // **A part of the set is corrected and the rest is asked.** Every state carries its answer for one epoch and
+            // then stops being told, so a block that is still in the store is carrying the cost of the epochs it stayed
+            // through. The question is whether the states nobody told are answered better by the store than by the model.
+            if std::env::var("PARTIAL").map(|value| value != "0").unwrap_or(false) {
+                if let Some(model) = scorer.as_ref() {
+                    let addresses: usize = std::env::var("SLOTS").ok().and_then(|value| value.parse().ok()).unwrap_or(128);
+                    let tell: usize = std::env::var("TELL").ok().and_then(|value| value.parse().ok()).unwrap_or(30);
+                    let mut values: Vec<Option<usize>> = vec![None; addresses];
+                    let mut written_in: Vec<Option<usize>> = vec![None; addresses];
+                    let address_of = |key: &[f64]| -> usize {
+                        let mut hash = 0u64;
+                        for value in key.iter() {
+                            let step = ((value.clamp(-1.0, 1.0) + 1.0) * 8.0) as u64 & 0xF;
+                            hash = labeed::net::splitmix64(hash ^ 0x9e37_79b9_7f4a_7c15, step);
+                        }
+                        (hash % addresses as u64) as usize
+                    };
+                    let mut carried = 0usize;
+                    for (epoch, states) in epoch_states.iter().enumerate() {
+                        let (mut told_right, mut told_n, mut asked_right, mut asked_n, mut asked_model) =
+                            (0usize, 0usize, 0usize, 0usize, 0usize);
+                        for (index, (state, output, step, _action, wanted)) in states.iter().enumerate() {
+                            let key = model.hidden(state, output, *step);
+                            let at = address_of(&key);
+                            let wanted_id = labeed::scorer::move_index(wanted);
+                            let is_told = index % 100 < tell;
+                            let model_right = model.ranked(state, output, *step).first() == Some(wanted);
+                            if is_told {
+                                values[at] = Some(wanted_id);
+                                written_in[at] = Some(epoch);
+                                told_n += 1;
+                                if model_right {
+                                    told_right += 1;
+                                }
+                            } else {
+                                asked_n += 1;
+                                if model_right {
+                                    asked_model += 1;
+                                }
+                                if values[at] == Some(wanted_id) {
+                                    asked_right += 1;
+                                }
+                            }
+                        }
+                        carried += values.iter().filter(|value| value.is_some()).count();
+                        let held = values.iter().filter(|value| value.is_some()).count();
+                        println!(
+                            "PARTIAL|set {set_name}|epoch {}|told {tell}%|told states {told_n} model right {told_right}|asked states {asked_n} model right {asked_model} ({:.4}) store right {asked_right} ({:.4})|held {held}|carried {carried} block-epochs = {} bits|sha {sha}|measured",
+                            epoch + 1,
+                            asked_model as f64 / asked_n.max(1) as f64,
+                            asked_right as f64 / asked_n.max(1) as f64,
+                            carried * 5
+                        );
+                    }
+                }
             }
             let near: f64 = std::env::var("NEAR").ok().and_then(|value| value.parse().ok()).unwrap_or(0.05);
             let age: usize = std::env::var("AGE").ok().and_then(|value| value.parse().ok()).unwrap_or(0);
