@@ -16,13 +16,14 @@ use std::process::ExitCode;
 #[allow(dead_code)]
 const CLAIMS: [&str; 6] = ["A", "T", "MA", "MT", "ROUTINE_BITS", "PROGRAM_BITS"];
 
-/// **The exponent's grid, and it is a choice, not a measurement.** `K_RANGE` and `K_STEP` are the interval and the
-/// resolution the exponent is charged on - `log2(4/1e-6) = 21.93` bits - and no run picked either: the audit chose a grid
-/// fine enough that the law is predicted on the grid it is charged for, instead of `8` bits with no grid at all.
+/// **The two grids, and they are choices, not measurements.** `K_RANGE` and `K_STEP` are the interval and the resolution
+/// the exponent is charged on - `log2(4/1e-6) = 21.93` bits - and `C_LOW`, `C_HIGH` and `C_STEP` are the constant's,
+/// `[0.001, 1]` at a part in a million, `log2(999,000) = 19.93` bits. No run picked any of the five: the audit chose grids
+/// fine enough that the law is predicted on the grid it is charged for, instead of `8` and `10` bits with no grid at all.
 // The list is read by `tests/assumed.rs`, which parses the source; nothing in this binary reads it, which is why the
 // compiler has to be told.
 #[allow(dead_code)]
-const ASSUMED: [&str; 2] = ["K_RANGE", "K_STEP"];
+const ASSUMED: [&str; 5] = ["K_RANGE", "K_STEP", "C_LOW", "C_HIGH", "C_STEP"];
 
 
 const A: [f64; 8] = [57.9, 108.2, 149.6, 228.0, 778.5, 1432.0, 2867.0, 4515.0];
