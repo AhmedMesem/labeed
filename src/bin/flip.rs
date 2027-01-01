@@ -42,9 +42,9 @@ struct Tree {
 
 impl Tree {
     fn new(state: State, text: &[u8]) -> Tree {
-        let (h, n, q) = price_rule(state, text);
+        let (h, n) = price_rule(state, text);
         let j = objective(h, n, rule_bytes(), 1);
-        let _ = q;
+
         let mut seen = HashSet::new();
         seen.insert(state);
         Tree { nodes: vec![Node { state, j, visits: 0, reward: 0.0, children: Vec::new(), tried: Vec::new() }], seen }
@@ -52,7 +52,7 @@ impl Tree {
 
     /// The state a flip leads to, measured with the same code the baseline is measured with.
     fn measure(&mut self, state: State, text: &[u8]) -> (f64, f64, usize, usize, usize) {
-        let (h, n, _q) = price_rule(state, text);
+        let (h, n) = price_rule(state, text);
         self.seen.insert(state);
         let m = self.seen.len();
         (objective(h, n, rule_bytes(), m), h, rule_bytes(), n, m)
@@ -69,7 +69,7 @@ impl Tree {
                 // **One flip is expanded here and the walk stops.** A node that has never been visited is worth one
                 // measurement, and a node whose flips are all tried is a node to choose inside.
                 if let Some(bit) = free.first() {
-                    let next = node.state ^ (1u64 << bit);
+                    let next = node.state ^ (1u128 << bit);
                     let (j, _, _, _, _) = self.measure(next, text);
                     let parent = at;
                     self.nodes.push(Node { state: next, j, visits: 0, reward: 0.0, children: Vec::new(), tried: Vec::new() });
@@ -140,22 +140,22 @@ fn main() -> ExitCode {
     let sha = env!("LABEED_HEAD");
     // **The model this one has to beat, on the same text and through the same code.** A counted bigram, its table paid
     // for at `256 * 256` bytes: the comparison is between two models and not between two coders.
-    let (base_h, n, base_v, base_q) = bigram(text);
+    let (base_h, n, base_v) = bigram(text);
     let base_j = objective(base_h, n, base_v, 1);
-    println!("BASELINE|bigram counted|H {base_h:.6}|q {base_q:.6}|V {base_v} bytes|N {n}|J {base_j:.4}|sha {sha}|measured");
+    println!("BASELINE|bigram counted|H {base_h:.6}|V {base_v} bytes|N {n}|J {base_j:.4}|sha {sha}|measured");
 
     // **The state the search starts from**: every output reads the bit in its own place, which is a wiring that describes
     // a model and is the identity of the eight outputs. A start that were not `wired` would be a state `legal` refuses.
     let mut state: State = 0;
     for output in 0..BITS {
-        state = labeed::with_gate(state, output, labeed::Gate { op: 0, a: output, b: (output + 1) % BITS });
+        state = labeed::with_gate(state, output, labeed::Gate { op: 0, a: output, b: (output + 1) % BITS, sharp: false });
     }
     assert!(labeed::wired(state), "the starting wiring reads every context bit and every output has a gate");
 
-    let (mut h, mut count, mut q) = price_rule(state, text);
+    let (mut h, mut count) = price_rule(state, text);
     let mut v = rule_bytes();
     let mut j = objective(h, count, v, 1);
-    println!("START|state {state:016x}|H {h:.6}|q {q:.6}|V {v} bytes|N {count}|M 1|predict {j:.4}|select 0.0000|J {j:.4}|sha {sha}|measured");
+    println!("START|state {state:032x}|H {h:.6}|V {v} bytes|N {count}|M 1|predict {j:.4}|select 0.0000|J {j:.4}|sha {sha}|measured");
 
     let mut rounds = 0usize;
     // **Every state the search has measured, across every round.** `M` is this set's size and not the round's: the run
@@ -182,7 +182,7 @@ fn main() -> ExitCode {
             println!("STOP|no legal flip lowers J {j:.4}|rounds {rounds}|sha {sha}|measured");
             break;
         };
-        let (next_h, next_count, next_q) = price_rule(next_state, text);
+        let (next_h, next_count) = price_rule(next_state, text);
         let next_v = rule_bytes();
         all = tree.seen.clone();
         let next_m = all.len();
@@ -191,11 +191,10 @@ fn main() -> ExitCode {
         let next_j = prediction + selection;
         rounds += 1;
         println!(
-            "ROUND|{rounds}|flip {bit}|state {next_state:016x}|H {next_h:.6}|q {next_q:.6}|V {next_v} bytes|N {next_count}|M {next_m}|predict {prediction:.4}|select {selection:.4}|J {next_j:.4}|sha {sha}|measured"
+            "ROUND|{rounds}|flip {bit}|state {next_state:016x}|H {next_h:.6}V {next_v} bytes|N {next_count}|M {next_m}|predict {prediction:.4}|select {selection:.4}|J {next_j:.4}|sha {sha}|measured"
         );
         state = next_state;
         h = next_h;
-        q = next_q;
         count = next_count;
         v = next_v;
         j = next_j;
@@ -207,7 +206,7 @@ fn main() -> ExitCode {
     let prediction = objective(h, count, v, 1);
     let selection = (all.len().max(1) as f64).log2();
     println!(
-        "BEST|state {state:016x}|H {h:.6}|q {q:.6}|V {v} bytes|N {count}|M {}|predict {prediction:.4}|select {selection:.4}|J {:.4}|baseline H {base_h:.6}|baseline J {base_j:.4}|lower H {}|lower J {}|sha {sha}|measured",
+        "BEST|state {state:016x}|H {h:.6}|V {v} bytes|N {count}|M {}|predict {prediction:.4}|select {selection:.4}|J {:.4}|baseline H {base_h:.6}|baseline J {base_j:.4}|lower H {}|lower J {}|sha {sha}|measured",
         all.len(),
         prediction + selection,
         h < base_h,
