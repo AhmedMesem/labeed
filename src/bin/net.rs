@@ -808,6 +808,13 @@ fn main() -> ExitCode {
             credited_all.len()
         );
     }
+    // **The training loop's own numbers, on their own line**: a counter that crosses from the set into a line about the
+    // held-out problems is a counter that gets read as the other set's.
+    println!(
+        "TRAIN-END|set {set_name}|problems {train_len}|processed {prices_len}|taught {taught}|model solved {model_solved}|sha {sha}|measured",
+        train_len = train.len(),
+        prices_len = prices.len()
+    );
     // **Whether the lesson fires at all**: the updates that were applied and the model's size either side of them.
     println!(
         "UPDATE-END|set {set_name}|taught {taught}|model solved {model_solved}|updates applied {updates}|norm start {norm_start:.6}|norm end {norm_end:.6}|changed {}|sha {sha}|measured",
@@ -993,9 +1000,24 @@ fn main() -> ExitCode {
     // A mean is moved by one problem and a count of wins is not, so both are printed and the count decides.
     // A comparison whose two arms carry different bytes is rejected: the size is not the thing being measured.
     let same = net.bytes() == fresh.bytes();
-    let lower = same && wins > losses && median(&learned_sorted) < median(&plain_sorted);
+    let count_ok = wins > losses;
+    let median_ok = median(&learned_sorted) < median(&plain_sorted);
+    let lower = same && count_ok && median_ok;
+    // **Which of the two decided it**: a `lower true` beside a mean that went the other way is the line lying about what
+    // it read, so the verdict names its reasons instead of standing alone.
+    let why = if !same {
+        "the two arms do not carry the same bytes"
+    } else if count_ok && median_ok {
+        "the count and the median both"
+    } else if count_ok {
+        "the count alone, the median did not"
+    } else if median_ok {
+        "the median alone, the count did not"
+    } else {
+        "neither the count nor the median"
+    };
     println!(
-        "HELD-END|set {set_name}|problems {}|processed {}|taught {taught}|model solved {model_solved}|held out|learned solved {}|learned failed {learned_failed}|plain solved {}|plain failed {plain_failed}|V learned {} bytes|V plain {} bytes|same V {same}|wins {wins}|ties {ties}|losses {losses}|mean learned {:.4}|mean plain {:.4}|median learned {:.4}|median plain {:.4}|lower {lower}|sha {sha}|measured",
+        "HELD-END|set {set_name}|held out {} problems|processed {}|learned solved {}|learned failed {learned_failed}|plain solved {}|plain failed {plain_failed}|V learned {} bytes|V plain {} bytes|same V {same}|wins {wins}|ties {ties}|losses {losses}|median learned {:.4}|median plain {:.4}|mean learned {:.4} informational|mean plain {:.4} informational|lower {lower} because {why}|sha {sha}|measured",
         held.len(),
         learned_j.len(),
         held.len() - learned_failed,
@@ -1015,7 +1037,7 @@ fn main() -> ExitCode {
         ends(&prices, window),
     ) {
         println!(
-            "LADDER|set {set_name}|chain {chain}|depth {depth}|set {} problems|counted {}|mean gap {gap_mean:.4}|price first {:.4}|price last {:.4}|price change {:.4}|wins {wins}|ties {ties}|losses {losses}|V learned {} bytes|V plain {} bytes|same V {}|sha {sha}|measured",
+            "LADDER|set {set_name}|chain {chain}|depth {depth}|problems {}|processed {}|taught {taught}|model solved {model_solved}|mean gap {gap_mean:.4}|price first {:.4}|price last {:.4}|price change {:.4}|wins {wins}|ties {ties}|losses {losses}|V learned {} bytes|V plain {} bytes|same V {}|sha {sha}|measured",
             train.len(),
             prices.len(),
             price_ends.0,
