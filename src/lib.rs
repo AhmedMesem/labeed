@@ -13,7 +13,7 @@
 //! costs on the text, `N` the positions it was measured on, and `V` the law's store in bytes - one bit an entry, over the
 //! `2^reads` patterns each output's table carries.
 
-/// **The rule library and the chain a search builds out of it**: the model with no training stage.
+/// **The rules, the weights on them, and the chain a search builds out of them**: the model with no training stage.
 pub mod chain;
 
 /// The bits in a symbol. The corpus is read as bytes, and a byte is eight positions of the law.

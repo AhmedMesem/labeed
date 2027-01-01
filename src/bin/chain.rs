@@ -1,15 +1,17 @@
-//! **The search: a chain of rules, built by flipping bits, checked by running it.**
+//! **The search: a chain of rules, built by flipping bits, checked by running it, and weighted by what it learned.**
 //!
 //! The measure is steps and variables and not bits: a chain is better when it reaches the output in fewer steps with
 //! fewer variables. The search is UCT over one-bit flips of the chain, every node's value is the chain run on the input,
 //! and only a chain that reaches the output can be the answer - there is no "almost" here, because a chain that does not
 //! reach is not a chain.
 //!
-//! The search may move onto a chain that does not reach yet: a search that may only step onto a finished chain never
-//! leaves the empty one. Every round prints where it is, with `reaches true` or `reaches false` said out loud, and the
-//! answer at the end is a chain that reaches or the words that say none was found.
+//! **The weights are the memory.** A rule carries a weight, the search tries the heaviest rule's bits first, and a chain
+//! that reaches raises the weight of every rule it used. Nothing is stored anywhere else: no table, no file, no second
+//! structure. A run teaches on one problem and then solves a second problem of the same kind twice - once with the
+//! weights the first problem left and once with none - and prints both step counts, because the only reason to keep a
+//! weight is that it makes the next problem cheaper, and a weight that does not is a printed result and not a hope.
 
-use labeed::chain::{Op, SLOTS, SLOT_BITS, State, VARS, cost, reaches, run, step};
+use labeed::chain::{Op, SLOTS, SLOT_BITS, State, VARS, Weights, cost, preferred, reaches, run, slots, step};
 use std::collections::HashSet;
 use std::process::ExitCode;
 
@@ -58,32 +60,41 @@ fn describe(state: State) -> String {
     out.join(" -> ")
 }
 
-fn main() -> ExitCode {
-    let sha = env!("LABEED_HEAD");
-    // **The first problem**: two numbers in and two numbers out, and nothing else in the vector.
-    let input: [i64; VARS] = [2, 3, 0, 0];
-    let output: [i64; VARS] = [6, 9, 0, 0];
-    println!("PROBLEM|input {input:?}|output {output:?}|sha {sha}|set");
-
-    let bits = (SLOTS * SLOT_BITS) as u8;
-    let iters: usize = std::env::var("ITERS").ok().and_then(|value| value.parse().ok()).unwrap_or(5000);
+/// **One problem, solved.** The search runs rounds until a round finds a chain that reaches, and the first such chain is
+/// the answer: cheaper chains are the search's next job and not this one. The chain's rules are strengthened as soon as
+/// it is found, which is the whole of what this tree calls learning.
+fn solve(
+    label: &str,
+    input: &[i64; VARS],
+    output: &[i64; VARS],
+    weights: &mut Weights,
+    iters: usize,
+    sha: &str,
+) -> (Option<(usize, usize, State)>, usize) {
+    // **How long a chain this run looks for**: what the weights describe, or every slot when nothing is learned.
+    let length = slots(weights);
+    let bits = (length * SLOT_BITS) as u8;
+    println!("{label}|SLOTS|chains of {length} rules|sha {sha}|measured");
     let mut state: State = 0;
     let mut seen: HashSet<State> = HashSet::new();
     seen.insert(state);
-    let mut search_best: Option<(usize, usize, State)> = None;
+    let mut found: Option<(usize, usize, State)> = None;
 
     for rounds in 1..=12 {
-        let mut nodes = vec![Node { state, value: value(state, &input, &output), visits: 0, reward: 0.0, children: Vec::new(), tried: Vec::new() }];
+        let mut nodes = vec![Node { state, value: value(state, input, output), visits: 0, reward: 0.0, children: Vec::new(), tried: Vec::new() }];
         for _ in 0..iters {
             let mut at = 0usize;
             let mut path = vec![0usize];
             loop {
                 let node = &nodes[at];
                 let free: Vec<u8> = (0..bits).filter(|bit| !node.tried.contains(bit)).collect();
+                // **The weight is read here**: the heaviest rule's bits are tried before the rest, so a rule that paid
+                // off in an earlier problem is the first thing this one tries.
+                let free = preferred(&free, weights);
                 if let Some(bit) = free.first() {
                     let next = node.state ^ (1u64 << bit);
                     seen.insert(next);
-                    nodes.push(Node { state: next, value: value(next, &input, &output), visits: 0, reward: 0.0, children: Vec::new(), tried: Vec::new() });
+                    nodes.push(Node { state: next, value: value(next, input, output), visits: 0, reward: 0.0, children: Vec::new(), tried: Vec::new() });
                     let child = nodes.len() - 1;
                     nodes[at].children.push(child);
                     nodes[at].tried.push(*bit);
@@ -122,63 +133,63 @@ fn main() -> ExitCode {
             }
         }
 
-        // **Where the next round starts**: the best chain this round measured, reaching or not.
-        let mut climb: Option<(f64, State)> = None;
         // **What may be the answer**: only a chain that reaches.
         let mut answer: Option<(usize, usize, State)> = None;
+        let mut climb: Option<(f64, State)> = None;
         for node in &nodes {
             if climb.map(|(held, _)| node.value > held).unwrap_or(true) {
                 climb = Some((node.value, node.state));
             }
-            if reaches(node.state, &input, &output) {
+            if reaches(node.state, input, output) {
                 let (steps, vars) = cost(node.state);
                 if answer.map(|(s, v, _)| (steps, vars) < (s, v)).unwrap_or(true) {
                     answer = Some((steps, vars, node.state));
                 }
             }
         }
-        if let Some((_, found)) = climb {
-            state = found;
-        }
-        if let Some((steps, vars, found)) = answer {
-            let cheaper = search_best.map(|(s, v, _)| (steps, vars) < (s, v)).unwrap_or(true);
-            if cheaper {
-                search_best = Some((steps, vars, found));
-            }
-        }
-        let (steps, vars) = cost(state);
+        let (steps, vars) = climb.map(|(_, state)| cost(state)).unwrap_or((0, 0));
+        let here = climb.map(|(_, state)| state).unwrap_or(0);
         println!(
-            "ROUND|{rounds}|{steps} steps|{vars} vars|reaches {}|{}|states measured {}|sha {sha}|measured",
-            reaches(state, &input, &output),
-            describe(state),
+            "{label}|ROUND|{rounds}|{steps} steps|{vars} vars|reaches {}|{}|states measured {}|sha {sha}|measured",
+            reaches(here, input, output),
+            describe(here),
             seen.len()
         );
-        if search_best.map(|(steps, vars, _)| steps + vars <= 2).unwrap_or(false) {
+        if let Some((steps, vars, chain)) = answer {
+            found = Some((steps, vars, chain));
             break;
         }
+        if let Some((_, climbed)) = climb {
+            state = climbed;
+        }
     }
+    if let Some((steps, vars, chain)) = found {
+        let raised = weights.strengthen(chain);
+        println!(
+            "{label}|FOUND|{steps} steps|{vars} vars|{}|result {:?}|the output {:?}|rules raised {raised}|sha {sha}|measured",
+            describe(chain),
+            run(chain, input),
+            output
+        );
+    } else {
+        println!("{label}|NOTFOUND|no chain reaches the output|states measured {}|sha {sha}|measured", seen.len());
+    }
+    (found, seen.len())
+}
 
-    // **The floor of the search**: every chain of one and every chain of two slots, run and compared. The search above
-    // is what finds a chain, and this is what says whether a shorter one exists, because a chain of two rules is cheap
-    // enough to exhaust and a claim that nothing shorter reaches is worth measuring and not asserting.
-    let mut best = search_best;
-    let mut swept = 0usize;
+/// **The floor**: every chain of one rule and every chain of two rules, run and compared. The search finds a chain and
+/// this says whether a shorter one exists, because a chain of two rules is cheap enough to exhaust and a claim that
+/// nothing shorter reaches is worth measuring and not asserting.
+fn floor(input: &[i64; VARS], output: &[i64; VARS]) -> Option<(usize, usize, State)> {
+    let mut best: Option<(usize, usize, State)> = None;
     let fields: Vec<u64> = (0..(1u64 << SLOT_BITS)).collect();
     for first in 0..SLOTS {
         for one in &fields {
             let single = one << (first * SLOT_BITS);
-            swept += 1;
-            if reaches(single, &input, &output) {
-                let (steps, vars) = cost(single);
-                if best.map(|(s, v, _)| (steps, vars) < (s, v)).unwrap_or(true) {
-                    best = Some((steps, vars, single));
-                }
-            }
             for second in (first + 1)..SLOTS {
                 for two in &fields {
                     let pair = single | (two << (second * SLOT_BITS));
-                    swept += 1;
-                    if reaches(pair, &input, &output) {
+                    if reaches(pair, input, output) {
                         let (steps, vars) = cost(pair);
                         if best.map(|(s, v, _)| (steps, vars) < (s, v)).unwrap_or(true) {
                             best = Some((steps, vars, pair));
@@ -186,22 +197,79 @@ fn main() -> ExitCode {
                     }
                 }
             }
+            if reaches(single, input, output) {
+                let (steps, vars) = cost(single);
+                if best.map(|(s, v, _)| (steps, vars) < (s, v)).unwrap_or(true) {
+                    best = Some((steps, vars, single));
+                }
+            }
         }
     }
-    match search_best {
-        Some((steps, vars, state)) => println!("SEARCH|{steps} steps|{vars} vars|{}|sha {sha}|measured", describe(state)),
-        None => println!("SEARCH|none|no chain the search built reaches the output|states measured {}|sha {sha}|measured", seen.len()),
-    }
-    println!("SWEPT|chains of one and two rules|states measured {swept}|sha {sha}|measured");
+    best
+}
 
-    match best {
-        Some((steps, vars, state)) => println!(
-            "BEST|{steps} steps|{vars} vars|{}|result {:?}|the output {:?}|sha {sha}|measured",
-            describe(state),
-            run(state, &input),
-            output
+/// A problem from the environment, so a run can be pointed at a second problem without a rebuild.
+fn numbers(name: &str) -> Option<[i64; VARS]> {
+    let text = std::env::var(name).ok()?;
+    let mut out = [0i64; VARS];
+    let mut count = 0;
+    for piece in text.split(',') {
+        if count == VARS {
+            return None;
+        }
+        out[count] = piece.trim().parse().ok()?;
+        count += 1;
+    }
+    if count == VARS { Some(out) } else { None }
+}
+
+fn main() -> ExitCode {
+    let sha = env!("LABEED_HEAD");
+    let iters: usize = std::env::var("ITERS").ok().and_then(|value| value.parse().ok()).unwrap_or(5000);
+
+    // **The first problem**: two numbers in and two numbers out, and nothing else in the vector. This is the one the tree
+    // learns from.
+    let first_in: [i64; VARS] = [2, 3, 0, 0];
+    let first_out: [i64; VARS] = [6, 9, 0, 0];
+    // **The second problem, of the same kind**: the same rules reach it, and the question is whether the weights the
+    // first problem left make it cheaper.
+    let second_in: [i64; VARS] = numbers("IN2").unwrap_or([4, 5, 0, 0]);
+    let second_out: [i64; VARS] = numbers("OUT2").unwrap_or([10, 15, 0, 0]);
+    println!("PROBLEM|first|input {first_in:?}|output {first_out:?}|sha {sha}|set");
+    println!("PROBLEM|second|input {second_in:?}|output {second_out:?}|sha {sha}|set");
+
+    // **The weights start with nothing learned**, so this is the number before any learning.
+    let mut flat = Weights::new();
+    let (before, before_states) = solve("BEFORE", &second_in, &second_out, &mut flat, iters, sha);
+
+    // **Then the first problem is solved**, and solving it raises the weight of every rule the chain used.
+    let mut taught = Weights::new();
+    let (first, _first_states) = solve("TEACH", &first_in, &first_out, &mut taught, iters, sha);
+    println!("WEIGHTS|raised by the first problem|{:.0} in total|sha {sha}|measured", taught.total());
+
+    // **And the second problem again, with the weights.** Same search, same budget, same everything but the weights.
+    let mut with = taught.clone();
+    let (after, after_states) = solve("AFTER", &second_in, &second_out, &mut with, iters, sha);
+
+    if let Some((steps, vars, chain)) = floor(&second_in, &second_out) {
+        println!("FLOOR|{steps} steps|{vars} vars|{}|the cheapest chain of one or two rules|sha {sha}|measured", describe(chain));
+    } else {
+        println!("FLOOR|none|no chain of one or two rules reaches the output|sha {sha}|measured");
+    }
+
+    let steps_before = before.map(|(steps, _, _)| steps);
+    let steps_after = after.map(|(steps, _, _)| steps);
+    match (steps_before, steps_after) {
+        (Some(b), Some(a)) => println!(
+            "STEPS|before {b}|after {a}|lower {}|states before {before_states}|states after {after_states}|sha {sha}|measured",
+            a < b
         ),
-        None => println!("BEST|none|no chain reaches the output|states measured {}|sha {sha}|measured", seen.len() + swept),
+        (Some(b), None) => println!("STEPS|before {b}|after none|the weights lost the chain|states before {before_states}|states after {after_states}|sha {sha}|measured"),
+        (None, Some(a)) => println!("STEPS|before none|after {a}|the weights found what the search did not|states before {before_states}|states after {after_states}|sha {sha}|measured"),
+        (None, None) => println!("STEPS|before none|after none|no chain either way|states before {before_states}|states after {after_states}|sha {sha}|measured"),
+    }
+    if let Some((steps, vars, chain)) = first {
+        println!("LEARNED|{steps} steps|{vars} vars|{}|sha {sha}|measured", describe(chain));
     }
     ExitCode::SUCCESS
 }
