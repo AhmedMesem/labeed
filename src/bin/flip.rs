@@ -11,6 +11,7 @@
 //! best state it reached is printed with the tree's sha, and a run that did not beat the baseline prints that too.
 
 use labeed::{BITS, State, bigram, legal, objective, price_rule, rule_bytes};
+use std::collections::HashSet;
 use std::process::ExitCode;
 
 /// How far below the current state a round may look. A round is a search over sequences of up to this many flips, and the
@@ -32,19 +33,27 @@ struct Node {
 
 struct Tree {
     nodes: Vec<Node>,
+    /// **The states the search has measured, once each.** `log2` of this count is what it costs to name the state the
+    /// run picked out of the ones it looked at: a search that measured `M` states and reports the best of them has paid
+    /// for a choice, and a `J` that leaves the choice out is a price for a model nobody had to find.
+    seen: HashSet<State>,
 }
 
 impl Tree {
     fn new(state: State, text: &[u8]) -> Tree {
         let (h, n) = price_rule(state, text);
         let j = objective(h, n, rule_bytes());
-        Tree { nodes: vec![Node { state, j, visits: 0, reward: 0.0, children: Vec::new(), tried: Vec::new() }] }
+        let mut seen = HashSet::new();
+        seen.insert(state);
+        Tree { nodes: vec![Node { state, j, visits: 0, reward: 0.0, children: Vec::new(), tried: Vec::new() }], seen }
     }
 
     /// The state a flip leads to, measured with the same code the baseline is measured with.
-    fn measure(&self, state: State, text: &[u8]) -> (f64, f64, usize, usize) {
+    fn measure(&mut self, state: State, text: &[u8]) -> (f64, f64, usize, usize, usize) {
         let (h, n) = price_rule(state, text);
-        (objective(h, n, rule_bytes()), h, rule_bytes(), n)
+        self.seen.insert(state);
+        let m = self.seen.len();
+        (objective(h, n, rule_bytes()) + (m as f64).log2(), h, rule_bytes(), n, m)
     }
 
     /// One descent and back, expanding at most one node.
@@ -59,7 +68,7 @@ impl Tree {
                 // measurement, and a node whose flips are all tried is a node to choose inside.
                 if let Some(bit) = free.first() {
                     let next = node.state ^ (1u64 << bit);
-                    let (j, _, _, _) = self.measure(next, text);
+                    let (j, _, _, _, _) = self.measure(next, text);
                     let parent = at;
                     self.nodes.push(Node { state: next, j, visits: 0, reward: 0.0, children: Vec::new(), tried: Vec::new() });
                     let child = self.nodes.len() - 1;
@@ -137,22 +146,23 @@ fn main() -> ExitCode {
     // a model and is the identity of the eight outputs. A start that were not `wired` would be a state `legal` refuses.
     let mut state: State = 0;
     for output in 0..BITS {
-        state |= 1u64 << (output * BITS + output);
+        state = labeed::with_gate(state, output, labeed::Gate { op: 0, a: output, b: (output + 1) % BITS });
     }
-    assert!(labeed::wired(state), "the starting wiring reads something in every output and every input");
+    assert!(labeed::wired(state), "the starting wiring reads every context bit and every output has a gate");
 
     let (mut h, mut count) = price_rule(state, text);
     let mut v = rule_bytes();
     let mut j = objective(h, count, v);
-    println!("START|state {state:016x}|H {h:.6}|V {v} bytes|N {count}|J {j:.4}|sha {sha}|measured");
+    println!("START|state {state:016x}|H {h:.6}|V {v} bytes|N {count}|M 1|predict {j:.4}|select 0.0000|J {j:.4}|sha {sha}|measured");
 
     let mut rounds = 0usize;
+    // **Every state the search has measured, across every round.** `M` is this set's size and not the round's: the run
+    // reports the best state out of all of them, so the choice it pays for is the whole search and not the last round.
+    let mut all: HashSet<State> = HashSet::new();
+    all.insert(state);
     loop {
-        if j < base_j {
-            println!("STOP|J {j:.4} is under the baseline {base_j:.4}|rounds {rounds}|sha {sha}|measured");
-            break;
-        }
         let mut tree = Tree::new(state, text);
+        tree.seen = all.clone();
         let budget: usize = std::env::var("ITERS").ok().and_then(|value| value.parse().ok()).unwrap_or(64);
         for _ in 0..budget {
             tree.iterate(text);
@@ -172,10 +182,14 @@ fn main() -> ExitCode {
         };
         let (next_h, next_count) = price_rule(next_state, text);
         let next_v = rule_bytes();
-        let next_j = objective(next_h, next_count, next_v);
+        all = tree.seen.clone();
+        let next_m = all.len();
+        let prediction = objective(next_h, next_count, next_v);
+        let selection = (next_m as f64).log2();
+        let next_j = prediction + selection;
         rounds += 1;
         println!(
-            "ROUND|{rounds}|flip {bit}|state {next_state:016x}|H {next_h:.6}|V {next_v} bytes|N {next_count}|J {next_j:.4}|sha {sha}|measured"
+            "ROUND|{rounds}|flip {bit}|state {next_state:016x}|H {next_h:.6}|V {next_v} bytes|N {next_count}|M {next_m}|predict {prediction:.4}|select {selection:.4}|J {next_j:.4}|sha {sha}|measured"
         );
         state = next_state;
         h = next_h;
@@ -187,9 +201,14 @@ fn main() -> ExitCode {
             break;
         }
     }
+    let prediction = objective(h, count, v);
+    let selection = (all.len().max(1) as f64).log2();
     println!(
-        "BEST|state {state:016x}|H {h:.6}|V {v} bytes|N {count}|J {j:.4}|under baseline {}|sha {sha}|measured",
-        j < base_j
+        "BEST|state {state:016x}|H {h:.6}|V {v} bytes|N {count}|M {}|predict {prediction:.4}|select {selection:.4}|J {:.4}|baseline H {base_h:.6}|baseline J {base_j:.4}|lower H {}|lower J {}|sha {sha}|measured",
+        all.len(),
+        prediction + selection,
+        h < base_h,
+        prediction + selection < base_j
     );
     ExitCode::SUCCESS
 }

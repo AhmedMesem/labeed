@@ -20,14 +20,35 @@ pub const BITS: usize = 8;
 /// bit `k`. Nothing else is in the word, so a state and a model are the same object and a flip is a change to the model.
 pub type State = u64;
 
-/// The context bits output `o` reads, lowest first.
-pub fn reads(state: State, output: usize) -> Vec<usize> {
-    (0..BITS).filter(|k| state >> (output * BITS + k) & 1 == 1).collect()
+/// **One output's gate: an operation and the two context bits it reads.** Eight bits an output, sixty-four for the
+/// byte: `op` in the low two bits, the first source in the next three, the second in the last three. The four operations
+/// are the ones a bit can carry - `XOR`, `AND`, `OR` and `XNOR`, which is `XOR` inverted - so the state expresses every
+/// rule of two inputs and not only the linear ones.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Gate {
+    pub op: u8,
+    pub a: usize,
+    pub b: usize,
 }
 
-/// **The bits a flip may move, and the rule that refuses the rest.** An output with no read has no law, and a context bit
-/// no output reads is a wire that goes nowhere: both are states the search is not allowed to visit, so the rule is a
-/// filter on the moves and not a penalty inside the price.
+/// The four operations, by their two-bit code.
+pub const OPS: [&str; 4] = ["xor", "and", "or", "xnor"];
+
+/// The gate output `o` carries.
+pub fn gate(state: State, output: usize) -> Gate {
+    let field = (state >> (output * BITS)) & 0xff;
+    Gate { op: (field & 0b11) as u8, a: ((field >> 2) & 0b111) as usize, b: ((field >> 5) & 0b111) as usize }
+}
+
+/// The state with output `o`'s gate replaced.
+pub fn with_gate(state: State, output: usize, gate: Gate) -> State {
+    let field = (gate.op as u64) | ((gate.a as u64) << 2) | ((gate.b as u64) << 5);
+    (state & !(0xffu64 << (output * BITS))) | (field << (output * BITS))
+}
+
+/// **The bits a flip may move, and the rule that refuses the rest.** A context bit no output reads is a wire that goes
+/// nowhere, so a flip that would leave one unread lands on a state the search is not allowed to visit: the rule filters
+/// the moves and is not a penalty inside the price.
 pub fn legal(state: State) -> Vec<u8> {
     let mut out = Vec::new();
     for bit in 0..(BITS * BITS) as u8 {
@@ -39,21 +60,14 @@ pub fn legal(state: State) -> Vec<u8> {
     out
 }
 
-/// **Whether every output reads something and every context bit is read.** The two conditions `legal` enforces, in one
-/// place so a state reached by a flip is judged by the same rule as the state it came from.
+/// **Whether every context bit is read by some output.** The one condition `legal` enforces: with two sources an output
+/// always reads something, so the only state that is not a model is one that leaves a bit of the context hanging.
 pub fn wired(state: State) -> bool {
     let mut read = [false; BITS];
     for output in 0..BITS {
-        let mut any = false;
-        for (k, seen) in read.iter_mut().enumerate() {
-            if state >> (output * BITS + k) & 1 == 1 {
-                any = true;
-                *seen = true;
-            }
-        }
-        if !any {
-            return false;
-        }
+        let gate = gate(state, output);
+        read[gate.a] = true;
+        read[gate.b] = true;
     }
     read.iter().all(|held| *held)
 }
@@ -67,17 +81,22 @@ pub fn key(context: u8, reads: &[usize]) -> usize {
     key
 }
 
-/// **The rule a state is.** For each of the eight output bits, the bit it gives is the parity of the context bits it
-/// reads: a gate over wires and nothing else. The value is **computed** from the state, never taken from the data - a
-/// table filled by majority would be a counted distribution wearing a wiring's name, and the tree is not a counter.
+/// **The rule a state is.** Each output bit is the gate its eight bits name, over the two context bits it reads: the
+/// value is **computed** from the state, never taken from the data. A table filled by majority would be a counted
+/// distribution wearing a wiring's name, and the tree is not a counter.
 pub fn predict(state: State, context: u8) -> u8 {
     let mut out = 0u8;
     for output in 0..BITS {
-        let mut parity = 0u8;
-        for k in reads(state, output) {
-            parity ^= (context >> k) & 1;
-        }
-        out |= parity << output;
+        let gate = gate(state, output);
+        let a = (context >> gate.a) & 1;
+        let b = (context >> gate.b) & 1;
+        let value = match gate.op {
+            0 => a ^ b,
+            1 => a & b,
+            2 => a | b,
+            _ => (a ^ b) ^ 1,
+        };
+        out |= value << output;
     }
     out
 }

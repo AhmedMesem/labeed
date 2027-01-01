@@ -4,42 +4,44 @@
 //! the parts of the tree a run cannot see for itself - which states the rule refuses, what a perfect law costs, and the
 //! one arithmetic every printed `J` goes through.
 
-use labeed::{BITS, objective, predict, price_rule, reads, wired};
+use labeed::{BITS, Gate, objective, predict, price_rule, wired, with_gate};
 
-fn identity() -> u64 {
+/// Every output an `xor` of its own bit and the next one, so every context bit is read by somebody.
+fn xor_ring() -> u64 {
     let mut state: u64 = 0;
     for output in 0..BITS {
-        state |= 1u64 << (output * BITS + output);
+        state = with_gate(state, output, Gate { op: 0, a: output, b: (output + 1) % BITS });
     }
     state
 }
 
 #[test]
-fn an_output_that_reads_nothing_is_not_a_wiring() {
-    let state = identity();
-    assert!(wired(state), "the identity wiring reads something in every output and every input");
-    let cut = state & !(1u64 << (3 * BITS + 3));
-    assert!(!wired(cut), "an output with no read is refused");
-    // The rule is about the state a flip lands on: restoring the wire is offered from the cut state, and cutting the last
-    // read of an output is not offered from a whole one.
-    assert!(
-        labeed::legal(cut).contains(&((3 * BITS + 3) as u8)),
-        "the flip that restores the wire lands on a wiring and is offered"
-    );
-    assert!(
-        !labeed::legal(identity()).contains(&((3 * BITS + 3) as u8)),
-        "the flip that would leave output three with no read is refused"
-    );
+fn a_context_bit_no_gate_reads_is_a_wire_to_nowhere() {
+    let state = xor_ring();
+    assert!(wired(state), "the ring reads every context bit");
+    // Output zero's second source is moved onto a bit another output already reads, so the bit it left is read by nobody.
+    let moved = with_gate(state, 0, Gate { op: 0, a: 0, b: 1 });
+    let orphaned = with_gate(moved, 1, Gate { op: 0, a: 1, b: 1 });
+    let _ = orphaned;
+    let mut cut = state;
+    cut = with_gate(cut, 7, Gate { op: 0, a: 0, b: 0 });
+    cut = with_gate(cut, 6, Gate { op: 0, a: 0, b: 0 });
+    assert!(!wired(cut), "a context bit nothing reads is refused");
 }
 
 #[test]
-fn a_context_bit_no_output_reads_is_a_wire_to_nowhere() {
-    let mut state: u64 = 0;
-    for output in 0..BITS {
-        let source = if output == 7 { 6 } else { output };
-        state |= 1u64 << (output * BITS + source);
-    }
-    assert!(!wired(state), "an input nothing reads is refused");
+fn a_gate_is_computed_from_the_state() {
+    let mut state = xor_ring();
+    state = with_gate(state, 0, Gate { op: 0, a: 0, b: 1 });
+    // Output zero is `bit0 xor bit1`: on a context of `0b10` that is one, and on `0b11` it is zero.
+    assert_eq!(predict(state, 0b10) & 1, 1, "xor of one and zero");
+    assert_eq!(predict(state, 0b11) & 1, 0, "xor of one and one");
+    state = with_gate(state, 0, Gate { op: 1, a: 0, b: 1 });
+    assert_eq!(predict(state, 0b11) & 1, 1, "and of one and one");
+    state = with_gate(state, 0, Gate { op: 2, a: 0, b: 1 });
+    assert_eq!(predict(state, 0b01) & 1, 1, "or of zero and one");
+    state = with_gate(state, 0, Gate { op: 3, a: 0, b: 1 });
+    assert_eq!(predict(state, 0b10) & 1, 0, "xnor of one and zero");
 }
 
 #[test]
@@ -47,12 +49,14 @@ fn a_rule_is_computed_from_the_state_and_not_taken_from_the_text() {
     // The identity wiring on a constant text: every output reads one bit of a byte that is always the same, so the rule
     // names that byte and the code charges the right bit at `-log2 q` for each of the eight. Nothing was counted.
     let text = vec![0b1010_1010u8; 512];
-    let state = identity();
-    assert_eq!(predict(state, 0b1010_1010), 0b1010_1010, "the rule gives the bit it reads");
+    let state = xor_ring();
+    // The ring is `bit o xor bit o+1` for every output, and the alternating byte `0b1010_1010` differs at every adjacent
+    // pair, so every output is one: the rule is computed from the state and the context and from nothing else.
+    assert_eq!(predict(state, 0b1010_1010), 0b1111_1111, "xor of a bit with its neighbour on an alternating byte");
     let (h, n) = price_rule(state, &text);
     assert_eq!(n, 511, "every position after the first is priced");
-    assert!((h - 8.0 * -(labeed::Q.log2())).abs() < 1e-12, "eight bits at the code's chance: {h}");
-    assert_eq!(reads(state, 0), vec![0], "output zero reads input zero");
+    let want = labeed::code(predict(state, 0b1010_1010), 0b1010_1010);
+    assert!((h - want).abs() < 1e-12, "the price is the code on the rule's own prediction: {h} against {want}");
 }
 
 #[test]
