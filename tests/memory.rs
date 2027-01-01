@@ -245,3 +245,60 @@ fn norms(weights: &Path, seed: &str, set: &str, rate: Option<&str>) -> (f64, f64
     };
     (cell("norm start "), cell("norm end "))
 }
+
+/// **The scorer's lesson is carried in the same file.** The model that learns the order is taught before the set, and a
+/// run that does not write it pays for the same lesson again. The pass prints the size it ended at, and the next run
+/// prints the size it read back; the two are the same ratio the model itself is held to.
+#[test]
+fn the_scorers_lesson_is_carried_in_the_file() {
+    let dir = dir("labeed-memory-scorer");
+    let path = dir.join("s.bin");
+    let _ = std::fs::remove_file(&path);
+    let (ended, wrote) = scorer_norm(&path, "1", "60", Some("1"), "SCORER-END|");
+    assert!(ended > 0.0, "the pass ended with a scorer of size {ended}");
+    assert!(wrote > 0, "the pass wrote no scorer section: {wrote} bytes");
+    let (loaded, read) = scorer_norm(&path, "1", "60", Some("1"), "SCORER|");
+    assert_eq!(read, wrote, "the next run read a section of {read} bytes and the pass wrote {wrote}");
+    let kept = loaded / ended;
+    println!("SCORER-KEPT|the pass ended at {ended:.6}|the file read back at {loaded:.6}|kept {:.4}%", kept * 100.0);
+    assert!(
+        (0.95..=1.05).contains(&kept),
+        "the file kept {:.4}% of the scorer's norm ({loaded:.6} of {ended:.6})",
+        kept * 100.0
+    );
+}
+
+/// **The scorer's norm and the section's size**, from the line the run prints: `SCORER|` for what it read and
+/// `SCORER-END|` for what the pass left.
+fn scorer_norm(weights: &Path, seed: &str, set: &str, rate: Option<&str>, prefix: &str) -> (f64, usize) {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_net"));
+    command
+        .env("SET", set)
+        .env("SEED", seed)
+        .env("WEIGHTS", weights)
+        .env_remove("HARD")
+        .env_remove("SCORER");
+    if let Some(rate) = rate {
+        command.env("RATE", rate);
+    }
+    let out = command.output().expect("the binary runs");
+    assert!(out.status.success(), "the run failed: {}", String::from_utf8_lossy(&out.stderr));
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    let line = text
+        .lines()
+        .find(|line| line.starts_with(prefix))
+        .unwrap_or_else(|| panic!("the run printed no `{prefix}` line"));
+    let cell = |prefix: &str| -> f64 {
+        line.split('|')
+            .find_map(|cell| cell.strip_prefix(prefix))
+            .unwrap_or_else(|| panic!("the line has no `{prefix}` cell: {line}"))
+            .parse()
+            .unwrap_or_else(|_| panic!("the `{prefix}` cell is not a number: {line}"))
+    };
+    let bytes = line
+        .split('|')
+        .find_map(|cell| cell.strip_suffix(" bytes"))
+        .and_then(|count| count.trim().parse().ok())
+        .unwrap_or_else(|| panic!("the line has no byte count: {line}"));
+    (cell("norm "), bytes)
+}
