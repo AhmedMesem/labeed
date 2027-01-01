@@ -98,6 +98,17 @@ pub struct Net {
     pub dead: Vec<bool>,
 }
 
+/// A small deterministic stream, so a run with a seed can be run again and land on the same weights.
+fn stream(seed: u64) -> impl FnMut() -> f64 {
+    let mut state = seed | 1;
+    move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state % 2_000_001) as f64 / 1_000_000.0 - 1.0
+    }
+}
+
 /// **A number by its own address and not by its turn.** The draw is a hash of the seed and the parameter's position, so a
 /// parameter gets the same number however many parameters come before it. A change of shape no longer shifts the weights
 /// a comparison is standing on: two builds of the same seed agree wherever they carry the same number.
@@ -853,4 +864,1066 @@ pub fn cost(chain: &[Action]) -> (usize, usize) {
         }
     }
     (chain.len(), vars.len())
+}
+
+// ===== the window: what the model reads when the thing it is given is an image =====
+
+/// **The side of a window, in pixels, unless the run is told another.** A window has to have a middle and the answer it
+/// carries is the answer of that pixel, so the side is odd. The side is not what the model costs: what the model costs is
+/// the filter below, and a window twice as wide is the same model reading more of the picture.
+pub const SIDE: usize = 15;
+
+/// **The channels a pixel enters as**: three. One bit a pixel was measured first and it is not enough - a grey window is
+/// a window with the colour thrown away, and on this task the colour is most of what separates a cat from what it is
+/// lying on.
+pub const CHANNELS: usize = 3;
+
+/// **The levels a channel is read against**: two, at the thirds of the range, so a channel is two bits - is it above
+/// `85`, is it above `170`. Two readings of one channel and not a code: the pair is `00`, `01` or `11` and never `10`.
+pub const LEVELS: usize = 2;
+
+/// **Where the levels sit**, in the order they are read.
+pub const LEVELS_AT: [u8; LEVELS] = [85, 170];
+
+/// **The bits a pixel enters as**: a level for every channel, so six.
+pub const PIXEL: usize = CHANNELS * LEVELS;
+
+/// **The side of a filter, in pixels**: three, so a unit reads a three-by-three patch of the window and nothing else.
+pub const PATCH: usize = 3;
+
+/// **The numbers a filter holds**: a patch of the window's own bits, so `PATCH * PATCH * PIXEL`.
+pub const FILTER: usize = PATCH * PATCH * PIXEL;
+
+/// **The answers a window can carry**: the thing is the cat, or it is not. Two, because the question is one question and
+/// a head of two is the smallest head that can say one thing rather than another.
+pub const ANSWERS: usize = 2;
+
+/// **The bits a window of a given side is**: one a level a channel a pixel.
+pub fn bits(side: usize) -> usize {
+    side * side * PIXEL
+}
+
+/// **The words a window of a given side is held in**: sixty-four bits each, and the last one is not full.
+pub fn words(side: usize) -> usize {
+    bits(side).div_ceil(64)
+}
+
+/// **A window as the model holds it**: the bits, in as few words as they fit, and the side they were read on. Bit `at` is
+/// `words[at / 64] >> (at % 64)`, and the order is the order the window is read in: a level a channel a pixel, across the
+/// side and then down it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Window {
+    pub side: usize,
+    pub words: Vec<u64>,
+}
+
+impl Window {
+    /// An empty window of a side, ready to have its bits set.
+    pub fn new(side: usize) -> Window {
+        Window { side, words: vec![0; words(side)] }
+    }
+
+    /// **One bit of the window**: `+1` when it is set and `-1` when it is not. Not `1` and `0`: a zero input contributes
+    /// nothing whatever its weight is, so a layer reading `0` cannot tell a dark pixel from a missing one.
+    pub fn at(&self, bit: usize) -> f64 {
+        if (self.words[bit / 64] >> (bit % 64)) & 1 == 1 { 1.0 } else { -1.0 }
+    }
+
+    /// Set one bit, which is what cutting a window out of an image does.
+    pub fn set(&mut self, bit: usize) {
+        self.words[bit / 64] |= 1 << (bit % 64);
+    }
+
+    /// The window as the numbers the first layer reads, in the order they sit.
+    pub fn read(&self) -> Vec<f64> {
+        (0..bits(self.side)).map(|bit| self.at(bit)).collect()
+    }
+}
+
+/// **One layer of the stack**: a filter a unit, shared across every position of what it reads, and the bias it adds.
+#[derive(Clone, Debug)]
+pub struct Layer {
+    /// One filter a unit, each `PATCH * PATCH * reads` numbers: a patch of what this layer is given.
+    pub w: Vec<Vec<f64>>,
+    pub b: Vec<f64>,
+}
+
+/// **The same model, reading a window, with its first layers shared across the window's positions.** A unit is a filter of
+/// `PATCH x PATCH` numbers read at every position its input allows, and a layer's output is the same kind of map one
+/// deeper: what a second layer reads is a patch of the first layer's readings. So the pattern a unit carries at depth
+/// `d` is `2d + 1` pixels across, and the numbers it costs are the filter's and not the window's - the window's side is
+/// free, the depth is not. The head, the eight bits a number, the `GRAIN` a number is written on, the head of two and the
+/// price `V` are the arithmetic net's, because it is the same model and only what it reads has changed shape.
+#[derive(Clone, Debug)]
+pub struct WindowNet {
+    pub layers: Vec<Layer>,
+    /// One row a unit of the last layer: what that unit says about each answer.
+    pub w2: Vec<[f64; ANSWERS]>,
+    pub b2: [f64; ANSWERS],
+}
+
+impl WindowNet {
+    /// **The weights a run starts from**: drawn from the seed, small, and nothing has been learned. Each layer is drawn at
+    /// `1/sqrt(its filter)` a number and not at a half: a row of half-sized weights against a map of `+1`s is a reading of
+    /// about three, and a `tanh` at three is flat - the unit is at the end of its range before the first lesson.
+    pub fn new(units: usize, depth: usize, seed: u64) -> WindowNet {
+        let mut next = stream(seed);
+        let mut layers = Vec::with_capacity(depth.max(1));
+        let mut reads = PIXEL;
+        for _ in 0..depth.max(1) {
+            let spread = 1.0 / ((PATCH * PATCH * reads) as f64).sqrt();
+            let mut w = Vec::with_capacity(units);
+            for _ in 0..units {
+                let mut row = vec![0.0; PATCH * PATCH * reads];
+                for value in row.iter_mut() {
+                    *value = next() * spread;
+                }
+                w.push(row);
+            }
+            let mut b = vec![0.0; units];
+            for value in b.iter_mut() {
+                *value = next() * 0.1;
+            }
+            layers.push(Layer { w, b });
+            reads = units;
+        }
+        let mut w2 = Vec::with_capacity(units);
+        for _ in 0..units {
+            let mut row = [0.0; ANSWERS];
+            for value in row.iter_mut() {
+                *value = next() * 0.5;
+            }
+            w2.push(row);
+        }
+        let mut b2 = [0.0; ANSWERS];
+        for value in b2.iter_mut() {
+            *value = next() * 0.1;
+        }
+        WindowNet { layers, w2, b2 }
+    }
+
+    /// **How many pixels across a unit's pattern is at this depth**: `2d + 1` with a three-wide filter, which is what a
+    /// second layer buys that a wider window does not - a bigger pattern, at the same cost per position.
+    pub fn reach(depth: usize) -> usize {
+        2 * depth.max(1) + 1
+    }
+
+    /// How many units a layer holds.
+    pub fn units(&self) -> usize {
+        self.layers.last().map(|layer| layer.b.len()).unwrap_or(0)
+    }
+
+    /// How deep the stack is.
+    pub fn depth(&self) -> usize {
+        self.layers.len()
+    }
+
+    /// **How many positions a filter is read at on a map of this side**, on a stride of `step`: every place a patch fits,
+    /// or every `step`-th of them. A three-hundred-wide window has ninety-four thousand places, and reading every one of
+    /// them costs sixteen times what reading every fourth does - so the stride is a knob and it is printed with the run.
+    pub fn places(side: usize, step: usize) -> usize {
+        let across = (side.saturating_sub(PATCH)) / step.max(1) + 1;
+        across * across
+    }
+
+    /// **Where a place is**, on the same stride.
+    pub fn at(side: usize, step: usize, index: usize) -> (usize, usize) {
+        let across = (side.saturating_sub(PATCH)) / step.max(1) + 1;
+        ((index / across) * step, (index % across) * step)
+    }
+
+    /// **One filter read at one place, without building the patch**: the same number `patch` then a dot product gives, and
+    /// the allocation is what a window of ninety-four thousand places cannot afford.
+    fn dot(map: &[f64], side: usize, channels: usize, row: usize, col: usize, filter: &[f64]) -> f64 {
+        let mut sum = 0.0;
+        let mut at = 0;
+        for down in 0..PATCH {
+            for right in 0..PATCH {
+                let start = ((row + down) * side + col + right) * channels;
+                for channel in 0..channels {
+                    sum += filter[at] * map[start + channel];
+                    at += 1;
+                }
+            }
+        }
+        sum
+    }
+
+    /// **How many numbers the model holds**: every filter of every layer, every bias, and the head. The window's side is
+    /// not in this number; the depth is.
+    pub fn params(&self) -> usize {
+        let mut total = 0;
+        for layer in &self.layers {
+            for row in &layer.w {
+                total += row.len();
+            }
+            total += layer.b.len();
+        }
+        total + self.units() * ANSWERS + ANSWERS
+    }
+
+    /// **What the file that holds them weighs**: the magic, the depth, the width, and one byte a number.
+    pub fn bytes(&self) -> usize {
+        4 + 2 + self.params()
+    }
+
+    /// **One map read out of another**: every place a patch fits, one reading a unit. The map is `side * side * channels`
+    /// numbers, in the same order a window is: a channel a pixel, across the side and then down it.
+    fn patch(map: &[f64], side: usize, channels: usize, at: usize, step: usize) -> Vec<f64> {
+        let (row, col) = WindowNet::at(side, step, at);
+        let mut out = Vec::with_capacity(PATCH * PATCH * channels);
+        for down in 0..PATCH {
+            for right in 0..PATCH {
+                let start = ((row + down) * side + col + right) * channels;
+                out.extend_from_slice(&map[start..start + channels]);
+            }
+        }
+        out
+    }
+
+    /// **Every map the stack makes, and the places it kept**: the window as the first map, then a map a layer, and for the
+    /// last layer the position each unit read its largest reading at, which is the reading the answer came from.
+    pub fn maps(&self, window: &Window, step: usize) -> (Vec<Vec<f64>>, Vec<usize>) {
+        let mut map: Vec<f64> = window.read();
+        let mut side = window.side;
+        let mut channels = PIXEL;
+        let mut stack = vec![map.clone()];
+        for layer in &self.layers {
+            let places = WindowNet::places(side, step);
+            let mut next = vec![0.0; places * layer.b.len()];
+            for (unit, row) in layer.w.iter().enumerate() {
+                for at in 0..places {
+                    let (down, right) = WindowNet::at(side, step, at);
+                    let sum = layer.b[unit] + WindowNet::dot(&map, side, channels, down, right, row);
+                    next[at * layer.b.len() + unit] = sum.tanh();
+                }
+            }
+            map = next;
+            side = (side.saturating_sub(PATCH)) / step.max(1) + 1;
+            channels = layer.b.len();
+            stack.push(map.clone());
+        }
+        // **The place each unit read largest**, which is the place the answer came from and the only place the lesson
+        // moves a filter at.
+        let units = self.units().max(1);
+        let places = map.len() / units;
+        let where_ = (0..units)
+            .map(|unit| {
+                let mut best = f64::NEG_INFINITY;
+                let mut at_best = 0usize;
+                for at in 0..places {
+                    let value = map[at * units + unit];
+                    if value > best {
+                        best = value;
+                        at_best = at;
+                    }
+                }
+                at_best
+            })
+            .collect();
+        (stack, where_)
+    }
+
+    /// **The hidden layer: the largest reading of each unit of the last layer, over the window.** The largest and not the
+    /// mean: the mean of a detector over every position of a window is nearly the same number whatever the window holds,
+    /// which was measured - a mean-pooled stack answered 0.0990 where the largest-reading one answered 0.5102 - so the
+    /// pooling is the largest and the lesson goes to the place that won.
+    pub fn hidden(&self, window: &Window) -> Vec<f64> {
+        self.hidden_on(window, 1)
+    }
+
+    /// The hidden layer on a stride over the positions.
+    pub fn hidden_on(&self, window: &Window, step: usize) -> Vec<f64> {
+        let (stack, where_) = self.maps(window, step);
+        let last = stack.last().expect("a stack");
+        let units = self.units().max(1);
+        (0..units).map(|unit| last[where_[unit] * units + unit]).collect()
+    }
+
+    /// What the head says about the two answers, read off a hidden layer the caller already has.
+    pub fn scores(&self, h: &[f64]) -> [f64; ANSWERS] {
+        let mut out = self.b2;
+        for (unit, row) in self.w2.iter().enumerate() {
+            for (answer, value) in out.iter_mut().enumerate() {
+                *value += row[answer] * h[unit];
+            }
+        }
+        out
+    }
+
+    /// **The two answers as shares**: the softmax over the head.
+    pub fn shares(scores: &[f64; ANSWERS]) -> [f64; ANSWERS] {
+        let largest = scores.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+        let mut out = [0.0; ANSWERS];
+        let mut total = 0.0;
+        for (at, score) in scores.iter().enumerate() {
+            out[at] = (score - largest).exp();
+            total += out[at];
+        }
+        if total > 0.0 {
+            for value in out.iter_mut() {
+                *value /= total;
+            }
+        } else {
+            out = [1.0 / ANSWERS as f64; ANSWERS];
+        }
+        out
+    }
+
+    /// **The answer the model gives a window.** A tie goes to the answer that is not the cat: a model with nothing to say
+    /// has not found the cat, and a coin that says it has is a coin that is right half the time by luck.
+    pub fn guess(&self, window: &Window) -> usize {
+        self.guess_on(window, 1)
+    }
+
+    /// The answer on a stride over the positions.
+    pub fn guess_on(&self, window: &Window, step: usize) -> usize {
+        let scores = self.scores(&self.hidden_on(window, step));
+        usize::from(scores[1] > scores[0])
+    }
+
+    /// **The two answers' shares for one window**, which is what a price is read off.
+    pub fn share_of(&self, window: &Window) -> [f64; ANSWERS] {
+        self.share_on(window, 1)
+    }
+
+    /// The two answers' shares on a stride over the positions.
+    pub fn share_on(&self, window: &Window, step: usize) -> [f64; ANSWERS] {
+        WindowNet::shares(&self.scores(&self.hidden_on(window, step)))
+    }
+
+    /// **Learning**: the answer that was right is raised by the share it did not hold and the other is lowered by the
+    /// share it did, which is the rule the arithmetic net's `learn` applies to the moves, carried back through the stack.
+    /// The gradient enters each layer at the place the layer above read and leaves it through the slope of the `tanh`
+    /// there, so a deeper stack is the same rule applied once more and not a second rule.
+    pub fn learn(&mut self, window: &Window, answer: usize, rate: f64) -> f64 {
+        self.learn_on(window, answer, rate, 1)
+    }
+
+    /// Learning on a stride over the positions.
+    pub fn learn_on(&mut self, window: &Window, answer: usize, rate: f64, stride: usize) -> f64 {
+        let (stack, where_) = self.maps(window, stride);
+        let units = self.units();
+        let h: Vec<f64> = self.hidden_on(window, stride);
+        let p = WindowNet::shares(&self.scores(&h));
+        let mut d = [0.0; ANSWERS];
+        for (at, value) in d.iter_mut().enumerate() {
+            *value = p[at] - if at == answer { 1.0 } else { 0.0 };
+        }
+        let mut back = vec![0.0; units];
+        for (unit, value) in back.iter_mut().enumerate() {
+            let mut sum = 0.0;
+            for (at, blame) in d.iter().enumerate() {
+                sum += blame * self.w2[unit][at];
+            }
+            *value = sum * (1.0 - h[unit] * h[unit]);
+        }
+        let mut moved = 0.0;
+        for (unit, row) in self.w2.iter_mut().enumerate() {
+            for (at, value) in row.iter_mut().enumerate() {
+                let step = rate * d[at] * h[unit];
+                *value -= step;
+                moved += step.abs();
+            }
+        }
+        for (at, value) in self.b2.iter_mut().enumerate() {
+            let step = rate * d[at];
+            *value -= step;
+            moved += step.abs();
+        }
+        // **The blame, layer by layer, from the top down**: what each map is blamed for, at the places the layer above
+        // read it. The top layer's blame starts at the places the head pooled.
+        let mut blame: Vec<f64> = {
+            let mut map = vec![0.0; stack.last().map(|last| last.len()).unwrap_or(0)];
+            for unit in 0..units {
+                map[where_[unit] * units + unit] = back[unit];
+            }
+            map
+        };
+        for depth in (0..self.layers.len()).rev() {
+            let below = &stack[depth];
+            let below_side = if depth == 0 {
+                window.side
+            } else {
+                let mut side = window.side;
+                for _ in 0..depth {
+                    side = (side.saturating_sub(PATCH)) / stride.max(1) + 1;
+                }
+                side
+            };
+            let below_channels = if depth == 0 { PIXEL } else { self.layers[depth - 1].b.len() };
+            let layer = &mut self.layers[depth];
+            let mut pass = vec![0.0; below.len()];
+            let places = WindowNet::places(below_side, stride);
+            for unit in 0..layer.b.len() {
+                let mut at_best: Option<usize> = None;
+                for at in 0..places {
+                    let value = blame[at * layer.b.len() + unit];
+                    if value != 0.0 {
+                        at_best = Some(at);
+                        break;
+                    }
+                }
+                let Some(at) = at_best else { continue };
+                let patch = WindowNet::patch(below, below_side, below_channels, at, stride);
+                let delta = blame[at * layer.b.len() + unit];
+                for (index, value) in layer.w[unit].iter_mut().enumerate() {
+                    let step = rate * delta * patch[index];
+                    *value -= step;
+                    moved += step.abs();
+                }
+                let step = rate * delta;
+                layer.b[unit] -= step;
+                moved += step.abs();
+                // What the layer below is blamed for, at the places this patch read it.
+                let (row, col) = WindowNet::at(below_side, stride, at);
+                for down in 0..PATCH {
+                    for right in 0..PATCH {
+                        for channel in 0..below_channels {
+                            let index = ((row + down) * below_side + col + right) * below_channels + channel;
+                            let slope = 1.0 - below[index] * below[index];
+                            pass[index] += delta * layer.w[unit][(down * PATCH + right) * below_channels + channel] * slope;
+                        }
+                    }
+                }
+            }
+            blame = pass;
+        }
+        moved
+    }
+
+    /// **The model the file would hold**: every number moved to the byte it would be written as, and how many numbers
+    /// moved. A run that scores its own `f64` weights and prices them at eight bits a number is pricing a model it does
+    /// not carry.
+    pub fn quantise(&mut self) -> usize {
+        let mut moved = 0usize;
+        let mut place = |value: &mut f64| {
+            let byte = from_byte(as_byte(*value));
+            if byte != *value {
+                moved += 1;
+                *value = byte;
+            }
+        };
+        for layer in self.layers.iter_mut() {
+            for row in layer.w.iter_mut() {
+                for value in row.iter_mut() {
+                    place(value);
+                }
+            }
+            for value in layer.b.iter_mut() {
+                place(value);
+            }
+        }
+        for row in self.w2.iter_mut() {
+            for value in row.iter_mut() {
+                place(value);
+            }
+        }
+        for value in self.b2.iter_mut() {
+            place(value);
+        }
+        moved
+    }
+
+    /// **How big the model is, as one number**: the root of the sum of the squares of every number it holds.
+    pub fn norm(&self) -> f64 {
+        let mut total = 0.0;
+        for layer in &self.layers {
+            for row in &layer.w {
+                for value in row {
+                    total += value * value;
+                }
+            }
+            for value in &layer.b {
+                total += value * value;
+            }
+        }
+        for row in &self.w2 {
+            for value in row {
+                total += value * value;
+            }
+        }
+        for value in &self.b2 {
+            total += value * value;
+        }
+        total.sqrt()
+    }
+}
+
+/// **The pyramid: the same filter read at four sizes of the same view.** Each level is the same square of the world at
+/// half the resolution of the one above it, so the coarsest level holds the whole frame in a handful of pixels and says
+/// where, and the finer ones add what in detail. The filter is one object: the levels share it, so `V` grows with the
+/// number of levels and not with the size of the picture, and a level costs work and not bytes.
+#[derive(Clone, Debug)]
+pub struct PyramidNet {
+    /// The one filter a unit carries, read at every level.
+    pub layer: Layer,
+    pub w2: Vec<[f64; ANSWERS]>,
+    pub b2: [f64; ANSWERS],
+    pub levels: usize,
+}
+
+impl PyramidNet {
+    /// **The weights a run starts from**, drawn at `1/sqrt(filter)` so a unit starts on the slope of its `tanh`.
+    pub fn new(units: usize, levels: usize, seed: u64) -> PyramidNet {
+        let mut next = stream(seed);
+        let spread = 1.0 / (FILTER as f64).sqrt();
+        let mut w = Vec::with_capacity(units);
+        for _ in 0..units {
+            let mut row = vec![0.0; FILTER];
+            for value in row.iter_mut() {
+                *value = next() * spread;
+            }
+            w.push(row);
+        }
+        let mut b = vec![0.0; units];
+        for value in b.iter_mut() {
+            *value = next() * 0.1;
+        }
+        let mut w2 = Vec::with_capacity(levels * units);
+        for _ in 0..levels * units {
+            let mut row = [0.0; ANSWERS];
+            for value in row.iter_mut() {
+                *value = next() * 0.5;
+            }
+            w2.push(row);
+        }
+        let mut b2 = [0.0; ANSWERS];
+        for value in b2.iter_mut() {
+            *value = next() * 0.1;
+        }
+        PyramidNet { layer: Layer { w, b }, w2, b2, levels }
+    }
+
+    pub fn units(&self) -> usize {
+        self.layer.b.len()
+    }
+
+    /// **What the model costs**: the filter once, its bias once, and the head one row a unit a level.
+    pub fn params(&self) -> usize {
+        self.units() * FILTER + self.units() + self.levels * self.units() * ANSWERS + ANSWERS
+    }
+
+    pub fn bytes(&self) -> usize {
+        4 + 2 + self.params()
+    }
+
+    /// **One level's readings, and the place each unit read largest at**: the same rule as one window's, applied to a
+    /// window of another size, which is all a level is.
+    fn level(&self, window: &Window) -> (Vec<f64>, Vec<usize>) {
+        let places = WindowNet::places(window.side, 1);
+        let map = window.read();
+        let mut out = vec![0.0; self.units()];
+        let mut where_ = vec![0usize; self.units()];
+        for (unit, row) in self.layer.w.iter().enumerate() {
+            let mut best = f64::NEG_INFINITY;
+            let mut at_best = 0usize;
+            for at in 0..places {
+                let (down, right) = WindowNet::at(window.side, 1, at);
+                let sum = self.layer.b[unit] + WindowNet::dot(&map, window.side, PIXEL, down, right, row);
+                if sum > best {
+                    best = sum;
+                    at_best = at;
+                }
+            }
+            out[unit] = best.tanh();
+            where_[unit] = at_best;
+        }
+        (out, where_)
+    }
+
+    /// **Every level's readings, coarse to fine**: the head reads them together, so the finest level's detail and the
+    /// coarsest level's place are one answer.
+    pub fn hidden(&self, windows: &[Window]) -> (Vec<f64>, Vec<Vec<usize>>) {
+        let mut all = Vec::with_capacity(self.levels * self.units());
+        let mut places = Vec::with_capacity(windows.len());
+        for window in windows.iter().take(self.levels) {
+            let (h, where_) = self.level(window);
+            all.extend(h);
+            places.push(where_);
+        }
+        (all, places)
+    }
+
+    pub fn scores(&self, h: &[f64]) -> [f64; ANSWERS] {
+        let mut out = self.b2;
+        for (unit, row) in self.w2.iter().enumerate() {
+            if unit >= h.len() {
+                break;
+            }
+            for (answer, value) in out.iter_mut().enumerate() {
+                *value += row[answer] * h[unit];
+            }
+        }
+        out
+    }
+
+    pub fn guess(&self, windows: &[Window]) -> usize {
+        let (h, _) = self.hidden(windows);
+        let scores = self.scores(&h);
+        usize::from(scores[1] > scores[0])
+    }
+
+    pub fn share_of(&self, windows: &[Window]) -> [f64; ANSWERS] {
+        let (h, _) = self.hidden(windows);
+        WindowNet::shares(&self.scores(&h))
+    }
+
+    /// **Learning**: the same rule as one window's, once a level, because every level is the same filter reading a
+    /// different size of the same view and the lesson has to reach the filter through all of them.
+    pub fn learn(&mut self, windows: &[Window], answer: usize, rate: f64) -> f64 {
+        let (h, places) = self.hidden(windows);
+        let p = WindowNet::shares(&self.scores(&h));
+        let mut d = [0.0; ANSWERS];
+        for (at, value) in d.iter_mut().enumerate() {
+            *value = p[at] - if at == answer { 1.0 } else { 0.0 };
+        }
+        let mut moved = 0.0;
+        for (unit, row) in self.w2.iter_mut().enumerate() {
+            if unit >= h.len() {
+                break;
+            }
+            for (at, value) in row.iter_mut().enumerate() {
+                let step = rate * d[at] * h[unit];
+                *value -= step;
+                moved += step.abs();
+            }
+        }
+        for (at, value) in self.b2.iter_mut().enumerate() {
+            let step = rate * d[at];
+            *value -= step;
+            moved += step.abs();
+        }
+        for (level, window) in windows.iter().take(self.levels).enumerate() {
+            let map = window.read();
+            for unit in 0..self.units() {
+                let mut back = 0.0;
+                for (at, blame) in d.iter().enumerate() {
+                    back += blame * self.w2[level * self.units() + unit][at];
+                }
+                let slope = 1.0 - h[level * self.units() + unit] * h[level * self.units() + unit];
+                let delta = back * slope;
+                let at = places[level][unit];
+                let (down, right) = WindowNet::at(window.side, 1, at);
+                let patch = WindowNet::patch(&map, window.side, PIXEL, at, 1);
+                let _ = (down, right);
+                for (index, value) in self.layer.w[unit].iter_mut().enumerate() {
+                    let step = rate * delta * patch[index];
+                    *value -= step;
+                    moved += step.abs();
+                }
+                let step = rate * delta;
+                self.layer.b[unit] -= step;
+                moved += step.abs();
+            }
+        }
+        moved
+    }
+
+    pub fn quantise(&mut self) -> usize {
+        let mut moved = 0usize;
+        let mut place = |value: &mut f64| {
+            let byte = from_byte(as_byte(*value));
+            if byte != *value {
+                moved += 1;
+                *value = byte;
+            }
+        };
+        for row in self.layer.w.iter_mut() {
+            for value in row.iter_mut() {
+                place(value);
+            }
+        }
+        for value in self.layer.b.iter_mut() {
+            place(value);
+        }
+        for row in self.w2.iter_mut() {
+            for value in row.iter_mut() {
+                place(value);
+            }
+        }
+        for value in self.b2.iter_mut() {
+            place(value);
+        }
+        moved
+    }
+
+    pub fn norm(&self) -> f64 {
+        let mut total = 0.0;
+        for row in &self.layer.w {
+            for value in row {
+                total += value * value;
+            }
+        }
+        for value in &self.layer.b {
+            total += value * value;
+        }
+        for row in &self.w2 {
+            for value in row {
+                total += value * value;
+            }
+        }
+        for value in &self.b2 {
+            total += value * value;
+        }
+        total.sqrt()
+    }
+}
+/// **The numbers a painter's filter reads beside a point's bits**: where the point is, as two numbers, because a filter
+/// shared across every position cannot tell the middle of a picture from its corner and answers with the average of both.
+pub const POSITION: usize = 2;
+
+/// **The numbers a painter's filter holds**: a cube of a point's bits and where the point is.
+pub const PFILTER: usize = PATCH * PATCH * (PIXEL + POSITION);
+
+/// **Where a window sits in the picture**: the picture's extent, so a point's place can be read as a number between `-1`
+/// and `1`. A place and not a learned code: the decoder knows it from the order it is painting in, so nothing has to be
+/// stored to carry it, and it is a number the filter can multiply by a weight rather than a table it would have to hold.
+#[derive(Clone, Copy, Debug)]
+pub struct Place {
+    pub rows: usize,
+    pub cols: usize,
+    /// The pixel being answered, which is the one place the head can read even after the pooling has taken the largest
+    /// reading and thrown away where it came from.
+    pub here_row: usize,
+    pub here_col: usize,
+}
+
+impl Place {
+    /// Where a row sits, from `-1` at the top to `1` at the bottom.
+    pub fn row(&self, row: usize) -> f64 {
+        if self.rows <= 1 { 0.0 } else { row as f64 / (self.rows - 1) as f64 * 2.0 - 1.0 }
+    }
+
+    /// Where a column sits, from `-1` at the left to `1` at the right.
+    pub fn col(&self, col: usize) -> f64 {
+        if self.cols <= 1 { 0.0 } else { col as f64 / (self.cols - 1) as f64 * 2.0 - 1.0 }
+    }
+}
+
+/// **The painter: the same filter, a head of six bits instead of two answers.** A window goes in and the next pixel's bits
+/// come out, one score a bit, and a bit is a coin with the model's own rate - so an answer that comes next can be painted
+/// and the painting can be the window for the pixel after it. The filter, the eight bits a number and the `GRAIN` are the
+/// same model's; what changed is that the head says six things that are each true or false rather than one of two.
+#[derive(Clone, Debug)]
+pub struct Painter {
+    pub w1: Vec<[f64; PFILTER]>,
+    pub b1: Vec<f64>,
+    /// One row a unit, a score for each of the pixel's bits.
+    pub w2: Vec<[f64; PIXEL]>,
+    pub b2: [f64; PIXEL],
+    /// **Where the pixel is**, two numbers a bit: the pooling takes the largest reading of each filter and throws away
+    /// which place it came from, so the place reaches the head here or not at all.
+    pub wpos: [[f64; POSITION]; PIXEL],
+}
+
+impl Painter {
+    pub fn new(units: usize, seed: u64) -> Painter {
+        let mut next = stream(seed);
+        let spread = 1.0 / (PFILTER as f64).sqrt();
+        let mut w1 = Vec::with_capacity(units);
+        for _ in 0..units {
+            let mut row = [0.0; PFILTER];
+            for value in row.iter_mut() {
+                *value = next() * spread;
+            }
+            w1.push(row);
+        }
+        let mut b1 = vec![0.0; units];
+        for value in b1.iter_mut() {
+            *value = next() * 0.1;
+        }
+        let mut w2 = Vec::with_capacity(units);
+        for _ in 0..units {
+            let mut row = [0.0; PIXEL];
+            for value in row.iter_mut() {
+                *value = next() * 0.5;
+            }
+            w2.push(row);
+        }
+        let mut b2 = [0.0; PIXEL];
+        for value in b2.iter_mut() {
+            *value = next() * 0.1;
+        }
+        let mut wpos = [[0.0; POSITION]; PIXEL];
+        for row in wpos.iter_mut() {
+            for value in row.iter_mut() {
+                *value = next() * 0.1;
+            }
+        }
+        Painter { w1, b1, w2, b2, wpos }
+    }
+
+    pub fn units(&self) -> usize {
+        self.b1.len()
+    }
+
+    pub fn params(&self) -> usize {
+        self.units() * PFILTER + self.units() + self.units() * PIXEL + PIXEL + PIXEL * POSITION
+    }
+
+    pub fn bytes(&self) -> usize {
+        4 + 2 + self.params()
+    }
+
+    /// **What the filter reads at one place**: the patch's bits and, beside each point, where that point is in the whole
+    /// picture. Two numbers a point and not a learned code: the place is a coordinate the decoder already holds, so it is
+    /// carried by the order and not by a table, and what the weights do with it is the model's business.
+    fn place(window: &Window, coord: &[usize], at: &Place) -> Vec<f64> {
+        let mut out = Vec::with_capacity(PFILTER);
+        for down in 0..PATCH {
+            for across in 0..PATCH {
+                let (row, col) = (coord[0] + down, coord[1] + across);
+                let point = (row * window.side + col) * PIXEL;
+                for channel in 0..PIXEL {
+                    out.push(window.at(point + channel));
+                }
+                out.push(at.row(row));
+                out.push(at.col(col));
+            }
+        }
+        out
+    }
+
+    /// **The largest reading of each unit** over the window, which is the same pooling the cat model uses.
+    fn hidden(&self, window: &Window, at: &Place) -> (Vec<f64>, Vec<usize>) {
+        let places = WindowNet::places(window.side, 1);
+        let mut out = vec![0.0; self.units()];
+        let mut where_ = vec![0usize; self.units()];
+        for (unit, row) in self.w1.iter().enumerate() {
+            let mut best = f64::NEG_INFINITY;
+            let mut at_best = 0usize;
+            for place in 0..places {
+                let coord = WindowNet::at(window.side, 1, place);
+                let values = Painter::place(window, &[coord.0, coord.1], at);
+                let mut sum = self.b1[unit];
+                for (index, value) in values.iter().enumerate() {
+                    sum += row[index] * value;
+                }
+                if sum > best {
+                    best = sum;
+                    at_best = place;
+                }
+            }
+            out[unit] = best.tanh();
+            where_[unit] = at_best;
+        }
+        (out, where_)
+    }
+
+    /// The six scores a window gives the pixel after it.
+    pub fn scores(&self, window: &Window, at: &Place) -> [f64; PIXEL] {
+        let (h, _) = self.hidden(window, at);
+        let mut out = self.b2;
+        for (unit, row) in self.w2.iter().enumerate() {
+            for (bit, value) in out.iter_mut().enumerate() {
+                *value += row[bit] * h[unit];
+            }
+        }
+        for (bit, value) in out.iter_mut().enumerate() {
+            *value += self.wpos[bit][0] * at.row(at.here_row) + self.wpos[bit][1] * at.col(at.here_col);
+        }
+        out
+    }
+
+    /// **The chance each bit is set**, which is what a price is read off.
+    pub fn chances(scores: &[f64; PIXEL]) -> [f64; PIXEL] {
+        let mut out = [0.0; PIXEL];
+        for (at, score) in scores.iter().enumerate() {
+            out[at] = 1.0 / (1.0 + (-score).exp());
+        }
+        out
+    }
+
+    /// **The bits the model would set**, which is the pixel it would paint.
+    pub fn paint(&self, window: &Window, at: &Place) -> [u8; PIXEL] {
+        let scores = self.scores(window, at);
+        let mut out = [0u8; PIXEL];
+        for (at, score) in scores.iter().enumerate() {
+            out[at] = u8::from(*score > 0.0);
+        }
+        out
+    }
+
+    /// **Learning**: each bit is a coin and the step is the difference between the coin and the bit that was there, which
+    /// is the same rule the cat model's two answers are moved by, once a bit.
+    pub fn learn(&mut self, window: &Window, target: [u8; PIXEL], rate: f64, at: &Place) -> f64 {
+        let (h, where_) = self.hidden(window, at);
+        let p = Painter::chances(&self.scores(window, at));
+        let mut d = [0.0; PIXEL];
+        for (at, value) in d.iter_mut().enumerate() {
+            *value = p[at] - target[at] as f64;
+        }
+        let mut moved = 0.0;
+        for (unit, row) in self.w2.iter_mut().enumerate() {
+            for (bit, value) in row.iter_mut().enumerate() {
+                let step = rate * d[bit] * h[unit];
+                *value -= step;
+                moved += step.abs();
+            }
+        }
+        for (bit, value) in self.b2.iter_mut().enumerate() {
+            let step = rate * d[bit];
+            *value -= step;
+            moved += step.abs();
+        }
+        let (row_at, col_at) = (at.row(at.here_row), at.col(at.here_col));
+        for (bit, row) in self.wpos.iter_mut().enumerate() {
+            for (which, value) in row.iter_mut().enumerate() {
+                let input = if which == 0 { row_at } else { col_at };
+                let step = rate * d[bit] * input;
+                *value -= step;
+                moved += step.abs();
+            }
+        }
+        for (unit, row) in self.w1.iter_mut().enumerate() {
+            let mut back = 0.0;
+            for (bit, blame) in d.iter().enumerate() {
+                back += blame * self.w2[unit][bit];
+            }
+            let delta = back * (1.0 - h[unit] * h[unit]);
+            let coord = WindowNet::at(window.side, 1, where_[unit]);
+            let patch = Painter::place(window, &[coord.0, coord.1], at);
+            for (index, value) in row.iter_mut().enumerate() {
+                let step = rate * delta * patch[index];
+                *value -= step;
+                moved += step.abs();
+            }
+            let step = rate * delta;
+            self.b1[unit] -= step;
+            moved += step.abs();
+        }
+        moved
+    }
+
+    pub fn quantise(&mut self) -> usize {
+        let mut moved = 0usize;
+        let mut place = |value: &mut f64| {
+            let byte = from_byte(as_byte(*value));
+            if byte != *value {
+                moved += 1;
+                *value = byte;
+            }
+        };
+        for row in self.w1.iter_mut() {
+            for value in row.iter_mut() {
+                place(value);
+            }
+        }
+        for value in self.b1.iter_mut() {
+            place(value);
+        }
+        for row in self.w2.iter_mut() {
+            for value in row.iter_mut() {
+                place(value);
+            }
+        }
+        for value in self.b2.iter_mut() {
+            place(value);
+        }
+        for row in self.wpos.iter_mut() {
+            for value in row.iter_mut() {
+                place(value);
+            }
+        }
+        moved
+    }
+}
+
+impl Painter {
+    /// **The map: a reading a place, kept where it was read.** The head reads every place with the same `1x1` weights, so
+    /// the model pays for the channels and not for the window's area, and the place a reading came from is not thrown
+    /// away before the answer is taken - which is what the pooling did.
+    pub fn maps(&self, window: &Window, at: &Place) -> Vec<Vec<f64>> {
+        let places = WindowNet::places(window.side, 1);
+        let mut out = Vec::with_capacity(places);
+        for place in 0..places {
+            let coord = WindowNet::at(window.side, 1, place);
+            let values = Painter::place(window, &[coord.0, coord.1], at);
+            let mut row = vec![0.0; self.units()];
+            for (unit, filter) in self.w1.iter().enumerate() {
+                let mut sum = self.b1[unit];
+                for (index, value) in values.iter().enumerate() {
+                    sum += filter[index] * value;
+                }
+                row[unit] = sum.tanh();
+            }
+            out.push(row);
+        }
+        out
+    }
+
+    /// **What the head says at one place**, with the place's own coordinates beside the channels.
+    pub fn scores_at(&self, h: &[f64], row: usize, col: usize, at: &Place) -> [f64; PIXEL] {
+        let mut out = self.b2;
+        for (unit, row_of) in self.w2.iter().enumerate() {
+            for (bit, value) in out.iter_mut().enumerate() {
+                *value += row_of[bit] * h[unit];
+            }
+        }
+        for (bit, value) in out.iter_mut().enumerate() {
+            *value += self.wpos[bit][0] * at.row(row) + self.wpos[bit][1] * at.col(col);
+        }
+        out
+    }
+
+    /// **Learning on the whole map**: every place answers the pixel after it, so one window is as many answers as it has
+    /// places and the head is trained on all of them at once. The filter is moved by the blame that comes back through
+    /// every place, which is what a `1x1` head over a map costs.
+    pub fn learn_map(&mut self, window: &Window, targets: &[[u8; PIXEL]], at: &Place, rate: f64) -> f64 {
+        let map = self.maps(window, at);
+        let places = map.len();
+        let mut moved = 0.0;
+        let mut blame = vec![vec![0.0f64; self.units()]; places];
+        for place in 0..places {
+            let coord = WindowNet::at(window.side, 1, place);
+            let (row, col) = (coord.0 + window.side / 2 + 1, coord.1 + window.side / 2 + 1);
+            let _ = (row, col);
+            let h = &map[place];
+            let scores = self.scores_at(h, at.here_row, at.here_col, at);
+            let p = Painter::chances(&scores);
+            let mut d = [0.0; PIXEL];
+            for (bit, value) in d.iter_mut().enumerate() {
+                *value = p[bit] - targets[place][bit] as f64;
+            }
+            for (unit, row_of) in self.w2.iter_mut().enumerate() {
+                for (bit, value) in row_of.iter_mut().enumerate() {
+                    let step = rate * d[bit] * h[unit];
+                    *value -= step;
+                    moved += step.abs();
+                }
+            }
+            for (bit, value) in self.b2.iter_mut().enumerate() {
+                let step = rate * d[bit];
+                *value -= step;
+                moved += step.abs();
+            }
+            for (unit, value) in blame[place].iter_mut().enumerate() {
+                let mut sum = 0.0;
+                for (bit, want) in d.iter().enumerate() {
+                    sum += want * self.w2[unit][bit];
+                }
+                *value = sum * (1.0 - h[unit] * h[unit]);
+            }
+        }
+        // The filter, moved by the blame every place carried back.
+        for (place, coord) in (0..places).map(|place| (place, WindowNet::at(window.side, 1, place))) {
+            let values = Painter::place(window, &[coord.0, coord.1], at);
+            for (unit, filter) in self.w1.iter_mut().enumerate() {
+                let delta = blame[place][unit];
+                if delta == 0.0 {
+                    continue;
+                }
+                for (index, value) in filter.iter_mut().enumerate() {
+                    let step = rate * delta * values[index];
+                    *value -= step;
+                    moved += step.abs();
+                }
+                let step = rate * delta;
+                self.b1[unit] -= step;
+                moved += step.abs();
+            }
+        }
+        moved
+    }
 }
