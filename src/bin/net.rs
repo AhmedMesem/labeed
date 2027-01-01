@@ -3891,9 +3891,10 @@ fn bit_price(rate: f64) -> f64 {
     -rate.log2() * rate - (1.0 - rate).log2() * (1.0 - rate)
 }
 
-/// **The tree task, from the image on disk to the number the blind arm sets.** `MODE=tree` runs this: the model reads the
-/// block up and to the left of a pixel and answers the pixel's six bits, the price of those answers is read against the
-/// arm that answers from the marginals, and then the model paints a picture of its own one pixel at a time.
+/// **The tree task, with a region held out.** The top of the picture is what the model is taught on and the bottom is
+/// never seen: the price is read on the held-out rows with the picture's own context, the picture is painted from the
+/// trained rows down, and the two numbers together are what says whether the model copies or memorises - close is a
+/// copy, a held-out number far above the trained one is a model that only knows the rows it was shown.
 fn tree(sha: &str) -> ExitCode {
     let path = std::path::PathBuf::from(std::env::var("TREE").unwrap_or_else(|_| String::from("tree/oak.ppm")));
     let Some(image) = pnm(&path) else {
@@ -3902,76 +3903,92 @@ fn tree(sha: &str) -> ExitCode {
     };
     let side = SIDE;
     let units: usize = std::env::var("UNITS").ok().and_then(|value| value.parse().ok()).unwrap_or(8);
-    let epochs: usize = std::env::var("EPOCHS").ok().and_then(|value| value.parse().ok()).unwrap_or(4);
+    let epochs: usize = std::env::var("EPOCHS").ok().and_then(|value| value.parse().ok()).unwrap_or(6);
     let rate: f64 = std::env::var("RATE").ok().and_then(|value| value.parse().ok()).unwrap_or(0.05);
     let seed: u64 = std::env::var("SEED").ok().and_then(|value| value.parse().ok()).unwrap_or(0x5eed);
     let out = std::path::PathBuf::from(std::env::var("PAINT").unwrap_or_else(|_| String::from("tree/made.ppm")));
-    if image.width <= side || image.height <= side {
-        println!("TREE|the image is smaller than the block|{}x{}|sha {sha}|measured", image.width, image.height);
+    // **Where the taught rows stop**: two thirds down, so the held-out rows have the taught ones above them as context.
+    let split = image.height * 2 / 3;
+    if split <= side || image.width <= side {
+        println!("TREE|the image is too small for a block and a held-out region|{}x{}|sha {sha}|measured", image.width, image.height);
         return ExitCode::FAILURE;
     }
-    // **What the blind arm answers from**: how often each of a pixel's six bits is set over the pixels that get predicted.
-    let mut ones = [0usize; PIXEL];
-    let mut pixels = 0usize;
-    for row in side..image.height {
-        for col in side..image.width {
-            for channel in 0..CHANNELS {
-                let value = image.at(row, col, channel);
-                for (level, at) in LEVELS_AT.iter().enumerate() {
-                    if value >= *at {
-                        ones[channel * LEVELS + level] += 1;
+    let bits_of = |row: usize, col: usize| -> [u8; PIXEL] {
+        let mut target = [0u8; PIXEL];
+        for channel in 0..CHANNELS {
+            let value = image.at(row, col, channel);
+            for (level, at) in LEVELS_AT.iter().enumerate() {
+                target[channel * LEVELS + level] = u8::from(value >= *at);
+            }
+        }
+        target
+    };
+    let window_of = |row: usize, col: usize| -> Window {
+        let mut window = Window::new(side);
+        for down in 0..side {
+            for across in 0..side {
+                for channel in 0..CHANNELS {
+                    let value = image.at(row - side + down, col - side + across, channel);
+                    for (level, at) in LEVELS_AT.iter().enumerate() {
+                        if value >= *at {
+                            window.set((down * side + across) * PIXEL + channel * LEVELS + level);
+                        }
                     }
                 }
+            }
+        }
+        window
+    };
+    // **The windows and what every place answers**: a window from the taught rows, and a target a place - the pixel after
+    // that place - so one window is as many answers as it has places.
+    let places_in_map = WindowNet::places(side, 1);
+    let mut pairs: Vec<(Window, Vec<[u8; PIXEL]>)> = Vec::new();
+    let mut places: Vec<Place> = Vec::new();
+    let build = |rows: std::ops::Range<usize>, pairs: &mut Vec<(Window, Vec<[u8; PIXEL]>)>, places: &mut Vec<Place>| {
+        for row in rows {
+            for col in side..image.width {
+                let mut targets = Vec::with_capacity(places_in_map);
+                for place in 0..places_in_map {
+                    let coord = WindowNet::at(side, 1, place);
+                    // **The pixel just past this place's patch and not one inside it**: a place at (i, j) reads rows i..i+2
+                    // of the window, so the pixel it answers is the one after the patch, `PATCH` past its corner. Answering
+                    // the pixel at `+1` would be answering a pixel the filter has just read - a leak that scores 1.0000.
+                    let (target_row, target_col) = (row - side + coord.0 + PATCH, col - side + coord.1 + PATCH);
+                    if target_row < image.height && target_col < image.width {
+                        targets.push(bits_of(target_row, target_col));
+                    } else {
+                        targets.push([0u8; PIXEL]);
+                    }
+                }
+                pairs.push((window_of(row, col), targets));
+                places.push(Place { rows: image.height, cols: image.width, here_row: row, here_col: col });
+            }
+        }
+    };
+    build(side..split, &mut pairs, &mut places);
+    let mut held: Vec<(Window, Vec<[u8; PIXEL]>)> = Vec::new();
+    let mut held_places: Vec<Place> = Vec::new();
+    build(split..image.height, &mut held, &mut held_places);
+    if pairs.is_empty() || held.is_empty() {
+        println!("TREE|nothing to train or nothing to hold out|taught {}|held out {}|sha {sha}|measured", pairs.len(), held.len());
+        return ExitCode::FAILURE;
+    }
+    // **What the blind arm answers from**: the rates of the held-out pixels, which is the only region the price is read on.
+    let mut ones = [0usize; PIXEL];
+    let mut pixels = 0usize;
+    for row in split..image.height {
+        for col in side..image.width {
+            let bits = bits_of(row, col);
+            for (bit, value) in bits.iter().enumerate() {
+                ones[bit] += *value as usize;
             }
             pixels += 1;
         }
     }
     let count = pixels.max(1) as f64;
     let mut blind = 0.0;
-    let mut rates = Vec::new();
     for bit in ones {
-        let rate = bit as f64 / count;
-        rates.push(rate);
-        blind += bit_price(rate);
-    }
-    // **The pixels and what each one's bits are**: the block up and to the left of the pixel, and the pixel itself.
-    let mut pairs: Vec<(Window, Vec<[u8; PIXEL]>)> = Vec::new();
-    let mut places: Vec<Place> = Vec::new();
-    for row in side..image.height {
-        for col in side..image.width {
-            let mut window = Window::new(side);
-            for down in 0..side {
-                for across in 0..side {
-                    for channel in 0..CHANNELS {
-                        let value = image.at(row - side + down, col - side + across, channel);
-                        for (level, at) in LEVELS_AT.iter().enumerate() {
-                            if value >= *at {
-                                window.set((down * side + across) * PIXEL + channel * LEVELS + level);
-                            }
-                        }
-                    }
-                }
-            }
-            // **A target a place**: the pixel after each place's window, which is what a `1x1` head over the map answers.
-            let places_in_map = WindowNet::places(side, 1);
-            let mut targets = Vec::with_capacity(places_in_map);
-            for place in 0..places_in_map {
-                let coord = WindowNet::at(side, 1, place);
-                let (target_row, target_col) = (row - side + coord.0 + 1, col - side + coord.1 + 1);
-                let mut target = [0u8; PIXEL];
-                if target_row < image.height && target_col < image.width {
-                    for channel in 0..CHANNELS {
-                        let value = image.at(target_row, target_col, channel);
-                        for (level, at) in LEVELS_AT.iter().enumerate() {
-                            target[channel * LEVELS + level] = u8::from(value >= *at);
-                        }
-                    }
-                }
-                targets.push(target);
-            }
-            pairs.push((window, targets));
-            places.push(Place { rows: image.height, cols: image.width, here_row: row, here_col: col });
-        }
+        blind += bit_price(bit as f64 / count);
     }
     let mut net = Painter::new(units, seed);
     let mut order: Vec<usize> = (0..pairs.len()).collect();
@@ -3987,61 +4004,51 @@ fn tree(sha: &str) -> ExitCode {
     }
     let mut carried = net.clone();
     carried.quantise();
-    let price = |net: &Painter| -> f64 {
-        let mut total = 0.0;
-        for (at, (window, targets)) in pairs.iter().enumerate() {
-            let here = &places[at];
+    let read = |net: &Painter, set: &[(Window, Vec<[u8; PIXEL]>)], where_: &[Place]| -> (f64, f64) {
+        let (mut price, mut hit, mut total) = (0.0, 0usize, 0usize);
+        for (at, (window, targets)) in set.iter().enumerate() {
+            let here = &where_[at];
             let map = net.maps(window, here);
-            let p = Painter::chances(&net.scores_at(&map[map.len() - 1], here.here_row, here.here_col, here));
+            let scores = net.scores_at(&map[map.len() - 1], here.here_row, here.here_col, here);
+            let p = Painter::chances(&scores);
             let target = &targets[targets.len() - 1];
             for (bit, want) in target.iter().enumerate() {
                 let share = if *want == 1 { p[bit] } else { 1.0 - p[bit] };
-                total += price_of(share);
-            }
-        }
-        total / pairs.len().max(1) as f64
-    };
-    let right = |net: &Painter| -> f64 {
-        let mut hit = 0usize;
-        for (at, (window, targets)) in pairs.iter().enumerate() {
-            let here = &places[at];
-            let map = net.maps(window, here);
-            let scores = net.scores_at(&map[map.len() - 1], here.here_row, here.here_col, here);
-            let mut painted = [0u8; PIXEL];
-            for (bit, score) in scores.iter().enumerate() {
-                painted[bit] = u8::from(*score > 0.0);
-            }
-            let target = &targets[targets.len() - 1];
-            for (bit, want) in target.iter().enumerate() {
-                if painted[bit] == *want {
+                price += price_of(share);
+                if u8::from(scores[bit] > 0.0) == *want {
                     hit += 1;
                 }
+                total += 1;
             }
         }
-        hit as f64 / (pairs.len() * PIXEL).max(1) as f64
+        (price / set.len().max(1) as f64, hit as f64 / total.max(1) as f64)
     };
+    let (taught_price, taught_right) = read(&carried, &pairs, &places);
+    let (held_price, held_right) = read(&carried, &held, &held_places);
     let taken = started.elapsed().as_secs_f64();
+    let bytes = carried.bytes();
     println!(
-        "TREE-SET|set oak|image {}x{} pixels|{} channels|a pixel is {PIXEL} bits|the block is {side}x{side} up and to the left|predicted pixels {pixels}|sha {sha}|set",
-        image.width, image.height, image.channels
+        "TREE-SET|set oak|image {}x{} pixels|the block is {side}x{side} up and to the left|taught rows {side}..{split} ({} windows)|held-out rows {split}..{} ({} windows)|a pixel is {PIXEL} bits|sha {sha}|set",
+        image.width,
+        image.height,
+        pairs.len(),
+        image.height,
+        held.len()
     );
     println!(
-        "TREE-BLIND|set oak|answers every bit at its own rate|rates {}|price {blind:.4} bits a pixel|no model|no work|sha {sha}|measured",
-        rates.iter().map(|rate| format!("{rate:.3}")).collect::<Vec<String>>().join(",")
+        "TREE-BLIND|set oak|the rates of the held-out pixels only|price {blind:.4} bits a pixel|no model|no work|sha {sha}|measured"
     );
     println!(
-        "TREE|set oak|units {units}|bits right {:.4}|price {:.4} bits a pixel|blind price {blind:.4}|better {:.4}|V {} bytes|8V {} bits|{:.4} bits a pixel of model|work {work}|seconds {taken:.1}|sha {sha}|measured",
-        right(&carried),
-        price(&carried),
-        blind - price(&carried),
-        carried.bytes(),
-        carried.bytes() * 8,
-        (carried.bytes() * 8) as f64 / count
+        "TREE|set oak|units {units}|taught price {taught_price:.4} bits a pixel (in-sample, not a result)|taught bits right {taught_right:.4} (in-sample)|held-out price {held_price:.4} bits a pixel|held-out bits right {held_right:.4}|blind {blind:.4}|better than blind on the held-out rows {:.4}|the gap between taught and held out {:.4}|V {bytes} bytes|8V {} bits|{:.4} bits a pixel of model|work {work}|seconds {taken:.1}|sha {sha}|measured",
+        blind - held_price,
+        held_price - taught_price,
+        bytes * 8,
+        (bytes * 8) as f64 / count
     );
-    // **The painting**: the same weights, asked one pixel at a time on a picture of its own. The first block is mid-grey,
-    // because there is nothing behind the first pixel to read, and every pixel after it is read off what was painted.
-    let mut made: Vec<u8> = vec![128; image.width * image.height * image.channels];
-    for row in side..image.height {
+    // **The painting**: the taught rows are the picture itself, and everything below them is painted from what is above,
+    // so the part that is shown is the part the model never saw.
+    let mut made: Vec<u8> = image.pixels.clone();
+    for row in split..image.height {
         for col in side..image.width {
             let mut window = Window::new(side);
             for down in 0..side {
@@ -4059,14 +4066,10 @@ fn tree(sha: &str) -> ExitCode {
             let here = Place { rows: image.height, cols: image.width, here_row: row, here_col: col };
             let map = carried.maps(&window, &here);
             let scores = carried.scores_at(&map[map.len() - 1], row, col, &here);
-            let mut bits = [0u8; PIXEL];
-            for (bit, score) in scores.iter().enumerate() {
-                bits[bit] = u8::from(*score > 0.0);
-            }
             for channel in 0..CHANNELS {
                 let mut value = 0u8;
                 for (level, at) in LEVELS_AT.iter().enumerate() {
-                    if bits[channel * LEVELS + level] == 1 {
+                    if scores[channel * LEVELS + level] > 0.0 {
                         value = *at;
                     }
                 }
@@ -4074,10 +4077,10 @@ fn tree(sha: &str) -> ExitCode {
             }
         }
     }
-    let mut bytes = format!("P6\n{} {}\n255\n", image.width, image.height).into_bytes();
-    bytes.extend_from_slice(&made);
-    match std::fs::write(&out, &bytes) {
-        Ok(()) => println!("TREE-PAINT|set oak|written|{}|{}x{}|sha {sha}|measured", out.display(), image.width, image.height),
+    let mut bytes_out = format!("P6\n{} {}\n255\n", image.width, image.height).into_bytes();
+    bytes_out.extend_from_slice(&made);
+    match std::fs::write(&out, &bytes_out) {
+        Ok(()) => println!("TREE-PAINT|set oak|written|{}|{}x{}|the rows below {split} are the model's|sha {sha}|measured", out.display(), image.width, image.height),
         Err(reason) => println!("TREE-PAINT|set oak|not written|{reason}|sha {sha}|measured"),
     }
     ExitCode::SUCCESS
