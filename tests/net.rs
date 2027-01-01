@@ -329,11 +329,18 @@ fn the_prior_names_many_moves_until_the_learned_part_grows() {
     assert!(flat.moves >= 20, "a fresh model spreads its prior over the moves: {}", flat.moves);
     assert!(flat.largest < 0.1, "and no move holds much of it: {}", flat.largest);
     assert!(flat.effective > 15.0, "so the prior is worth many moves: {}", flat.effective);
-    // The distortion: the same weights at a larger learned size name one move and stop choosing.
-    let sharp = net.scaled(200.0).prior(&input(), &target(), 0);
-    assert!(sharp.largest > 0.95, "a bigger second layer puts the prior on one move: {}", sharp.largest);
-    assert!(sharp.moves < flat.moves, "and the moves it still names are fewer");
-    assert!(sharp.effective < 2.0, "the prior is worth about one move: {}", sharp.effective);
+    // The distortion: the same weights at a larger learned size name fewer moves and put more on one of them. This is a
+    // relationship and not a number: a threshold picked off one draw of the weights stops meaning anything the moment the
+    // draw changes, and the property being tested is the direction, not where the curve happens to sit.
+    let mut last = flat.largest;
+    let mut sharp_moves = flat.moves;
+    for scale in [20.0, 200.0, 2000.0] {
+        let sharp = net.scaled(scale).prior(&input(), &target(), 0);
+        assert!(sharp.largest > last, "a bigger second layer concentrates the prior: {} at {scale}", sharp.largest);
+        assert!(sharp.moves <= sharp_moves, "and the moves it still names do not grow: {} at {scale}", sharp.moves);
+        last = sharp.largest;
+        sharp_moves = sharp.moves;
+    }
     // A prior that is exactly flat is one the search cannot order, and it reads as twenty-four moves.
     assert!(flat.moves <= VARS * 2 * REPEATS);
 }

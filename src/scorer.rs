@@ -8,7 +8,10 @@
 //! Here the move's own bits go in beside the state's and the model computes one number. There is no row to look up, so two
 //! different moves are told apart by construction and the question is only whether the lesson can use what it is given.
 
-use crate::net::{Action, BITS, DIRS, GRAIN, HIDDEN, REPEATS, VARS};
+use crate::net::{
+    Action, BITS, DIRS, GRAIN, GATE_AT, HIDDEN, REPEATS, S_W1_AT, S_W2_AT, VARS, V_B1_AT, V_B2_AT, V_W1_AT, V_W2_AT,
+    draw,
+};
 
 /// What the model reads of the state: the four numbers, the four differences to the target, and the step.
 pub const STATE_IN: usize = 2 * VARS + 1;
@@ -32,16 +35,6 @@ pub fn moves() -> Vec<Action> {
     all
 }
 
-/// A small deterministic stream, so a seed is a model and the same seed is the same model.
-fn stream(seed: u64) -> impl FnMut() -> f64 {
-    let mut state = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407) | 1;
-    move || {
-        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-        let bits = (state >> 33) as f64 / (1u64 << 31) as f64;
-        bits * 2.0 - 1.0
-    }
-}
-
 /// **The model: one hidden layer and one number out.**
 #[derive(Clone, Debug)]
 pub struct Scorer {
@@ -59,18 +52,17 @@ pub struct Scorer {
 
 impl Scorer {
     pub fn new(seed: u64) -> Scorer {
-        let mut next = stream(seed);
         let mut w1 = Vec::with_capacity(HIDDEN);
-        for _ in 0..HIDDEN {
+        for unit in 0..HIDDEN {
             let mut row = [0.0; IN];
-            for value in row.iter_mut() {
-                *value = next() * 0.1;
+            for (index, value) in row.iter_mut().enumerate() {
+                *value = draw(seed, S_W1_AT + (unit * IN + index) as u64) * 0.1;
             }
             w1.push(row);
         }
         // **The output starts small and not at nothing**: a readout of zeros gives every move the same number, so the
         // search would open every node on the same move and the first lesson would be the only thing deciding anything.
-        let w2 = (0..HIDDEN).map(|_| next() * 0.5).collect();
+        let w2 = (0..HIDDEN).map(|unit| draw(seed, S_W2_AT + unit as u64) * 0.5).collect();
         Scorer { w1, b1: vec![0.0; HIDDEN], w2, b2: 0.0, gate: Vec::new(), threshold: 0 }
     }
 
@@ -98,12 +90,11 @@ impl Scorer {
     /// **The model with one gate and one threshold**: a mask per hidden cell drawn from the seed, and the threshold given.
     pub fn gated(seed: u64, threshold: u32) -> Scorer {
         let mut model = Scorer::new(seed);
-        let mut next = stream(seed ^ 0x9e37_79b9_7f4a_7c15);
         let mut gate = Vec::with_capacity(HIDDEN);
-        for _ in 0..HIDDEN {
+        for unit in 0..HIDDEN {
             let mut mask = 0u16;
             for bit in 0..16 {
-                if next() > 0.0 {
+                if draw(seed, GATE_AT + (unit * 16 + bit) as u64) > 0.0 {
                     mask |= 1 << bit;
                 }
             }
@@ -251,5 +242,96 @@ impl Scorer {
             *value = (*value * GRAIN).round() / GRAIN;
         }
         self.b2 = (self.b2 * GRAIN).round() / GRAIN;
+    }
+}
+
+/// **The value head**: the same state, and no move. A score for the state alone, so the search can ask what a position
+/// is worth before it decides which move to look at. Its lesson is the cost that was measured on the winning chain
+/// (the `price` left plus the search work left), so it is a regression on one number and not a distribution over moves.
+pub const VALUE_HIDDEN: usize = 2;
+
+#[derive(Clone)]
+pub struct Value {
+    pub w1: Vec<[f64; STATE_IN]>,
+    pub b1: Vec<f64>,
+    pub w2: Vec<f64>,
+    pub b2: f64,
+}
+
+impl Value {
+    pub fn new(seed: u64) -> Value {
+        let mut w1 = Vec::with_capacity(VALUE_HIDDEN);
+        for unit in 0..VALUE_HIDDEN {
+            let mut row = [0.0; STATE_IN];
+            for (index, value) in row.iter_mut().enumerate() {
+                *value = draw(seed, V_W1_AT + (unit * STATE_IN + index) as u64) * 0.1;
+            }
+            w1.push(row);
+        }
+        let b1 = (0..VALUE_HIDDEN).map(|unit| draw(seed, V_B1_AT + unit as u64) * 0.1).collect();
+        let w2 = (0..VALUE_HIDDEN).map(|unit| draw(seed, V_W2_AT + unit as u64) * 0.1).collect();
+        Value { w1, b1, w2, b2: draw(seed, V_B2_AT) * 0.1 }
+    }
+
+    /// **What the value reads**: the state's numbers, and nothing about a move.
+    pub fn state_features(state: &[i64; VARS], output: &[i64; VARS], step: usize) -> [f64; STATE_IN] {
+        let mut out = [0.0; STATE_IN];
+        for index in 0..VARS {
+            out[index] = state[index] as f64 / 8.0;
+        }
+        for index in 0..VARS {
+            out[VARS + index] = (output[index] - state[index]) as f64 / 8.0;
+        }
+        out[2 * VARS] = step as f64 / 8.0;
+        out
+    }
+
+    fn hidden(&self, f: &[f64; STATE_IN]) -> Vec<f64> {
+        (0..self.w1.len())
+            .map(|unit| {
+                let mut sum = self.b1[unit];
+                for index in 0..STATE_IN {
+                    sum += self.w1[unit][index] * f[index];
+                }
+                sum.tanh()
+            })
+            .collect()
+    }
+
+    pub fn eval(&self, state: &[i64; VARS], output: &[i64; VARS], step: usize) -> f64 {
+        let f = Value::state_features(state, output, step);
+        let h = self.hidden(&f);
+        let mut sum = self.b2;
+        for (unit, value) in h.iter().enumerate() {
+            sum += self.w2[unit] * value;
+        }
+        // **The output is bounded the same way the hidden cells are**: the cost it is taught is a ratio in `[-1,1]`, so a
+        // value outside that range is a value the head cannot be right about and the search cannot read.
+        sum.tanh()
+    }
+
+    /// **The lesson**: the value moves toward the cost that was measured, and the number it returns is the residual it
+    /// started from, so a run can print how wrong the head was and not only that it was taught.
+    pub fn learn(&mut self, state: &[i64; VARS], output: &[i64; VARS], step: usize, target: f64, rate: f64) -> f64 {
+        let f = Value::state_features(state, output, step);
+        let h = self.hidden(&f);
+        let mut pre = self.b2;
+        for (unit, value) in h.iter().enumerate() {
+            pre += self.w2[unit] * value;
+        }
+        let now = pre.tanh();
+        let residual = now - target;
+        // The slope of the output's own `tanh`: without it the last layer is taught as if it were linear and the step it
+        // takes is the step of a value the search will never see.
+        let down = residual * (1.0 - now * now);
+        for unit in 0..self.w2.len() {
+            self.w2[unit] += -rate * down * h[unit];
+            for index in 0..STATE_IN {
+                let slope = 1.0 - h[unit] * h[unit];
+                self.w1[unit][index] += -rate * down * self.w2[unit] * slope * f[index];
+            }
+        }
+        self.b2 += -rate * down;
+        residual
     }
 }
