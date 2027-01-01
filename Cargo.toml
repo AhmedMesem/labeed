@@ -22,3 +22,8 @@ path = "src/lib.rs"
 # over the link-time pass on this machine, and a binary built for one CPU is a number that another machine cannot
 # reproduce.
 lto = "fat"
+
+[features]
+# A cell is one bit. The text task reads a stream of bits and answers the next one, so the window is 120 bits
+# and the patch is 24, which is the same fifteen bytes of context and three bytes of filter the six-bit cell had.
+bits = []

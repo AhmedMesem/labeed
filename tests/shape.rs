@@ -70,10 +70,13 @@ fn the_shape_is_the_code_the_price_does_not_charge() {
     let (consts, functions) = shape(net);
     let const_bytes = code_bytes(&consts);
     let function_bytes = code_bytes(&functions);
-    assert_eq!(const_bytes, 669, "the shape's declarations");
+    // **The declarations grew by `159` bytes with the `bits` feature**: the `#[cfg]` pairs on `SIDE`, `CHANNELS`,
+    // `LEVELS`, `LEVELS_AT` and `PATCH`, which is the same shape written twice so a build can choose it. The shape's
+    // own price did not move; the code that declares it did.
+    assert_eq!(const_bytes, 828, "the shape's declarations");
     assert_eq!(function_bytes, 158, "bits() and words()");
-    assert_eq!(const_bytes + function_bytes, 827, "the shape's code");
-    assert_eq!(8 * (const_bytes + function_bytes), 6_616, "the shape in bits");
+    assert_eq!(const_bytes + function_bytes, 986, "the shape's code");
+    assert_eq!(8 * (const_bytes + function_bytes), 7_888, "the shape in bits");
 }
 
 #[test]

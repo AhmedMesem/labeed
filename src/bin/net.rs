@@ -3923,7 +3923,11 @@ fn line(sha: &str) -> ExitCode {
     }
     // **A cell is a byte's top six bits**, which is the six bits a pixel has. The bottom two bits are not modelled, and
     // the price is per cell and not per byte for exactly that reason.
+    #[cfg(not(feature = "bits"))]
     let cells: Vec<u8> = bytes.iter().map(|byte| byte >> 2).collect();
+    // **Under `bits` the stream is every bit of every byte**, most significant first, and a cell is one of them.
+    #[cfg(feature = "bits")]
+    let cells: Vec<u8> = bytes.iter().flat_map(|byte| (0..8).rev().map(move |bit| (byte >> bit) & 1)).collect();
     let bits_of = |at: usize| -> [u8; PIXEL] {
         let mut out = [0u8; PIXEL];
         for (bit, value) in out.iter_mut().enumerate() {
@@ -4171,6 +4175,15 @@ fn line(sha: &str) -> ExitCode {
         best.1,
         blind - all_price,
         gram - all_price
+    );
+    #[cfg(feature = "bits")]
+    println!(
+        "LINE-BYTE|set {}|the same three arms a byte at a time, eight bits to it|model {:.4}|blind {:.4}|Markov {:.4}|held bits {held_cells}|held bytes {:.0}|rate {rate}|seed {seed}|sha {sha}|measured",
+        path.display(),
+        held_price * 8.0,
+        blind * 8.0,
+        gram * 8.0,
+        held_cells as f64 / 8.0
     );
     println!(
         "LINE-TEST|set {}|the weight the tuning half chose {:.1}|its price on the tuning half {:.4} bits a cell|test cells {test_start}..{}|price {test_price:.4} bits a cell|bits right {test_right:.4}|blind on the test cells {blind_test:.4}|better than the blind arm on the test cells {:.4}|read once, the weight not moved after|rate {rate}|seed {seed}|sha {sha}|measured",
