@@ -97,6 +97,24 @@ cats   the pyramid path, mask IoU 0.4627 over three seeds at `RATE=0.02` (0.5418
 line   level with a first-order Markov, not ahead of it: 224 bytes level with 8 kilobytes, see "The opponent's bytes"
 ```
 
+## What a run can see
+
+The node count is a measurement with a floor, and the floor is a number. On `SET=150 NODES=400`, over forty seeds with
+fresh weights each, the learned arm costs `37.2` to `39.9` nodes a problem on the thirty-seven seeds whose `LESSON` line
+reads `top one 220 (0.9778)` - a spread of `1.5%`. That is the smallest difference one run of that setting can show; below
+it the line is reading the draw and not the change.
+
+The other three seeds read `218`, `213` and `213` and cost `42.8`, `40.7` and `42.3`, `10.2%` above the rest. A twentieth
+seed outside that sweep reads `172` and costs `51.4`, `35%` above. Across all forty-one the correlation between the
+`LESSON` top one and the node count is `-0.923`, so the number that says a seed is a bad draw is printed before the
+measurement and is not read off it.
+
+**The rule, written before it was applied:** a seed whose `LESSON` top one is below `220` is dropped, and `220` of `225` is
+the ceiling - five states are never right. On the thirty-seven that pass, a `1%` difference in the learned arm needs `17`
+seeds; without the filter it needs `479`.
+
+**The `220` ceiling is measured on `SET=150 NODES=400`; refit the filter on whatever setting you are publishing from.**
+
 ## Numbers
 
 **Every number in this file that was measured on a single seed is a mean waiting to be written.** The tree's held-out
