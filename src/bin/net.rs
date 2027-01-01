@@ -8,6 +8,7 @@ use labeed::net::{Action, Net, REPEATS, STEPS, VARS, cost, cumulative, ends, jud
 
 /// How many actions the search follows at each step, and how many chains it keeps open.
 const BEAM: usize = 8;
+use std::collections::HashSet;
 use std::process::ExitCode;
 
 /// How far a state is from the output: the sum of the distances, which is the signal every move is judged by.
@@ -160,6 +161,35 @@ fn short_chain(input: &[i64; VARS], output: &[i64; VARS]) -> Option<Vec<Action>>
     None
 }
 
+/// **The floor**: the fewest actions that reach the output, found by walking every state one action reaches and never
+/// walking one twice. This is the cheapest any arm could be on this problem with these actions and this length, and a
+/// planner that reaches it has nothing left for a model to teach it.
+fn floor(input: &[i64; VARS], output: &[i64; VARS]) -> Option<usize> {
+    let mut seen: HashSet<[i64; VARS]> = HashSet::new();
+    seen.insert(*input);
+    let mut frontier = vec![*input];
+    for depth in 1..=STEPS {
+        let mut next: Vec<[i64; VARS]> = Vec::new();
+        for state in &frontier {
+            for var in 0..VARS {
+                for up in [true, false] {
+                    for times in 1..=REPEATS as i64 {
+                        let step = run(&[Action::new(var, up, times)], state);
+                        if step == *output {
+                            return Some(depth);
+                        }
+                        if seen.insert(step) {
+                            next.push(step);
+                        }
+                    }
+                }
+            }
+        }
+        frontier = next;
+    }
+    None
+}
+
 fn describe(chain: &[Action]) -> String {
     chain
         .iter()
@@ -173,6 +203,45 @@ struct Problem {
     name: &'static str,
     input: [i64; VARS],
     output: [i64; VARS],
+}
+
+/// **A harder set**: the same shape of problem with chains of three to five moves across three variables and starting
+/// states further out, so the planner has somewhere to lose. A problem whose chain is longer than the planner's habit is
+/// the only kind that can say whether a model is worth carrying.
+fn hard_set(count: usize) -> (Vec<Problem>, Vec<Problem>) {
+    let mut train = Vec::new();
+    let mut next = 0usize;
+    while train.len() < count {
+        let input = [2 + (next % 5) as i64, 3 + ((next * 3) % 5) as i64, 1 + (next % 3) as i64, 0];
+        let length = 3 + next % 3;
+        let mut chain = Vec::new();
+        for move_at in 0..length {
+            let var = (next + move_at) % 3;
+            let up = (next + move_at) % 2 == 0;
+            let times = 1 + ((next + move_at) % 3) as i64;
+            chain.push(Action::new(var, up, times));
+        }
+        let output = run(&chain, &input);
+        train.push(Problem { name: Box::leak(format!("q{next}").into_boxed_str()), input, output });
+        next += 1;
+    }
+    let mut held = Vec::new();
+    let mut extra = 100usize;
+    while held.len() < 22 {
+        let input = [4 + (extra % 5) as i64, 5 + ((extra * 3) % 5) as i64, 2 + (extra % 3) as i64, 0];
+        let length = 3 + extra % 3;
+        let mut chain = Vec::new();
+        for move_at in 0..length {
+            let var = (extra + move_at) % 3;
+            let up = (extra + move_at) % 2 == 0;
+            let times = 1 + ((extra + move_at) % 3) as i64;
+            chain.push(Action::new(var, up, times));
+        }
+        let output = run(&chain, &input);
+        held.push(Problem { name: Box::leak(format!("g{}", held.len() + 1).into_boxed_str()), input, output });
+        extra += 1;
+    }
+    (train, held)
 }
 
 /// **The set, in the order it is worked through**: the named naturals first and the integers after them, then a long
@@ -258,9 +327,10 @@ fn main() -> ExitCode {
     let rate: f64 = std::env::var("RATE").ok().and_then(|value| value.parse().ok()).unwrap_or(1.0);
     let seed: u64 = std::env::var("SEED").ok().and_then(|value| value.parse().ok()).unwrap_or(0x5eed);
     let count: usize = std::env::var("SET").ok().and_then(|value| value.parse().ok()).unwrap_or(300);
-    let (train, held) = set(count);
+    let hard = std::env::var("HARD").map(|value| value == "1").unwrap_or(false);
+    let (train, held) = if hard { hard_set(count) } else { set(count) };
 
-    println!("SET|{} problems to work through|{} held out|sha {sha}|set", train.len(), held.len());
+    println!("SET|{} problems to work through|{} held out|hard {hard}|sha {sha}|set", train.len(), held.len());
     println!("BUDGET|tries {tries}|rate {rate}|seed {seed}|beam {BEAM}|sha {sha}|set");
     // **What is expected, written before the run.** The steps are expected to start high and fall as the weights move, and
     // the work is expected to fall with them; if the curve comes out flat, that is the result and it is printed as it is.
@@ -295,6 +365,7 @@ fn main() -> ExitCode {
     let start_params = net.params();
     let start_bytes = net.bytes();
     let (mut max_params, mut min_params) = (start_params, start_params);
+    let mut gaps: Vec<i64> = Vec::new();
     let mut missed: Vec<usize> = Vec::new();
     let mut unexpressible = 0usize;
     let mut prices: Vec<f64> = Vec::new();
@@ -305,6 +376,23 @@ fn main() -> ExitCode {
         match &found {
             Some(chain) => {
                 let j = line("RUN", problem.name, chain, work, raised, &net, sha);
+                // **What the cheapest chain there is costs**, beside what this search reached. A problem where the two are
+                // the same has nothing for a model to teach the planner.
+                let cheapest = floor(&problem.input, &problem.output);
+                let (steps, vars) = cost(chain);
+                match cheapest {
+                    Some(floor_steps) => {
+                        gaps.push((steps as i64 - floor_steps as i64).max(0));
+                        println!(
+                            "FLOOR|{}|floor {floor_steps} steps|planner {steps} steps|price floor {:.4}|price planner {:.4}|gap {}|sha {sha}|measured",
+                            problem.name,
+                            (floor_steps + vars) as f64,
+                            (steps + vars) as f64,
+                            (steps as i64 - floor_steps as i64).max(0)
+                        );
+                    }
+                    None => println!("FLOOR|{}|no chain in {STEPS} steps|planner {steps} steps|sha {sha}|measured", problem.name),
+                }
                 per_problem.push(j);
                 let (steps, vars) = cost(chain);
                 let (price, _, selection, _) = judge(steps, vars, net.bytes() * 8, work);
@@ -416,6 +504,19 @@ fn main() -> ExitCode {
     println!("J-CUMULATIVE|per problem the model is counted {solved} times|J {per:.4}|counting it once is lower {}|sha {sha}|measured", total < per);
     // **The window the curve is read in**: the first fifty problems against the last fifty, so a flat line is a line and
     // not a claim.
+    // **Is there anything here for a model to do**: the gap between the cheapest chain that exists and the chain the
+    // search reached. If it is nothing at every size, this space needs no learning and that is the answer.
+    if !gaps.is_empty() {
+        let with_gap = gaps.iter().filter(|gap| **gap > 0).count();
+        let total: i64 = gaps.iter().sum();
+        println!(
+            "GAP-END|{} problems with a floor|{} have a gap|mean gap {:.4}|largest gap {}|sha {sha}|measured",
+            gaps.len(),
+            with_gap,
+            total as f64 / gaps.len() as f64,
+            gaps.iter().max().copied().unwrap_or(0)
+        );
+    }
     // **The three curves, apart.** A fall in `J-PROBLEM` can be the model getting smaller and not the model getting
     // better, so the answer's price, the model's size and the search's bill are printed as three curves and the verdict is
     // read on the price: that is the one the model's answers move.
