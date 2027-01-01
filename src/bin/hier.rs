@@ -15,8 +15,6 @@ fn row_times(w: &[f64], x: &[f64], inn: usize, out: usize) -> Vec<f64> {
     y
 }
 
-/// The same product transposed, through `compute::matvec_t`.
-
 /// **A row product into a buffer the caller already owns.** `row_times` returns a `Vec` because a position keeps its row;
 /// the products a position reads once and drops - the mix the attention writes into, the projection, the last row of a
 /// word, and the transposed gradient of each - write over one buffer instead.
@@ -25,10 +23,7 @@ fn row_times_into(w: &[f64], x: &[f64], inn: usize, out: usize, y: &mut [f64]) {
     matvec(&Floats(w), x, 1, inn, out, y, None);
 }
 
-/// The same product transposed into a buffer the caller owns. `matvec_t` adds into the row it is given, so the buffer is
-/// cleared first: the `Vec` of zeros `row_times_t` used to hand it is the same zeros without the allocation.
-
-use labeed::compute::{Bytes, Floats, Six, matvec, matvec_t, outer_add};
+use labeed::compute::{Bytes, Floats, Six, matvec};
 /// **The keys this run reads, written once.** A key is declared with the value it falls back to, and that declaration is
 /// the registration: the table is built from the same line that names the default, so a key cannot be added to the run and
 /// left out of the list, and `number` or `real` meeting an undeclared key stops instead of reading a fallback nobody wrote
@@ -721,10 +716,6 @@ fn convolve(xs: &mut [Vec<f64>], taps: &[f64], d: usize, width: usize) {
     }
 }
 
-/// **The convolution walked backwards.** `dg[c][j] += dy_t[c] * x_{t-(taps-1)+j}[c]` and
-/// `dx_s[c] += dy_t[c] * g[c][j]`, over the same word and the same padding, and the sequence the taps read is the one they
-/// were given (`before`, the projections before the convolution).
-
 /// **A field of weights, and the same field as one byte a weight.** `data` is what the run trains, what a file holds and
 /// what the gradient writes; `packed` is the same field read as the quantizer wrote it, one byte a weight and one scale a
 /// row. A product through `packed` is the number `data` holds, bit for bit, and the bytes it moves are an eighth.
@@ -1369,19 +1360,6 @@ fn convolve_flat(xs: &mut [f64], taps: &[f64], d: usize, width: usize, len: usiz
     }
 }
 
-/// **The count table and its weights, walked once and read at every step.** `count_logprobs` builds this state inside the
-/// pass that spends it, which is right when the stream being priced is the text and wrong when the stream is the text a run
-/// is generating: a table built from ten generated symbols has seen ten symbols, and the mixture it feeds is the corpus seen
-/// through a keyhole. Here the walk is a text - the corpus - done once, and `mixed` reads the distribution the price would
-/// have applied at a history.
-///
-/// **The two constants are the ones `count_logprobs` carries**, `alpha` 0.15 and `step` 0.02, and the context hash and the
-/// smoothing are copied from it line for line so a distribution read here is the distribution the price would have read.
-
-
-/// **The mixture added to one row, the way `count_logprobs` adds it.** A negative `MIX` is the count alone, which replaces
-/// the row instead of adding to it; that is the same rule and the same line as the price's.
-
 fn forward(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len: usize) -> (Vec<Vec<f64>>, Vec<Vec<f64>>) {
     forward_mixed(w, words, d, alphabet, max_len, true)
 }
@@ -1704,18 +1682,6 @@ fn forward_mixed(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len
     (logits, states)
 }
 
-/// The gradients of the price with respect to every weight, through both levels. The value path is the one a hand-written
-/// backward forgets: `v_j = Wv1 row_j` means the row that fed a value also takes a gradient back through `Wv1`, beside the
-/// gradient it takes through the key and the query.
-/// **Which term the backward prices, and how much of the second one.** `0` is the character term alone, `1` both with the
-/// JEPA term scaled, `2` the JEPA term alone, which is what the ratio is measured with. A global rather than an argument
-/// because the backward is one long function and the mode is a property of the run, not of the stream it is walking.
-
-
-
-/// The length of a gradient over every field, which is what the ratio between the two terms is set on.
-
-
 /// The determinant of a square matrix, by Gaussian elimination with partial pivoting.
 fn det(matrix: &[Vec<f64>]) -> f64 {
     let n = matrix.len();
@@ -1844,48 +1810,6 @@ fn state_key(hist: &[usize], order: usize, alphabet: usize) -> u64 {
     ((st[0] as u64 * p + st[1] as u64) * p + st[2] as u64) * p + st[3] as u64
 }
 
-/// One open-addressed table of counts: a key is either a context's own total or one context-and-symbol count.
-
-
-
-/// **A count table that forgets.** Every count is multiplied by `rho` each position, applied at the read through the
-/// number of steps since it was last touched, so a lookup costs one multiply and no pass over the table. The contexts
-/// and the orders are the ones the plain table holds; what changes is that an estimate is the distribution of the
-/// recent past and not of the whole stream.
-
-
-/// What the mixture is set with.
-
-/// **The count's log-probability at every position, walked from the stream itself.** Orders 0 to `orders`, each smoothed on
-/// its own, `(seen + alpha) / (total + alpha * alphabet)`, mixed in the probability domain with weights that learn online
-/// and are never stored. The term is added in the logit, `z += lambda * ln p`: it carries no weight of the model, so the
-/// gradient of the network's own parameters is the one it always was. A negative `lambda` is the count alone.
-///
-/// **The table is built from the prefix and never loaded**, which is what makes it free in `V`: the decoder walks the same
-/// stream and arrives at the same counts. Its size is a memory cost at run time, not a number in `J`.
-///
-/// `curve` prices the eleven members of the family this mixture belongs to, `p ∝ p_net · p_count^lambda`, and the best of
-/// them at each position: a ceiling for this family, and not for a linear mixture, which is a different set of
-/// distributions.
-/// **A counter that stops learning.** With this set, `count_logprobs` reads a stream and prices it without counting it, so
-/// a table built on the training text can be read on the held-out: that is the comparison the network was always in, and
-/// the in-slice counter was not.
-
-/// The training stream in symbols, put here by the run once the alphabet is known, so a frozen counter can be built where
-/// the price is read.
-
-/// **The mixture's state, in one place.** The tables, the rank weights and the two pieces of history are what a walk over
-/// a stream carries: the tables are built as the walk goes, one `bump` per position after that position was priced, so the
-/// state and the walk order are the same thing. Extracting it changes no number; it is what lets a walk over windows carry
-/// the mixture from one window to the next instead of building a fresh table per window.
-
-/// **The counter's line.** One place, so the single call and a walk over windows print the same fields from the same
-/// state: the tables are the walk's own and `n` and `bits` are the whole slice's, whichever path filled them.
-
-/// **The mixture's settings, read once.** The price pass and the walk over windows build the same `Mix` from the same keys,
-/// so a window is priced by the mixture the single call would have used.
-
-
 /// **How much of the space the states actually fill.** `sqrt(det(XtX))` over the states of a slice is the volume they span,
 /// and the same with each column divided by its length is that volume as a fraction of the largest it could be. The cosine
 /// probe saw the angles and missed this: states on one line have angles near one and volume near zero.
@@ -1995,11 +1919,6 @@ fn position_cost(row: &[f64], target: usize) -> f64 {
     -(((row[target] - high).exp()) / total).log2()
 }
 
-/// **The two predictors, weighted by what each has cost so far.** No parameter: at every position the weight is the
-/// softmax of the running description lengths `-B_model` and `-B_counter`, both accumulated over the positions **before**
-/// this one, so a position's weight never sees the position it prices. The mixture is the counter alone, the model is the
-/// network alone, and the weighted price is the sum of the two distributions under that weight.
-
 /// **The slice's loss by where a word sits in it.** A window that holds `48` words gives the words at its start fewer
 /// words of context than the ones at its end, and one number for the slice cannot say whether the far words are used or
 /// only carried. The cut is a word index: bucket `b` holds the words between cut `b-1` and cut `b`, and every position is
@@ -2030,9 +1949,6 @@ fn price_by_bucket(
 }
 
 fn price(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len: usize) -> (f64, usize) {
-    if on("WEIGHTPRICE") {
-        return price_weighted(w, words, d, alphabet, max_len);
-    }
     let mut bits = 0.0f64;
     let mut counted = 0usize;
     // **One line a position, when asked.** The window's boundary is a claim about which position was priced with which
@@ -2318,10 +2234,6 @@ const KEY_BITS: usize = 41;
 fn key_cost(length: usize, alphabet: usize) -> f64 {
     KEY_BITS as f64 + length as f64 * labeed::pack::width(alphabet) as f64
 }
-
-/// **A store whose corpus hash does not match the text being read.** It is a conflict and not a line: the protocol guard
-/// counts lines, and a line printed in the wrong state is not a guard. The run stops.
-
 
 #[derive(Clone, Copy, PartialEq)]
 struct Key {
@@ -2828,11 +2740,6 @@ fn price_with_keys(
 }
 
 fn price_stats(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len: usize, _chars: &[char]) -> (f64, usize, f64, f64) {
-    if on("WEIGHTPRICE") {
-        let (bits, counted) = price_weighted(w, words, d, alphabet, max_len);
-        let mean = bits / counted.max(1) as f64;
-        return (bits, counted, mean, 0.0);
-    }
     let mut bits = 0.0f64;
     let mut squares = 0.0f64;
     let mut counted = 0usize;
@@ -3032,12 +2939,6 @@ fn load_weights(path: &str, w: &mut Weights, alphabet: usize, d: usize, max_len:
     Ok(())
 }
 
-
-/// **The optimiser, beside the weights.** Adam's moments and the step it has reached are part of a run's state: a chunk that
-/// restarts them at zero pays the warm-up again, which is what made a chunked 150,000-step run a different run from a
-/// continuous one. They go in a file next to the walk, `<path>.opt`, so a walk saved before this existed still loads.
-
-/// The moments and the step back, or the step it had and zeros when there is no file.
 
 fn save_weights(path: &str, w: &mut Weights, alphabet: usize, d: usize, max_len: usize) -> std::io::Result<()> {
     let mut bytes: Vec<u8> = Vec::new();
@@ -3263,9 +3164,6 @@ struct Voice<'a> {
     d: usize,
     max_len: usize,
     seed: u64,
-    counts: &'a Counts,
-    lambda: f64,
-    alone: bool,
 }
 
 impl Voice<'_> {
@@ -3287,13 +3185,6 @@ impl Voice<'_> {
             let (mut logits, _) = forward_mixed(self.w, &words, self.d, alphabet, self.max_len, false);
             if logits.is_empty() {
                 break;
-            }
-            // **The mixture, from the corpus and not from what has been said.** The row this run samples is the one row the
-            // price never writes, and the table behind it is the one walked once before the first symbol.
-            if self.lambda != 0.0 || self.alone {
-                let start = codes.len().saturating_sub(self.counts.orders);
-                let mixed = self.counts.mixed(&codes[start..], alphabet);
-                apply_mix(logits.last_mut().expect("a row for the last position"), &mixed, self.lambda, self.alone);
             }
             let Some(row) = logits.last() else { break };
             let high = row.iter().map(|v| v / temperature).fold(f64::NEG_INFINITY, f64::max);
@@ -3447,10 +3338,6 @@ fn ground() -> (Weights, Vec<char>, usize) {
     (w, symbols, space)
 }
 
-/// **The corpus's count table, walked once before the first symbol.** Every command that speaks reads it from the same slice
-/// the price reads and walks it once: a table built inside the generation loop is a table that has seen only the symbols it
-/// was meant to mix in, and a mixture of ten symbols is not a mixture of the corpus.
-
 /// **The model says something.** The prompt comes from stdin and the walk from the file `SAVE` wrote, and the command says
 /// exactly what it was given before it speaks, so a sentence can be traced to the prompt and the seed that made it.
 fn talk() {
@@ -3474,9 +3361,7 @@ fn talk() {
         "SETTINGS|{} symbols|{d} of context|{max_len} is the longest word|seed {seed}|{say} symbols to say|the two levels, the feed-forward and the softmax|measured",
         symbols.len()
     );
-    let counts = corpus_counts(&symbols);
-    let mix = real("MIX");
-    let voice = Voice { w: &w, symbols: &symbols, space, d, max_len, seed, counts: &counts, lambda: mix.abs(), alone: mix < 0.0 };
+    let voice = Voice { w: &w, symbols: &symbols, space, d, max_len, seed };
     let said = voice.speak(&prompt, say);
     println!("SAID|{said}");
 }
@@ -3622,9 +3507,7 @@ fn agent() {
         let from = all.len().saturating_sub(KEPT_CONTEXT);
         all[from..].iter().collect()
     };
-    let counts = corpus_counts(&symbols);
-    let mix = real("MIX");
-    let voice = Voice { w: &w, symbols: &symbols, space, d, max_len, seed, counts: &counts, lambda: mix.abs(), alone: mix < 0.0 };
+    let voice = Voice { w: &w, symbols: &symbols, space, d, max_len, seed };
     let reply = voice.speak(&tail, say);
     println!("SAID|{reply}");
 }
@@ -3731,9 +3614,6 @@ struct Speaking<'a> {
     space: usize,
     d: usize,
     max_len: usize,
-    counts: &'a Counts,
-    lambda: f64,
-    alone: bool,
 }
 
 /// **A run of symbols from one seed text.** The text is written `repeat` times before the walk reads it, so a seed that is
@@ -3754,11 +3634,6 @@ fn spoken(speaking: &Speaking, seed: u64, draw: &Draw, prompt: &str, count: usiz
         let (mut logits, _) = forward_mixed(w, &words, d, alphabet, max_len, false);
         if logits.is_empty() {
             break;
-        }
-        if speaking.lambda != 0.0 || speaking.alone {
-            let start = said.len().saturating_sub(speaking.counts.orders);
-            let mixed = speaking.counts.mixed(&said[start..], alphabet);
-            apply_mix(logits.last_mut().expect("a row for the last position"), &mixed, speaking.lambda, speaking.alone);
         }
         let Some(row) = logits.last() else { break };
         let probs = draw.weights(row, &said[from..]);
@@ -3929,17 +3804,7 @@ fn halluc() {
     configs.push(("temp1.2repeat4".to_string(), Draw { temperature: 1.2, repeat: 4, ..Draw::plain() }));
     configs.push(("temp1.2repeat4repen1.2".to_string(), Draw { temperature: 1.2, repeat: 4, repen: 1.2, ..Draw::plain() }));
 
-    let orders = number("ORDERS").max(1);
-    let counts = Counts::build(&train_codes, orders, real("ALPHA"), number("SLOTSLOG").max(10), real("MIXSTEP"), alphabet);
-    println!(
-        "MIXLINE|MIX {}|orders {orders}|the table walked once from {} over {} symbols|occupied {}|measured",
-        real("MIX"),
-        labeed::knobs::path_of("CORPUS", "corpus/train.txt"),
-        train_codes.len(),
-        counts.occupied().iter().map(|n| n.to_string()).collect::<Vec<_>>().join(",")
-    );
-    let mix = real("MIX");
-    let speaking = Speaking { w: &w, symbols: &symbols, space, d, max_len, counts: &counts, lambda: mix.abs(), alone: mix < 0.0 };
+    let speaking = Speaking { w: &w, symbols: &symbols, space, d, max_len };
     for (label, draw) in &configs {
         let runs: Vec<Vec<usize>> = prompts
             .iter()
@@ -4234,10 +4099,8 @@ fn destiny() {
     let count: usize = labeed::knobs::number("SAY", SAY_DEFAULT);
     let alphabet = symbols.len();
     let prompts = ["the ", "in the ", "she said ", "and then ", "the world "];
-    let counts = corpus_counts(&symbols);
-    let mix = real("MIX");
     for prompt in prompts {
-        let voice = Voice { w: &w, symbols: &symbols, space, d, max_len, seed, counts: &counts, lambda: mix.abs(), alone: mix < 0.0 };
+        let voice = Voice { w: &w, symbols: &symbols, space, d, max_len, seed };
         let said = voice.speak(prompt, count);
         let codes: Vec<usize> = said.chars().map(|c| voice.code(c)).collect();
         let words = segment(&codes, space, max_len);
@@ -4418,7 +4281,6 @@ fn main() {
         "talk" => return talk(),
         "agent" => return agent(),
         "corpus" => return corpus(),
-        "streamcheck" => return stream_check(),
         "unk" => return unk(),
         "destiny" => return destiny(),
         "matrix" => return matrix::run(number("ALPHABET")),
@@ -4498,12 +4360,6 @@ fn main() {
     // only under `FROZENCOUNTER`, and a training run without it kept a copy of the whole text that nothing read. Measured
     // on the ten-book corpus at 10,529,784 characters, peak resident fell from 696,184 kB to 613,956 kB, which is 82,228
     // kB and eight bytes for each of the 10,528,000 symbols.
-    if number("FROZENCOUNTER") > 0 {
-        let codes: Vec<usize> = train_text.chars().map(|c| symbols.iter().position(|s| *s == c).unwrap_or(0)).collect();
-        if let Ok(mut slot) = TRAIN_STREAM.lock() {
-            *slot = Some(codes);
-        }
-    }
     let unknown = alphabet - 1;
     let space = symbols.iter().position(|c| *c == ' ').unwrap_or(0);
     let fallback = if closed { space } else { unknown };
@@ -4600,18 +4456,6 @@ fn main() {
                 std::process::exit(2);
             }
         }
-        let opt = format!("{path}.opt");
-        match load_opt(&opt, &mut first, &mut second) {
-            Ok((step, cursor)) => {
-                step_offset = step;
-                cursor_offset = cursor;
-                println!("RESUME|{opt}|the optimiser at step {step}|the text cursor {cursor}|measured");
-            }
-            Err(reason) => {
-                eprintln!("RESUME|{opt}: {reason}");
-                std::process::exit(2);
-            }
-        }
     }
     // **The steps on this line are the ones the walk has taken, not the ones this shard takes.** A walk built in chunks
     // resumes from a saved one and trains `STEPS` more, so the count a reader compares is the sum; the shard's own count is
@@ -4627,58 +4471,6 @@ fn main() {
         tied = tied()
     );
     println!("INPUT|the learned table|bound {}|measured", w.bound);
-    if on("GRADCHECK") {
-        // Every weight against the price a finite difference finds, on a stream small enough to walk twice.
-        // Long enough to pass the span, so the word level's window is exercised and not only its first words.
-        let mut small: Vec<usize> = Vec::new();
-        for i in 0..40 {
-            small.push(1 + (i * 3) % 4);
-            if i % 3 == 2 {
-                small.push(space);
-            }
-        }
-        let small_words = segment(&small, space, max_len);
-        let (_, _, mut grads) = price_and_grads(&w, &small_words, d, alphabet, max_len);
-        let step = 1e-6;
-        let mut worst = 0.0f64;
-        let mut worst_at = String::new();
-        let names = [
-            "embed", "lift", "pos", "wq1", "wk1", "wv1", "wo1", "wc", "w1", "c1", "w2", "c2", "w1b", "w2b", "c1b", "c2b", "wq2", "wk2", "wv2", "wo2", "head", "pred", "chan", "convq", "convk", "convv", "gate", "rel",
-        ];
-        for (field, name) in names.iter().enumerate() {
-            if field >= w.fields().len() {
-                break;
-            }
-            let mut probe = Weights::zeros(alphabet, d, max_len);
-            // **Every switch the row builder reads.** The probe is a copy of the walk, and a switch left behind is a
-            // probe that prices a different input: `bits` was off here, so the finite difference read the table's path
-            // with the table sized to nothing and the check panicked instead of measuring.
-            probe.bound = w.bound;
-            for (to, from) in probe.fields_mut().iter_mut().zip(w.fields_mut().iter_mut()) {
-                to.copy_from_slice(from);
-            }
-            let analytic: Vec<f64> = grads.fields_mut()[field].clone();
-            // **A field the arms added is checked whole.** The six entries a weight is spot-checked on are enough to catch a
-            // wrong path in a table of thousands; the convolution's three hundred cells and the gate's four hundred are
-            // small enough that every one of them is read against its finite difference.
-            let take = if field >= 19 { analytic.len() } else { 6 };
-            for (index, expected) in analytic.iter().enumerate().take(take) {
-                let saved = probe.fields_mut()[field][index];
-                probe.fields_mut()[field][index] = saved + step;
-                let high = price(&probe, &small_words, d, alphabet, max_len).0;
-                probe.fields_mut()[field][index] = saved - step;
-                let low = price(&probe, &small_words, d, alphabet, max_len).0;
-                probe.fields_mut()[field][index] = saved;
-                let numeric = (high - low) / (2.0 * step);
-                let error = (numeric - expected).abs();
-                if error > worst {
-                    worst = error;
-                    worst_at = format!("{name}[{index}] numeric {numeric:.6e} analytic {expected:.6e}");
-                }
-            }
-        }
-        println!("GRADCHECK|worst error {worst:.6e}|at {worst_at}|measured");
-    }
     if number("LEAK") > 0 {
         // **What a position is allowed to read.** One word and nothing else, so the only path between two positions is the
         // characters inside that word. Two moves are made and the logits of every position are read before and after:
@@ -4778,27 +4570,6 @@ fn main() {
         println!(
             "LYAP|state against the input rows {worst:.6e} at {worst_at}|state against itself {self_delta:.6e}|positions {}|measured",
             base.len()
-        );
-    }
-    let jepa = number("JEPA");
-    let ratio = real("JEPA_RATIO");
-    if jepa > 0 {
-        // **The ratio is measured, not chosen.** Two backward passes on the same small stream: one with the character term
-        // alone, one with the JEPA term alone. The scale is the one that makes the second a fixed fraction of the first.
-        let small = &words[..words.len().min(64)];
-        set_jepa(0, 1.0);
-        let (_, _, mut char_grads) = price_and_grads(&w, small, d, alphabet, max_len);
-        set_jepa(2, 1.0);
-        let (_, _, mut jepa_grads) = price_and_grads(&w, small, d, alphabet, max_len);
-        let char_norm = grad_norm(&mut char_grads);
-        let jepa_norm = grad_norm(&mut jepa_grads);
-        let scale = if jepa_norm > 0.0 { ratio * char_norm / jepa_norm } else { 0.0 };
-        set_jepa(1, scale);
-        let shuffled = std::env::var("JEPA_SHUFFLE").map(|v| v == "1").unwrap_or(false);
-        let (_, commits) = forward(&w, small, d, alphabet, max_len);
-        let (distance, spread) = jepa_distance(&w, &commits, d, shuffled);
-        println!(
-            "JEPA|ratio {ratio}|char gradient {char_norm:.6e}|jepa gradient {jepa_norm:.6e}|scale {scale:.6e}|shuffled {shuffled}|distance mean {distance:.6}|spread {spread:.6}|the target is the next word's commitment, stopped|measured"
         );
     }
     // **A warm restart of the optimiser.** `WR` steps to a run: at every multiple of it Adam's moments go back to zero and the
@@ -5017,11 +4788,6 @@ fn main() {
         match save_weights(&save_path, &mut w, alphabet, d, max_len) {
             Ok(()) => {
                 println!("SAVE|{save_path}|{} weights|measured", w.fields_mut().iter().map(|f| f.len()).sum::<usize>());
-                let opt = format!("{save_path}.opt");
-                match save_opt(&opt, &first, &second, steps + step_offset, at) {
-                    Ok(()) => println!("SAVE|{opt}|the optimiser at step {}|measured", steps + step_offset),
-                    Err(reason) => eprintln!("SAVE|{opt}: {reason}"),
-                }
             }
             Err(reason) => eprintln!("SAVE|{save_path}: {reason}"),
         }
@@ -5033,14 +4799,6 @@ fn main() {
     if !rowprobe.is_empty() && rowprobe != "0" {
         probe(&w, &symbols, d, alphabet, max_len, &rowprobe);
         return;
-    }
-    if jepa_mode() > 0 {
-        let shuffled = std::env::var("JEPA_SHUFFLE").map(|v| v == "1").unwrap_or(false);
-        let (_, commits) = forward(&w, &words[..words.len().min(256)], d, alphabet, max_len);
-        let (distance, spread) = jepa_distance(&w, &commits, d, shuffled);
-        println!(
-            "JEPADIST|mean {distance:.6}|spread {spread:.6}|shuffled {shuffled}|the term's own distance at the end of the run|measured"
-        );
     }
     if number("FFSTAT") > 0 {
         if let Ok(mut guard) = FF_RATIOS.lock() {
@@ -5081,53 +4839,6 @@ fn main() {
     // The five calls' shares of the walk, printed before the price so the price's own reading is not in them.
     labeed::compute::timing_report();
     let price_began = std::time::Instant::now();
-    if number("AGREE") > 0 {
-        // **Two implementations of one function, read against each other.** `price_stats` walks `forward` and `price_and_grads`
-        // walks its own pass for the gradient; a mask that reaches one and not the other is two models in one file, and the
-        // price they disagree by is the size of it. The slice is short because the second one builds every gradient.
-        let short: Vec<Word> = eval_words[..eval_words.len().min(64)].to_vec();
-        let (bits_stats, counted_stats, _, _) = price_stats(&w, &short, d, alphabet, max_len, &symbols);
-        let (bits_grads, counted_grads, _) = price_and_grads(&w, &short, d, alphabet, max_len);
-        let each_stats = bits_stats / counted_stats.max(1) as f64;
-        let each_grads = bits_grads / counted_grads.max(1) as f64;
-        println!(
-            "AGREE|price_stats {each_stats:.9}|price_and_grads {each_grads:.9}|difference per position {:.3e}|positions {counted_stats} {counted_grads}|the two passes on the same words|measured",
-            (each_stats - each_grads).abs()
-        );
-    }
-    if number("SENS") > 0 {
-        // **What each field is being asked to do.** The gradient of the price with respect to a field, averaged over its
-        // cells, is how hard that field is being pulled at the walk it is at: a field nobody pulls at is a field a level can
-        // be taken from. The slice is short because the pass builds every gradient.
-        let short: Vec<Word> = eval_words[..eval_words.len().min(64)].to_vec();
-        let (_, _, grads) = price_and_grads(&w, &short, d, alphabet, max_len);
-        let mut means: Vec<(usize, f64)> = grads
-            .fields()
-            .iter()
-            .enumerate()
-            .map(|(index, field)| {
-                let total: f64 = field.iter().map(|value| value.abs()).sum();
-                (index, total / field.len().max(1) as f64)
-            })
-            .collect();
-        let named = [
-            "embed", "lift", "pos", "wq1", "wk1", "wv1", "wo1", "wc", "w1", "c1", "w2", "c2", "w1b", "w2b", "c1b", "c2b", "wq2", "wk2", "wv2", "wo2", "head", "pred", "chan", "convq", "convk", "convv", "gate", "rel",
-        ];
-        means.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-        let top = means.first().map(|pair| pair.1).unwrap_or(0.0);
-        let low = means.last().map(|pair| pair.1).unwrap_or(0.0);
-        for (index, value) in &means {
-            println!(
-                "SENS|{}|mean absolute gradient {value:.9}|over the top {:.2}|measured",
-                named.get(*index).copied().unwrap_or("?"),
-                if *value > 0.0 { top / *value } else { f64::INFINITY }
-            );
-        }
-        println!(
-            "SENS|top over bottom {:.2}|the fields ranked by how hard they are pulled|measured",
-            if low > 0.0 { top / low } else { f64::INFINITY }
-        );
-    }
     if number("SHAPE") > 0 {
         // **The shape of each field on its own.** A length in `L = log2(k*sigma/delta)` is a price of the shape the numbers
         // are assumed to have: 4.133 for a normal, 2.332 for a Laplace. One `k` for the whole model is only right if the
@@ -5172,16 +4883,6 @@ fn main() {
     let (_bits, counted, mean, spread) = price_stats(&w, &eval_words, d, alphabet, max_len, &symbols);
     if number("CALLS") > 0 {
         print_calls("one eval pass", counted, price_began.elapsed().as_secs_f64());
-        // **A training step, and not the eval pass.** `J` is built on what a step costs, and a step is the forward, the
-        // gradient of every weight and the gradient of the input - `price_and_grads` and not `price_stats`. The slice is the
-        // first one the step loop would read, `WINDOW` words of it, so the number moves with `WINDOW` as it should.
-        let take = window.min(words.len());
-        if take > 0 {
-            reset_calls();
-            let step_began = std::time::Instant::now();
-            let (_, counted_step, _) = price_and_grads(&w, &words[..take], d, alphabet, max_len);
-            print_calls("one training step", counted_step, step_began.elapsed().as_secs_f64());
-        }
     }
     let live: usize = w.fields().iter().map(|field| field.len()).sum();
     // The dormant fields - the predictor and the channel - are in the file but not in the forward, so L is printed both
@@ -5200,9 +4901,8 @@ fn main() {
     };
     let cells = if width == 64 { "8 bytes".to_string() } else { format!("{width} bits") };
     println!(
-        "HIERPRICE|bits per symbol {:.4}|spread {spread:.4}|points {counted}|positions {counted}|cells {cells} in {packed_fields} fields|seconds {:.3}|the price after the walk|measured",
-        mean,
-        began.elapsed().as_secs_f64()
+        "HIERPRICE|bits per symbol {:.4}|spread {spread:.4}|points {counted}|positions {counted}|cells {cells} in {packed_fields} fields|the price the model comes in at|measured",
+        mean
     );
     // **The head written out, and the text's own conditionals.** Two text files: the head as `alphabet` rows of `d` numbers,
     // and the count of every symbol after every symbol over the learning text. Neither is a measurement. They are the numbers
@@ -5624,19 +5324,6 @@ mod tests {
         assert!(action_of("tell me a story").is_none());
     }
 }
-
-/// **The JEPA term: a word's commitment predicts the next word's, and the target does not move.**
-///
-/// The loss is `-cos(pred(commit[t]), stop_gradient(commit[t+1]))`, so the target is the trunk's own reading of the next
-/// word with no gradient through it, and the only thing that can improve the term is a representation in which one word's
-/// commitment already points at the next one. `JEPA_SHUFFLE=1` pairs each word with a commitment drawn from elsewhere in the
-/// batch - the same bound, the same cost, the same parameters, and no information - which is the control the gain is read
-/// against.
-///
-/// Returns the summed loss over the pairs, the gradient on the predictor, and the gradient on each word's commitment.
-
-/// The distance the term itself reads, per pair: its mean and its spread over the batch. A term whose distance does not move
-/// between the arms is a term that is not learning anything, whatever the price does.
 
 #[cfg(test)]
 
