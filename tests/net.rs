@@ -43,9 +43,17 @@ fn every_action_is_ranked_and_the_top_one_has_the_highest_score() {
     let net = Net::new(0x5eed);
     let ranked = net.ranked(&input(), 0);
     assert_eq!(ranked.len(), VARS * 2 * REPEATS, "four variables, two directions, three counts");
-    let top = net.score(&input(), 0, &ranked[0]);
-    for action in &ranked[1..] {
-        assert!(net.score(&input(), 0, action) <= top + 1e-12, "nothing outranks the first action");
+    // **The number the ranking was made of travels with the move.** The order is that number's order, and the number is
+    // the one `score` gives for the same state: a caller that reads the pair is reading what the sort read, and does not
+    // ask the network for the same row again. `ranked` is the same order without the numbers.
+    let scored = Net::ranked_of(&net.forward(&input(), 0));
+    assert_eq!(scored.len(), ranked.len());
+    for (at, (score, action)) in scored.iter().enumerate() {
+        assert_eq!(*action, ranked[at], "the two readers give the same order");
+        assert!((*score - net.score(&input(), 0, action)).abs() < 1e-12, "the ranking carries the score it sorted by");
+        if at > 0 {
+            assert!(scored[at - 1].0 >= *score - 1e-12, "nothing outranks the first action");
+        }
     }
     // The distortion: a direction and its opposite do not score the same, or the ranking would be noise.
     assert_ne!(net.score(&input(), 0, &Action::new(0, true, 1)), net.score(&input(), 0, &Action::new(0, false, 1)));

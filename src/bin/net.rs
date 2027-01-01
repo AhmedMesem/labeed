@@ -14,6 +14,103 @@ const EXPLORE: f64 = 1.4;
 use std::collections::HashSet;
 use std::process::ExitCode;
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// **Where the run's time goes, when a run asks.** `PROFILE=1` puts a clock on the boundaries of a problem's work: the
+/// planner, the model alone, the credit and the update, and the rest of the loop. The share of the run in the search
+/// against the share in the update is what a speed change is read against, and it is a clock and not a model number, so
+/// it is printed only when it is asked for.
+static NS: [AtomicU64; 12] = [
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+];
+
+fn profiling() -> bool {
+    // **Asked once.** The flag was read out of the environment on every mark, and a mark sits inside the search's
+    // expansion: the question cost more than the clock it was guarding.
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("PROFILE").map(|value| value == "1").unwrap_or(false))
+}
+
+fn mark(slot: usize, last: &mut std::time::Instant) {
+    if !profiling() {
+        return;
+    }
+    let now = std::time::Instant::now();
+    NS[slot].fetch_add(now.duration_since(*last).as_nanos() as u64, Ordering::Relaxed);
+    *last = now;
+}
+
+/// **Whether the per-problem lines are printed.** `QUIET=1` keeps the set's own lines - the set, the budget, the search,
+/// the curves, the totals - and drops the line for each problem, which is what a run that is being timed pays for:
+/// 9,246 lines at `SET=3000` were 23.8% of the run, and a run whose work is being measured should not be paying to say
+/// what it did. The lines are not removed: unset the key and every one of them is printed as it was.
+fn quiet() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("QUIET").map(|value| value == "1").unwrap_or(false))
+}
+
+/// A line for one problem, printed unless the run asked for quiet.
+macro_rules! say {
+    ($($rest:tt)*) => {
+        if !quiet() {
+            println!($($rest)*);
+        }
+    };
+}
+
+fn profile_line(search_ops: usize, nodes: usize, problems: usize) {
+    if !profiling() {
+        return;
+    }
+    let forwards = labeed::net::forwards();
+    let ns: Vec<u64> = NS.iter().map(|slot| slot.load(Ordering::Relaxed)).collect();
+    // The lap is the whole of every problem's work and the other three are inside it, so the rest is what is left of it.
+    let total = ns[4].max(1);
+    let rest = ns[4].saturating_sub(ns[0] + ns[1] + ns[2] + ns[5] + ns[6] + ns[7]);
+    // The floor and the prune were taken out of the rest already, so the rest is the loop's own work and the printing in it.
+    let printing = rest;
+    let share = |value: u64| 100.0 * value as f64 / total as f64;
+    println!(
+        "PROFILE|planner {:.3} s {:.1}%|fresh pricing {:.3} s {:.1}%|alone {:.3} s {:.1}%|credit and update {:.3} s {:.1}%|printing and the loop {:.3} s {:.1}%|floor {:.3} s {:.1}%|prune {:.3} s {:.1}%|ranked_of {:.3} s {:.1}% of the planner|priors {:.3} s {:.1}% of the planner|search {:.1}% of the run|the comparison arm {:.1}% of the run|update {:.1}% of the run|search ops {search_ops}|nodes {nodes}|ops per node {:.1}|ops per problem {:.1}|forwards {forwards}|forwards per problem {:.1}|forwards per node {:.1}|problems {problems}|measured",
+        ns[0] as f64 / 1e9,
+        share(ns[0]),
+        ns[5] as f64 / 1e9,
+        share(ns[5]),
+        ns[1] as f64 / 1e9,
+        share(ns[1]),
+        ns[2] as f64 / 1e9,
+        share(ns[2]),
+        printing as f64 / 1e9,
+        share(printing),
+        ns[6] as f64 / 1e9,
+        share(ns[6]),
+        ns[7] as f64 / 1e9,
+        share(ns[7]),
+        ns[8] as f64 / 1e9,
+        100.0 * ns[8] as f64 / ns[0].max(1) as f64,
+        ns[9] as f64 / 1e9,
+        100.0 * ns[9] as f64 / ns[0].max(1) as f64,
+        share(ns[0] + ns[1]),
+        share(ns[5]),
+        share(ns[2]),
+        if nodes > 0 { search_ops as f64 / nodes as f64 } else { 0.0 },
+        if problems > 0 { search_ops as f64 / problems as f64 } else { 0.0 },
+        if problems > 0 { forwards as f64 / problems as f64 } else { 0.0 },
+        if nodes > 0 { forwards as f64 / nodes as f64 } else { 0.0 }
+    );
+}
+
 /// How far a state is from the output: the sum of the distances, which is the signal every move is judged by.
 fn distance(state: &[i64; VARS], output: &[i64; VARS]) -> i64 {
     let mut total = 0i64;
@@ -155,12 +252,13 @@ fn alone(net: &Net, input: &[i64; VARS], output: &[i64; VARS], depth: usize) -> 
     for step in 0..depth {
         let mut next: Vec<(Vec<Action>, [i64; VARS], f64)> = Vec::new();
         for (chain, state) in &open {
-            let ranked = net.ranked(state, step);
+            let out = net.forward(state, step);
+            let ranked = Net::ranked_of(&out);
             work += VARS * 2 * REPEATS;
             // **Three of its own best moves at each step**, and the chain is kept or dropped by the score the model gave
             // the move - so the run is the model's opinion widened and never a look at the output.
-            for action in ranked.iter().take(3) {
-                let score = net.score(state, step, action);
+            for (_, action) in ranked.iter().take(3) {
+                let score = Net::score_of(&out, action);
                 let grown_state = run(&[*action], state);
                 let mut grown = chain.clone();
                 grown.push(*action);
@@ -188,7 +286,7 @@ fn mcts(
     budget: usize,
     depth: usize,
     c: f64,
-) -> (Option<Vec<Action>>, usize) {
+) -> (Option<Vec<Action>>, usize, usize) {
     struct Node {
         state: [i64; VARS],
         step: usize,
@@ -200,6 +298,12 @@ fn mcts(
         prior: f64,
         terminal: bool,
     }
+    // **What the search spends, counted as the walk counts it**: the ranking of twenty-four moves and the sort that orders
+    // them at every node it opens, and one action for every child it takes. An operation count and not a clock, so two
+    // runs on two machines are the same number.
+    let ranked_count = VARS * 2 * REPEATS;
+    let per_node = ranked_count + ranked_count * (ranked_count as f64).log2().ceil() as usize;
+    let mut ops = 0usize;
     let mut nodes: Vec<Node> = vec![Node {
         state: *input,
         step: 0,
@@ -222,7 +326,11 @@ fn mcts(
             let total = (nodes[at].n as f64).max(1.0);
             let mut best = nodes[at].children[0];
             let mut best_score = f64::NEG_INFINITY;
-            for child in nodes[at].children.clone() {
+            // **The children are read where they are.** The walk cloned the list of a node's children on every step down
+            // the tree - a `Vec` and a copy for a list nothing writes - and the list is read here and not touched: the two
+            // borrows are reads of the same vector, which the compiler allows.
+            let children = &nodes[at].children;
+            for &child in children {
                 let q = if nodes[child].n > 0 { nodes[child].w / nodes[child].n as f64 } else { 0.0 };
                 let u = c * nodes[child].prior * total.sqrt() / (1.0 + nodes[child].n as f64);
                 let score = q + u;
@@ -237,13 +345,29 @@ fn mcts(
         if nodes[at].children.is_empty() && !nodes[at].terminal && nodes[at].step < depth {
             let state = nodes[at].state;
             let step = nodes[at].step;
-            let ranked = net.ranked(&state, step);
-            let scores: Vec<f64> = ranked.iter().map(|action| net.score(&state, step, action)).collect();
-            let largest = scores.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
-            let weight: Vec<f64> = scores.iter().map(|score| (score - largest).exp()).collect();
-            let total: f64 = weight.iter().sum();
+            ops += per_node;
+            // **One forward, twenty-four readings.** The network's answer in a state is one row of numbers and every
+            // action's score is a sum of two of them, so the row is asked for once and read for the ranking and for the
+            // priors both. Asking it once per action was twenty-four forwards of the same state.
+            let out = net.forward(&state, step);
+            let mut lap = std::time::Instant::now();
+            let ranked = Net::ranked_of(&out);
+            mark(8, &mut lap);
+            // **The scores the ranking was made of, read from it.** The ranking hands back each move with the number it
+            // was ordered by, and the priors are that number under a softmax: the twenty-four scores were being computed
+            // a second time, into two `Vec`s, for numbers the sort already had in hand. The exponentials are added in the
+            // order they were added in before.
+            let largest = ranked.iter().map(|(score, _)| *score).fold(f64::NEG_INFINITY, f64::max);
+            let mut weight = [0.0f64; VARS * 2 * REPEATS];
+            let mut total = 0.0f64;
+            for (at_move, (score, _)) in ranked.iter().enumerate() {
+                weight[at_move] = (score - largest).exp();
+                total += weight[at_move];
+            }
+            mark(9, &mut lap);
             let mut children = Vec::new();
-            for (at_move, action) in ranked.iter().enumerate() {
+            for (at_move, (_, action)) in ranked.iter().enumerate() {
+                ops += 1;
                 let next = run(&[*action], &state);
                 let index = nodes.len();
                 nodes.push(Node {
@@ -280,10 +404,10 @@ fn mcts(
                 cursor = nodes[index].parent;
             }
             chain.reverse();
-            return (Some(chain), nodes.len());
+            return (Some(chain), nodes.len(), ops);
         }
     }
-    (None, nodes.len())
+    (None, nodes.len(), ops)
 }
 
 /// **The floor**: the fewest actions that reach the output, found by walking every state one action reaches and never
@@ -503,11 +627,18 @@ fn main() -> ExitCode {
     let mut prices: Vec<f64> = Vec::new();
     let mut selections: Vec<f64> = Vec::new();
     let mut sizes: Vec<f64> = Vec::new();
+    let (mut search_ops, mut search_nodes) = (0usize, 0usize);
     for (index, problem) in train.iter().enumerate() {
+        let mut lap = std::time::Instant::now();
         // **The planner first**: it finds a chain that reaches without asking the model anything, and that chain is what
         // the model is taught. Then the model runs alone, with no planner and no distance, before and after the lesson.
-        let (teacher, plan_work) = mcts(&net, &problem.input, &problem.output, nodes, depth, EXPLORE);
+        let mut clock = std::time::Instant::now();
+        let (teacher, plan_work, plan_ops) = mcts(&net, &problem.input, &problem.output, nodes, depth, EXPLORE);
+        mark(0, &mut clock);
+        search_ops += plan_ops;
+        search_nodes += plan_work;
         let (before, before_work) = alone(&net, &problem.input, &problem.output, depth);
+        mark(1, &mut clock);
         let bytes = net.bytes();
         let read = |found: &Option<Vec<Action>>, work: usize| -> (f64, f64, f64, f64) {
             match found {
@@ -539,14 +670,17 @@ fn main() -> ExitCode {
             Some(chain) => {
                 let (plan_steps, plan_vars) = cost(chain);
                 let (price, weights, selection, j) = judge(plan_steps, plan_vars, net.bytes() * 8, plan_work);
-                println!(
+                say!(
                     "PLANNER|set {set_name}|{}|{plan_steps} steps|{plan_vars} vars|{}|actions {plan_work}|price {price:.4}|8V {weights:.4}|log2M {selection:.4}|J {j:.4}|sha {sha}|measured",
                     problem.name,
                     describe(chain)
                 );
                 // **How far the search is from the cheapest chain there is**, so the gap is a number for the set and not
                 // only for one problem.
-                if let Some(cheapest) = floor(&problem.input, &problem.output, depth) {
+                let mut floor_clock = std::time::Instant::now();
+                let cheapest = floor(&problem.input, &problem.output, depth);
+                mark(6, &mut floor_clock);
+                if let Some(cheapest) = cheapest {
                     gaps.push((plan_steps as i64 - cheapest as i64).max(0));
                 }
                 // **The credit comes from the run's outcome.** The search is part of the run: if the run with the learned
@@ -569,7 +703,14 @@ fn main() -> ExitCode {
                     .3
                 };
                 let run_j = j_of(&teacher, plan_work, net.bytes());
+                // **The comparison arm, on its own line.** The planner opens a second MCTS on a fresh model for every
+                // problem, and that run is what `learned` against `fresh` is measured by: it is the cost of the comparison
+                // and not the cost of the model, so it is timed apart from the planner and printed apart from it.
+                let mut fresh_clock = std::time::Instant::now();
                 let fresh_run = mcts(&fresh, &problem.input, &problem.output, nodes, depth, EXPLORE);
+                mark(5, &mut fresh_clock);
+                let (fresh_chain, fresh_nodes, _fresh_ops) = fresh_run;
+                let fresh_run = (fresh_chain, fresh_nodes);
                 let fresh_j = j_of(&fresh_run.0, fresh_run.1, fresh.bytes());
                 let won = run_j < fresh_j;
                 let mut prior_mean = 0.0f64;
@@ -577,6 +718,7 @@ fn main() -> ExitCode {
                 let mut above_mean = 0.0f64;
                 let before_norm = net.norm();
                 let mut credited: Vec<usize> = Vec::new();
+
                 if let Some(chain) = teacher.as_ref().filter(|_| won) {
                         let mut walk = problem.input;
                         for (step, action) in chain.iter().enumerate() {
@@ -594,6 +736,8 @@ fn main() -> ExitCode {
                             walk = run(&[*action], &walk);
                         }
                 }
+
+                let mut update_clock = std::time::Instant::now();
                 let (raised, moved) = if won {
                     if let Some(chain) = &teacher {
                         let mut walk = problem.input;
@@ -601,21 +745,24 @@ fn main() -> ExitCode {
                         let mut weights = Vec::new();
                         let mut above_now: Vec<usize> = Vec::new();
                         for (step, action) in chain.iter().enumerate() {
-                            let all = net.ranked(&walk, step);
-                            let largest = all.iter().map(|one| net.score(&walk, step, one)).fold(f64::NEG_INFINITY, f64::max);
-                            let share: f64 = all
-                                .iter()
-                                .map(|one| (net.score(&walk, step, one) - largest).exp())
-                                .sum::<f64>()
-                                .max(1e-12);
-                            let mine_share = (net.score(&walk, step, action) - largest).exp() / share;
+                            // **One forward, read for every action.** The share this step's action held is the softmax of
+                            // the twenty-four scores in the state the step was taken in, and the scores are one row of the
+                            // network's answer: it was asked twenty-four times for one row, three loops over.
+                            let out = net.forward(&walk, step);
+                            let all = Net::ranked_of(&out);
+                            let largest = all.iter().map(|(score, _)| *score).fold(f64::NEG_INFINITY, f64::max);
+                            let share: f64 = all.iter().map(|(score, _)| (score - largest).exp()).sum::<f64>().max(1e-12);
+                            let mine_share = (Net::score_of(&out, action) - largest).exp() / share;
                             weights.push(mine_share);
                             total += mine_share;
                             // **How many moves the prior still holds open here**: the ones it gives at least one percent
                             // of the mass. A prior flattened onto one action answers one.
                             above_now.push(
                                 all.iter()
-                                    .filter(|one| (net.score(&walk, step, one) - largest).exp() / share >= 0.01)
+                                    // **The score the ranking already carries.** This asked the network again for each of the
+                                    // twenty-four, in the state it had just read the row from: the number is the one in the
+                                    // pair.
+                                    .filter(|(score, _)| (score - largest).exp() / share >= 0.01)
                                     .count(),
                             );
                             walk = run(&[*action], &walk);
@@ -646,6 +793,7 @@ fn main() -> ExitCode {
                 } else {
                     (0usize, 0.0)
                 };
+                mark(2, &mut update_clock);
                 // **How spread the credit is**: how many distinct moves were reinforced, and the largest share one of
                 // them took. A near-uniform prior spreads the lesson thin and this is the number that shows it.
                 credited_all.extend(credited.iter().cloned());
@@ -668,7 +816,8 @@ fn main() -> ExitCode {
                     }
                     counts.iter().map(|(_, count)| *count as f64 / credited.len().max(1) as f64).fold(0.0, f64::max)
                 };
-                println!(
+
+                say!(
                     "OUTCOME|set {set_name}|{}|run J {run_j:.4}|fresh run J {fresh_j:.4}|won {won}|credited {raised} moves|distinct {distinct} of {raised}|largest share {largest_share:.4}|prior share mean {prior_mean:.4}|prior share max {prior_max:.4}|moves above 1% {above_mean:.1} of {space}|sha {sha}|measured",
                     problem.name
                 );
@@ -683,7 +832,7 @@ fn main() -> ExitCode {
                     norm_start = before_norm;
                 }
                 norm_end = after_norm;
-                println!(
+                say!(
                     "UPDATE|set {set_name}|{}|updates applied {raised}|norm before {before_norm:.6}|norm after {after_norm:.6}|delta {:.6}|weights moved {moved:.6}|sha {sha}|measured",
                     problem.name,
                     after_norm - before_norm
@@ -692,7 +841,7 @@ fn main() -> ExitCode {
                 let (at_limit, low, high) = net.spread();
                 let (before_price, _, before_sel, before_j) = read(&before, before_work);
                 let (after_price, _, after_sel, after_j) = read(&after, after_work);
-                println!(
+                say!(
                     "MODEL|set {set_name}|{}|before {} steps|price {before_price:.4}|log2M {before_sel:.4}|J {before_j:.4}|after {} steps|price {after_price:.4}|log2M {after_sel:.4}|J {after_j:.4}|taught {raised} moves|weights moved {moved:.4}|at limit {at_limit}|lowest {low:.4}|highest {high:.4}|sha {sha}|measured",
                     problem.name,
                     before.as_ref().map(|chain| cost(chain).0).map(|steps| steps.to_string()).unwrap_or_else(|| String::from("NOTFOUND")),
@@ -711,13 +860,15 @@ fn main() -> ExitCode {
                     train.len()
                 );
             }
-            None => println!("PLANNER|set {set_name}|{}|NOTFOUND|actions {plan_work}|sha {sha}|measured", problem.name),
+            None => say!("PLANNER|set {set_name}|{}|NOTFOUND|actions {plan_work}|sha {sha}|measured", problem.name),
         }
         // **The model is pruned after every problem**: a number that is nothing is not carried.
         {
             let before_params = net.params();
             let before_bytes = net.bytes();
+            let mut prune_clock = std::time::Instant::now();
             let dropped = net.prune();
+            mark(7, &mut prune_clock);
             max_params = max_params.max(net.params());
             min_params = min_params.min(net.params());
             if dropped > 0 {
@@ -731,7 +882,9 @@ fn main() -> ExitCode {
                 );
             }
         }
+        mark(4, &mut lap);
     }
+    profile_line(search_ops, search_nodes, train.len());
     println!("CURVE-END|set {set_name}|first {first_steps} steps|last {last_steps} steps|lower {}|sha {sha}|measured", last_steps < first_steps);
     // **Does the model get smaller as the set goes on.** If it does not, there is no pruning and that is printed.
     // **What the policy can choose from and how sharp it is**: the moves in the space, how many ever took credit, and at

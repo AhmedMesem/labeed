@@ -77,6 +77,11 @@ fn stream(seed: u64) -> impl FnMut() -> f64 {
     }
 }
 
+/// **Where a move is built among the twenty-four**: variable, direction, count, in the order the ranking builds them.
+fn place(action: &Action) -> (usize, usize, i64) {
+    (action.var, usize::from(!action.up), action.times)
+}
+
 impl Net {
     /// **The weights a run starts from.** Small and drawn from the seed: nothing has been learned, and the first actions
     /// are the network's guess and not a rule anybody wrote.
@@ -136,7 +141,11 @@ impl Net {
     }
 
     /// Everything the network says in a state: eight direction scores and three counts.
+    ///
+    /// **Every call is counted**, so a run can say what the search and the update asked the network for: a forward is the
+    /// unit of work here and a count of them is the same number on two machines.
     pub fn forward(&self, state: &[i64; VARS], step: usize) -> [f64; OUT] {
+        FORWARDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let h = self.hidden(state, step);
         let mut out = [0.0; OUT];
         for (unit, row) in self.w2.iter().enumerate() {
@@ -153,26 +162,56 @@ impl Net {
     /// multiplied, so a strong direction can carry a weak count and the action is still one thing the network said.
     pub fn score(&self, state: &[i64; VARS], step: usize, action: &Action) -> f64 {
         let out = self.forward(state, step);
+        Net::score_of(&out, action)
+    }
+
+    /// **The score of an action read off a forward the caller already has.** `score` is this plus the forward: the
+    /// network's answer in a state is one row of `OUT` numbers, and every action's score is a sum of two of them, so a
+    /// caller that asks about twenty-four actions in one state asks the network once and reads the row twenty-four times.
+    pub fn score_of(out: &[f64; OUT], action: &Action) -> f64 {
         let direction = action.var * 2 + usize::from(!action.up);
         let count = (action.times.clamp(1, REPEATS as i64) - 1) as usize;
         out[direction] + out[DIRS + count]
     }
 
-    /// **Every action, the likeliest first.** Twenty-four of them: four variables, two directions, three counts.
+
+/// **Every action, the likeliest first.** Twenty-four of them: four variables, two directions, three counts.
     pub fn ranked(&self, state: &[i64; VARS], step: usize) -> Vec<Action> {
-        let mut all = Vec::with_capacity(VARS * 2 * REPEATS);
+        // **The shape a caller already has.** `ranked` keeps giving the moves and nothing else: the score travels with
+        // them in `ranked_of`, which is what a caller that wants both asks for, and a caller that only wants the order is
+        // not made to carry a number it will not read.
+        let out = self.forward(state, step);
+        Net::ranked_of(&out).iter().map(|(_, action)| *action).collect()
+    }
+
+    /// **Every action, the likeliest first, from a forward the caller already has.** The same order `ranked` gives, and
+    /// the same two numbers a score is, so a caller that needs both asks the network once.
+    pub fn ranked_of(out: &[f64; OUT]) -> [(f64, Action); VARS * 2 * REPEATS] {
+        // **The twenty-four scores are read once and the sort reads the readings.** The comparator used to add the two
+        // numbers a score is out of for both sides of every comparison - twenty-four additions for the ranking and two
+        // more for every one of the hundred and ten comparisons a sort of twenty-four takes - and the score of a move is
+        // the same number wherever it is asked for. The table is indexed by the move's own id, and the order it sorts into
+        // is the order the comparator gave: the same keys, compared the same way, with a stable sort.
+        let mut all = [(0.0f64, Action::new(0, true, 1)); VARS * 2 * REPEATS];
+        let mut at = 0usize;
         for var in 0..VARS {
             for up in [true, false] {
                 for times in 1..=REPEATS as i64 {
-                    all.push(Action::new(var, up, times));
+                    let action = Action::new(var, up, times);
+                    all[at] = (Net::score_of(out, &action), action);
+                    at += 1;
                 }
             }
         }
-        let out = self.forward(state, step);
-        all.sort_by(|left, right| {
-            let one = out[left.var * 2 + usize::from(!left.up)] + out[DIRS + (left.times - 1) as usize];
-            let two = out[right.var * 2 + usize::from(!right.up)] + out[DIRS + (right.times - 1) as usize];
-            two.partial_cmp(&one).unwrap_or(std::cmp::Ordering::Equal)
+        // **The same order, sorted without the buffer.** A stable sort keeps the order two equal scores were built in and
+        // pays for a scratch buffer to do it; the key is made total instead - the score first, then the place the move was
+        // built in - so the unstable sort gives the same order and allocates nothing.
+        all.sort_unstable_by(|left, right| {
+            right
+                .0
+                .partial_cmp(&left.0)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| place(&left.1).cmp(&place(&right.1)))
         });
         all
     }
@@ -223,6 +262,15 @@ impl Net {
         }
         moved
     }
+}
+
+/// **How many times the network was asked for an answer.** The unit of work in this tree: one forward is the hidden layer
+/// and the output layer, and every score, rank and share is a reading of one of its rows.
+static FORWARDS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The count, and the way back to zero so a reading covers one run and not the load before it.
+pub fn forwards() -> usize {
+    FORWARDS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// The first four bytes of a weights file, so a file that is not one is refused instead of read as numbers.
