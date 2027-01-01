@@ -275,6 +275,7 @@ impl Net {
     pub fn learn(&mut self, state: &[i64; VARS], output: &[i64; VARS], step: usize, action: &Action, rate: f64) -> f64 {
         let h = self.hidden(state, output, step);
         let out = self.forward(state, output, step);
+        let units = self.units();
         let direction = action.var * 2 + usize::from(!action.up);
         let count = (action.times.clamp(1, REPEATS as i64) - 1) as usize;
         let mut moved = 0.0;
@@ -293,6 +294,16 @@ impl Net {
                 let move_by = if at == chosen { 1.0 - share } else { -share };
                 for (index, value) in h.iter().enumerate() {
                     let step_size = rate * move_by * value;
+                    if step_size == 0.0 {
+                        continue;
+                    }
+                    // **A number a lesson moves is carried again.** The mask says what the model pays for; a number that has
+                    // been pruned sits at zero, is not written and is not paid for, and a lesson that moves it has made it
+                    // something, so the mask follows the weights instead of freezing them. Without that, a prune after every
+                    // problem takes the numbers a few at a time and the model stops hearing the lesson: the moves are made
+                    // on numbers the file does not hold, and a run with more than one round teaches a model that cannot move.
+                    let at_w2 = units * IN + units + (offset + at) * units + index;
+                    self.dead[at_w2] = false;
                     self.w2[offset + at][index] += step_size;
                     moved += step_size.abs();
                 }

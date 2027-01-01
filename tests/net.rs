@@ -337,3 +337,36 @@ fn the_prior_names_many_moves_until_the_learned_part_grows() {
     // A prior that is exactly flat is one the search cannot order, and it reads as twenty-four moves.
     assert!(flat.moves <= VARS * 2 * REPEATS);
 }
+
+#[test]
+fn a_number_a_lesson_moves_is_carried_after_a_prune() {
+    // **The mask follows the weights.** A prune takes the numbers that quantise to nothing, and a lesson that later moves
+    // one of them has made it something: a number that is moved and still marked dead is a number the model does not pay
+    // for and does not write, so the move is lost and the model cannot hear the lesson it was given.
+    let mut net = Net::new(0x5eed);
+    let action = Action::new(0, true, 3);
+    let units = net.units();
+    // w2[1][0] is on a row the lesson for this move touches, so the lesson is certain to move it.
+    let at = units * IN + units + units;
+    net.w2[1][0] = 0.0;
+    net.dead[at] = false;
+    assert!(net.prune() >= 1, "a number that is nothing is dropped");
+    assert!(net.dead[at], "the number set to nothing is the one that went");
+    let carried = net.params();
+    // The lesson moves it.
+    let moved = net.learn(&[2, 3, 0, 0], &[5, 3, 0, 0], 0, &action, 8.0);
+    assert!(moved > 0.0, "the lesson moved {moved:.6}");
+    assert!(
+        !net.dead[at],
+        "the lesson moved w2[1][0] to {:.4} and the mask still drops it",
+        net.w2[1][0]
+    );
+    assert!(net.params() > carried, "and the model pays for it again");
+    assert!((net.w2[1][0] * GRAIN).round().abs() >= 1.0, "it is above the grain, so the answer can use it");
+    // The distortion: the byte round trip carries it, so the next run starts with the number the lesson made.
+    let path = std::env::temp_dir().join("labeed-mask-test.bin");
+    let _ = std::fs::remove_file(&path);
+    net.save(&path).expect("the weights are written");
+    let back = Net::load(&path).expect("and read back");
+    assert!((back.w2[1][0] - net.w2[1][0]).abs() <= 1.0 / GRAIN, "the number is in the file and not a zero");
+}
