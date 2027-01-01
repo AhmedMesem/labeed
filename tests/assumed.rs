@@ -14,14 +14,8 @@ use std::path::Path;
 /// picked has nothing to measure, and a `const ASSUMED` that nothing reads is a list the compiler warns about; so the
 /// label is written here, once, with the file and the name. A constant added anywhere in the tree and named neither in
 /// its file's lists nor here fails the test below.
-const REGISTRY: [&str; 37] = [
-    "src/bin/coverage/main.rs::BASE",
+const REGISTRY: [&str; 25] = [
     "src/bin/commits/main.rs::LABELS",
-    // The collector's fold table: a reading of what a character means, and not a quantity a run picked. What the run
-    // measures about it is printed beside it - the characters folded and the symbols the fold did not name.
-    "src/bin/ledger.rs::FOLD",
-    // The floor a log and a division are taken against, and the normal's entropy factor `sqrt(2*pi*e)`: one is a guard
-    // against a zero and the other is derived from the distribution, so neither is a number a run picked.
     // The build's own identity: the commit, the time and the dirty flag that `build.rs` bakes in. A format, and not a
     // number a run picked.
     "src/bin/hier.rs::HEAD",
@@ -56,35 +50,10 @@ const REGISTRY: [&str; 37] = [
     "src/bin/hier.rs::TALK_SAY",
     // How much of the text `CUT` keeps, on the same rule.
     "src/bin/hier.rs::CUT_DEFAULT",
-    // The count table's empty mark and its hash multiplier: a format and a spread, not a quantity a run reads.
-    "src/bin/refmix.rs::EMPTY",
-    "src/bin/refmix.rs::GOLD",
-    // The table's capacity, which is the same kind of number as `src/bin/eisen.rs::SLOTS` above: the engine's memory
-    // ceiling is the run that would choose it (todo-01M9Q0M2ZTF6RHQJPP4E7BTM6M), and until that run it is not picked.
-    "src/bin/refmix.rs::SLOTS",
-    // The odd multiplier the stream and the per-seed offset are built on: a constant of the generator, not a quantity a
-    // run reads.
-    "src/bin/verdict.rs::GOLD",
     // The width of a pointer: a key, its symbol and the length it carries, added up from the store's own layout. It is
     // the shape of the entry and not a number a run picked - the run that would pick it is a measurement of the store's
     // real size, and the line prints the cost it is charged at so the shape is never read as a measurement.
     "src/bin/hier.rs::KEY_BITS",
-    // The bodies runner's three run parameters: the step, the stretch discarded before sampling, and the samples kept.
-    // The runner reads all three and prints none of them, and no run has picked them - the run that would is a
-    // convergence sweep per system, the step from the energy drift it prints against the tolerance, the transient from
-    // the point each orbit settles onto its attractor, and the sample count from the autocorrelation length of the
-    // series. Until that sweep exists they are not quantities a run picked, and `ASSUMED` in a binary that nothing
-    // reads is a list the compiler warns about, so they are named here.
-    "src/bin/bodies.rs::H",
-    "src/bin/bodies.rs::TRANSIENT",
-    "src/bin/bodies.rs::NSAMP",
-    // The same three kinds of number the runner gained with its energy condition: the agreement tolerance of the
-    // doubling loop, the local energy tolerance, and the refinement cap. They are the run's own inputs, printed nowhere
-    // and picked by no run - the run that would pick them is the same convergence sweep as `H`, `TRANSIENT` and `NSAMP`
-    // above, read against the cap and drift the runner now prints per system.
-    "src/bin/bodies.rs::TOL",
-    "src/bin/bodies.rs::E_TOL",
-    "src/bin/bodies.rs::CAP",
 ];
 
 /// The names in a `const NAME: [&str; N] = [ ... ];` array of strings, or the empty set when the file has none.
