@@ -82,7 +82,7 @@ fn profile_line(search_ops: usize, nodes: usize, problems: usize) {
     let printing = rest;
     let share = |value: u64| 100.0 * value as f64 / total as f64;
     println!(
-        "PROFILE|planner {:.3} s {:.1}%|fresh pricing {:.3} s {:.1}%|alone {:.3} s {:.1}%|credit and update {:.3} s {:.1}%|printing and the loop {:.3} s {:.1}%|floor {:.3} s {:.1}%|prune {:.3} s {:.1}%|ranked_of {:.3} s {:.1}% of the planner|priors {:.3} s {:.1}% of the planner|search {:.1}% of the run|the comparison arm {:.1}% of the run|update {:.1}% of the run|search ops {search_ops}|nodes {nodes}|ops per node {:.1}|ops per problem {:.1}|forwards {forwards}|forwards per problem {:.1}|forwards per node {:.1}|problems {problems}|measured",
+        "PROFILE|planner {:.3} s {:.1}%|fresh pricing {:.3} s {:.1}%|alone {:.3} s {:.1}%|credit and update {:.3} s {:.1}%|printing and the loop {:.3} s {:.1}%|floor {:.3} s {:.1}%|prune {:.3} s {:.1}%|ranked_of {:.3} s {:.1}% of the planner|priors {:.3} s {:.1}% of the planner|selection {:.3} s {:.1}% of the planner|children {:.3} s {:.1}% of the planner|search {:.1}% of the run|the comparison arm {:.1}% of the run|update {:.1}% of the run|search ops {search_ops}|nodes {nodes}|ops per node {:.1}|ops per problem {:.1}|forwards {forwards}|forwards per problem {:.1}|forwards per node {:.1}|problems {problems}|measured",
         ns[0] as f64 / 1e9,
         share(ns[0]),
         ns[5] as f64 / 1e9,
@@ -101,6 +101,10 @@ fn profile_line(search_ops: usize, nodes: usize, problems: usize) {
         100.0 * ns[8] as f64 / ns[0].max(1) as f64,
         ns[9] as f64 / 1e9,
         100.0 * ns[9] as f64 / ns[0].max(1) as f64,
+        ns[11] as f64 / 1e9,
+        100.0 * ns[11] as f64 / ns[0].max(1) as f64,
+        ns[10] as f64 / 1e9,
+        100.0 * ns[10] as f64 / ns[0].max(1) as f64,
         share(ns[0] + ns[1]),
         share(ns[5]),
         share(ns[2]),
@@ -292,7 +296,8 @@ fn mcts(
         step: usize,
         action: Option<Action>,
         parent: Option<usize>,
-        children: Vec<usize>,
+        first_child: usize,
+        child_count: usize,
         n: u32,
         w: f64,
         prior: f64,
@@ -304,45 +309,56 @@ fn mcts(
     let ranked_count = VARS * 2 * REPEATS;
     let per_node = ranked_count + ranked_count * (ranked_count as f64).log2().ceil() as usize;
     let mut ops = 0usize;
-    let mut nodes: Vec<Node> = vec![Node {
+    // **The tree has a size before the search starts.** Every expansion opens at most the twenty-four moves, so the
+    // tree cannot grow past one node and twenty-four for each of the search's iterations - and a `Vec` that is told
+    // that once does not grow by doubling and copy itself six times while the search runs.
+    let mut nodes: Vec<Node> = Vec::with_capacity(budget * ranked_count + 1);
+    nodes.push(Node {
         state: *input,
         step: 0,
         action: None,
         parent: None,
-        children: Vec::new(),
+        first_child: 0,
+        child_count: 0,
         n: 0,
         w: 0.0,
         prior: 1.0,
         terminal: *input == *output,
-    }];
+    });
     for _ in 0..budget {
         // **Selection**: down the tree by `Q + c·P·√N/(1+n)` until a node that has not been opened, or one that is as
         // deep as the search may go.
+        let mut sel_clock = std::time::Instant::now();
         let mut at = 0usize;
         loop {
-            if nodes[at].terminal || nodes[at].step >= depth || nodes[at].children.is_empty() {
+            if nodes[at].terminal || nodes[at].step >= depth || nodes[at].child_count == 0 {
                 break;
             }
             let total = (nodes[at].n as f64).max(1.0);
-            let mut best = nodes[at].children[0];
+            let mut best = nodes[at].first_child;
             let mut best_score = f64::NEG_INFINITY;
             // **The children are read where they are.** The walk cloned the list of a node's children on every step down
             // the tree - a `Vec` and a copy for a list nothing writes - and the list is read here and not touched: the two
             // borrows are reads of the same vector, which the compiler allows.
-            let children = &nodes[at].children;
-            for &child in children {
-                let q = if nodes[child].n > 0 { nodes[child].w / nodes[child].n as f64 } else { 0.0 };
-                let u = c * nodes[child].prior * total.sqrt() / (1.0 + nodes[child].n as f64);
+            // **A node's children are the ones that were pushed right after it**, so a node holds where they start and
+            // how many there are and not a `Vec` for each of them: the tree is a `Vec` of nodes and the children of a
+            // node are a range of it.
+            let first = nodes[at].first_child;
+            let count = nodes[at].child_count;
+            for (offset, child) in nodes[first..first + count].iter().enumerate() {
+                let q = if child.n > 0 { child.w / child.n as f64 } else { 0.0 };
+                let u = c * child.prior * total.sqrt() / (1.0 + child.n as f64);
                 let score = q + u;
                 if score > best_score {
                     best_score = score;
-                    best = child;
+                    best = first + offset;
                 }
             }
             at = best;
         }
+        mark(11, &mut sel_clock);
         // **Expansion**: every move from here, each with the model's prior for it.
-        if nodes[at].children.is_empty() && !nodes[at].terminal && nodes[at].step < depth {
+        if nodes[at].child_count == 0 && !nodes[at].terminal && nodes[at].step < depth {
             let state = nodes[at].state;
             let step = nodes[at].step;
             ops += per_node;
@@ -365,25 +381,27 @@ fn mcts(
                 total += weight[at_move];
             }
             mark(9, &mut lap);
-            let mut children = Vec::new();
+            let first_child = nodes.len();
+            let mut child_clock = std::time::Instant::now();
             for (at_move, (_, action)) in ranked.iter().enumerate() {
                 ops += 1;
                 let next = run(&[*action], &state);
-                let index = nodes.len();
                 nodes.push(Node {
                     state: next,
                     step: step + 1,
                     action: Some(*action),
                     parent: Some(at),
-                    children: Vec::new(),
+                    first_child: 0,
+                    child_count: 0,
                     n: 0,
                     w: 0.0,
                     prior: if total > 0.0 { weight[at_move] / total } else { 1.0 / ranked.len() as f64 },
                     terminal: next == *output,
                 });
-                children.push(index);
             }
-            nodes[at].children = children;
+            mark(10, &mut child_clock);
+            nodes[at].first_child = first_child;
+            nodes[at].child_count = ranked.len();
         }
         // **The value of a node**: how close its state is to the output. The distance is the problem's own definition and
         // not a hint about the answer, and it is what lets the search know whether it is near or far.
