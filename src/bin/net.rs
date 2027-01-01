@@ -257,7 +257,7 @@ fn alone(net: &Net, input: &[i64; VARS], output: &[i64; VARS], depth: usize) -> 
             work += VARS * 2 * REPEATS;
             // **Three of its own best moves at each step**, and the chain is kept or dropped by the score the model gave
             // the move - so the run is the model's opinion widened and never a look at the output.
-            for action in ranked.iter().take(3) {
+            for (_, action) in ranked.iter().take(3) {
                 let score = Net::score_of(&out, action);
                 let grown_state = run(&[*action], state);
                 let mut grown = chain.clone();
@@ -357,13 +357,16 @@ fn mcts(
             // was ordered by, and the priors are that number under a softmax: the twenty-four scores were being computed
             // a second time, into two `Vec`s, for numbers the sort already had in hand. The exponentials are added in the
             // order they were added in before.
-            let scores: Vec<f64> = ranked.iter().map(|action| Net::score_of(&out, action)).collect();
-            let largest = scores.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
-            let weight: Vec<f64> = scores.iter().map(|score| (score - largest).exp()).collect();
-            let total: f64 = weight.iter().sum();
+            let largest = ranked.iter().map(|(score, _)| *score).fold(f64::NEG_INFINITY, f64::max);
+            let mut weight = [0.0f64; VARS * 2 * REPEATS];
+            let mut total = 0.0f64;
+            for (at_move, (score, _)) in ranked.iter().enumerate() {
+                weight[at_move] = (score - largest).exp();
+                total += weight[at_move];
+            }
             mark(9, &mut lap);
             let mut children = Vec::new();
-            for (at_move, action) in ranked.iter().enumerate() {
+            for (at_move, (_, action)) in ranked.iter().enumerate() {
                 ops += 1;
                 let next = run(&[*action], &state);
                 let index = nodes.len();
@@ -747,9 +750,8 @@ fn main() -> ExitCode {
                             // network's answer: it was asked twenty-four times for one row, three loops over.
                             let out = net.forward(&walk, step);
                             let all = Net::ranked_of(&out);
-                            let scores: Vec<f64> = all.iter().map(|one| Net::score_of(&out, one)).collect();
-                            let largest = scores.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
-                            let share: f64 = scores.iter().map(|score| (score - largest).exp()).sum::<f64>().max(1e-12);
+                            let largest = all.iter().map(|(score, _)| *score).fold(f64::NEG_INFINITY, f64::max);
+                            let share: f64 = all.iter().map(|(score, _)| (score - largest).exp()).sum::<f64>().max(1e-12);
                             let mine_share = (Net::score_of(&out, action) - largest).exp() / share;
                             weights.push(mine_share);
                             total += mine_share;
@@ -757,7 +759,10 @@ fn main() -> ExitCode {
                             // of the mass. A prior flattened onto one action answers one.
                             above_now.push(
                                 all.iter()
-                                    .filter(|one| (net.score(&walk, step, one) - largest).exp() / share >= 0.01)
+                                    // **The score the ranking already carries.** This asked the network again for each of the
+                                    // twenty-four, in the state it had just read the row from: the number is the one in the
+                                    // pair.
+                                    .filter(|(score, _)| (score - largest).exp() / share >= 0.01)
                                     .count(),
                             );
                             walk = run(&[*action], &walk);

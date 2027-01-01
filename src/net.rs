@@ -171,26 +171,33 @@ impl Net {
 
     /// **Every action, the likeliest first.** Twenty-four of them: four variables, two directions, three counts.
     pub fn ranked(&self, state: &[i64; VARS], step: usize) -> Vec<Action> {
+        // **The shape a caller already has.** `ranked` keeps giving the moves and nothing else: the score travels with
+        // them in `ranked_of`, which is what a caller that wants both asks for, and a caller that only wants the order is
+        // not made to carry a number it will not read.
         let out = self.forward(state, step);
-        Net::ranked_of(&out)
+        Net::ranked_of(&out).iter().map(|(_, action)| *action).collect()
     }
 
     /// **Every action, the likeliest first, from a forward the caller already has.** The same order `ranked` gives, and
     /// the same two numbers a score is, so a caller that needs both asks the network once.
-    pub fn ranked_of(out: &[f64; OUT]) -> Vec<Action> {
-        let mut all = Vec::with_capacity(VARS * 2 * REPEATS);
+    pub fn ranked_of(out: &[f64; OUT]) -> [(f64, Action); VARS * 2 * REPEATS] {
+        // **The twenty-four scores are read once and the sort reads the readings.** The comparator used to add the two
+        // numbers a score is out of for both sides of every comparison - twenty-four additions for the ranking and two
+        // more for every one of the hundred and ten comparisons a sort of twenty-four takes - and the score of a move is
+        // the same number wherever it is asked for. The table is indexed by the move's own id, and the order it sorts into
+        // is the order the comparator gave: the same keys, compared the same way, with a stable sort.
+        let mut all = [(0.0f64, Action::new(0, true, 1)); VARS * 2 * REPEATS];
+        let mut at = 0usize;
         for var in 0..VARS {
             for up in [true, false] {
                 for times in 1..=REPEATS as i64 {
-                    all.push(Action::new(var, up, times));
+                    let action = Action::new(var, up, times);
+                    all[at] = (Net::score_of(out, &action), action);
+                    at += 1;
                 }
             }
         }
-        all.sort_by(|left, right| {
-            let one = out[left.var * 2 + usize::from(!left.up)] + out[DIRS + (left.times - 1) as usize];
-            let two = out[right.var * 2 + usize::from(!right.up)] + out[DIRS + (right.times - 1) as usize];
-            two.partial_cmp(&one).unwrap_or(std::cmp::Ordering::Equal)
-        });
+        all.sort_by(|left, right| right.0.partial_cmp(&left.0).unwrap_or(std::cmp::Ordering::Equal));
         all
     }
 
