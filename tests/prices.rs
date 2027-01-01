@@ -55,8 +55,11 @@ fn the_factor_names_are_one_code() {
 fn the_exponent_is_written_on_a_declared_grid() {
     let (_, text) = lines(env!("CARGO_BIN_EXE_kepler"), &[]);
     assert!(text.contains("EXPONENT|range 0..4|step 0.000001|grid 4000000|bits 21.93|"), "the grid is declared: {text}");
-    assert!(text.contains("VERDICT|law 37 bits|table 80 bits|"), "the planets' law carries the grid: {text}");
-    assert!(text.contains("MOONS VERDICT|law 32 bits|table 40 bits|"), "and so does the moons': {text}");
+    assert!(text.contains("CONSTANT|range 0.001..1|step 0.000001|grid 999000|bits 19.93|"), "and the constant's: {text}");
+    assert!(text.contains("VERDICT|law 47 bits|table 80 bits|"), "the planets' law carries both grids: {text}");
+    // **And on four moons the law is dearer than the table once both numbers pay their own grids**: `42` against `40`.
+    // That is the result the old price was hiding by charging the constant a period's grid.
+    assert!(text.contains("MOONS VERDICT|law 42 bits|table 40 bits|cheaper by -2|"), "the moons' verdict: {text}");
 }
 
 /// **The width is a choice out of the widths the run tries.** The price was `log2(w+1)`, which is a code for `w` and
@@ -98,4 +101,25 @@ fn the_model_choice_is_charged() {
     let settled: f64 = choice["J settled"].parse().expect("a number");
     let j3: f64 = claim["J3"].parse().expect("a number");
     assert!(settled >= j3, "the settled model pays the choice: {settled} against {j3}");
+}
+
+/// **The class assignment is charged once.** The set (`n*log2(C)`) and the program that produced it
+/// (`log2(classes*index_bits)`, printed as `search`) describe the same thing, and the program is the cheaper code, so
+/// the set's term was the same information twice. At `C = 2, n = 12` that was `12` bits against `2`, and it was the
+/// twelve that refused a split the data paid for: `SEED=22` now splits, four bits under the shared table.
+#[test]
+fn the_class_assignment_is_charged_once() {
+    let (l, text) = lines(env!("CARGO_BIN_EXE_classkey"), &[]);
+    assert!(
+        text.contains("CLASSKEY|classes 2|window 3|description 16|search 2.00|total 18.00|"),
+        "the description is the tables and the search is the assignment: {text}"
+    );
+    assert!(!text.contains("description 28"), "the set's twelve bits are gone: {text}");
+    let (l22, _) = lines(env!("CARGO_BIN_EXE_classkey"), &[("SEED", "22")]);
+    let verdict = &l22["VERDICT"];
+    assert_eq!(verdict["classes"], "2", "the split the data pays for is taken: {verdict:?}");
+    let shared: f64 = verdict["shared"].parse().expect("a number");
+    let classkey: f64 = verdict["classkey"].parse().expect("a number");
+    assert!(classkey < shared, "and it is under the shared table: {shared} against {classkey}");
+    let _ = l;
 }
