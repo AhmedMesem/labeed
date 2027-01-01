@@ -4,7 +4,7 @@
 //! chain is built from what it says, and the chain is run. What is printed is the chain, its steps and variables, and how
 //! many actions were actually tried - before learning and after it, on the same model.
 
-use labeed::net::{Action, Net, REPEATS, STEPS, VARS, cost, cumulative, ends, judge, run};
+use labeed::net::{Action, DIRS, Net, OUT, REPEATS, STEPS, VARS, cost, cumulative, ends, judge, run};
 
 /// How many actions the search follows at each step, and how many chains it keeps open.
 const BEAM: usize = 8;
@@ -436,12 +436,17 @@ fn main() -> ExitCode {
     // **Every line says which set it came from.** Two sets and two answers to the same question is how a number gets
     // read as a different number, so the set is on the line and not in the reader's memory.
     let set_name = if hard { "hard" } else { "easy" };
+    // **What the model can choose between**, from the constants and not from a sentence.
+    let space = VARS * 2 * REPEATS;
     let chain: usize = std::env::var("CHAIN").ok().and_then(|value| value.parse().ok()).unwrap_or(3);
     let depth: usize = std::env::var("DEPTH").ok().and_then(|value| value.parse().ok()).unwrap_or(STEPS);
     let norm_max: f64 = std::env::var("NORMMAX").ok().and_then(|value| value.parse().ok()).unwrap_or(4.0);
     let nodes: usize = std::env::var("NODES").ok().and_then(|value| value.parse().ok()).unwrap_or(200);
     let (train, held) = if hard { hard_set(count, chain) } else { set(count) };
 
+    println!(
+        "SPACE|set {set_name}|actions per state {space}|vars {VARS}|directions {DIRS}|counts {REPEATS}|scores {OUT}|sha {sha}|set"
+    );
     println!("SET|set {set_name}|{} problems to work through|{} held out|hard {hard}|chain {chain}|depth {depth}|sha {sha}|set", train.len(), held.len());
     println!("BUDGET|set {set_name}|tries {tries}|rate {rate}|seed {seed}|beam {BEAM}|sha {sha}|set");
     // **What is expected, written before the run.** The steps are expected to start high and fall as the weights move, and
@@ -485,6 +490,10 @@ fn main() -> ExitCode {
     let mut gaps: Vec<i64> = Vec::new();
     let mut bounded = 0usize;
     let mut credited_all: Vec<usize> = Vec::new();
+    // **What the model can choose between**, printed from the constants: every state offers the same set of actions, and
+    // a count of the moves one chain credited is a different number and is printed apart from it.
+    let mut prior_shares: Vec<f64> = Vec::new();
+    let mut prior_above: Vec<f64> = Vec::new();
     // **Can the model's own choices walk the winning path**: for every move of a winning chain, is it in the model's top
     // one, top three, top eight at the state it was taken in. A path the prior cannot even put in its top eight is a path
     // the model alone can never walk, however good the search is.
@@ -546,6 +555,9 @@ fn main() -> ExitCode {
                 let fresh_run = mcts(&fresh, &problem.input, &problem.output, nodes, depth, EXPLORE);
                 let fresh_j = j_of(&fresh_run.0, fresh_run.1, fresh.bytes());
                 let won = run_j < fresh_j;
+                let mut prior_mean = 0.0f64;
+                let mut prior_max = 0.0f64;
+                let mut above_mean = 0.0f64;
                 let before_norm = net.norm();
                 let mut credited: Vec<usize> = Vec::new();
                 if let Some(chain) = teacher.as_ref().filter(|_| won) {
@@ -570,6 +582,7 @@ fn main() -> ExitCode {
                         let mut walk = problem.input;
                         let mut total = 0.0f64;
                         let mut weights = Vec::new();
+                        let mut above_now: Vec<usize> = Vec::new();
                         for (step, action) in chain.iter().enumerate() {
                             let all = net.ranked(&walk, step);
                             let largest = all.iter().map(|one| net.score(&walk, step, one)).fold(f64::NEG_INFINITY, f64::max);
@@ -581,8 +594,24 @@ fn main() -> ExitCode {
                             let mine_share = (net.score(&walk, step, action) - largest).exp() / share;
                             weights.push(mine_share);
                             total += mine_share;
+                            // **How many moves the prior still holds open here**: the ones it gives at least one percent
+                            // of the mass. A prior flattened onto one action answers one.
+                            above_now.push(
+                                all.iter()
+                                    .filter(|one| (net.score(&walk, step, one) - largest).exp() / share >= 0.01)
+                                    .count(),
+                            );
                             walk = run(&[*action], &walk);
                         }
+                        prior_mean = if weights.is_empty() { 0.0 } else { weights.iter().sum::<f64>() / weights.len() as f64 };
+                        prior_max = weights.iter().cloned().fold(0.0f64, f64::max);
+                        above_mean = if above_now.is_empty() {
+                            0.0
+                        } else {
+                            above_now.iter().sum::<usize>() as f64 / above_now.len() as f64
+                        };
+                        prior_shares.extend(weights.iter().cloned());
+                        prior_above.push(above_mean);
                         let mut walk = problem.input;
                         let mut applied = 0usize;
                         let mut sum = 0.0;
@@ -623,7 +652,7 @@ fn main() -> ExitCode {
                     counts.iter().map(|(_, count)| *count as f64 / credited.len().max(1) as f64).fold(0.0, f64::max)
                 };
                 println!(
-                    "OUTCOME|set {set_name}|{}|run J {run_j:.4}|fresh run J {fresh_j:.4}|won {won}|credited {raised} moves|distinct {distinct}|largest share {largest_share:.4}|sha {sha}|measured",
+                    "OUTCOME|set {set_name}|{}|run J {run_j:.4}|fresh run J {fresh_j:.4}|won {won}|credited {raised} moves|distinct {distinct} of {raised}|largest share {largest_share:.4}|prior share mean {prior_mean:.4}|prior share max {prior_max:.4}|moves above 1% {above_mean:.1} of {space}|sha {sha}|measured",
                     problem.name
                 );
                 // **The bound**: a model that grows without one flattens its own prior, and a prior with one move in it
@@ -739,6 +768,45 @@ fn main() -> ExitCode {
         );
     } else {
         println!("REACH|set {set_name}|no winning path to walk|sha {sha}|measured");
+    }
+    // **The credit across the set and not one problem at a time**: how many of the space's moves ever took credit, which
+    // single move took the largest part of it, and how much of the choice the prior still spread over where it learned.
+    {
+        let credited_union = {
+            let mut seen: Vec<usize> = Vec::new();
+            for id in &credited_all {
+                if !seen.contains(id) {
+                    seen.push(*id);
+                }
+            }
+            seen.len()
+        };
+        let largest_move_share = if credited_all.is_empty() {
+            0.0
+        } else {
+            credited_all
+                .iter()
+                .map(|id| credited_all.iter().filter(|other| *other == id).count())
+                .max()
+                .unwrap_or(0) as f64
+                / credited_all.len() as f64
+        };
+        let prior_share_mean = if prior_shares.is_empty() {
+            0.0
+        } else {
+            prior_shares.iter().sum::<f64>() / prior_shares.len() as f64
+        };
+        let prior_share_min = prior_shares.iter().cloned().fold(f64::INFINITY, f64::min);
+        let prior_share_max = prior_shares.iter().cloned().fold(0.0f64, f64::max);
+        let above_mean = if prior_above.is_empty() {
+            0.0
+        } else {
+            prior_above.iter().sum::<f64>() / prior_above.len() as f64
+        };
+        println!(
+            "CREDIT-END|set {set_name}|credited {} moves|distinct credited {credited_union} of {space}|largest move share {largest_move_share:.4}|prior share mean {prior_share_mean:.4}|prior share min {prior_share_min:.4}|prior share max {prior_share_max:.4}|moves above 1% {above_mean:.1} of {space}|sha {sha}|measured",
+            credited_all.len()
+        );
     }
     // **Whether the lesson fires at all**: the updates that were applied and the model's size either side of them.
     println!(
