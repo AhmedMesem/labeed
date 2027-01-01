@@ -90,11 +90,15 @@ fn the_weights_have_a_size_and_it_is_not_free() {
     let params = HIDDEN * IN + HIDDEN + OUT * HIDDEN + OUT;
     assert_eq!(net.params(), params, "every weight and bias is one number");
     assert_eq!(net.bits(), params * labeed::net::BITS, "each one costs its bits and no more");
-    assert_eq!(net.bytes(), (params * labeed::net::BITS).div_ceil(8), "the file is the bits, rounded up to the byte");
+    assert_eq!(
+        net.bytes(),
+        4 + params.div_ceil(8) + params * labeed::net::BITS / 8,
+        "the file is the magic, the mask and one byte for every number: the header is paid for, not hidden"
+    );
     assert_eq!(net.bits(), params * 8, "a weight costs a byte and not the eight a float would");
-    assert_eq!(net.bytes(), params, "so the file is one byte for every number the model holds");
+    assert_eq!(net.bytes(), 4 + params.div_ceil(8) + params, "so the file is the magic, the mask, and one byte a number");
     // The distortion: the size follows the parameters, so a net that holds one more number is dearer by one byte.
-    assert_eq!(net.bytes() + 1, (params + 1) * labeed::net::BITS / 8);
+    assert_eq!(net.bytes() + 1, 4 + (params + 1).div_ceil(8) + (params + 1) * labeed::net::BITS / 8);
 }
 
 #[test]
@@ -114,6 +118,36 @@ fn a_model_that_wins_steps_but_carries_more_weights_loses_on_j() {
     assert_eq!(weights, 100.0, "and 8V is the model's bits, counted once");
     assert!((selection - 6.0).abs() < 1e-12, "log2 of sixty-four");
     assert!((j - (4.0 + 100.0 + 6.0)).abs() < 1e-12, "J is its three terms added");
+}
+
+#[test]
+fn pruning_drops_a_number_that_is_nothing_and_keeps_one_that_is_used() {
+    let mut net = Net::new(0x5eed);
+    let before = net.params();
+    // A number that is nothing is a number that is not carried.
+    net.w1[0][0] = 0.0;
+    net.dead[0] = false;
+    let dropped = net.prune();
+    assert!(dropped >= 1, "a number that is nothing is not carried");
+    assert!(net.dead[0], "the number that was set to nothing is the one that went");
+    assert!(net.params() < before, "and the model is smaller for it");
+    // A number that is used stays: nothing still carried is below the grain, and nothing dropped is above it.
+    for (at, dead) in net.dead.iter().enumerate() {
+        let value = net.w1.iter().flatten().chain(net.b1.iter()).chain(net.w2.iter().flatten()).chain(net.b2.iter()).nth(at).copied().unwrap_or(0.0);
+        if *dead {
+            assert_eq!(value, 0.0, "a number that is not carried is at nothing");
+        } else {
+            assert!((value * GRAIN).round().abs() >= 1.0, "a number that is carried is one the answer can use");
+        }
+    }
+    // The distortion: a prune that took a number the answer uses would leave a carried number below the grain, and the
+    // loop above would not be silent about it.
+    let mut used = net.w1[0][1];
+    used += 1.0;
+    net.w1[0][1] = used;
+    net.dead[1] = false;
+    assert_eq!(net.prune(), 0, "a number that is used is not pruned");
+    assert!(!net.dead[1]);
 }
 
 #[test]
