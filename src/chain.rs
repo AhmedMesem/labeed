@@ -83,26 +83,42 @@ pub fn with_step(state: State, index: usize, step: Step) -> State {
 /// name two, or one when they name the same variable twice.
 pub fn cost(state: State) -> (usize, usize) {
     let mut steps = 0usize;
-    let mut vars = 0usize;
+    let mut names: Vec<usize> = Vec::new();
     for index in 0..SLOTS {
         let step = step(state, index);
-        steps += match step.op {
-            Op::Nop => 0,
-            _ => 1,
-        };
-        vars += match step.op {
-            Op::Nop => 0,
-            Op::Inc | Op::Mul | Op::Set => 1,
-            Op::Add | Op::Sub | Op::Swap => {
-                if step.a == step.b {
-                    1
-                } else {
-                    2
-                }
-            }
-        };
+        if step.op == Op::Nop {
+            continue;
+        }
+        steps += 1;
+        collect(&mut names, &step);
     }
-    (steps, vars)
+    (steps, names.len())
+}
+
+/// **The variables a step names**: one for the steps that read a constant, two for the steps that name two variables, and
+/// one when a step names the same variable twice.
+pub fn names(step: &Step) -> Vec<usize> {
+    match step.op {
+        Op::Nop => Vec::new(),
+        Op::Inc | Op::Mul | Op::Set => vec![step.a],
+        Op::Add | Op::Sub | Op::Swap => {
+            if step.a == step.b {
+                vec![step.a]
+            } else {
+                vec![step.a, step.b]
+            }
+        }
+    }
+}
+
+/// **Adding a step's variables to the set the chain touches.** A variable two steps both name is one variable and not
+/// two: the measure is how many variables the chain touches, and touching one twice is touching one.
+fn collect(names: &mut Vec<usize>, step: &Step) {
+    for name in self::names(step) {
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
 }
 
 /// **Running the chain.** The input is copied into the variables, the steps run in order, and what comes out is the
@@ -191,7 +207,7 @@ pub fn cost_with(state: State, composed: &[(usize, usize)]) -> (usize, usize) {
         }
     }
     let mut steps = 0usize;
-    let mut vars = 0usize;
+    let mut names: Vec<usize> = Vec::new();
     let mut index = 0usize;
     while index < chain.len() {
         let held = chain[index];
@@ -201,32 +217,23 @@ pub fn cost_with(state: State, composed: &[(usize, usize)]) -> (usize, usize) {
             let second = rule_index(&next);
             let joined = first.zip(second).filter(|(first, second)| composed.contains(&(*first, *second)));
             if joined.is_some() {
-                // **Two steps, one rule.** The pair counts once and the variables are both rules' variables.
+                // **Two steps, one rule.** The pair counts once and the variables are the ones the two name together.
                 steps += 1;
-                vars += named(&held) + named(&next);
+                collect(&mut names, &held);
+                collect(&mut names, &next);
                 index += 2;
                 continue;
             }
         }
         steps += 1;
-        vars += named(&held);
+        collect(&mut names, &held);
         index += 1;
     }
-    (steps, vars)
+    (steps, names.len())
 }
 
 /// The variables a step names: one for the steps that read a constant, two for the steps that name two variables, and one
 /// when a step names the same variable twice.
 pub fn named(step: &Step) -> usize {
-    match step.op {
-        Op::Nop => 0,
-        Op::Inc | Op::Mul | Op::Set => 1,
-        Op::Add | Op::Sub | Op::Swap => {
-            if step.a == step.b {
-                1
-            } else {
-                2
-            }
-        }
-    }
+    names(step).len()
 }

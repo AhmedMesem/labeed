@@ -105,16 +105,22 @@ fn a_composed_pair_is_one_step_and_the_same_pair_reversed_is_not() {
     state = with_step(state, 1, labeed::chain::Step { op: Op::Swap, a: 1, b: 0, c: 0 });
     let sub = labeed::chain::rule_index(&labeed::chain::step(state, 0)).expect("a rule");
     let swap = labeed::chain::rule_index(&labeed::chain::step(state, 1)).expect("a rule");
-    assert_eq!(labeed::chain::cost_with(state, &[]), (2, 4), "two rules, four variables, before any composition");
-    assert_eq!(labeed::chain::cost_with(state, &[(sub, swap)]), (1, 4), "the pair is one rule and the same variables");
+    assert_eq!(labeed::chain::cost_with(state, &[]), (2, 2), "two rules, two variables, before any composition");
+    assert_eq!(labeed::chain::cost_with(state, &[(sub, swap)]), (1, 2), "the pair is one rule and the same variables");
     // The distortions: the pair the other way round is a different rule, and a pair that is not this one changes nothing.
-    assert_eq!(labeed::chain::cost_with(state, &[(swap, sub)]), (2, 4), "the same two rules reversed are not this rule");
-    assert_eq!(labeed::chain::cost_with(state, &[(sub, sub)]), (2, 4), "a pair the chain does not hold composes nothing");
+    assert_eq!(labeed::chain::cost_with(state, &[(swap, sub)]), (2, 2), "the same two rules reversed are not this rule");
+    assert_eq!(labeed::chain::cost_with(state, &[(sub, sub)]), (2, 2), "a pair the chain does not hold composes nothing");
     // And the two rules do not have to sit in neighbouring slots: an empty slot is nothing.
     let mut spread: State = 0;
     spread = with_step(spread, 0, labeed::chain::Step { op: Op::Sub, a: 0, b: 1, c: 1 });
     spread = with_step(spread, 3, labeed::chain::Step { op: Op::Swap, a: 1, b: 0, c: 0 });
-    assert_eq!(labeed::chain::cost_with(spread, &[(sub, swap)]), (1, 4), "the rules are in order, the empty slots are nothing");
+    assert_eq!(labeed::chain::cost_with(spread, &[(sub, swap)]), (1, 2), "the rules are in order, the empty slots are nothing");
+    // **The variables are a set and not a sum**: a variable two steps both name is one variable.
+    let mut pair: State = 0;
+    pair = with_step(pair, 0, labeed::chain::Step { op: Op::Add, a: 0, b: 1, c: 1 });
+    pair = with_step(pair, 1, labeed::chain::Step { op: Op::Add, a: 1, b: 2, c: 1 });
+    assert_eq!(cost(pair), (2, 3), "the chain touches x0, x1 and x2, which is three variables and not four");
+    assert_ne!(cost(pair), (2, 4));
 }
 
 #[test]
