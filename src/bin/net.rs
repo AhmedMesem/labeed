@@ -3720,7 +3720,52 @@ fn window_at(image: &Pixels, row: usize, col: usize, side: usize) -> Window {
 
 /// **What one side of the set is**: the windows drawn as the pixels are, the same images drawn half and half, and how
 /// many of each answer the images had.
-type Draws = (Vec<(Window, u8)>, Vec<(Window, u8)>, usize, usize, Vec<(Window, u8)>);
+type Draws = (Vec<(Window, u8)>, Vec<(Window, u8)>, usize, usize, Vec<Sample>);
+
+/// **One window of the mask sample**: the bits, the answer the trimap gives its middle pixel, and whether that middle
+/// sits inside the square the middle-painting arm fills.
+type Sample = (Window, u8, u8);
+
+/// **The mask sample one image gives**: `per` centres drawn from the grid, with where they sat kept, so the two arms
+/// that paint a fixed region can be scored on exactly the windows the model was scored on. The square is the largest one
+/// centred in the image whose area is the cat's own area, which is the middle arm at its strongest: it knows how big a
+/// cat is and nothing else.
+fn sample(image: &Pixels, mask: &Pixels, per: usize, stride: usize, side: usize, seed: u64) -> Vec<Sample> {
+    let half = side / 2;
+    let mut cat = 0usize;
+    for row in 0..mask.height {
+        for col in 0..mask.width {
+            if mask.at(row, col, 0) == 1 {
+                cat += 1;
+            }
+        }
+    }
+    let square = (cat as f64).sqrt();
+    let mut drawn: Vec<(usize, usize, Window, u8)> = Vec::new();
+    let mut row = half;
+    while row + half < image.height {
+        let mut col = half;
+        while col + half < image.width {
+            match mask.at(row, col, 0) {
+                1 => drawn.push((row, col, window_at(image, row, col, side), 1)),
+                2 => drawn.push((row, col, window_at(image, row, col, side), 0)),
+                _ => {}
+            }
+            col += stride;
+        }
+        row += stride;
+    }
+    shuffle(&mut drawn, seed);
+    drawn.truncate(per);
+    let (rows, cols) = (image.height as f64 / 2.0, image.width as f64 / 2.0);
+    drawn
+        .into_iter()
+        .map(|(row, col, window, answer)| {
+            let inside = (row as f64 - rows).abs() <= square / 2.0 && (col as f64 - cols).abs() <= square / 2.0;
+            (window, answer, u8::from(inside))
+        })
+        .collect()
+}
 
 /// **A deterministic shuffle**, so a draw is a draw and not a different draw every run: the same seed lands on the same
 /// windows on two machines.
@@ -3793,17 +3838,17 @@ fn blind_price(rate: f64) -> f64 {
 /// **The mask, scored as a mask**: the cat the model painted, against the cat the trimap says is there. The blind arm
 /// paints no cat at all, so its number is zero by construction and the model's is the whole difference and not a
 /// fraction of a point - which is what makes this the number that can be read on a task where the answer is a region.
-fn intersection(net: &WindowNet, windows: &[(Window, u8)]) -> f64 {
+fn intersection(windows: &[Sample], paint: impl Fn(&Window, u8) -> bool) -> f64 {
     let (mut hit, mut said, mut real) = (0usize, 0usize, 0usize);
-    for (window, answer) in windows {
-        let guess = net.guess(window);
-        if guess == 1 {
+    for (window, answer, inside) in windows {
+        let guess = paint(window, *inside);
+        if guess {
             said += 1;
         }
         if *answer == 1 {
             real += 1;
         }
-        if guess == 1 && *answer == 1 {
+        if guess && *answer == 1 {
             hit += 1;
         }
     }
@@ -3921,7 +3966,7 @@ fn cats(sha: &str) -> ExitCode {
     // draws of it is the run paying twice for the disk and for nothing else.
     let gather = |names: &[String], seed: u64, both: bool, mask_per: usize| -> Draws {
         let (mut natural, mut balanced, mut cats_seen, mut other_seen) = (Vec::new(), Vec::new(), 0usize, 0usize);
-        let mut for_mask: Vec<(Window, u8)> = Vec::new();
+        let mut for_mask: Vec<Sample> = Vec::new();
         for (at, name) in names.iter().enumerate() {
             let (Some(image), Some(mask)) = (
                 pnm(&root.join("rgb").join(format!("{name}.ppm"))),
@@ -3940,8 +3985,7 @@ fn cats(sha: &str) -> ExitCode {
                 let (half, _, _) = draw(&image, &mask, per, true, stride, side, seed ^ at as u64);
                 balanced.extend(half);
                 if mask_per > 0 {
-                    let (sample, _, _) = draw(&image, &mask, mask_per, false, stride, side, seed ^ (at as u64).wrapping_mul(0x2545_f491));
-                    for_mask.extend(sample);
+                    for_mask.extend(sample(&image, &mask, mask_per, stride, side, seed ^ (at as u64).wrapping_mul(0x2545_f491)));
                 }
             }
         }
@@ -4031,7 +4075,7 @@ fn cats(sha: &str) -> ExitCode {
         let j_bal = bal.price * balanced.len() as f64 + weights + selection;
         let blind_j_bal = balanced.len() as f64;
         println!(
-            "CATS|set oxford-iiit-pet cats|units {width}|natural accuracy {:.4}|natural blind {:.4}|natural price {:.4} bits a window|natural blind price {blind:.4}|natural J {j_nat:.4}|natural blind J {blind_j_nat:.4}|better natural {}|balanced accuracy {:.4}|balanced blind 0.5000|balanced price {:.4}|balanced J {j_bal:.4}|balanced blind J {blind_j_bal:.0}|better balanced {}|cat recall {:.4}|cat precision {:.4}|mask IoU {:.4}|blind mask IoU 0.0000|V {bytes} bytes|8V {weights:.0}|raw natural accuracy {:.4}|raw natural price {:.4}|the bytes are paid at {pays_at:.0} windows|numbers moved by the byte {quantised}|norm {:.4}|work {work}|sha {sha}|measured",
+            "CATS|set oxford-iiit-pet cats|units {width}|natural accuracy {:.4}|natural blind {:.4}|natural price {:.4} bits a window|natural blind price {blind:.4}|natural J {j_nat:.4}|natural blind J {blind_j_nat:.4}|better natural {}|balanced accuracy {:.4}|balanced blind 0.5000|balanced price {:.4}|balanced J {j_bal:.4}|balanced blind J {blind_j_bal:.0}|better balanced {}|cat recall {:.4}|cat precision {:.4}|mask IoU {:.4}|all-pixels IoU {:.4}|middle-square IoU {:.4}|blind IoU 0.0000|beats all pixels by {:.4}|V {bytes} bytes|8V {weights:.0}|raw natural accuracy {:.4}|raw natural price {:.4}|the bytes are paid at {pays_at:.0} windows|numbers moved by the byte {quantised}|norm {:.4}|work {work}|sha {sha}|measured",
             nat.accuracy,
             1.0 - cat_share,
             nat.price,
@@ -4041,7 +4085,10 @@ fn cats(sha: &str) -> ExitCode {
             j_bal < blind_j_bal,
             nat.recall,
             nat.precision,
-            intersection(&carried, &for_mask),
+            intersection(&for_mask, |window, _| carried.guess(window) == 1),
+            intersection(&for_mask, |_, _| true),
+            intersection(&for_mask, |_, inside| inside == 1),
+            intersection(&for_mask, |window, _| carried.guess(window) == 1) - intersection(&for_mask, |_, _| true),
             raw.accuracy,
             raw.price,
             carried.norm()
@@ -4097,6 +4144,14 @@ fn cats(sha: &str) -> ExitCode {
             best.map(|(_, _, accuracy, _)| accuracy).unwrap_or(0.0),
         ),
     }
+    // **The cat share of the image, as the opponent that paints everything scores it.** Printed once, because it is the
+    // number every mask is read against and a mask that does not beat it has not found anything.
+    println!(
+        "CATS-OPPONENTS|set oxford-iiit-pet cats|paint every pixel scores the cat's share of the image|paint the middle scores the square whose area is the cat's own|both on the same {:.0} sampled windows as the model|cat share of the sampled windows {:.4}|sha {sha}|measured",
+        for_mask.len() as f64,
+        for_mask.iter().filter(|(_, answer, _)| *answer == 1).count() as f64 / for_mask.len().max(1) as f64,
+    );
+
     // **What the set says, in one line**: the width that is cheapest on the natural draw and whether it beat a rule that
     // answers the background and carries nothing. A model that only wins the balanced draw has learned the draw.
     if let Some((width, j, accuracy, better)) = best {
