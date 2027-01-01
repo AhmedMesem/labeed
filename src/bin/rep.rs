@@ -196,6 +196,68 @@ fn main() -> ExitCode {
         wide - narrow
     );
 
+    // **What the retry costs against the length of the answer.** A lost answer is asked for again in full, so an answer of
+    // `L` bytes pays `width * L` to be written twice, and the longer the answer the likelier that at least one of its bytes
+    // is one the narrow cell cannot carry. The eight answers say it once, an English answer being one byte and an Arabic
+    // one two; a text says it along the length, every run of `L` bytes in it priced at both widths. The price a symbol
+    // carries at six bits is `6 * (1 + p)` where `p` is the share of answers that are lost, and it is `p` that grows with
+    // the length and not the answer's own length, which divides out.
+    for language in ["en", "ar"] {
+        let mut answers = 0usize;
+        let mut symbols_here = 0usize;
+        let mut lost = 0usize;
+        let mut lost_symbols_here = 0usize;
+        for (lang, _, truth) in PROBLEMS {
+            if lang != language {
+                continue;
+            }
+            answers += 1;
+            symbols_here += truth.len();
+            let keeps = truth.as_bytes().iter().all(|byte| byte_of_width(cell_of_width(*byte, 6), 6) == *byte);
+            if !keeps {
+                lost += 1;
+                lost_symbols_here += truth.len();
+            }
+        }
+        let wide = (8 * symbols_here) as f64;
+        let narrow = (6 * symbols_here + 6 * lost_symbols_here) as f64;
+        println!(
+            "ANSWER-LENGTH|{language}|answers {answers}|bytes an answer {}|answers lost at 6 {lost}|J 8 {wide:.0}|J 6 {narrow:.0}|gap {:.0}|gap a symbol {:.2}|measured",
+            symbols_here / answers.max(1),
+            narrow - wide,
+            (narrow - wide) / symbols_here.max(1) as f64
+        );
+    }
+    let path = std::env::var("TEXT").unwrap_or_else(|_| String::from("corpus.txt"));
+    match std::fs::read(&path) {
+        Err(error) => println!("LENGTH|no text at {path}|{error}|the length section needs TEXT|not measured"),
+        Ok(text) => {
+            let slice = &text[..text.len().min(4096)];
+            for length in [1usize, 2, 3, 4, 6, 8] {
+                let runs = slice.len() / length;
+                if runs == 0 {
+                    continue;
+                }
+                let mut lost = 0usize;
+                for run in slice.chunks_exact(length) {
+                    let keeps = run.iter().all(|byte| byte_of_width(cell_of_width(*byte, 6), 6) == *byte);
+                    if !keeps {
+                        lost += 1;
+                    }
+                }
+                let share = lost as f64 / runs as f64;
+                let wide = (8 * length * runs) as f64;
+                let narrow = (6 * length * runs + 6 * length * lost) as f64;
+                println!(
+                    "LENGTH|{length} bytes an answer|runs {runs}|lost at 6 {lost}|share lost {share:.4}|J 8 {wide:.0}|J 6 {narrow:.0}|gap {:.0}|gap a symbol {:.2}|6 bits a symbol becomes {:.2}|measured",
+                    narrow - wide,
+                    (narrow - wide) / (length * runs) as f64,
+                    6.0 * (1.0 + share)
+                );
+            }
+        }
+    }
+
     // **The price of the representation, in the tree's units.** A cell is `PIXEL` bits and the two the encoder dropped are
     // paid again by any text that has to come back, so the representation costs `PIXEL + (8 - PIXEL) = 8` bits a byte:
     // the same eight a byte always cost, with six of them in the model's store and two of them outside it. `V` is zero
@@ -246,6 +308,26 @@ mod tests {
         assert_eq!(256 / cells.len(), 4);
         assert_eq!(cell_of(0x61), cell_of(0x62), "a and b are one cell");
         assert_ne!(cell_of(0x61), cell_of(0x71));
+    }
+
+    /// **A longer answer is lost more often, and not because it is long.** An answer survives at six bits only where every
+    /// one of its bytes ended in `01`, so one run in four per byte survives and the share lost rises with the length: the
+    /// price a symbol carries is `6 * (1 + p)`, and it is `p` that grows.
+    #[test]
+    fn a_longer_answer_is_lost_more_often() {
+        let keeps = |answer: &[u8]| answer.iter().all(|byte| byte_of_width(cell_of_width(*byte, 6), 6) == *byte);
+        assert!(keeps(&[0b0000_0101]));
+        assert!(!keeps(&[0b0000_0101, 0b0000_0110]));
+        for length in 1..=3usize {
+            let mut survived = 0usize;
+            for code in 0..(1usize << (2 * length)) {
+                let run: Vec<u8> = (0..length).map(|at| ((code >> (2 * at)) & 0b11) as u8).collect();
+                if keeps(&run) {
+                    survived += 1;
+                }
+            }
+            assert_eq!(survived, 1, "one run of {length} bytes in four survives");
+        }
     }
 
     /// **Eight bits a cell keep the text and six do not.** At eight the decoder is the encoder's inverse; at six only the
