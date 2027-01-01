@@ -69,6 +69,13 @@ not reached that plateau at `0.00125`: there the model's `J` is `3.3191` against
 16-bit one's `3.5895`, so it is ahead of the opponent on `J` while the price itself is still falling with the rate.
 Both corpora are named above.
 
+The default the code shipped with was `0.05`, and where that number came from is not recorded anywhere in this tree. It
+is `0.00125` now, by the plateau above, in both the one-axis and the tree paths. Measured at the new default with no
+`RATE` set: the book `3.2731` over three seeds (`3.2578` / `3.2959` / `3.2655`), the source `3.3048` (`3.2929` / `3.3039`
+/ `3.3176`), and the tree `3.0842` (`3.0782` / `3.1417` / `3.0328`, range `0.1089`) against `3.1665` at `0.01` and a
+blind arm of `4.7456`. The rates left where they were: the pyramid and cats paths at `0.02`, which is the rate those
+were measured at, and the arithmetic path at `1.0`, which is a different scale altogether.
+
 So the rate the code shipped with is ten to forty times the plateau on the book, and on the tree the difference between `0.05` and
 `0.01` was `1.66` bits a pixel (`4.8319` against `3.1665`). Every number in this file measured at `0.05` is a number
 measured at a rate that was too big, and is worth re-measuring.

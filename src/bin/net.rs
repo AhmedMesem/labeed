@@ -3908,7 +3908,7 @@ fn line(sha: &str) -> ExitCode {
     let side: usize = std::env::var("LINE").ok().and_then(|value| value.parse().ok()).unwrap_or(SIDE);
     let units: usize = std::env::var("UNITS").ok().and_then(|value| value.parse().ok()).unwrap_or(8);
     let epochs: usize = std::env::var("EPOCHS").ok().and_then(|value| value.parse().ok()).unwrap_or(6);
-    let rate: f64 = std::env::var("RATE").ok().and_then(|value| value.parse().ok()).unwrap_or(0.05);
+    let rate: f64 = std::env::var("RATE").ok().and_then(|value| value.parse().ok()).unwrap_or(0.00125);
     if bytes.len() < side * 2 + PATCH {
         println!("LINE|the file is too short for a window and a held-out part|{} bytes|seed {seed}|sha {sha}|measured", bytes.len());
         return ExitCode::FAILURE;
@@ -4143,7 +4143,7 @@ fn tree(sha: &str) -> ExitCode {
     let side = SIDE;
     let units: usize = std::env::var("UNITS").ok().and_then(|value| value.parse().ok()).unwrap_or(8);
     let epochs: usize = std::env::var("EPOCHS").ok().and_then(|value| value.parse().ok()).unwrap_or(6);
-    let rate: f64 = std::env::var("RATE").ok().and_then(|value| value.parse().ok()).unwrap_or(0.05);
+    let rate: f64 = std::env::var("RATE").ok().and_then(|value| value.parse().ok()).unwrap_or(0.00125);
     let seed: u64 = std::env::var("SEED").ok().and_then(|value| value.parse().ok()).unwrap_or(0x5eed);
     let out = std::path::PathBuf::from(std::env::var("PAINT").unwrap_or_else(|_| String::from("tree/made.ppm")));
     // **Where the taught rows stop**: two thirds down, so the held-out rows have the taught ones above them as context.
