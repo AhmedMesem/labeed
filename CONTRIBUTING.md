@@ -154,6 +154,16 @@ A window carries the extent of each axis - `[samples]` for a sound, `[side, side
 for a film - and the bit a cell sits at is the mixed radix of that shape with the last axis fastest. A filter's length is
 `pfilter(axes)`. Nothing may assume two axes.
 
+**The shape's own price is `16` bits, and `19` under `bits`.** A shape is a description, and `J` charges the store and the
+answer and not the description: `8V` is the weights, and `bytes()` reads none of the shape's names. Priced by one written
+rule, in `tests/shape.rs` - a value counts if no other counted value fixes it; it costs `ceil(log2 v)` bits, the bits it
+takes to name one value out of `v`; a derived value costs nothing, because its formula is the program, carried once and not
+once a model; and the rates are values a run picked - the shape is `16` bits: `STEPS` 6 (`3`), `HIDDEN` 2 (`1`), `REPEATS`
+3 (`2`), `ANSWERS` 2 (`1`), `SIDE` 15 (`4`), `CHANNELS` 3 (`2`), `LEVELS` 2 (`1`), `PATCH` 3 (`2`). The bit cell is `19`:
+`SIDE` 120 costs `7` and `PATCH` 24 costs `5`, and the one channel and the one level cost nothing, so the bit cell is three
+more bits of shape for the same fifteen bytes of context. `BITS` 8 (`3`, the machine's byte) and `VARS` 4 (`2`, the
+problem's width) sit beside it and are charged to neither, so the sums are `21` and `24`.
+
 ## The rate is not a detail
 
 The learning rate a task ships with is a measured quantity, not a default. Both corpora this file measures on are
