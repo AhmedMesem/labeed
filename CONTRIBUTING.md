@@ -264,7 +264,10 @@ arithmetic and not capability. `u16` and `u32` give exactly the same price on bo
 `25376` and `51728` and neither reaches `65535` - so `u16` is the cheaper way to buy the same predictor, and the choice
 between `u8` and `u16` is the choice between a different predictor and a cheaper one.
 
-**The model is level with a first-order Markov, not ahead of it: `224` bytes level with `8` kilobytes.**
+**The model is level with a first-order Markov, not ahead of it: `224` bytes level with `8` kilobytes.** The two arms
+are not given the same information: the model reads the difference between each number and the target beside the
+numbers themselves (`Net::features`, `src/net.rs:187`), and the Markov reads the cells before the one it makes and
+nothing else. The comparison prices the two and does not show the model working the answer out on its own.
 
 ## Capacity was hidden by the rate
 
