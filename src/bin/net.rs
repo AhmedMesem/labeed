@@ -3885,6 +3885,8 @@ fn cats(sha: &str) -> ExitCode {
         println!("CATS|nothing to read|the split is not at {}|sha {sha}|measured", annotations.display());
         return ExitCode::FAILURE;
     };
+    // **The split's own size, before the cap**, so a capped run can still print what the number would be uncapped.
+    let (train_total, held_total) = (train_names.len(), held_names.len());
     if limit > 0 {
         train_names.truncate(limit);
         held_names.truncate(limit);
@@ -3938,10 +3940,12 @@ fn cats(sha: &str) -> ExitCode {
     // and every one of them is on the line, because a number whose task is not printed beside it is a number about a
     // different task in the next reader's head.
     println!(
-        "CATS-SET|set oxford-iiit-pet cats|images {}|trained on {} images|held out {} images|the dataset's own split|cap {limit}|train windows {}|held out windows {}|balanced {}|sha {sha}|set",
+        "CATS-SET|set oxford-iiit-pet cats|images {}|trained on {} of {} images|held out {} of {} images|the dataset's own split|cap {limit}|train windows {}|held out windows {}|balanced {}|sha {sha}|set",
         names.len(),
         train_names.len(),
+        train_total,
         held_names.len(),
+        held_total,
         train.len(),
         natural.len(),
         balanced.len()
@@ -3958,6 +3962,7 @@ fn cats(sha: &str) -> ExitCode {
     );
 
     let mut best: Option<(usize, f64, f64, bool)> = None;
+    let mut best_price = 0.0f64;
     for width in &widths {
         let mut net = WindowNet::new(*width, seed);
         let mut order: Vec<usize> = (0..train.len()).collect();
@@ -4004,7 +4009,54 @@ fn cats(sha: &str) -> ExitCode {
         );
         if best.is_none_or(|(_, _, best_j, _)| j_nat < best_j) {
             best = Some((*width, j_nat, nat.accuracy, j_nat < blind_j_nat));
+            best_price = nat.price;
         }
+    }
+    // **What a bigger window would cost, and what it would have to answer for.** Nothing here is trained: the question is
+    // the price side of the trade, so the number on the line is the price a window of that shape would have to reach to
+    // be worth carrying at all - the blind arm's own price, less what the weights cost divided over the held-out windows.
+    // A price at or below zero is a shape that cannot pay whatever it answers, and it is printed as it comes out.
+    let bytes_of = |side: usize, levels: usize, units: usize| -> usize {
+        let window = side * side * CHANNELS * levels;
+        4 + 1 + units * window + units + units * ANSWERS + ANSWERS
+    };
+    let held_count = natural.len().max(1) as f64;
+    // **The same price over the whole split**, which is what the number would be if the cap were lifted: the draw is
+    // `per` windows an image, so the full split is every held-out image times that, and nothing else changes.
+    let full_count = (held_total * per).max(1) as f64;
+    let mut cheapest: Option<(usize, usize, usize, f64)> = None;
+    for side in [SIDE, 9, 11, 15] {
+        for levels in [1usize, 2] {
+            for units in [2usize, 8] {
+                let bytes = bytes_of(side, levels, units);
+                let weights = (bytes * 8) as f64;
+                let to_beat = blind - weights / held_count;
+                println!(
+                    "CATS-COST|set oxford-iiit-pet cats|window {side}x{side} pixels|levels {levels} a channel|bits {}|units {units}|V {bytes} bytes|8V {weights:.0}|held out {:.0} windows|blind price {blind:.4}|price to beat {to_beat:.4}|possible {}|at the full split {full_count:.0} windows|price to beat there {:.4}|current window {SIDE}x{SIDE} two levels|current accuracy {:.4}|current price {:.4}|sha {sha}|measured",
+                    side * side * CHANNELS * levels,
+                    held_count,
+                    to_beat > 0.0,
+                    blind - weights / full_count,
+                    best.map(|(_, _, accuracy, _)| accuracy).unwrap_or(0.0),
+                    best_price,
+                );
+                if to_beat > 0.0 && cheapest.is_none_or(|(_, _, _, best_to_beat)| to_beat > best_to_beat) {
+                    cheapest = Some((side, levels, units, to_beat));
+                }
+            }
+        }
+    }
+    match cheapest {
+        Some((side, levels, units, to_beat)) => println!(
+            "CATS-COST-END|set oxford-iiit-pet cats|the widest price that can still pay {to_beat:.4} bits a window|window {side}x{side}|levels {levels}|units {units}|blind price {blind:.4}|current price {best_price:.4}|current accuracy {:.4}|sha {sha}|measured",
+            best.map(|(_, _, accuracy, _)| accuracy).unwrap_or(0.0),
+        ),
+        None => println!(
+            "CATS-COST-END|set oxford-iiit-pet cats|no window in the list can pay on {:.0} held-out windows|the cheapest 8V is {} bits over that many windows|blind price {blind:.4}|current price {best_price:.4}|current accuracy {:.4}|sha {sha}|measured",
+            held_count,
+            (bytes_of(SIDE, 1, 2) * 8) as f64 / held_count,
+            best.map(|(_, _, accuracy, _)| accuracy).unwrap_or(0.0),
+        ),
     }
     // **What the set says, in one line**: the width that is cheapest on the natural draw and whether it beat a rule that
     // answers the background and carries nothing. A model that only wins the balanced draw has learned the draw.
