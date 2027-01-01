@@ -33,6 +33,14 @@
 //! **A price cannot be read off the decision it is judging.** `c` converts a MAC into bits, and the honest way to get it
 //! is a lever that is not the one on trial. `DECISION` and `C_SOURCE` name the two, and when they are the same the gate
 //! says so instead of answering.
+//!
+//! **Two grounds, or no decision.** `J` is one function read twice: on `G_data`, the text the fit read, and on `G_ask`, a
+//! held-out text from the same source. A change enters only if it lowers `J` on both, each read pessimistically with its
+//! own `σ`, because one number cannot tell a rule that reads the data better from a rule that memorized it. A change that
+//! carries one ground's number is `no-number-ask`: not accepted, and not refused for a reason that has a number behind it
+//! either - the second number is the guard, and a gate that passed the first alone would be passing the thing it exists to
+//! catch. The line prints each ground's own `ΔJ`, its worst case and its limit, and names the ground that failed, because a
+//! total that hides a ground is a number nobody can act on.
 
 use labeed::knobs::real;
 
@@ -49,6 +57,13 @@ struct Change {
     name: String,
     dh: f64,
     sigma: f64,
+    /// **The second ground's price change and its error.** Absent is not zero: a change with no `G_ask` number is refused
+    /// as `no-number-ask`, because the ground that catches memorization is the one a change is most likely to arrive without.
+    dh_ask: Option<f64>,
+    sigma_ask: Option<f64>,
+    /// The positions the second ground priced. A text and its held-out half are not the same length, and `J` is `H·N + 8V`
+    /// on each, so the ground's own `N` travels with it.
+    n_ask: Option<f64>,
     dv: f64,
     dt: f64,
     from: Option<f64>,
@@ -110,7 +125,12 @@ fn cell(c: f64, rho: f64, n: f64) -> f64 {
 /// **The three laws a verdict is read through, before the arithmetic.** A verdict that ignores the shape of the arm is a
 /// number about an experiment nobody ran: a "more steps" arm whose slope is under the ground's floor has stopped, a
 /// context claim that leaves `WINDOW` where it was cannot have moved the context, and two tools are two grounds.
-fn judged(change: &Change, answer: &Answer, floor: f64, run_window: Option<f64>) -> &'static str {
+fn judged(change: &Change, data: &Answer, ask: Option<&Answer>, floor: f64, run_window: Option<f64>) -> &'static str {
+    // **The second number first.** A change that carries one ground is not a change this gate can read at all: the guard
+    // against a rule that reads cheap on the data because it holds it is the held-out price, and a verdict on the other
+    // number alone is a verdict on half a claim. It is refused before the arm's own shape is examined, so it cannot arrive
+    // as `prior` or `stopped` and look like a change that was measured.
+    let Some(ask) = ask else { return "no-number-ask" };
     // **A prior orders the queue and does not decide.** A figure from a paper, another project or another ground is a
     // reason to try something first; it is not a measurement of this model on this text, and the gate says which it is
     // reading rather than letting the two look the same on one line.
@@ -157,7 +177,23 @@ fn judged(change: &Change, answer: &Answer, floor: f64, run_window: Option<f64>)
     {
         return "stopped";
     }
-    if answer.worst < answer.limit { "accepted" } else { "rejected" }
+    // **Two grounds or no decision.** The second number is the guard against a rule that reads cheap on the data because it
+    // holds it: a change whose `G_ask` price rises has bought its `G_data` gain with the store, and the store is charged on
+    // both grounds.
+    if data.worst < data.limit && ask.worst < ask.limit { "accepted" } else { "rejected" }
+}
+
+/// **Which ground the decision was lost on.** `both` when each one alone would have refused, and the name of the one that
+/// did when the other fell: a change that pays on the data and costs on the question is a different finding from one that
+/// costs on both, and the line has to say which it is.
+fn ground(data: &Answer, ask: Option<&Answer>) -> &'static str {
+    let Some(ask) = ask else { return "-" };
+    match (data.worst < data.limit, ask.worst < ask.limit) {
+        (true, true) => "-",
+        (false, false) => "both",
+        (false, true) => "data",
+        (true, false) => "ask",
+    }
 }
 
 impl Change {
@@ -213,6 +249,9 @@ fn extra(change: &mut Change, fields: &[&str]) {
             "seeds" => change.seeds = value.parse().ok(),
             "nocheck" => change.nocheck = Some(value.replace('_', " ")),
             "at" => change.at = value.parse().ok(),
+            "ask" => change.dh_ask = value.parse().ok(),
+            "ask_sigma" | "sigma_ask" => change.sigma_ask = value.parse().ok(),
+            "n_ask" => change.n_ask = value.parse().ok(),
             "points" => {
                 change.points = value
                     .split(';')
@@ -236,8 +275,14 @@ struct Answer {
 }
 
 fn answer(change: &Change, n: f64, c: f64, rho: f64, floor: f64) -> Answer {
-    let sigma = change.sigma.max(floor);
-    let price = n * change.dh;
+    read(change, n, c, rho, floor, change.dh, change.sigma)
+}
+
+/// **One ground's answer.** The same arithmetic on either ground, so a change cannot be read one way on the data and another
+/// on the question: the only things that differ are the price change, its error and the positions it was read over.
+fn read(change: &Change, n: f64, c: f64, rho: f64, floor: f64, dh: f64, sigma: f64) -> Answer {
+    let sigma = sigma.max(floor);
+    let price = n * dh;
     let weights = cell(c, rho, n) * change.dv;
     let work = c * change.dt * n;
     let point = price + weights + work;
@@ -254,7 +299,7 @@ fn answer(change: &Change, n: f64, c: f64, rho: f64, floor: f64) -> Answer {
 /// **Every change in a file, in the order they are worth trying.** Each line is `name DH SIGMA DV DT`, and a line whose
 /// `DH` is not a number is a change with no number: it is printed with `no-number` and sorted last, because a claim
 /// nobody has measured cannot outrank one that was.
-fn ranked(path: &str, n: f64, c: f64, rho: f64, floor: f64) {
+fn ranked(path: &str, n: f64, c: f64, rho: f64, floor: f64, floor_ask: f64) {
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
         Err(reason) => {
@@ -262,7 +307,7 @@ fn ranked(path: &str, n: f64, c: f64, rho: f64, floor: f64) {
             std::process::exit(2);
         }
     };
-    let mut numbered: Vec<(String, Change, Answer, f64)> = Vec::new();
+    let mut numbered: Vec<(String, Change, Answer, Option<Answer>, f64)> = Vec::new();
     let mut unnumbered: Vec<String> = Vec::new();
     let mut floorless: Vec<String> = Vec::new();
     let floors = Floors::named(&std::env::var("FLOORS").unwrap_or_default());
@@ -287,6 +332,9 @@ fn ranked(path: &str, n: f64, c: f64, rho: f64, floor: f64) {
             name: fields[0].to_string(),
             dh: values[0],
             sigma: values[1],
+            dh_ask: None,
+            sigma_ask: None,
+            n_ask: None,
             dv: values[2],
             dt: values[3],
             from: None,
@@ -312,34 +360,59 @@ fn ranked(path: &str, n: f64, c: f64, rho: f64, floor: f64) {
             continue;
         };
         let verdict = answer(&change, n, c, rho, here);
-        numbered.push((change.name.clone(), change, verdict, here));
+        let ask = match (change.dh_ask, change.sigma_ask) {
+            (Some(dh), Some(sigma)) => Some(read(&change, change.n_ask.unwrap_or(n), c, rho, floor_ask, dh, sigma)),
+            _ => None,
+        };
+        numbered.push((change.name.clone(), change, verdict, ask, here));
     }
-    // The biggest gain first: the change that moves `J` furthest down is the one to try first.
-    numbered.sort_by(|a, b| a.2.point.partial_cmp(&b.2.point).expect("no NaN in a sum of numbers"));
+    // The biggest gain first, read on the **binding ground**: a change is worth what its worse ground leaves, so a change that
+    // pays 500 bits on the data and costs 3 on the question ranks below one that pays 4 on both. Sorting by the data alone
+    // would put every memorizing rule at the top of the queue, which is the queue the second ground exists to reorder.
+    numbered.sort_by(|a, b| binding(&a.2, a.3.as_ref()).partial_cmp(&binding(&b.2, b.3.as_ref())).expect("no NaN in a sum of numbers"));
     let run_window = given("WINDOW");
-    for (at, (name, change, answer, here)) in numbered.iter().enumerate() {
+    for (at, (name, change, answer, ask, here)) in numbered.iter().enumerate() {
         let sigma = change.sigma.max(*here);
-        let verdict = judged(change, answer, *here, run_window);
+        let verdict = judged(change, answer, ask.as_ref(), *here, run_window);
         let point = match change.at {
             Some(point) => format!("{point}"),
             None => "-".to_string(),
         };
+        let sigma_ask = change.sigma_ask.unwrap_or(0.0).max(floor_ask);
         println!(
-            "RANK|{}|{name}|at {point}|floor {here:.4}|slope {}|dJ {:.1}|worst {:.1}|limit {:.1}|verdict {verdict}|dominant {}|bar dh {:.4}|measured",
+            "RANK|{}|{name}|at {point}|floor {here:.4}|slope {}|dJ {:.1}|worst {:.1}|limit {:.1}|dJ ask {}|worst ask {}|limit ask {}|verdict {verdict}|ground {}|dominant {}|dominant ask {}|bar dh {:.4}|bar dh ask {}|measured",
             at + 1,
             change.slope().map_or("-".to_string(), |slope| format!("{slope:.4}")),
             answer.point,
             answer.worst,
             answer.limit,
+            ask.as_ref().map_or("-".to_string(), |a| format!("{:.1}", a.point)),
+            ask.as_ref().map_or("-".to_string(), |a| format!("{:.1}", a.worst)),
+            ask.as_ref().map_or("-".to_string(), |a| format!("{:.1}", a.limit)),
+            ground(answer, ask.as_ref()),
             answer.dominant,
-            bar(change, n, c, rho, sigma)
+            ask.as_ref().map_or("-", |a| a.dominant),
+            bar(change, n, c, rho, sigma),
+            ask.as_ref().map_or("-".to_string(), |_| {
+                format!("{:.4}", bar(change, change.n_ask.unwrap_or(n), c, rho, sigma_ask))
+            })
         );
     }
     for name in &floorless {
-        println!("RANK|-|{name}|at -|floor -|dJ -|worst -|limit -|verdict no-floor-at-point|dominant none|assumed");
+        println!("RANK|-|{name}|at -|floor -|dJ -|worst -|limit -|dJ ask -|worst ask -|limit ask -|verdict no-floor-at-point|ground -|dominant none|dominant ask -|assumed");
     }
     for name in &unnumbered {
-        println!("RANK|-|{name}|dJ -|worst -|limit -|verdict no-number|dominant none|assumed");
+        println!("RANK|-|{name}|dJ -|worst -|limit -|dJ ask -|worst ask -|limit ask -|verdict no-number|ground -|dominant none|dominant ask -|assumed");
+    }
+}
+
+/// **What a change is worth, read on the ground that binds it.** The worse of the two `ΔJ`s: a change has to pay on both, so
+/// its worth is the one it pays least on. A change with no second number is worth nothing here and sorts last, which is the
+/// same place a claim with no number sorts.
+fn binding(data: &Answer, ask: Option<&Answer>) -> f64 {
+    match ask {
+        Some(ask) => data.point.max(ask.point),
+        None => f64::INFINITY,
     }
 }
 
@@ -349,15 +422,19 @@ fn main() {
     // The price of a byte in MACs, measured on the machine the model runs on: 0.475 +- 0.024, and flat in buffer size.
     let rho = given("RHO").unwrap_or(0.475);
     let floor = real("FLOOR", 0.0);
+    // **The second ground's floor is its own.** A floor is a property of a ground at a step count, and borrowing one ground's
+    // floor for another is the assumption the `sigma-without-point` refusal exists for; `FLOOR_ASK` names it, and it falls
+    // back to `FLOOR` only because a caller that measured one floor on both grounds has already said they are the same.
+    let floor_ask = given("FLOOR_ASK").unwrap_or(floor);
 
     let changes = labeed::knobs::path_of("CHANGES", "");
     if !changes.is_empty() {
         let path = changes.clone();
         let Some(n) = n else {
-            println!("GATE|worst -|limit -|verdict no-number|dominant none|assumed");
+            println!("GATE|dJ data -|worst data -|limit data -|dJ ask -|worst ask -|limit ask -|verdict no-number|ground -|dominant none|dominant ask -|assumed");
             return;
         };
-        ranked(&path, n, c, rho, floor);
+        ranked(&path, n, c, rho, floor, floor_ask);
         return;
     }
 
@@ -368,7 +445,7 @@ fn main() {
 
     let (Some(dh), Some(sigma), Some(n)) = (dh, sigma, n) else {
         // The three the constraint cannot be formed without. A missing one is the answer, not a zero.
-        println!("GATE|worst -|limit -|verdict no-number|dominant none|assumed");
+        println!("GATE|dJ data -|worst data -|limit data -|dJ ask -|worst ask -|limit ask -|verdict no-number|ground -|dominant none|dominant ask -|assumed");
         return;
     };
 
@@ -377,7 +454,7 @@ fn main() {
         _ => false,
     };
     if circular {
-        println!("GATE|worst -|limit -|verdict no-independent-price|dominant none|assumed");
+        println!("GATE|dJ data -|worst data -|limit data -|dJ ask -|worst ask -|limit ask -|verdict no-independent-price|ground -|dominant none|dominant ask -|assumed");
         return;
     }
 
@@ -385,6 +462,9 @@ fn main() {
         name: String::new(),
         dh,
         sigma,
+        dh_ask: given("DH_ASK"),
+        sigma_ask: given("SIGMA_ASK"),
+        n_ask: given("N_ASK"),
         dv,
         dt,
         from: None,
@@ -405,16 +485,30 @@ fn main() {
     extra(&mut change, &borrowed);
     let floors = Floors::named(&std::env::var("FLOORS").unwrap_or_default());
     let Some(here) = change.at.map_or(Some(floor), |point| floors.at(point)) else {
-        println!("GATE|worst -|limit -|verdict no-floor-at-point|dominant none|assumed");
+        println!("GATE|dJ data -|worst data -|limit data -|dJ ask -|worst ask -|limit ask -|verdict no-floor-at-point|ground -|dominant none|dominant ask -|assumed");
         return;
     };
-    let answer = answer(&change, n, c, rho, here);
-    let verdict = judged(&change, &answer, here, given("WINDOW"));
+    let data = answer(&change, n, c, rho, here);
+    let ask = match (change.dh_ask, change.sigma_ask) {
+        (Some(dh), Some(sigma)) => Some(read(&change, change.n_ask.unwrap_or(n), c, rho, floor_ask, dh, sigma)),
+        _ => None,
+    };
+    let verdict = judged(&change, &data, ask.as_ref(), here, given("WINDOW"));
     // **A key set to `0` is off here too.** `ASSUMED=0` used to label the line `assumed`, which is the one thing a reader
     // checks this word for: whether the floor was measured or assumed.
     let measured = if labeed::knobs::flag("ASSUMED") { "assumed" } else { "measured" };
+    // **Both numbers on the line, and the ground that decided.** A gate that printed one `ΔJ` and a verdict about two would
+    // be the same defect the two grounds are here to catch: a decision a reader cannot check against the numbers it names.
     println!(
-        "GATE|worst {:.2}|limit {:.2}|verdict {verdict}|dominant {}|floor {here:.4}|{measured}",
-        answer.worst, answer.limit, answer.dominant
+        "GATE|dJ data {:.1}|worst data {:.1}|limit data {:.1}|dJ ask {}|worst ask {}|limit ask {}|verdict {verdict}|ground {}|dominant {}|dominant ask {}|floor {here:.4}|floor ask {floor_ask:.4}|{measured}",
+        data.point,
+        data.worst,
+        data.limit,
+        ask.as_ref().map_or("-".to_string(), |a| format!("{:.1}", a.point)),
+        ask.as_ref().map_or("-".to_string(), |a| format!("{:.1}", a.worst)),
+        ask.as_ref().map_or("-".to_string(), |a| format!("{:.1}", a.limit)),
+        ground(&data, ask.as_ref()),
+        data.dominant,
+        ask.as_ref().map_or("-", |a| a.dominant)
     );
 }
