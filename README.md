@@ -3,8 +3,9 @@
 Two models and one number. The first is a **wiring**: `src/lib.rs` carries a state of `72` bits - eight
 gates, each an operation and two sources, and one bit of confidence each - and `src/bin/flip.rs`
 searches it one legal flip at a time with `J` measured on the text at every node. The second is the
-**weights**: `src/net.rs` is a network with one hidden layer that reads four numbers and the step and
-says which variable, which direction and how many times, and `src/bin/net.rs` runs it on the tasks.
+**weights**: `src/net.rs` is a network with one hidden layer that reads nine numbers - the four, the
+difference of each to the target, and the step - and says which variable, which direction and how many
+times, and `src/bin/net.rs` runs it on the tasks.
 `src/scorer.rs` scores a state and a move as one number with no row per move. Both models are priced by
 the same `J` (`objective` in `src/lib.rs`).
 
@@ -34,8 +35,9 @@ bigram's `J` says so on its last line and keeps searching.
 
 ## The weights
 
-`src/net.rs` is the model that chooses. Input `[x0, x1, x2, x3, k]`: the four numbers and the step,
-divided by eight so a run on bigger numbers cannot swamp the weights. One hidden layer of `HIDDEN`
+`src/net.rs` is the model that chooses. Input `[x0, x1, x2, x3, o0-x0, o1-x1, o2-x2, o3-x3, k]`: the four
+numbers, the difference of each to the target, and the step, all divided by eight so a run on bigger numbers
+cannot swamp the weights. One hidden layer of `HIDDEN`
 units with `tanh`, and two heads: `DIRS` scores for the variable and the direction, `REPEATS` scores for
 how many times. A weight is one byte - `BITS` bits at `GRAIN` steps - and the run reads exactly what it
 wrote: the file carries the magic `LBDW`, and after the model's own numbers it may carry the scorer's

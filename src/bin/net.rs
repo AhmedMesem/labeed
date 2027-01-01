@@ -283,8 +283,9 @@ impl Blocks {
     }
 }
 
-/// **The model alone**: no planner, no distance, only what the weights say. At each step it takes its own best action and
-/// follows it, and what it reaches is what it reaches.
+/// **The model's own opinion, widened to a beam and nothing else**: no planner and no table. What it reads is the state,
+/// its distance to the target and the step (`Net::features`), so the distance is an input here and not a thing this
+/// function works out; at each step it takes the model's three best moves and stops when a chain lands on the output.
 fn alone(
     net: &Net,
     input: &[i64; VARS],
@@ -313,7 +314,8 @@ fn alone(
                 }
             }
             // **Three of its own best moves at each step**, and the chain is kept or dropped by the score the model gave
-            // the move - so the run is the model's opinion widened and never a look at the output.
+            // the move - so the run is the model's opinion widened, and the output enters it twice: in the features the
+            // model reads, and in the landing check that ends the loop.
             for (_, action) in ranked.iter().take(3) {
                 let score = Net::score_of(&out, action);
                 let grown_state = run(&[*action], state);
@@ -2403,8 +2405,9 @@ fn main() -> ExitCode {
     for _pass in 0..passes {
     for (index, problem) in train.iter().enumerate() {
         let mut lap = std::time::Instant::now();
-        // **The planner first**: it finds a chain that reaches without asking the model anything, and that chain is what
-        // the model is taught. Then the model runs alone, with no planner and no distance, before and after the lesson.
+        // **The planner first**: it searches for a chain that reaches, opening its nodes by the model's prior and reading
+        // the features the model always reads, and that chain is what the model is taught. Then the model runs without the
+        // planner, before and after the lesson.
         let mut clock = std::time::Instant::now();
         let (teacher, plan_work, plan_ops) = mcts((&net, scorer.as_ref(), if use_value { Some(&value) } else { None }), &problem.input, &problem.output, nodes, depth, EXPLORE, &mut seen);
         // **The window the ceiling is held over**: the most recent states the search read, so the bound follows the run
