@@ -1775,12 +1775,17 @@ fn main() -> ExitCode {
     print_prior(&net, &train, "start", set_name, cap, sha);
     // **The scorer as the ranker**: `ORDER=score` gives the search the model with no table in it, and the lesson teaches
     // that model. Nothing else changes: the same search, the same budget, the same lesson.
+    // **Which file the lesson started from**, printed on every line the lesson measures: a number taken from a run
+    // that opened a file the last run wrote is not the same number as one taken from a run that started empty, and the
+    // difference is not visible anywhere else on the line.
+    let mut scorer_state = "none";
     let mut scorer: Option<Scorer> = if std::env::var("ORDER").map(|value| value != "net").unwrap_or(true) {
         // **The model that learns the order is in the same file as the model that answers**, so a run that learned it
         // starts from it instead of from the seed. A file without a section is a fresh scorer and not an error: the
         // first run of a pair writes it, the second reads it.
         match Scorer::load_from(&path) {
             Some(loaded) => {
+                scorer_state = "loaded";
                 println!(
                     "SCORER|set {set_name}|loaded|{} bytes|{} bits|norm {:.6}|{path:?}|sha {sha}|measured",
                     loaded.section_bytes(),
@@ -1790,6 +1795,7 @@ fn main() -> ExitCode {
                 Some(loaded)
             }
             None => {
+                scorer_state = "fresh";
                 let fresh = Scorer::new(seed);
                 println!(
                     "SCORER|set {set_name}|fresh|{} bytes|{} bits|norm {:.6}|{path:?}|sha {sha}|measured",
@@ -1841,7 +1847,7 @@ fn main() -> ExitCode {
         let (after_top, after_rank, after_tau) = order_report(model, &pairs);
         let lesson_total = pairs.len();
         println!(
-            "LESSON|set {set_name}|states {lesson_total}|steps {steps}|lr {lr}|from the floor|top one {lesson_right} ({:.4})|params {}|bytes {}|sha {sha}|measured",
+            "LESSON|set {set_name}|scorer {scorer_state}|states {lesson_total}|steps {steps}|lr {lr}|from the floor|top one {lesson_right} ({:.4})|params {}|bytes {}|sha {sha}|measured",
             lesson_right as f64 / lesson_total.max(1) as f64,
             model.params(),
             model.bytes()
@@ -1851,7 +1857,7 @@ fn main() -> ExitCode {
             ("after the lesson", after_top, after_rank, after_tau),
         ] {
             println!(
-                "LESSON-ORDER|set {set_name}|{when}|states {lesson_total}|hit@1 {top} ({:.4})|mean rank of the floor's move {rank:.4}|whole order distance {tau:.4}|sha {sha}|measured",
+                "LESSON-ORDER|set {set_name}|scorer {scorer_state}|{when}|states {lesson_total}|hit@1 {top} ({:.4})|mean rank of the floor's move {rank:.4}|whole order distance {tau:.4}|sha {sha}|measured",
                 top as f64 / lesson_total.max(1) as f64
             );
         }
