@@ -518,6 +518,23 @@ fn main() -> ExitCode {
                 None => judge(depth + 1, VARS, bytes * 8, work),
             }
         };
+        // **Every problem carries a price, solved or not.** A total that adds up only the problems an arm happened to solve
+        // is a total over a different set in every arm, and two arms that solve different counts cannot be compared with
+        // it. The unsolved are priced at the tree's own not-found cost: `depth + 1` steps and every variable.
+        {
+            let (price, _, selection, _) = match &teacher {
+                Some(chain) => {
+                    let (steps, vars) = cost(chain);
+                    judge(steps, vars, net.bytes() * 8, plan_work)
+                }
+                None => judge(depth + 1, VARS, net.bytes() * 8, plan_work),
+            };
+            prices.push(price);
+            selections.push(selection);
+            sizes.push((net.bytes() * 8) as f64);
+            sum_price += price;
+            sum_selection += selection;
+        }
         match &teacher {
             Some(chain) => {
                 let (plan_steps, plan_vars) = cost(chain);
@@ -681,12 +698,7 @@ fn main() -> ExitCode {
                     before.as_ref().map(|chain| cost(chain).0).map(|steps| steps.to_string()).unwrap_or_else(|| String::from("NOTFOUND")),
                     after.as_ref().map(|chain| cost(chain).0).map(|steps| steps.to_string()).unwrap_or_else(|| String::from("NOTFOUND")),
                 );
-                prices.push(after_price);
-                selections.push(after_sel);
-                sizes.push((net.bytes() * 8) as f64);
                 per_problem.push(after_j);
-                sum_price += after_price;
-                sum_selection += after_sel;
                 taught += 1;
                 if index == 0 {
                     first_steps = after.as_ref().map(|chain| cost(chain).0).unwrap_or(depth + 1);
