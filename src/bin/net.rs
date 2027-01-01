@@ -20,7 +20,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// planner, the model alone, the credit and the update, and the rest of the loop. The share of the run in the search
 /// against the share in the update is what a speed change is read against, and it is a clock and not a model number, so
 /// it is printed only when it is asked for.
-static NS: [AtomicU64; 6] = [
+static NS: [AtomicU64; 12] = [
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
     AtomicU64::new(0),
     AtomicU64::new(0),
     AtomicU64::new(0),
@@ -30,7 +36,10 @@ static NS: [AtomicU64; 6] = [
 ];
 
 fn profiling() -> bool {
-    std::env::var("PROFILE").map(|value| value == "1").unwrap_or(false)
+    // **Asked once.** The flag was read out of the environment on every mark, and a mark sits inside the search's
+    // expansion: the question cost more than the clock it was guarding.
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("PROFILE").map(|value| value == "1").unwrap_or(false))
 }
 
 fn mark(slot: usize, last: &mut std::time::Instant) {
@@ -42,6 +51,24 @@ fn mark(slot: usize, last: &mut std::time::Instant) {
     *last = now;
 }
 
+/// **Whether the per-problem lines are printed.** `QUIET=1` keeps the set's own lines - the set, the budget, the search,
+/// the curves, the totals - and drops the line for each problem, which is what a run that is being timed pays for:
+/// 9,246 lines at `SET=3000` were 23.8% of the run, and a run whose work is being measured should not be paying to say
+/// what it did. The lines are not removed: unset the key and every one of them is printed as it was.
+fn quiet() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("QUIET").map(|value| value == "1").unwrap_or(false))
+}
+
+/// A line for one problem, printed unless the run asked for quiet.
+macro_rules! say {
+    ($($rest:tt)*) => {
+        if !quiet() {
+            println!($($rest)*);
+        }
+    };
+}
+
 fn profile_line(search_ops: usize, nodes: usize, problems: usize) {
     if !profiling() {
         return;
@@ -50,10 +77,12 @@ fn profile_line(search_ops: usize, nodes: usize, problems: usize) {
     let ns: Vec<u64> = NS.iter().map(|slot| slot.load(Ordering::Relaxed)).collect();
     // The lap is the whole of every problem's work and the other three are inside it, so the rest is what is left of it.
     let total = ns[4].max(1);
-    let rest = ns[4].saturating_sub(ns[0] + ns[1] + ns[2] + ns[5]);
+    let rest = ns[4].saturating_sub(ns[0] + ns[1] + ns[2] + ns[5] + ns[6] + ns[7]);
+    // The floor and the prune were taken out of the rest already, so the rest is the loop's own work and the printing in it.
+    let printing = rest;
     let share = |value: u64| 100.0 * value as f64 / total as f64;
     println!(
-        "PROFILE|planner {:.3} s {:.1}%|fresh pricing {:.3} s {:.1}%|alone {:.3} s {:.1}%|credit and update {:.3} s {:.1}%|the rest {:.3} s {:.1}%|search {:.1}% of the run|the comparison arm {:.1}% of the run|update {:.1}% of the run|search ops {search_ops}|nodes {nodes}|ops per node {:.1}|ops per problem {:.1}|forwards {forwards}|forwards per problem {:.1}|forwards per node {:.1}|problems {problems}|measured",
+        "PROFILE|planner {:.3} s {:.1}%|fresh pricing {:.3} s {:.1}%|alone {:.3} s {:.1}%|credit and update {:.3} s {:.1}%|printing and the loop {:.3} s {:.1}%|floor {:.3} s {:.1}%|prune {:.3} s {:.1}%|ranked_of {:.3} s {:.1}% of the planner|priors {:.3} s {:.1}% of the planner|search {:.1}% of the run|the comparison arm {:.1}% of the run|update {:.1}% of the run|search ops {search_ops}|nodes {nodes}|ops per node {:.1}|ops per problem {:.1}|forwards {forwards}|forwards per problem {:.1}|forwards per node {:.1}|problems {problems}|measured",
         ns[0] as f64 / 1e9,
         share(ns[0]),
         ns[5] as f64 / 1e9,
@@ -62,8 +91,16 @@ fn profile_line(search_ops: usize, nodes: usize, problems: usize) {
         share(ns[1]),
         ns[2] as f64 / 1e9,
         share(ns[2]),
-        rest as f64 / 1e9,
-        share(rest),
+        printing as f64 / 1e9,
+        share(printing),
+        ns[6] as f64 / 1e9,
+        share(ns[6]),
+        ns[7] as f64 / 1e9,
+        share(ns[7]),
+        ns[8] as f64 / 1e9,
+        100.0 * ns[8] as f64 / ns[0].max(1) as f64,
+        ns[9] as f64 / 1e9,
+        100.0 * ns[9] as f64 / ns[0].max(1) as f64,
         share(ns[0] + ns[1]),
         share(ns[5]),
         share(ns[2]),
@@ -313,11 +350,18 @@ fn mcts(
             // action's score is a sum of two of them, so the row is asked for once and read for the ranking and for the
             // priors both. Asking it once per action was twenty-four forwards of the same state.
             let out = net.forward(&state, step);
+            let mut lap = std::time::Instant::now();
             let ranked = Net::ranked_of(&out);
+            mark(8, &mut lap);
+            // **The scores the ranking was made of, read from it.** The ranking hands back each move with the number it
+            // was ordered by, and the priors are that number under a softmax: the twenty-four scores were being computed
+            // a second time, into two `Vec`s, for numbers the sort already had in hand. The exponentials are added in the
+            // order they were added in before.
             let scores: Vec<f64> = ranked.iter().map(|action| Net::score_of(&out, action)).collect();
             let largest = scores.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
             let weight: Vec<f64> = scores.iter().map(|score| (score - largest).exp()).collect();
             let total: f64 = weight.iter().sum();
+            mark(9, &mut lap);
             let mut children = Vec::new();
             for (at_move, action) in ranked.iter().enumerate() {
                 ops += 1;
@@ -623,14 +667,17 @@ fn main() -> ExitCode {
             Some(chain) => {
                 let (plan_steps, plan_vars) = cost(chain);
                 let (price, weights, selection, j) = judge(plan_steps, plan_vars, net.bytes() * 8, plan_work);
-                println!(
+                say!(
                     "PLANNER|set {set_name}|{}|{plan_steps} steps|{plan_vars} vars|{}|actions {plan_work}|price {price:.4}|8V {weights:.4}|log2M {selection:.4}|J {j:.4}|sha {sha}|measured",
                     problem.name,
                     describe(chain)
                 );
                 // **How far the search is from the cheapest chain there is**, so the gap is a number for the set and not
                 // only for one problem.
-                if let Some(cheapest) = floor(&problem.input, &problem.output, depth) {
+                let mut floor_clock = std::time::Instant::now();
+                let cheapest = floor(&problem.input, &problem.output, depth);
+                mark(6, &mut floor_clock);
+                if let Some(cheapest) = cheapest {
                     gaps.push((plan_steps as i64 - cheapest as i64).max(0));
                 }
                 // **The credit comes from the run's outcome.** The search is part of the run: if the run with the learned
@@ -764,7 +811,8 @@ fn main() -> ExitCode {
                     }
                     counts.iter().map(|(_, count)| *count as f64 / credited.len().max(1) as f64).fold(0.0, f64::max)
                 };
-                println!(
+
+                say!(
                     "OUTCOME|set {set_name}|{}|run J {run_j:.4}|fresh run J {fresh_j:.4}|won {won}|credited {raised} moves|distinct {distinct} of {raised}|largest share {largest_share:.4}|prior share mean {prior_mean:.4}|prior share max {prior_max:.4}|moves above 1% {above_mean:.1} of {space}|sha {sha}|measured",
                     problem.name
                 );
@@ -779,7 +827,7 @@ fn main() -> ExitCode {
                     norm_start = before_norm;
                 }
                 norm_end = after_norm;
-                println!(
+                say!(
                     "UPDATE|set {set_name}|{}|updates applied {raised}|norm before {before_norm:.6}|norm after {after_norm:.6}|delta {:.6}|weights moved {moved:.6}|sha {sha}|measured",
                     problem.name,
                     after_norm - before_norm
@@ -788,7 +836,7 @@ fn main() -> ExitCode {
                 let (at_limit, low, high) = net.spread();
                 let (before_price, _, before_sel, before_j) = read(&before, before_work);
                 let (after_price, _, after_sel, after_j) = read(&after, after_work);
-                println!(
+                say!(
                     "MODEL|set {set_name}|{}|before {} steps|price {before_price:.4}|log2M {before_sel:.4}|J {before_j:.4}|after {} steps|price {after_price:.4}|log2M {after_sel:.4}|J {after_j:.4}|taught {raised} moves|weights moved {moved:.4}|at limit {at_limit}|lowest {low:.4}|highest {high:.4}|sha {sha}|measured",
                     problem.name,
                     before.as_ref().map(|chain| cost(chain).0).map(|steps| steps.to_string()).unwrap_or_else(|| String::from("NOTFOUND")),
@@ -807,13 +855,15 @@ fn main() -> ExitCode {
                     train.len()
                 );
             }
-            None => println!("PLANNER|set {set_name}|{}|NOTFOUND|actions {plan_work}|sha {sha}|measured", problem.name),
+            None => say!("PLANNER|set {set_name}|{}|NOTFOUND|actions {plan_work}|sha {sha}|measured", problem.name),
         }
         // **The model is pruned after every problem**: a number that is nothing is not carried.
         {
             let before_params = net.params();
             let before_bytes = net.bytes();
+            let mut prune_clock = std::time::Instant::now();
             let dropped = net.prune();
+            mark(7, &mut prune_clock);
             max_params = max_params.max(net.params());
             min_params = min_params.min(net.params());
             if dropped > 0 {
