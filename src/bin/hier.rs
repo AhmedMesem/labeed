@@ -69,7 +69,7 @@ knobs! {
     "KEYS_FILE" => "keys.bin", "KEYS_SAVE" => "0", "KEYS_MAX" => "0", "KEYS_SPAN" => "3", "KEYS_M" => "2", "KEYS_APPLY" => "0", "KEYS_SPLIT" => "0", "EVAL_CHUNK" => "0", "EVAL_WARM" => "8", "KEYS_DUMP" => "", "CAL_DUMP" => "", "LOAD" => "",
     "MAXLEN" => "36", "UNKNOWN" => "1", "JEPA" => "0", "JEPA_DIST" => "", "JEPA_SHUFFLE" => "0", "LYAP" => "", "RESUME" => "", "VOLUME" => "", "JEPA_RATIO" => "0.10", "WR" => "0", "DESTINY_T" => "0.01", "PAIRS" => "", "PERTURB" => "", "PERTURB_IN" => "", "ROWPROBE" => "", "GIT_COMMIT" => "", "ALPHA" => "0.15", "QUANT" => "8", "QUANT_GRAN" => "",
     "ALPHABET" => "28", "ALPHABET_FILE" => "", "QUANT_SCOPE" => "", "RATE" => "3e-4", "SAVE" => "", "SAY" => "", "SEED" => "11", "SOLVE" => "",
-    "LOWRANK" => "", "PRUNE" => "", "BLOCK" => "16", "ALLOCS" => "", "HALLUC" => "", "CONF" => "", "ZEROS" => "", "BOOTS" => "0", "CALIB_CHARS" => "4000", "SOLVE_TARGET" => "", "SOLVE_WORDS" => "20000", "SCHED" => "", "SCHED_END" => "0.1", "TOTAL" => "0", "SPACEWORD" => "1", "SPAN" => "12", "PRICE_WORDS" => "0", "WEIGHTPRICE" => "", "WEIGHTWINDOW" => "0", "LAMBDAWORD" => "0", "LAMBDANORM" => "0", "FROZENCOUNTER" => "0", "COUNTCUT" => "0", "LAYERS" => "1", "MIXSTEP" => "0.02", "ORDONLINE" => "0", "HALF" => "0", "ESCAPE" => "0", "EXCLMODE" => "0", "STEPS" => "0", "TIE" => "0", "TIEAVG" => "",
+    "LOWRANK" => "", "PRUNE" => "", "BLOCK" => "16", "ALLOCS" => "", "HALLUC" => "", "CONF" => "", "ZEROS" => "", "BOOTS" => "0", "CALIB_CHARS" => "4000", "SOLVE_TARGET" => "", "SOLVE_WORDS" => "20000", "SCHED" => "", "SCHED_END" => "0.1", "TOTAL" => "0", "SPACEWORD" => "1", "SPAN" => "12", "PRICE_WORDS" => "0", "WEIGHTPRICE" => "", "WEIGHTWINDOW" => "0", "LAMBDAWORD" => "0", "LAMBDANORM" => "0", "FROZENCOUNTER" => "0", "COUNTCUT" => "0", "LAYERS" => "1", "GRADS" => "0", "MIXSTEP" => "0.02", "ORDONLINE" => "0", "HALF" => "0", "ESCAPE" => "0", "EXCLMODE" => "0", "STEPS" => "0", "TIE" => "0", "TIEAVG" => "",
     "HEADOUT" => "", "TOPN" => "0", "TRAIN_CHARS" => "4000000", "TRAIN_OUT" => "", "WINDOW" => "8", "TEMPERATURE" => "1.2", "BLOCKS" => "0",
     "SHARE" => "0", "CONV" => "0", "GATE" => "0", "LEAK" => "0", "CALLS" => "0", "SENS" => "0", "HISTO" => "0", "SHAPE" => "0", "BATCH" => "1", "AGREE" => "0",
     "LAMORDERS" => "", "PRECISE" => "0", "MATP" => "61", "MATSPEC" => "2,4,1,0,3,2,1,-1,-1,1,-1,13,54,18,15", "MIX" => "0.8", "ORDERS" => "4", "SLOTSLOG" => "20", "CURVE" => "0", "MIXGATE" => "0", "MIXGATEWIN" => "1024", "MIXTABLE" => "", "MIXFORGET" => "0", "MIXRHO" => "0.999", "MIXU" => "0.2", "MIXONLINE" => "0", "MIXETA" => "0.2", "MIXALPHA" => "0.001",
@@ -6317,6 +6317,18 @@ fn main() {
     let rate = real("RATE");
     let seed = number("SEED") as u64;
     let window = number("WINDOW").max(2);
+    // **A span the training window cannot hold is said out loud.** `SPAN` past `WINDOW - 1` changes nothing during a step:
+    // the slice is `WINDOW` words wide, so the word level cannot see further however large `SPAN` is. Two runs that
+    // differed only in `SPAN` saved byte-identical weights and nothing in the output said why; this line says it.
+    println!(
+        "WINDOW|window {window}|span {}|{}|measured",
+        span(),
+        if span() + 1 > window {
+            "span reaches past the window: a step cannot use it"
+        } else {
+            "the window holds the span"
+        }
+    );
     let corpus_path = labeed::knobs::path_of("CORPUS", "corpus/train.txt");
     let eval_path = labeed::knobs::path_of("EVAL", "corpus/eval.txt");
     // **The default is the slice every number in the log was measured on.** It was `0`, which reads the whole file, and the
@@ -6861,6 +6873,25 @@ fn main() {
             COUNTING_ALLOCATIONS.store(true, Ordering::Relaxed);
         }
         let (_, _, mut grads) = price_and_grads(&w, slice, d, alphabet, max_len);
+        // **Which tensors the step actually moves.** A field whose gradient is zero at the first step is a field the walk
+        // never reaches, whatever its size in the file: `GRADS=1` prints the count by name, so a dead branch is a number
+        // and not a guess.
+        if step == 0 && number("GRADS") > 0 {
+            let names = [
+                "embed", "lift", "pos", "wq1", "wk1", "wv1", "wo1", "wc", "w1", "c1", "w2", "c2", "w1b", "w2b",
+                "c1b", "c2b", "wq2", "wk2", "wv2", "wo2", "head", "pred", "chan", "convq", "convk", "convv",
+                "gate", "rel",
+            ];
+            for (index, field) in grads.fields().iter().enumerate() {
+                let nonzero = field.iter().filter(|value| **value != 0.0).count();
+                println!(
+                    "GRAD|{}|{nonzero} of {} nonzero|train slice {} words|measured",
+                    names.get(index).copied().unwrap_or("?"),
+                    field.len(),
+                    slice.len()
+                );
+            }
+        }
         let raw_norm: f64 = grads
             .fields()
             .iter()
@@ -7028,10 +7059,17 @@ fn main() {
             }
         }
         if step % 1000 == 0 && step > 0 {
-            let (bits, counted) = price(&w, &eval_words[..eval_words.len().min(400)], d, alphabet, max_len);
+            // **The number the step was trained on, and no other.** This line used to price 400 words of the held-out text -
+            // a different slice, a different walk, and once `SPAN` passed the training window, a different function: a run
+            // at `SPAN=12` and a run at `SPAN=48` printed different numbers here and saved byte-identical weights, because
+            // this line was the only reader of `SPAN` in a training run. It now prices the slice the step itself trained
+            // on, so the printed number and the gradient come from the same function, and the slice's width travels with it.
+            let (bits, counted) = price(&w, slice, d, alphabet, max_len);
             println!(
-                "AT|step {step}|bits per symbol {:.4}|positions {counted}|seconds {:.3}|measured",
+                "AT|step {step}|bits per symbol {:.6}|positions {counted}|slice {} words|span {}|window {window}|seconds {:.3}|the step's own slice|measured",
                 bits / counted.max(1) as f64,
+                slice.len(),
+                span(),
                 began.elapsed().as_secs_f64()
             );
         }
@@ -7345,7 +7383,9 @@ fn main() {
     // **The price at the resolution a finite difference needs.** Four decimals is 1e-4 and the parameters this tree can
     // tune move H by 1e-5, so a paired difference read at four decimals is quantization, not a slope. `PRECISE=1` prints
     // H at eight decimals; unset leaves the line exactly as it was, so every parser and every recorded number is unmoved.
-    let h_text = if number("PRECISE") > 0 { format!("{mean:.8}") } else { format!("{mean:.4}") };
+    // **Six decimals, not four.** The comparisons this record makes run to `0.005` bits and below, and a four-decimal print
+    // hid a `2e-5` difference once already: two runs read the same `H` and were not the same model. `PRECISE=1` gives eight.
+    let h_text = if number("PRECISE") > 0 { format!("{mean:.8}") } else { format!("{mean:.6}") };
     // **`V` is the whole store in bytes, and the cells are `k`.** `V` priced the packed part alone, so a run with no
     // quantizer read `V 0 bytes` and `J = H*N + 0`: a model of a thousand cells charged nothing. A run without `QUANT` is
     // not a run without a model, so `V` is the whole store, the packed part prints as `V packed`, and the cells' width
