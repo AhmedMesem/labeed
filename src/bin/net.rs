@@ -4,6 +4,7 @@
 //! chain is built from what it says, and the chain is run. What is printed is the chain, its steps and variables, and how
 //! many actions were actually tried - before learning and after it, on the same model.
 
+use labeed::scorer::Scorer;
 use labeed::net::{SHARE_CEILING, Action, DIRS, IN, MOVE_FLOOR, Net, OUT, REPEATS, STEPS, VARS, cost, cumulative, ends, judge, run};
 
 /// How many actions the search follows at each step, and how many chains it keeps open.
@@ -1898,6 +1899,119 @@ fn main() -> ExitCode {
                 OUT * (OUT - 1) / 2,
                 if big > 0.0 { small / big } else { 0.0 }
             );
+            // **The same set on the model with no table in it.** The move's bits go in beside the state's and one number
+            // comes out, so the four numbers that decide it are read here: the states' first eights, the split, whether
+            // two moves and two states are told apart, and the bytes.
+            if std::env::var("SCORE").map(|value| value != "0").unwrap_or(false) {
+                let mut model = Scorer::new(seed);
+                let gaps = |model: &Scorer| -> Vec<(Vec<i64>, f64)> {
+                    let mut out: Vec<(Vec<i64>, f64)> = Vec::new();
+                    for problem in &train {
+                        let Some(chain) = floor_chain(&problem.input, &problem.output, depth) else {
+                            continue;
+                        };
+                        let mut state = problem.input;
+                        for (step, action) in chain.iter().enumerate() {
+                            let taken = model.score(&state, &problem.output, step, action);
+                            let mut best = f64::NEG_INFINITY;
+                            for one in model.ranked(&state, &problem.output, step) {
+                                if one != *action {
+                                    best = best.max(model.score(&state, &problem.output, step, &one));
+                                }
+                            }
+                            out.push((key_of(&state, &problem.output, step), taken - best));
+                            state = run(&[*action], &state);
+                        }
+                    }
+                    out
+                };
+                let before = gaps(&model);
+                let mut visits: Vec<(Vec<i64>, usize)> = Vec::new();
+                for problem in &train {
+                    let Some(chain) = floor_chain(&problem.input, &problem.output, depth) else {
+                        continue;
+                    };
+                    let mut walk = problem.input;
+                    for (step, action) in chain.iter().enumerate() {
+                        model.learn(&walk, &problem.output, step, action, rate);
+                        let key = key_of(&walk, &problem.output, step);
+                        match visits.iter_mut().find(|(other, _)| *other == key) {
+                            Some((_, count)) => *count += 1,
+                            None => visits.push((key, 1)),
+                        }
+                        walk = run(&[*action], &walk);
+                    }
+                }
+                let after = gaps(&model);
+                let (mut improved, mut collapsed, mut taught_i, mut taught_c) = (0usize, 0usize, 0usize, 0usize);
+                let (mut after_i, mut after_c) = (0.0, 0.0);
+                for (key, start) in before.iter() {
+                    let Some((_, end)) = after.iter().find(|(other, _)| other == key) else {
+                        continue;
+                    };
+                    let times = visits.iter().find(|(other, _)| other == key).map(|(_, count)| *count).unwrap_or(0);
+                    if *end > *start {
+                        improved += 1;
+                        after_i += *end;
+                        taught_i += times;
+                    } else if *end < *start {
+                        collapsed += 1;
+                        after_c += *end;
+                        taught_c += times;
+                    }
+                }
+                let eights = |model: &Scorer, set: &[Problem]| -> (usize, usize) {
+                    let mut tops: Vec<Vec<usize>> = Vec::new();
+                    for problem in set {
+                        let Some(chain) = floor_chain(&problem.input, &problem.output, depth) else {
+                            continue;
+                        };
+                        let mut state = problem.input;
+                        for (step, action) in chain.iter().enumerate() {
+                            tops.push(model.ranked(&state, &problem.output, step).iter().take(BEAM).map(move_id).collect());
+                            state = run(&[*action], &state);
+                        }
+                    }
+                    distinct_tops(&tops)
+                };
+                let bare = Scorer::new(seed);
+                let (eights_train, states_train) = eights(&model, &train);
+                let (eights_bare, _) = eights(&bare, &train);
+                let (eights_held, states_held) = eights(&model, &held);
+                let (eights_held_bare, _) = eights(&bare, &held);
+                // **Two moves in one state, and one move in two states**: how many pairs keep a difference of more than a
+                // grain once the set has been taught, which is what the table stopped doing.
+                let (mut apart_moves, mut apart_states, mut pairs) = (0usize, 0usize, 0usize);
+                let probe = Action::new(0, true, 3);
+                for problem in &train {
+                    let Some(chain) = floor_chain(&problem.input, &problem.output, depth) else {
+                        continue;
+                    };
+                    let mut state = problem.input;
+                    for (step, action) in chain.iter().enumerate() {
+                        let one = model.score(&state, &problem.output, step, action);
+                        let two = model.score(&state, &problem.output, step, &probe);
+                        let other = model.score(&problem.input, &problem.output, 0, action);
+                        pairs += 1;
+                        if (one - two).abs() > 1.0 / 8.0 {
+                            apart_moves += 1;
+                        }
+                        if (one - other).abs() > 1.0 / 8.0 {
+                            apart_states += 1;
+                        }
+                        state = run(&[*action], &state);
+                    }
+                }
+                println!(
+                    "GAP-SCORE|set {set_name}|states {states_train}|improved {improved} after {:.4} taught {:.2}|collapsed {collapsed} after {:.4} taught {:.2}|first eights {eights_train} of {states_train} trained, {eights_bare} untrained|held out {eights_held} of {states_held} trained, {eights_held_bare} untrained|two moves apart {apart_moves} of {pairs}|one move in two states apart {apart_states} of {pairs}|params {}|bytes {}|sha {sha}|measured",
+                    if improved > 0 { after_i / improved as f64 } else { 0.0 },
+                    if improved > 0 { taught_i as f64 / improved as f64 } else { 0.0 },
+                    if collapsed > 0 { after_c / collapsed as f64 } else { 0.0 },
+                    if collapsed > 0 { taught_c as f64 / collapsed as f64 } else { 0.0 },
+                    model.params(),
+                    model.bytes()
+                );
+            }
             // **What the set asks for, and what the untrained model makes of it**: the states, the pairs, the pairs the
             // winning chain needs, the moves they are made of, and how many different first eights the states get.
             {
