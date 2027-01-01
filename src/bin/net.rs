@@ -1461,6 +1461,8 @@ Some(Scorer::new(seed))
                 let fresh_run = (fresh_chain, fresh_nodes);
                 let fresh_j = j_of(&fresh_run.0, fresh_run.1, fresh.bytes());
                 let won = run_j < fresh_j;
+                let mut h_before = f64::NAN;
+                let mut h_after = f64::NAN;
                 let mut prior_mean = 0.0f64;
                 let mut prior_max = 0.0f64;
                 let mut above_mean = 0.0f64;
@@ -1471,13 +1473,32 @@ Some(Scorer::new(seed))
                         let mut walk = problem.input;
                         for (step, action) in chain.iter().enumerate() {
                             let ranked = net.ranked(&walk, &problem.output, step);
-                            if ranked.first() == Some(action) {
+                            // **The moves that are as cheap as the one this chain walks, and not that one move alone.**
+                            // A hundred and fifty of the four hundred and fifty states have two or three moves at the same
+                            // price, and a count that credits only the one the chain happens to use marks the model wrong
+                            // for finding another one that is just as cheap. The price is read the way the floor reads it,
+                            // on the state the move lands in.
+                            // **The price of a move is the price of the state it lands in**, read the way the floor reads
+                            // it. The move the chain took is the cheapest one by definition, so its price is the bar: a
+                            // move is as cheap as it when it lands the same distance from the output. Nothing here needs
+                            // the chain to be the shortest, and nothing needs a depth the chain fits inside.
+                            let price_of = |one: &Action| -> usize {
+                                let after = run(&[*one], &walk);
+                                if after == problem.output {
+                                    0
+                                } else {
+                                    floor(&after, &problem.output, depth).map(|rest| rest + 1).unwrap_or(usize::MAX)
+                                }
+                            };
+                            let bar = price_of(action);
+                            let cheap = |one: &Action| -> bool { price_of(one) == bar };
+                            if ranked.first().map(|one| cheap(one)).unwrap_or(false) {
                                 in_one += 1;
                             }
-                            if ranked.iter().take(3).any(|one| one == action) {
+                            if ranked.iter().take(3).any(|one| cheap(one)) {
                                 in_three += 1;
                             }
-                            if ranked.iter().take(8).any(|one| one == action) {
+                            if ranked.iter().take(8).any(|one| cheap(one)) {
                                 in_eight += 1;
                             }
                             path_moves += 1;
@@ -1549,6 +1570,9 @@ Some(Scorer::new(seed))
                                 }
                                 offered += asked.iter().sum::<f64>();
                             }
+                            // **The model's own `H` on this problem before and after its lesson**, in nats: the entropy
+                            // of the twenty-four shares the prior puts on the moves at the state the problem starts in.
+                            h_before = net.prior(&problem.input, &problem.output, 0).effective.ln();
                             let gap_before = gap_here(&net, &walk, &problem.output, step, action);
                             let before_row = net.w2.clone();
                             // **The lesson teaches the model the search is reading.** When the search is ranked by the
@@ -1572,6 +1596,7 @@ Some(Scorer::new(seed))
                                 value_scale = value_scale.max(target.abs());
                                 value_residuals.push(value.learn(&walk, &problem.output, step, target / value_scale, rate).abs());
                             }
+                            h_after = net.prior(&problem.input, &problem.output, 0).effective.ln();
                             let gap_after = gap_here(&net, &walk, &problem.output, step, action);
                             for (at, row) in net.w2.iter().enumerate() {
                                 let mut moved = 0.0;
@@ -1701,7 +1726,7 @@ Some(Scorer::new(seed))
                 let (before_price, _, before_sel, before_j) = read(&before, before_work);
                 let (after_price, _, after_sel, after_j) = read(&after, after_work);
                 say!(
-                    "MODEL|set {set_name}|{}|before {} steps|price before {before_price:.4}|log2M before {before_sel:.4}|J before {before_j:.4}|after {} steps|price after {after_price:.4}|log2M after {after_sel:.4}|J after {after_j:.4}|taught {raised} moves|weights moved {moved:.4}|at limit {at_limit}|lowest {low:.4}|highest {high:.4}|sha {sha}|measured",
+                    "MODEL|set {set_name}|{}|before {} steps|price before {before_price:.4}|log2M before {before_sel:.4}|J before {before_j:.4}|after {} steps|price after {after_price:.4}|log2M after {after_sel:.4}|J after {after_j:.4}|taught {raised} moves|weights moved {moved:.4}|at limit {at_limit}|lowest {low:.4}|highest {high:.4}|H before {h_before:.4}|H after {h_after:.4}|sha {sha}|measured",
                     problem.name,
                     before.as_ref().map(|chain| cost(chain).0).map(|steps| steps.to_string()).unwrap_or_else(|| String::from("NOTFOUND")),
                     after.as_ref().map(|chain| cost(chain).0).map(|steps| steps.to_string()).unwrap_or_else(|| String::from("NOTFOUND")),
