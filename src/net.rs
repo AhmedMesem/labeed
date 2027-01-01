@@ -347,6 +347,20 @@ impl Net {
         dropped
     }
 
+    /// **The same model with nothing learned**: the same number of units and the same mask, so the two arms of a
+    /// comparison differ in the weight values and in nothing else. A comparison where one arm carries fewer bytes is a
+    /// comparison of sizes, and a size that moves is a number that says nothing about learning.
+    pub fn same_shape_as(&self, other: &Net) -> Net {
+        let mut same = self.clone();
+        while same.units() < other.units() {
+            same.grow(0x5eed);
+        }
+        if same.units() == other.units() && same.dead.len() == other.dead.len() {
+            same.dead = other.dead.clone();
+        }
+        same
+    }
+
     /// **What the weights cost to carry**, in bits: every weight and every bias at `BITS` bits each.
     pub fn bits(&self) -> usize {
         self.params() * BITS
