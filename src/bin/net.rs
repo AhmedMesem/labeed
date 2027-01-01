@@ -4037,7 +4037,7 @@ fn line(sha: &str) -> ExitCode {
         let (mut price, mut hit, mut total) = (0.0, 0usize, 0usize);
         for (at, (window, targets)) in set.iter().enumerate() {
             let here = &where_[at];
-            let map = net.maps(window, here);
+            let map = net.maps(window);
             let scores = net.scores_at(&map[map.len() - 1], here);
             let p = Painter::chances(&scores);
             let target = &targets[targets.len() - 1];
@@ -4060,7 +4060,7 @@ fn line(sha: &str) -> ExitCode {
         let (mut price, mut hit, mut total) = (0.0, 0usize, 0usize);
         for (at, (window, targets)) in set.iter().enumerate() {
             let here = &where_[at];
-            let map = net.maps(window, here);
+            let map = net.maps(window);
             let scores = net.scores_at(&map[map.len() - 1], here);
             let p = Painter::chances(&scores);
             let target = &targets[targets.len() - 1];
@@ -4283,7 +4283,7 @@ fn tree(sha: &str) -> ExitCode {
         let (mut price, mut hit, mut total) = (0.0, 0usize, 0usize);
         for (at, (window, targets)) in set.iter().enumerate() {
             let here = &where_[at];
-            let map = net.maps(window, here);
+            let map = net.maps(window);
             let scores = net.scores_at(&map[map.len() - 1], here);
             let p = Painter::chances(&scores);
             let target = &targets[targets.len() - 1];
@@ -4309,7 +4309,7 @@ fn tree(sha: &str) -> ExitCode {
         let (mut price, mut hit, mut total) = (0.0, 0usize, 0usize);
         for (at, (window, targets)) in set.iter().enumerate() {
             let here = &where_[at];
-            let map = net.maps(window, here);
+            let map = net.maps(window);
             let scores = net.scores_at(&map[map.len() - 1], here);
             let p = Painter::chances(&scores);
             let target = &targets[targets.len() - 1];
@@ -4394,7 +4394,7 @@ fn tree(sha: &str) -> ExitCode {
                 }
             }
             let here = Place { shape: [image.height, image.width, 1], axes: 2, here: [row, col, 0] };
-            let map = carried.maps(&window, &here);
+            let map = carried.maps(&window);
             let scores = carried.scores_at(&map[map.len() - 1], &here);
             for channel in 0..CHANNELS {
                 let mut value = 0u8;

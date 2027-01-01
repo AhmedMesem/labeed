@@ -1732,10 +1732,10 @@ impl Painter {
         4 + 2 + self.params()
     }
 
-    /// **What the filter reads at one place**: the patch's bits and, beside each point, where that point is in the whole
-    /// picture. Two numbers a point and not a learned code: the place is a coordinate the decoder already holds, so it is
-    /// carried by the order and not by a table, and what the weights do with it is the model's business.
-    fn place(window: &Window, coord: &[usize], at: &Place) -> Vec<f64> {
+    /// **What the filter reads at one place**: the patch's bits, cell by cell. The place of a cell is not read here: a
+    /// coordinate over the whole picture said a fifth of a percent of its range and bought no held-out price on either
+    /// task, so the filter carries the bits and nothing else.
+    fn place(window: &Window, coord: &[usize]) -> Vec<f64> {
         let axes = window.shape.len();
         let mut out = Vec::with_capacity(pfilter(axes));
         let mut cell = [0usize; 3];
@@ -1754,7 +1754,7 @@ impl Painter {
     }
 
     /// **The largest reading of each unit** over the window, which is the same pooling the cat model uses.
-    fn hidden(&self, window: &Window, at: &Place) -> (Vec<f64>, Vec<usize>) {
+    fn hidden(&self, window: &Window) -> (Vec<f64>, Vec<usize>) {
         let places = WindowNet::places(&window.shape, 1);
         let mut out = vec![0.0; self.units()];
         let mut where_ = vec![0usize; self.units()];
@@ -1763,7 +1763,7 @@ impl Painter {
             let mut at_best = 0usize;
             for place in 0..places {
                 let coord = WindowNet::at(&window.shape, 1, place);
-                let values = Painter::place(window, &coord[..window.shape.len()], at);
+                let values = Painter::place(window, &coord[..window.shape.len()]);
                 let mut sum = self.b1[unit];
                 for (index, value) in values.iter().enumerate() {
                     sum += row[index] * value;
@@ -1781,7 +1781,7 @@ impl Painter {
 
     /// The six scores a window gives the pixel after it.
     pub fn scores(&self, window: &Window, at: &Place) -> [f64; PIXEL] {
-        let (h, _) = self.hidden(window, at);
+        let (h, _) = self.hidden(window);
         let mut out = self.b2;
         for (unit, row) in self.w2.iter().enumerate() {
             for (bit, value) in out.iter_mut().enumerate() {
@@ -1818,7 +1818,7 @@ impl Painter {
     /// **Learning**: each bit is a coin and the step is the difference between the coin and the bit that was there, which
     /// is the same rule the cat model's two answers are moved by, once a bit.
     pub fn learn(&mut self, window: &Window, target: [u8; PIXEL], rate: f64, at: &Place) -> f64 {
-        let (h, where_) = self.hidden(window, at);
+        let (h, where_) = self.hidden(window);
         let p = Painter::chances(&self.scores(window, at));
         let mut d = [0.0; PIXEL];
         for (at, value) in d.iter_mut().enumerate() {
@@ -1852,7 +1852,7 @@ impl Painter {
             }
             let delta = back * (1.0 - h[unit] * h[unit]);
             let coord = WindowNet::at(&window.shape, 1, where_[unit]);
-            let patch = Painter::place(window, &coord[..window.shape.len()], at);
+            let patch = Painter::place(window, &coord[..window.shape.len()]);
             for (index, value) in row.iter_mut().enumerate() {
                 let step = rate * delta * patch[index];
                 *value -= step;
@@ -1903,12 +1903,12 @@ impl Painter {
     /// **The map: a reading a place, kept where it was read.** The head reads every place with the same `1x1` weights, so
     /// the model pays for the channels and not for the window's area, and the place a reading came from is not thrown
     /// away before the answer is taken - which is what the pooling did.
-    pub fn maps(&self, window: &Window, at: &Place) -> Vec<Vec<f64>> {
+    pub fn maps(&self, window: &Window) -> Vec<Vec<f64>> {
         let places = WindowNet::places(&window.shape, 1);
         let mut out = Vec::with_capacity(places);
         for place in 0..places {
             let coord = WindowNet::at(&window.shape, 1, place);
-            let values = Painter::place(window, &coord[..window.shape.len()], at);
+            let values = Painter::place(window, &coord[..window.shape.len()]);
             let mut row = vec![0.0; self.units()];
             for (unit, filter) in self.w1.iter().enumerate() {
                 let mut sum = self.b1[unit];
@@ -1948,7 +1948,7 @@ impl Painter {
     /// places and the head is trained on all of them at once. The filter is moved by the blame that comes back through
     /// every place, which is what a `1x1` head over a map costs.
     pub fn learn_map(&mut self, window: &Window, targets: &[[u8; PIXEL]], at: &Place, rate: f64) -> f64 {
-        let map = self.maps(window, at);
+        let map = self.maps(window);
         let places = map.len();
         let mut moved = 0.0;
         let mut blame = vec![vec![0.0f64; self.units()]; places];
@@ -1985,7 +1985,7 @@ impl Painter {
         }
         // The filter, moved by the blame every place carried back.
         for (place, coord) in (0..places).map(|place| (place, WindowNet::at(&window.shape, 1, place))) {
-            let values = Painter::place(window, &coord[..window.shape.len()], at);
+            let values = Painter::place(window, &coord[..window.shape.len()]);
             for (unit, filter) in self.w1.iter_mut().enumerate() {
                 let delta = blame[place][unit];
                 if delta == 0.0 {
