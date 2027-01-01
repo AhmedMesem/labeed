@@ -177,7 +177,9 @@ pub fn bigram(text: &[u8]) -> (f64, usize, usize, f64) {
     (bits / positions as f64, positions, 256 * 256, q)
 }
 
-/// **`J`, the one number.** `H·N + 8·V`: what the model costs to predict the text, plus what it costs to carry.
-pub fn objective(h: f64, n: usize, v_bytes: usize) -> f64 {
-    h * n as f64 + 8.0 * v_bytes as f64
+/// **`J`, the one number.** `H·N + 8·V + log2(M)`: what the model costs to predict the text, plus what it costs to
+/// carry, plus what it costs to name it out of the `M` states the search measured. The selection term is in the function
+/// and not added by a caller, so a `J` printed anywhere is the same arithmetic.
+pub fn objective(h: f64, n: usize, v_bytes: usize, m: usize) -> f64 {
+    h * n as f64 + 8.0 * v_bytes as f64 + (m.max(1) as f64).log2()
 }

@@ -125,7 +125,7 @@ fn main() -> ExitCode {
 
     // **The control.** The counted bigram, through the same code, so the three numbers are on one ruler.
     let (base_h, n, base_v, base_q) = bigram(text);
-    let base_j = objective(base_h, n, base_v);
+    let base_j = objective(base_h, n, base_v, 1);
     println!("CONTROL|bigram counted|H {base_h:.6}|q {base_q:.6}|V {base_v} bytes|N {n}|M 0|J {base_j:.4}|sha {sha}|measured");
 
     for depth in [1usize, 2] {
@@ -143,7 +143,7 @@ fn main() -> ExitCode {
         let (mut h, count, mut q) = price(state, text, depth);
         let mut seen: HashSet<State> = HashSet::new();
         seen.insert(state);
-        let mut j = objective(h, count, bytes(depth)) + (seen.len() as f64).log2();
+        let mut j = objective(h, count, bytes(depth), seen.len());
         println!("START|depth {depth}|state {state:032x}|H {h:.6}|q {q:.6}|V {} bytes|N {count}|M 1|J {j:.4}|sha {sha}|measured", bytes(depth));
         for round in 1..=DEPTH_ROUNDS {
             // UCT over one-bit flips, every node measured when it is created.
@@ -158,7 +158,7 @@ fn main() -> ExitCode {
                         let next = node.state ^ (1u128 << bit);
                         let (nh, nc, _) = price(next, text, depth);
                         seen.insert(next);
-                        let nj = objective(nh, nc, bytes(depth)) + (seen.len() as f64).log2();
+                        let nj = objective(nh, nc, bytes(depth), seen.len());
                         nodes.push(Node { state: next, j: nj, visits: 0, reward: 0.0, children: Vec::new(), tried: Vec::new() });
                         let child = nodes.len() - 1;
                         nodes[at].children.push(child);
@@ -210,7 +210,7 @@ fn main() -> ExitCode {
                 break;
             };
             let (nh, nc, nq) = price(next_state, text, depth);
-            let prediction = objective(nh, nc, bytes(depth));
+            let prediction = objective(nh, nc, bytes(depth), 1);
             let selection = (seen.len() as f64).log2();
             state = next_state;
             h = nh;

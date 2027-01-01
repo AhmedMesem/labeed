@@ -24,11 +24,9 @@ tree carries none.
 
 Every change is judged by one number:
 
-    J = H·N + 8·V
+    J = H·N + 8·V + log2(M)
 
-H is bits a position, N the positions the price was taken over, and V the store in bytes. H is the prediction cost, so lower H is more knowledge; the second term is the store at 8 bits a byte, which is the width of the file the model keeps and not a choice.
-
-The run also prints the other estimate of that same term, `(k/2)·log2(N)` with k the live cells, beside it as `J bic`. The two are estimates of one cost and are never added: adding them would charge the model twice.
+H is bits a position, N the positions the price was taken over, V the store in bytes, and M the distinct states the search measured: the third term is what it costs to name the state the run picked out of the ones it looked at, and a search that leaves it out is quoting a model nobody had to find. H is the prediction cost, so lower H is more knowledge; the second term is the store at 8 bits a byte, which is the width of the file the model keeps and not a choice.
 
 The units above are the units of the printed line and not of this paragraph: `H` is bits a position, `N` positions, `V` bytes, and `J` bits. The pages that spelled that out line by line left the tree on 1 January, and the numbers they carried left with them - what a run prints is what the run says.
 
@@ -55,5 +53,5 @@ change has to keep true are `cargo build --all-targets --locked`, `cargo test --
 `cargo clippy --all-targets --locked -- -D warnings`, and `.github/workflows/verify.yml` runs them
 on every pull request and on main.
 
-There is no run to require a text: the binary that read `CORPUS` and `EVAL` left with `src/`, and the
-history at `b343ed2f36b850a228f44c96eaf8cf5a8689d6f3` is where it runs from.
+The run requires its text and defaults none: `flip` and `depth` read `CORPUS`, print their lines and exit 2 if it is
+missing. A text is not in this repository and not on a runner, so no step in `verify.yml` runs them.
