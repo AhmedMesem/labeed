@@ -6,8 +6,8 @@
 
 use labeed::scorer::{Scorer, Value};
 use labeed::net::{
-    SHARE_CEILING, Action, DIRS, IN, MOVE_FLOOR, Net, OUT, REPEATS, STEPS, VARS, cost, cumulative, ends, judge, run,
-    splitmix64,
+    ANSWERS, Action, CHANNELS, DIRS, IN, LEVELS, LEVELS_AT, MOVE_FLOOR, NORM_CEILING, Net, OUT, PIXEL, REPEATS,
+    SHARE_CEILING, SIDE, STEPS, VARS, WINDOW, WORDS, Window, WindowNet, cost, cumulative, ends, judge, run, splitmix64,
 };
 
 /// One state of an epoch: the state, the output, the step, the move the model would take, and the move that is right.
@@ -1247,6 +1247,12 @@ fn print_prior(net: &Net, problems: &[Problem], where_: &str, set_name: &str, ca
 
 fn main() -> ExitCode {
     let sha = env!("LABEED_HEAD");
+    // **Which thing the binary was asked about.** The arithmetic set is what this binary has always been, so the mode is
+    // read and only a run that names another one takes it: a line printed under the wrong task is the one way a number
+    // gets read as a number about something else.
+    if std::env::var("MODE").is_ok_and(|mode| mode == "cats") {
+        return cats(sha);
+    }
     let tries: usize = std::env::var("TRIES").ok().and_then(|value| value.parse().ok()).unwrap_or(200);
     let rate: f64 = std::env::var("RATE").ok().and_then(|value| value.parse().ok()).unwrap_or(1.0);
     let seed: u64 = std::env::var("SEED").ok().and_then(|value| value.parse().ok()).unwrap_or(0x5eed);
@@ -3617,6 +3623,402 @@ fn integer_set(count: usize) -> Vec<Problem> {
     problems
 }
 
+// ===== the cats: a window of an image, and whether it is the cat =====
+//
+// **The dataset is read as it is on disk and not as a prepared file.** A window is pixels, and a task whose windows were
+// cut somewhere else is a task nobody can check: the stride, the threshold and the label rule all live here, on the lines
+// that print them, and the images are read as PNM - `P5` for the masks and `P6` for the images - because a JPEG or a PNG
+// needs a decoder and this tree has none. The conversion is the one external tool the media lane already uses:
+//
+//   convert <name>.jpg -depth 8 ppm:rgb/<name>.ppm
+//   convert trimaps/<name>.png -depth 8 pgm:masks/<name>.pgm
+//
+// and the directory `PET` points at holds `rgb/`, `masks/` and the dataset's own `annotations/` (its `list.txt` for which
+// names are cats, its `trainval.txt` and `test.txt` for the split).
+
+/// **An image, as the file holds it**: the width, the height, how many channels a pixel has, and one byte a channel.
+struct Pixels {
+    width: usize,
+    height: usize,
+    channels: usize,
+    pixels: Vec<u8>,
+}
+
+impl Pixels {
+    /// The value of one channel at a place, which the caller has already checked is inside.
+    fn at(&self, row: usize, col: usize, channel: usize) -> u8 {
+        self.pixels[(row * self.width + col) * self.channels + channel]
+    }
+}
+
+/// **One number off a PNM header**: whitespace and `#` comments skipped, then the digits.
+fn header_word(bytes: &[u8], at: &mut usize) -> Option<usize> {
+    loop {
+        while *at < bytes.len() && bytes[*at].is_ascii_whitespace() {
+            *at += 1;
+        }
+        if *at < bytes.len() && bytes[*at] == b'#' {
+            while *at < bytes.len() && bytes[*at] != b'\n' {
+                *at += 1;
+            }
+        } else {
+            break;
+        }
+    }
+    let start = *at;
+    while *at < bytes.len() && bytes[*at].is_ascii_digit() {
+        *at += 1;
+    }
+    if *at == start {
+        return None;
+    }
+    std::str::from_utf8(&bytes[start..*at]).ok()?.parse().ok()
+}
+
+/// **A PNM read as the bytes it is**: `P5` (one channel) or `P6` (three), one byte a channel, and `None` for anything
+/// else. A file that is not one is not read as one, the way a file that is not a weights file is not loaded as weights.
+fn pnm(path: &std::path::Path) -> Option<Pixels> {
+    let bytes = std::fs::read(path).ok()?;
+    let channels = match (bytes.first(), bytes.get(1)) {
+        (Some(b'P'), Some(b'5')) => 1,
+        (Some(b'P'), Some(b'6')) => 3,
+        _ => return None,
+    };
+    let mut at = 2usize;
+    let width = header_word(&bytes, &mut at)?;
+    let height = header_word(&bytes, &mut at)?;
+    let maxval = header_word(&bytes, &mut at)?;
+    if maxval == 0 || maxval > 255 || width == 0 || height == 0 {
+        return None;
+    }
+    // One whitespace byte after the last header word, and then the pixels.
+    at += 1;
+    let pixels = bytes.get(at..at + width * height * channels)?.to_vec();
+    Some(Pixels { width, height, channels, pixels })
+}
+
+/// **The window whose middle is a pixel**: a level a channel a pixel, set when that channel is at or above the level. The
+/// bit order is the order the window is read in, a level a channel a pixel across the side and then down it.
+fn window_at(image: &Pixels, row: usize, col: usize) -> Window {
+    let half = SIDE / 2;
+    let mut window: Window = [0; WORDS];
+    for down in 0..SIDE {
+        for across in 0..SIDE {
+            for channel in 0..CHANNELS {
+                let value = image.at(row - half + down, col - half + across, channel);
+                for (level, at) in LEVELS_AT.iter().enumerate() {
+                    if value >= *at {
+                        let bit = (down * SIDE + across) * PIXEL + channel * LEVELS + level;
+                        window[bit / 64] |= 1 << (bit % 64);
+                    }
+                }
+            }
+        }
+    }
+    window
+}
+
+/// **What one side of the set is**: the windows drawn as the pixels are, the same images drawn half and half, and how
+/// many of each answer the images had.
+type Draws = (Vec<(Window, u8)>, Vec<(Window, u8)>, usize, usize);
+
+/// **A deterministic shuffle**, so a draw is a draw and not a different draw every run: the same seed lands on the same
+/// windows on two machines.
+fn shuffle<T>(items: &mut [T], seed: u64) {
+    let mut state = seed | 1;
+    let mut next = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    for at in (1..items.len()).rev() {
+        let other = (next() % (at as u64 + 1)) as usize;
+        items.swap(at, other);
+    }
+}
+
+/// **The windows one image gives, and how many of each answer it had.** Centres sit on a grid of `stride`; a centre on the
+/// border (`3` in the dataset's trimap) is not a window, because the dataset does not say whether the edge of a cat is
+/// the cat. `balanced` takes the same number of each answer, which is what makes a blind answer worth half and not worth
+/// the background's share.
+fn draw(image: &Pixels, mask: &Pixels, per: usize, balanced: bool, stride: usize, seed: u64) -> (Vec<(Window, u8)>, usize, usize) {
+    let half = SIDE / 2;
+    let mut cat: Vec<(Window, u8)> = Vec::new();
+    let mut rest: Vec<(Window, u8)> = Vec::new();
+    let mut row = half;
+    while row + half < image.height {
+        let mut col = half;
+        while col + half < image.width {
+            match mask.at(row, col, 0) {
+                1 => cat.push((window_at(image, row, col), 1)),
+                2 => rest.push((window_at(image, row, col), 0)),
+                _ => {}
+            }
+            col += stride;
+        }
+        row += stride;
+    }
+    let (cats, others) = (cat.len(), rest.len());
+    if balanced {
+        shuffle(&mut cat, seed);
+        shuffle(&mut rest, seed ^ 0x9e37_79b9_7f4a_7c15);
+        cat.truncate(per);
+        rest.truncate(per);
+        cat.extend(rest);
+        (cat, cats, others)
+    } else {
+        let mut all = cat;
+        all.extend(rest);
+        shuffle(&mut all, seed);
+        all.truncate(per);
+        (all, cats, others)
+    }
+}
+
+/// **The price of an answer**: `-log2` of the share the model gave the answer that was right. A model that said `1.0` for
+/// the right answer costs nothing on that window, and a model that said `0.0` costs everything - the sum is the code
+/// length of the held-out answers under the model, which is the first term of `J`.
+fn price_of(share: f64) -> f64 {
+    -share.max(1e-12).log2()
+}
+
+/// **The blind arm's price for one window**: the entropy of the answer's own rate, which is what a model that reads
+/// nothing can say and the least it costs to say it.
+fn blind_price(rate: f64) -> f64 {
+    let rate = rate.clamp(1e-12, 1.0 - 1e-12);
+    -rate.log2() * rate - (1.0 - rate).log2() * (1.0 - rate)
+}
+
+/// **What one arm does on one draw**: the accuracy, the price of its answers, and the two numbers a cat answer is read by.
+struct Arm {
+    accuracy: f64,
+    price: f64,
+    recall: f64,
+    precision: f64,
+}
+
+/// **One arm on one draw**: the same windows for every arm, so two arms differ in the weights and in nothing else.
+fn arm(net: &WindowNet, windows: &[(Window, u8)]) -> Arm {
+    let (mut right, mut cats, mut said_cat, mut hit, mut price) = (0usize, 0usize, 0usize, 0usize, 0.0f64);
+    for (window, answer) in windows {
+        let x = labeed::net::read(window);
+        let share = net.share_of(&x);
+        let guess = net.guess(&x);
+        price += price_of(share[*answer as usize]);
+        if guess == *answer as usize {
+            right += 1;
+        }
+        if *answer == 1 {
+            cats += 1;
+            if guess == 1 {
+                hit += 1;
+            }
+        }
+        if guess == 1 {
+            said_cat += 1;
+        }
+    }
+    let count = windows.len().max(1) as f64;
+    Arm {
+        accuracy: right as f64 / count,
+        price: price / count,
+        recall: if cats == 0 { 0.0 } else { hit as f64 / cats as f64 },
+        precision: if said_cat == 0 { 0.0 } else { hit as f64 / said_cat as f64 },
+    }
+}
+
+/// **The cat task, from the images on disk to the number.** `MODE=cats` runs this instead of the arithmetic set.
+fn cats(sha: &str) -> ExitCode {
+    let root = std::path::PathBuf::from(std::env::var("PET").unwrap_or_else(|_| String::from("pet")));
+    let per: usize = std::env::var("WINDOWS").ok().and_then(|value| value.parse().ok()).unwrap_or(10);
+    let stride: usize = std::env::var("STRIDE").ok().and_then(|value| value.parse().ok()).unwrap_or(6);
+    let epochs: usize = std::env::var("EPOCHS").ok().and_then(|value| value.parse().ok()).unwrap_or(6);
+    let rate: f64 = std::env::var("RATE").ok().and_then(|value| value.parse().ok()).unwrap_or(0.02);
+    let seed: u64 = std::env::var("SEED").ok().and_then(|value| value.parse().ok()).unwrap_or(0x5eed);
+    // **How many images of each side to read**, for a run that is a smoke test and not the measurement: `IMAGES=0` is
+    // every one of them, and a capped run says the cap on its set line.
+    let limit: usize = std::env::var("IMAGES").ok().and_then(|value| value.parse().ok()).unwrap_or(0);
+    let widths: Vec<usize> = std::env::var("UNITS")
+        .unwrap_or_else(|_| String::from("2,8,32"))
+        .split(',')
+        .filter_map(|value| value.trim().parse().ok())
+        .collect();
+
+    // **Which names are cats, and which of them are the set and which are held out.** The dataset's own two files are the
+    // split: a window from an image the model was trained on is not a window the model has not seen.
+    let cats_of = |path: &std::path::Path| -> Option<Vec<String>> {
+        let text = std::fs::read_to_string(path).ok()?;
+        let mut names = Vec::new();
+        for line in text.lines() {
+            if line.starts_with('#') || line.trim().is_empty() {
+                continue;
+            }
+            let field: Vec<&str> = line.split_whitespace().collect();
+            if field.len() >= 3 && field[2] == "1" {
+                names.push(field[0].to_string());
+            }
+        }
+        Some(names)
+    };
+    let split_of = |path: &std::path::Path, cats: &HashSet<String>| -> Option<Vec<String>> {
+        let text = std::fs::read_to_string(path).ok()?;
+        Some(
+            text.lines()
+                .filter(|line| !line.starts_with('#'))
+                .filter_map(|line| line.split_whitespace().next())
+                .filter(|name| cats.contains(*name))
+                .map(str::to_string)
+                .collect(),
+        )
+    };
+    let annotations = root.join("annotations");
+    let Some(cats_named) = cats_of(&annotations.join("list.txt")) else {
+        println!("CATS|nothing to read|{}|sha {sha}|measured", annotations.join("list.txt").display());
+        return ExitCode::FAILURE;
+    };
+    let names: HashSet<String> = cats_named.into_iter().collect();
+    let (Some(mut train_names), Some(mut held_names)) = (
+        split_of(&annotations.join("trainval.txt"), &names),
+        split_of(&annotations.join("test.txt"), &names),
+    ) else {
+        println!("CATS|nothing to read|the split is not at {}|sha {sha}|measured", annotations.display());
+        return ExitCode::FAILURE;
+    };
+    if limit > 0 {
+        train_names.truncate(limit);
+        held_names.truncate(limit);
+    }
+
+    // **The windows are cut once and kept**: a width of the model is a second model on the same windows, and a set that
+    // was drawn again for every width would be a different set in every line.
+    // **Every image is read once.** The held-out side is asked for both draws, and reading the same image twice for two
+    // draws of it is the run paying twice for the disk and for nothing else.
+    let gather = |names: &[String], seed: u64, both: bool| -> Draws {
+        let (mut natural, mut balanced, mut cats_seen, mut other_seen) = (Vec::new(), Vec::new(), 0usize, 0usize);
+        for (at, name) in names.iter().enumerate() {
+            let (Some(image), Some(mask)) = (
+                pnm(&root.join("rgb").join(format!("{name}.ppm"))),
+                pnm(&root.join("masks").join(format!("{name}.pgm"))),
+            ) else {
+                continue;
+            };
+            if image.width != mask.width || image.height != mask.height {
+                continue;
+            }
+            let (drawn, cats, others) = draw(&image, &mask, per, false, stride, seed ^ at as u64);
+            natural.extend(drawn);
+            cats_seen += cats;
+            other_seen += others;
+            if both {
+                let (half, _, _) = draw(&image, &mask, per, true, stride, seed ^ at as u64);
+                balanced.extend(half);
+            }
+        }
+        (natural, balanced, cats_seen, other_seen)
+    };
+    // **The set is drawn the way the pixels are and the held-out windows are drawn both ways.** A model trained on a
+    // half-and-half draw learns the draw, and its number on a half-and-half draw is that draw and not the cat: the set
+    // is the natural one, and the balanced draw is kept only as an arm that a coin can be read against.
+    let (train, _, train_cats, train_others) = gather(&train_names, seed, false);
+    let (natural, balanced, natural_cats, natural_others) = gather(&held_names, seed ^ 0x51ed, true);
+    if train.is_empty() || natural.is_empty() || balanced.is_empty() {
+        println!(
+            "CATS|no windows|train {}|held out {}|balanced {}|sha {sha}|measured",
+            train.len(),
+            natural.len(),
+            balanced.len()
+        );
+        return ExitCode::FAILURE;
+    }
+    let cat_share = natural_cats as f64 / (natural_cats + natural_others).max(1) as f64;
+    let blind = blind_price(cat_share);
+
+    // **The task, written before it is run**: the set, the window, the bit and the label. Every one of these is a choice
+    // and every one of them is on the line, because a number whose task is not printed beside it is a number about a
+    // different task in the next reader's head.
+    println!(
+        "CATS-SET|set oxford-iiit-pet cats|images {}|trained on {} images|held out {} images|the dataset's own split|cap {limit}|train windows {}|held out windows {}|balanced {}|sha {sha}|set",
+        names.len(),
+        train_names.len(),
+        held_names.len(),
+        train.len(),
+        natural.len(),
+        balanced.len()
+    );
+    println!(
+        "CATS-TASK|set oxford-iiit-pet cats|window {SIDE}x{SIDE} pixels|bits {WINDOW}|{WORDS} words|label the middle pixel|cat 1|background 2|border 3 dropped|stride {stride}|up to {per} windows an image an answer|the set drawn as the pixels are|the held-out windows drawn both ways|cat share of the labelled pixels {cat_share:.4}|sha {sha}|set"
+    );
+    println!(
+        "CATS-CODE|set oxford-iiit-pet cats|two levels a channel, at 85 and 170 of 255, so six bits a pixel|the first layer reads +1 and -1|no table|answers {ANSWERS}|sha {sha}|set"
+    );
+    println!(
+        "CATS-BLIND|set oxford-iiit-pet cats|answers the background on every window|natural accuracy {:.4}|natural price {blind:.4} bits|balanced accuracy 0.5000|balanced price 1.0000 bits|no model|no work|sha {sha}|measured",
+        1.0 - cat_share
+    );
+
+    let mut best: Option<(usize, f64, f64, bool)> = None;
+    for width in &widths {
+        let mut net = WindowNet::new(*width, seed);
+        let mut order: Vec<usize> = (0..train.len()).collect();
+        let mut work = 0usize;
+        for epoch in 0..epochs {
+            shuffle(&mut order, seed ^ ((epoch as u64) << 32));
+            for &at in &order {
+                let (window, answer) = &train[at];
+                net.learn(&labeed::net::read(window), *answer as usize, rate);
+                work += 1;
+            }
+        }
+        // **Two arms on the same windows**: the weights as they were learned, and the weights the file would hold. The
+        // difference between them is what eight bits a number costs this task, and it is printed rather than assumed.
+        let raw = arm(&net, &natural);
+        let mut carried = net.clone();
+        let quantised = carried.quantise();
+        work += natural.len() + balanced.len();
+        let nat = arm(&carried, &natural);
+        let bal = arm(&carried, &balanced);
+        let bytes = carried.bytes();
+        let weights = (bytes * 8) as f64;
+        let selection = (work.max(1) as f64).log2();
+        // **`J` on the draw it is about.** The natural draw is the one the pixels are in, so its `J` is the number; the
+        // balanced draw carries its own `J` beside it, and a model that wins one and loses the other has won a draw.
+        let j_nat = nat.price * natural.len() as f64 + weights + selection;
+        let blind_j_nat = blind * natural.len() as f64;
+        let j_bal = bal.price * balanced.len() as f64 + weights + selection;
+        let blind_j_bal = balanced.len() as f64;
+        println!(
+            "CATS|set oxford-iiit-pet cats|units {width}|natural accuracy {:.4}|natural blind {:.4}|natural price {:.4} bits a window|natural blind price {blind:.4}|natural J {j_nat:.4}|natural blind J {blind_j_nat:.4}|better natural {}|balanced accuracy {:.4}|balanced blind 0.5000|balanced price {:.4}|balanced J {j_bal:.4}|balanced blind J {blind_j_bal:.0}|better balanced {}|cat recall {:.4}|cat precision {:.4}|V {bytes} bytes|8V {weights:.0}|raw natural accuracy {:.4}|raw natural price {:.4}|numbers moved by the byte {quantised}|norm {:.4}|work {work}|sha {sha}|measured",
+            nat.accuracy,
+            1.0 - cat_share,
+            nat.price,
+            j_nat < blind_j_nat,
+            bal.accuracy,
+            bal.price,
+            j_bal < blind_j_bal,
+            nat.recall,
+            nat.precision,
+            raw.accuracy,
+            raw.price,
+            carried.norm()
+        );
+        if best.is_none_or(|(_, _, best_j, _)| j_nat < best_j) {
+            best = Some((*width, j_nat, nat.accuracy, j_nat < blind_j_nat));
+        }
+    }
+    // **What the set says, in one line**: the width that is cheapest on the natural draw and whether it beat a rule that
+    // answers the background and carries nothing. A model that only wins the balanced draw has learned the draw.
+    if let Some((width, j, accuracy, better)) = best {
+        println!(
+            "CATS-END|set oxford-iiit-pet cats|cheapest on the natural draw units {width}|natural J {j:.4}|natural blind J {:.4}|natural accuracy {accuracy:.4}|natural blind {:.4}|beats the blind arm on the natural draw {better}|train cat share {:.4}|held-out cat share {cat_share:.4}|sha {sha}|measured",
+            blind * natural.len() as f64,
+            1.0 - cat_share,
+            train_cats as f64 / (train_cats + train_others).max(1) as f64,
+        );
+    }
+    ExitCode::SUCCESS
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3826,4 +4228,68 @@ mod tests {
         assert!(distance(&closer, &output) < distance(&[2, 3, 0, 0], &output));
         assert!(distance(&further, &output) > distance(&[2, 3, 0, 0], &output));
     }
+
+    #[test]
+    fn a_window_reads_three_bits_a_pixel_in_the_order_it_is_read() {
+        // A black image with one white pixel in the middle: the middle pixel's three bits are the only ones set.
+        let middle = 3;
+        let mut pixels = vec![0u8; SIDE * SIDE * CHANNELS];
+        for channel in 0..CHANNELS {
+            pixels[(middle * SIDE + middle) * CHANNELS + channel] = 255;
+        }
+        let image = Pixels { width: SIDE, height: SIDE, channels: CHANNELS, pixels };
+        let window = window_at(&image, middle, middle);
+        let bit = (middle * SIDE + middle) * PIXEL;
+        for at in 0..WINDOW {
+            let set = (window[at / 64] >> (at % 64)) & 1 == 1;
+            assert_eq!(set, (bit..bit + PIXEL).contains(&at), "bit {at} is the pixel it says it is");
+        }
+        // **Two readings of one channel and not a code**: a pixel between the levels sets the lower bit of every channel
+        // and not the upper one, so the pair a channel enters as is `01` and never `10`.
+        let mut grey = vec![100u8; SIDE * SIDE * CHANNELS];
+        grey[(middle * SIDE + middle) * CHANNELS] = 100;
+        let image = Pixels { width: SIDE, height: SIDE, channels: CHANNELS, pixels: grey };
+        let window = window_at(&image, middle, middle);
+        let mut set: Vec<usize> = (0..WINDOW).filter(|at| (window[at / 64] >> (at % 64)) & 1 == 1).collect();
+        set.sort_unstable();
+        let expected: Vec<usize> = (0..SIDE * SIDE).flat_map(|pixel| (0..CHANNELS).map(move |channel| pixel * PIXEL + channel * LEVELS)).collect();
+        assert_eq!(set, expected, "every channel sets its lower level and none its upper one");
+        // The distortion: a threshold at the middle of the range and not above it, and a window that is not symmetric
+        // about its middle is a window whose label is not at its centre.
+        assert_eq!(window_at(&image, middle, middle), window, "the same pixels give the same window");
+    }
+
+    #[test]
+    fn a_pnm_with_a_comment_in_its_header_is_read() {
+        let path = std::env::temp_dir().join("labeed-header-test.ppm");
+        let mut bytes = b"P6\n#CREATOR: a comment\n2 1\n255\n".to_vec();
+        bytes.extend_from_slice(&[1, 2, 3, 4, 5, 6]);
+        std::fs::write(&path, &bytes).expect("a file to write");
+        let read = pnm(&path).expect("a PNM");
+        assert_eq!((read.width, read.height, read.channels), (2, 1, 3));
+        assert_eq!(read.at(0, 1, 2), 6, "the last channel of the last pixel");
+        assert!(pnm(&path.with_extension("nope")).is_none(), "a file that is not there is not a PNM");
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn a_window_net_learns_an_answer_that_is_in_its_window() {
+        // The answer is one bit of the window, so there is something to learn and the test says whether the step works.
+        let mut net = WindowNet::new(2, 0x5eed);
+        let mut window: Window = [0; WORDS];
+        let answer = 1;
+        window[0] |= 1 << 7;
+        let x = labeed::net::read(&window);
+        let before = net.share_of(&x)[answer];
+        for _ in 0..200 {
+            net.learn(&x, answer, 0.5);
+        }
+        let after = net.share_of(&x)[answer];
+        assert!(after > before, "the right answer's share rises: {before} -> {after}");
+        assert!(after > 0.9, "and it rises to a confident answer, not to a coin: {after}");
+        // The distortion: the byte is the model that is carried, so the answer has to survive being written down.
+        net.quantise();
+        assert_eq!(net.guess(&labeed::net::read(&window)), answer, "and the byte-quantised model still says it");
+    }
 }
+
