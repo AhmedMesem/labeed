@@ -67,7 +67,7 @@ fact about `N` and not a step in this law.
 
 ## One example, from a real run
 
-The reference run: `N = 1,175,999`, `k = 6,780`, `V = 54,240` bytes, `H = 2.7938`, `J = 3,719,375.0` bits.
+The reference run: `N = 1,175,999`, `k = 6,780`, `V = 54,240` bytes, `H = 2.793756627` bits a position, `J = 3,719,375.0` bits, and `J = N·H + 8·V` = `3,285,455 + 433,920`. `H` is written to nine places because the four the binary prints put `N·H` `51` bits above `J`: `2.793756627` is `3,285,455 / 1,175,999`, the run's own `J` minus the store over its positions, so a reader can multiply the line out by hand.
 
 - the store is `8·54,240` = **433,920 bits**, which is `433,920/1,175,999` = **0.3689 bits a position**;
 - its share of `J` is **11.7 per cent**. The capacity estimate the run prints beside it, `J bic`, charges

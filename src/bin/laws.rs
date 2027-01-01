@@ -647,7 +647,11 @@ fn check_prose_sums(lines: &[&str]) -> (usize, Vec<(usize, f64, String)>) {
         }
         checked += 1;
         let tolerance = (total.abs() * 0.0005).max(0.0012);
-        if !subset_sums_to(&others, total, tolerance) {
+        // **The product relation gets one bit, not five per cent.** `total * 0.0005` is `1,859.7` bits at
+        // `J = 3,719,375`, which would have accepted the error this relation exists to catch: the four-digit `H` puts
+        // `N·H` `51` bits out, a wrong sixth digit puts it `8.7` out, and a `V` wrong by `232` bytes is `1,856`. The
+        // printed relation is exact to the digits written, so a bit of slack is the whole budget.
+        if !subset_sums_to(&others, total, tolerance) && !product_relation_holds(&others, total, 1.0) {
             flags.push((i + 1, total, line.trim().chars().take(120).collect()));
         }
     }
@@ -674,6 +678,49 @@ fn find_j_assignment(line: &str) -> Option<usize> {
         }
     }
     None
+}
+
+/// **A product plus a scaled term, which is the shape the model's own price has.** `J = N·H + 8·V` is not a sum of the
+/// numbers a line states: `H` is bits a position and `V` is bytes, so the line carries a product and a scale of eight.
+/// A subset sum cannot see either, and the reference run's line was flagged for it - `N = 1,175,999`, `k = 6,780`,
+/// `V = 54,240` bytes, `H = 2.7938`, `J = 3,719,375.0` bits - while the arithmetic was exact: `N·H = 3,285,455` and
+/// `8·V = 433,920`. `H` is `2.793756627`; the four printed digits put the product `51` bits out, which is why the line
+/// prints nine of them. This accepts `J = a·b` and `J = a·b + 8·c` over the numbers the line states, and it does it at
+/// one bit of tolerance rather than the subset rule's five per cent: a loose tolerance here accepts the very errors the
+/// relation is meant to catch.
+fn product_relation_holds(nums: &[f64], total: f64, tol: f64) -> bool {
+    // **A term of this relation is a total in bits, and a total here is thousands of them.** Without that, one bit of
+    // slack on a `J` of `2.53` accepts `0.106·0.1382 + 8·0.3307 = 2.66`, which is three quantities that are not totals
+    // at all adding up to a `J` they have nothing to do with. The reference run's two terms are `3,285,455` and
+    // `433,920`, and a product under a thousand is not the shape this is written for.
+    const A_TOTAL: f64 = 1000.0;
+    for (i, a) in nums.iter().enumerate() {
+        for (j, b) in nums.iter().enumerate() {
+            if i == j {
+                continue;
+            }
+            let product = *a * *b;
+            if product < A_TOTAL {
+                continue;
+            }
+            if (product - total).abs() <= tol {
+                return true;
+            }
+            for (k, c) in nums.iter().enumerate() {
+                if k == i || k == j {
+                    continue;
+                }
+                let store = 8.0 * *c;
+                if store < A_TOTAL {
+                    continue;
+                }
+                if (product + store - total).abs() <= tol {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 fn all_numbers(c: &[char]) -> Vec<f64> {
@@ -978,6 +1025,39 @@ mod tests {
         let (checked, flags) = check_prose_sums(&lines);
         assert_eq!(checked, 1);
         assert!(flags.is_empty(), "{flags:?}");
+    }
+
+    #[test]
+    fn a_prose_line_that_is_a_product_plus_the_store_passes() {
+        // `specs/state-law.md`'s reference run, which the subset rule refused: J = N·H + 8·V.
+        let lines = vec!["The reference run: `N = 1,175,999`, `k = 6,780`, `V = 54,240` bytes, `H = 2.793756627`, `J = 3,719,375.0` bits."];
+        let (checked, flags) = check_prose_sums(&lines);
+        assert_eq!(checked, 1);
+        assert!(flags.is_empty(), "{flags:?}");
+    }
+
+    /// **The errors the relation exists for are the first thing tried on it.** The four printed digits of `H` put
+    /// `N·H` `51` bits out, a sixth digit wrong in the last place puts it `8.7` out, and both have to fail: a check that
+    /// accepts the number it was written for is a check that reads as one.
+    #[test]
+    fn a_prose_line_whose_product_is_out_by_a_rounding_or_a_digit_fails() {
+        for h in ["2.7938", "2.793764"] {
+            let line = format!("The reference run: `N = 1,175,999`, `k = 6,780`, `V = 54,240` bytes, `H = {h}`, `J = 3,719,375.0` bits.");
+            let lines = vec![line.as_str()];
+            let (checked, flags) = check_prose_sums(&lines);
+            assert_eq!(checked, 1);
+            assert_eq!(flags.len(), 1, "H = {h} was accepted");
+            assert_eq!(flags[0].0, 1);
+        }
+    }
+
+    #[test]
+    fn a_prose_line_that_is_a_product_plus_the_store_with_the_wrong_j_fails() {
+        let lines = vec!["The reference run: `N = 1,175,999`, `k = 6,780`, `V = 54,240` bytes, `H = 2.793756627`, `J = 3,800,000.0` bits."];
+        let (checked, flags) = check_prose_sums(&lines);
+        assert_eq!(checked, 1);
+        assert_eq!(flags.len(), 1);
+        assert_eq!(flags[0].0, 1);
     }
 
     #[test]

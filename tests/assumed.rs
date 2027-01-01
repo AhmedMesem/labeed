@@ -14,7 +14,7 @@ use std::path::Path;
 /// picked has nothing to measure, and a `const ASSUMED` that nothing reads is a list the compiler warns about; so the
 /// label is written here, once, with the file and the name. A constant added anywhere in the tree and named neither in
 /// its file's lists nor here fails the test below.
-const REGISTRY: [&str; 45] = [
+const REGISTRY: [&str; 46] = [
     "src/bin/commits/main.rs::LABELS",
     // The build's own identity: the commit, the time and the dirty flag that `build.rs` bakes in. A format, and not a
     // number a run picked.
@@ -36,6 +36,11 @@ const REGISTRY: [&str; 45] = [
     "src/lib.rs::K",
     // Fixtures: the text a parser test reads, not a quantity any run reads.
     "src/bin/commits/main.rs::FULL",
+    // **A threshold that says what a total is.** The product relation `J = a·b + 8·c` is about quantities in the
+    // thousands of bits, and `A_TOTAL` is the line under which a term is a fraction of a quantity and not one. It is
+    // chosen, not measured: one bit of tolerance on a `J` of `2.53` otherwise accepts three small numbers adding up to a
+    // `J` they have nothing to do with, and the test that would pick it is that false positive.
+    "src/bin/laws.rs::A_TOTAL",
     "src/bin/laws.rs::BROKEN",
     "src/bin/laws.rs::BARE",
     "src/bin/laws.rs::COLUMNS",
