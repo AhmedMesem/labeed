@@ -18,6 +18,13 @@ pub const STEPS: usize = 6;
 /// problems it answers is a model that loses on `J` however well it answers them.
 pub const HIDDEN: usize = 2;
 
+/// **How many bits a weight costs.** Eight: one byte each, which is what the model is paid for, and not the eight bytes a
+/// float would cost. The file holds one byte per weight and the run reads exactly what it wrote.
+pub const BITS: usize = 8;
+
+/// The finest step a byte can hold: a weight is written as a whole number of these, between -2 and 2.
+pub const GRAIN: f64 = 64.0;
+
 /// What the network reads: the four numbers and the step.
 pub const IN: usize = VARS + 1;
 
@@ -213,9 +220,48 @@ impl Net {
 /// The first four bytes of a weights file, so a file that is not one is refused instead of read as numbers.
 const MAGIC: &[u8; 4] = b"LBDW";
 
+/// **One weight as the byte it costs**: a whole number of `GRAIN` steps, so what is written is what is carried.
+fn as_byte(value: f64) -> u8 {
+    (value.clamp(-127.0 / GRAIN, 127.0 / GRAIN) * GRAIN).round() as i8 as u8
+}
+
+/// A weight read back from its byte.
+fn from_byte(byte: u8) -> f64 {
+    (byte as i8) as f64 / GRAIN
+}
+
 impl Net {
-    /// **Writing the weights down.** One file, and it is the whole memory: four counts, then every weight and bias as
-    /// eight bytes. There is no other store, and a run that does not write this one has learned nothing that lasts.
+    /// Every weight and every bias, in one order: the first layer, its bias, the second layer, its bias.
+    fn each(&self) -> Vec<f64> {
+        let mut all = Vec::with_capacity(self.params());
+        for row in &self.w1 {
+            all.extend(row.iter().cloned());
+        }
+        all.extend(self.b1.iter().cloned());
+        for row in &self.w2 {
+            all.extend(row.iter().cloned());
+        }
+        all.extend(self.b2.iter().cloned());
+        all
+    }
+
+    /// **How many numbers the model holds.** Each one costs `BITS` bits, and the model is not free.
+    pub fn params(&self) -> usize {
+        self.w1.len() * IN + self.b1.len() + self.w2.len() * HIDDEN + self.b2.len()
+    }
+
+    /// **What the weights cost to carry**, in bits: every weight and every bias at `BITS` bits each.
+    pub fn bits(&self) -> usize {
+        self.params() * BITS
+    }
+
+    /// What the file that holds them weighs, in bytes: the bits rounded up to the byte.
+    pub fn bytes(&self) -> usize {
+        self.bits().div_ceil(8)
+    }
+
+    /// **Writing the weights down.** One file, and it is the whole memory: four counts, then every weight and bias as the
+    /// bits it costs. There is no other store, and a run that does not write this one has learned nothing that lasts.
     pub fn save(&self, path: &std::path::Path) -> std::io::Result<usize> {
         use std::io::Write;
         let mut file = std::fs::File::create(path)?;
@@ -223,23 +269,9 @@ impl Net {
         for count in [self.w1.len(), IN, self.b1.len(), self.w2.len(), HIDDEN, self.b2.len()] {
             file.write_all(&(count as u64).to_le_bytes())?;
         }
-        for row in &self.w1 {
-            for value in row {
-                file.write_all(&value.to_le_bytes())?;
-            }
-        }
-        for value in &self.b1 {
-            file.write_all(&value.to_le_bytes())?;
-        }
-        for row in &self.w2 {
-            for value in row {
-                file.write_all(&value.to_le_bytes())?;
-            }
-        }
-        for value in &self.b2 {
-            file.write_all(&value.to_le_bytes())?;
-        }
-        Ok(self.size())
+        let packed: Vec<u8> = self.each().iter().map(|value| as_byte(*value)).collect();
+        file.write_all(&packed)?;
+        Ok(self.bytes())
     }
 
     /// **Reading the weights back**, or `None` when there is nothing to read: a file that is missing, short, or not a
@@ -261,55 +293,53 @@ impl Net {
         if (rows1, cols1, rowsb, rows2, cols2, rowsb2) != (HIDDEN, IN, HIDDEN, OUT, HIDDEN, OUT) {
             return None;
         }
-        let mut next = || -> Option<f64> {
-            let end = at.checked_add(8)?;
-            let slice = bytes.get(at..end)?;
-            at = end;
-            Some(f64::from_le_bytes(slice.try_into().ok()?))
-        };
+        let total = rows1 * cols1 + rowsb + rows2 * cols2 + rowsb2;
+        let packed = bytes.get(at..at.checked_add(total * BITS / 8)?)?;
+        let values: Vec<f64> = packed.iter().map(|byte| from_byte(*byte)).collect();
+        let mut next = values.into_iter();
         let mut w1 = Vec::with_capacity(HIDDEN);
         for _ in 0..HIDDEN {
             let mut row = [0.0; IN];
             for value in row.iter_mut() {
-                *value = next()?;
+                *value = next.next()?;
             }
             w1.push(row);
         }
         let mut b1 = [0.0; HIDDEN];
         for value in b1.iter_mut() {
-            *value = next()?;
+            *value = next.next()?;
         }
         let mut w2 = Vec::with_capacity(OUT);
         for _ in 0..OUT {
             let mut row = [0.0; HIDDEN];
             for value in row.iter_mut() {
-                *value = next()?;
+                *value = next.next()?;
             }
             w2.push(row);
         }
         let mut b2 = [0.0; OUT];
         for value in b2.iter_mut() {
-            *value = next()?;
+            *value = next.next()?;
         }
         Some(Net { w1, b1, w2, b2 })
     }
-
-    /// **What the weights cost to carry**, in bytes: every weight and every bias, at eight bytes each. A model that is
-    /// free to hold everything it has seen wins every comparison, and this is the term that stops it.
-    pub fn size(&self) -> usize {
-        let weights = self.w1.len() * IN + self.b1.len() + self.w2.len() * HIDDEN + self.b2.len();
-        weights * std::mem::size_of::<f64>()
-    }
 }
 
-/// **`J`, the one number the tree is judged on**: the price of the solutions, plus the weights' size in bytes at eight
-/// bits a byte, plus the log of the actions the search tried. The first term is what the answers cost, the second is what
+/// **`J`, the one number the tree is judged on**: the price of the solutions, plus the weights' size in bits, plus the
+/// log of the actions the search tried. The first term is what the answers cost, the second is what
 /// the model costs to carry, and the third is what it cost to find them.
-pub fn judge(steps: usize, vars: usize, bytes: usize, tried: usize) -> (f64, f64, f64, f64) {
+pub fn judge(steps: usize, vars: usize, bits: usize, tried: usize) -> (f64, f64, f64, f64) {
     let price = (steps + vars) as f64;
-    let weights = 8.0 * bytes as f64;
+    let weights = bits as f64;
     let selection = (tried.max(1) as f64).log2();
     (price, weights, selection, price + weights + selection)
+}
+
+/// **The set's `J`**: the answers' prices, the weights once for all of them, and the actions it took to find each. A
+/// model that is charged on every problem it answers is charged for being carried once, and that is the mistake this
+/// number exists to avoid.
+pub fn cumulative(prices: &[f64], selections: &[f64], bits: usize) -> f64 {
+    prices.iter().sum::<f64>() + bits as f64 + selections.iter().sum::<f64>()
 }
 
 /// **Running a chain**: each action adds to a variable or takes away from it, in order.

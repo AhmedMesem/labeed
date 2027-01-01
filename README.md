@@ -24,15 +24,29 @@ tree carries none.
 
 Every change is judged by one number:
 
-    J = H·N + 8·V + log2(M)
+    J = price + 8·V + log2(M)
 
-H is bits a position, N the positions the price was taken over, V the store in bytes, and M the distinct states the search measured: the third term is what it costs to name the state the run picked out of the ones it looked at, and a search that leaves it out is quoting a model nobody had to find. H is the prediction cost, so lower H is more knowledge; the second term is the store at 8 bits a byte, which is the width of the file the model keeps and not a choice.
+`price` is the answer's own cost: the steps of the chain plus the number of variables it touched. `V`
+is the model's size in bytes - one byte for every weight and every bias - and `8·V` is what those
+bytes cost in bits. `M` is the actions the search tried, so `log2(M)` is what it cost to name the one
+it picked out of the ones it looked at.
 
-The units above are the units of the printed line and not of this paragraph: `H` is bits a position, `N` positions, `V` bytes, and `J` bits. The pages that spelled that out line by line left the tree on 1 January, and the numbers they carried left with them - what a run prints is what the run says.
+The model is one model and it is paid for once. A single problem prints `J-PROBLEM`, with the whole
+model on that one problem, because that is what the problem costs if it is the only one. The set
+prints `J-CUMULATIVE`:
 
-A change earns its place only if J falls. A model that lowers H by growing k more than the bits it saves is a loss, and so is one that shrinks k and pays for it in H.
+    J-CUMULATIVE = Σ price + 8·V + Σ log2(M)
 
-Every model is a bet on N. A store of 8·V bits has to save 8·V/N bits a position to pay for itself, so an idea that loses on a 24 KB document can win on a gigabyte one. Quote the break-even N with the number, not the number alone.
+The weights are counted once for all of it, and that is the number a change is judged by: a model
+that is worth carrying earns its size back over the problems it answers.
+
+A change earns its place only if J falls. A model that answers shorter by carrying more weights is a
+loss when the weights are counted, and a model that answers dearer by carrying fewer is a loss when
+the answers are counted.
+
+Every model is a bet on how many problems it will be asked. A store of `8·V` bits has to save `8·V`
+bits of answers to pay for itself, so the number of problems a model is carried across belongs beside
+the number it printed, not left out of it.
 
 ## The one rule a merge keeps
 

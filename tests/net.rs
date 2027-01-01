@@ -3,7 +3,7 @@
 //! Every function that enters a judgement has a test here: reading a state, running a chain, costing it, ranking the
 //! actions, learning, and the flip that moves the weights.
 
-use labeed::net::{Action, DIRS, HIDDEN, IN, Net, OUT, REPEATS, VARS, cost, reaches, run};
+use labeed::net::{Action, DIRS, GRAIN, HIDDEN, IN, Net, OUT, REPEATS, VARS, cost, reaches, run};
 
 fn input() -> [i64; VARS] {
     [2, 3, 0, 0]
@@ -88,10 +88,13 @@ fn the_shape_this_tree_reports_is_one_action_and_it_reaches() {
 fn the_weights_have_a_size_and_it_is_not_free() {
     let net = Net::new(1);
     let params = HIDDEN * IN + HIDDEN + OUT * HIDDEN + OUT;
-    assert_eq!(net.size(), params * 8, "every weight and bias, eight bytes each");
-    assert_ne!(net.size(), 0);
-    // The distortion: the size follows the parameters, so a net with another hidden unit is not the same price.
-    assert_ne!(net.size(), (params + 1) * 8);
+    assert_eq!(net.params(), params, "every weight and bias is one number");
+    assert_eq!(net.bits(), params * labeed::net::BITS, "each one costs its bits and no more");
+    assert_eq!(net.bytes(), (params * labeed::net::BITS).div_ceil(8), "the file is the bits, rounded up to the byte");
+    assert_eq!(net.bits(), params * 8, "a weight costs a byte and not the eight a float would");
+    assert_eq!(net.bytes(), params, "so the file is one byte for every number the model holds");
+    // The distortion: the size follows the parameters, so a net that holds one more number is dearer by one byte.
+    assert_eq!(net.bytes() + 1, (params + 1) * labeed::net::BITS / 8);
 }
 
 #[test]
@@ -107,10 +110,24 @@ fn a_model_that_wins_steps_but_carries_more_weights_loses_on_j() {
     assert!(large_steps < small_steps, "the large model is the cheaper one before the weights are counted");
     assert!(large >= small, "and the dearer one after them");
     let (price, weights, selection, j) = judge(2, 2, 100, 64);
-    assert_eq!(price, 4.0);
-    assert_eq!(weights, 800.0);
+    assert_eq!(price, 4.0, "price is the steps plus the variables");
+    assert_eq!(weights, 100.0, "and 8V is the model's bits, counted once");
     assert!((selection - 6.0).abs() < 1e-12, "log2 of sixty-four");
-    assert!((j - (4.0 + 800.0 + 6.0)).abs() < 1e-12, "J is its three terms added");
+    assert!((j - (4.0 + 100.0 + 6.0)).abs() < 1e-12, "J is its three terms added");
+}
+
+#[test]
+fn the_model_is_paid_for_once_and_not_on_every_problem() {
+    use labeed::net::cumulative;
+    let prices = [2.0, 6.0, 5.0];
+    let selections = [1.0, 2.0, 3.0];
+    let once = cumulative(&prices, &selections, 45);
+    assert!((once - (13.0 + 45.0 + 6.0)).abs() < 1e-12, "the prices, the weights once, the searches");
+    // The distortion: charging the model on every problem is what the number exists to avoid.
+    let each = prices.iter().sum::<f64>() + 45.0 * prices.len() as f64 + selections.iter().sum::<f64>();
+    assert!(each > once, "a model charged per problem is charged for one model");
+    // And a bigger model is dearer by its own bits and no more.
+    assert!((cumulative(&prices, &selections, 90) - once - 45.0).abs() < 1e-12);
 }
 
 #[test]
@@ -122,15 +139,30 @@ fn a_run_that_saved_its_weights_hands_them_to_the_next_run() {
     let action = Action::new(0, true, 3);
     first.learn(&input(), 0, &action, 1.0);
     let saved = first.save(&path).expect("the weights are written");
-    assert_eq!(saved, first.size());
+    assert_eq!(saved, first.bytes(), "the file is the bits the model costs");
     // The second run: it has to start from those weights and not from a fresh draw.
     let second = Net::load(&path).expect("the weights are read back");
-    assert_eq!(second.w2, first.w2, "every weight comes back as it went in");
-    assert_eq!(second.b2, first.b2);
-    assert_ne!(second.w2, Net::new(0x5eed).w2, "and what comes back is not a fresh model");
-    assert!((second.score(&input(), 0, &action) - first.score(&input(), 0, &action)).abs() < 1e-12);
+    for (row, source) in second.w2.iter().zip(first.w2.iter()) {
+        for (value, from) in row.iter().zip(source.iter()) {
+            let written = (from.clamp(-127.0 / GRAIN, 127.0 / GRAIN) * GRAIN).round() / GRAIN;
+            assert_eq!(*value, written, "every weight comes back as the byte it was written as");
+            assert!((value - from).abs() <= 1.0 / GRAIN, "and the byte is within its own step of what went in");
+        }
+    }
+    assert_eq!(second.b2.len(), first.b2.len());
+    // **Written down twice is the same model**: what was read is what a further run would write again.
+    let again = std::env::temp_dir().join("labeed-weights-test-2.bin");
+    second.save(&again).expect("the weights are written again");
+    let third = Net::load(&again).expect("and read again");
+    assert_eq!(third.w2, second.w2);
+    assert_eq!(third.b2, second.b2);
+    // The distortion: a load that quietly returns a fresh model is a different model, so the test is a test.
+    let fresh = Net::new(0x5eed);
+    assert_ne!(second.w2, fresh.w2, "and what comes back is not a fresh model");
+    assert_ne!(second.b2, fresh.b2);
     // The distortion: a file that is not a weights file is a fresh start and not a guess.
     std::fs::write(&path, b"not weights at all").expect("write");
     assert!(Net::load(&path).is_none(), "a file that is not weights is refused");
     let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(&again);
 }
