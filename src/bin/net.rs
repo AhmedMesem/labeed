@@ -4105,7 +4105,7 @@ fn line(sha: &str) -> ExitCode {
     println!("LINE-ORACLE|set {}|the held cells' own rates, which no model can know|price {oracle:.4} bits a cell|sha {sha}|measured", path.display());
     println!("LINE-BIGRAM|set {}|a first-order Markov over the same cells, counted on the taught and priced on the held|price {gram:.4} bits a cell|sha {sha}|measured", path.display());
     println!(
-        "LINE|set {}|seed {seed}|units {units}|window {side} cells on one axis|taught price {taught_price:.4} bits a cell (in-sample, not a result)|taught bits right {taught_right:.4} (in-sample)|held price {held_price:.4} bits a cell|held bits right {held_right:.4}|blind {blind:.4}|bigram {gram:.4}|better than blind on the held {:.4}|better than the bigram {:.4}|V {bytes_of_model} bytes|work {work}|seconds {taken:.1}|sha {sha}|measured",
+        "LINE|set {}|seed {seed}|units {units}|window {side} cells on one axis|rate {rate}|taught price {taught_price:.4} bits a cell (in-sample, not a result)|taught bits right {taught_right:.4} (in-sample)|held price {held_price:.4} bits a cell|held bits right {held_right:.4}|blind {blind:.4}|bigram {gram:.4}|better than blind on the held {:.4}|better than the bigram {:.4}|V {bytes_of_model} bytes|work {work}|seconds {taken:.1}|sha {sha}|measured",
         path.display(),
         blind - held_price,
         gram - held_price
@@ -4369,7 +4369,7 @@ fn tree(sha: &str) -> ExitCode {
         "TREE-ORACLE|set oak|the rates of the held-out pixels, which no model can know|price {oracle:.4} bits a pixel|bits right {oracle_right:.4}|the distance between the two halves {shift:.4} bits a pixel|the two rates sit {apart:.4} apart|no model|no work|sha {sha}|measured"
     );
     println!(
-        "TREE|set oak|seed {seed}|units {units}|window {side}x{side}|taught price {taught_price:.4} bits a pixel (in-sample, not a result)|taught bits right {taught_right:.4} (in-sample)|held-out price {held_price:.4} bits a pixel|held-out bits right {held_right:.4}|blind {blind:.4}|better than blind on the held-out rows {:.4}|the gap between taught and held out {:.4}|V {bytes} bytes|8V {} bits|{:.4} bits a pixel of model|work {work}|seconds {taken:.1}|sha {sha}|measured",
+        "TREE|set oak|seed {seed}|units {units}|window {side}x{side}|rate {rate}|taught price {taught_price:.4} bits a pixel (in-sample, not a result)|taught bits right {taught_right:.4} (in-sample)|held-out price {held_price:.4} bits a pixel|held-out bits right {held_right:.4}|blind {blind:.4}|better than blind on the held-out rows {:.4}|the gap between taught and held out {:.4}|V {bytes} bytes|8V {} bits|{:.4} bits a pixel of model|work {work}|seconds {taken:.1}|sha {sha}|measured",
         blind - held_price,
         held_price - taught_price,
         bytes * 8,
