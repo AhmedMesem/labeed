@@ -3720,7 +3720,7 @@ fn window_at(image: &Pixels, row: usize, col: usize, side: usize) -> Window {
 
 /// **What one side of the set is**: the windows drawn as the pixels are, the same images drawn half and half, and how
 /// many of each answer the images had.
-type Draws = (Vec<(Window, u8)>, Vec<(Window, u8)>, usize, usize);
+type Draws = (Vec<(Window, u8)>, Vec<(Window, u8)>, usize, usize, Vec<(Window, u8)>);
 
 /// **A deterministic shuffle**, so a draw is a draw and not a different draw every run: the same seed lands on the same
 /// windows on two machines.
@@ -3788,6 +3788,27 @@ fn price_of(share: f64) -> f64 {
 fn blind_price(rate: f64) -> f64 {
     let rate = rate.clamp(1e-12, 1.0 - 1e-12);
     -rate.log2() * rate - (1.0 - rate).log2() * (1.0 - rate)
+}
+
+/// **The mask, scored as a mask**: the cat the model painted, against the cat the trimap says is there. The blind arm
+/// paints no cat at all, so its number is zero by construction and the model's is the whole difference and not a
+/// fraction of a point - which is what makes this the number that can be read on a task where the answer is a region.
+fn intersection(net: &WindowNet, windows: &[(Window, u8)]) -> f64 {
+    let (mut hit, mut said, mut real) = (0usize, 0usize, 0usize);
+    for (window, answer) in windows {
+        let guess = net.guess(window);
+        if guess == 1 {
+            said += 1;
+        }
+        if *answer == 1 {
+            real += 1;
+        }
+        if guess == 1 && *answer == 1 {
+            hit += 1;
+        }
+    }
+    let union = said + real - hit;
+    if union == 0 { 0.0 } else { hit as f64 / union as f64 }
 }
 
 /// **What one arm does on one draw**: the accuracy, the price of its answers, and the two numbers a cat answer is read by.
@@ -3898,8 +3919,9 @@ fn cats(sha: &str) -> ExitCode {
     // was drawn again for every width would be a different set in every line.
     // **Every image is read once.** The held-out side is asked for both draws, and reading the same image twice for two
     // draws of it is the run paying twice for the disk and for nothing else.
-    let gather = |names: &[String], seed: u64, both: bool| -> Draws {
+    let gather = |names: &[String], seed: u64, both: bool, mask_per: usize| -> Draws {
         let (mut natural, mut balanced, mut cats_seen, mut other_seen) = (Vec::new(), Vec::new(), 0usize, 0usize);
+        let mut for_mask: Vec<(Window, u8)> = Vec::new();
         for (at, name) in names.iter().enumerate() {
             let (Some(image), Some(mask)) = (
                 pnm(&root.join("rgb").join(format!("{name}.ppm"))),
@@ -3917,15 +3939,22 @@ fn cats(sha: &str) -> ExitCode {
             if both {
                 let (half, _, _) = draw(&image, &mask, per, true, stride, side, seed ^ at as u64);
                 balanced.extend(half);
+                if mask_per > 0 {
+                    let (sample, _, _) = draw(&image, &mask, mask_per, false, stride, side, seed ^ (at as u64).wrapping_mul(0x2545_f491));
+                    for_mask.extend(sample);
+                }
             }
         }
-        (natural, balanced, cats_seen, other_seen)
+        (natural, balanced, cats_seen, other_seen, for_mask)
     };
     // **The set is drawn the way the pixels are and the held-out windows are drawn both ways.** A model trained on a
     // half-and-half draw learns the draw, and its number on a half-and-half draw is that draw and not the cat: the set
     // is the natural one, and the balanced draw is kept only as an arm that a coin can be read against.
-    let (train, _, train_cats, train_others) = gather(&train_names, seed, false);
-    let (natural, balanced, natural_cats, natural_others) = gather(&held_names, seed ^ 0x51ed, true);
+    // **How many windows of the held-out images are painted into a mask**, which is the other way to score the same
+    // model: not "was this window right" but "did the cat end up where the cat is".
+    let mask_per: usize = std::env::var("MASK").ok().and_then(|value| value.parse().ok()).unwrap_or(100);
+    let (train, _, train_cats, train_others, _) = gather(&train_names, seed, false, 0);
+    let (natural, balanced, natural_cats, natural_others, for_mask) = gather(&held_names, seed ^ 0x51ed, true, mask_per);
     if train.is_empty() || natural.is_empty() || balanced.is_empty() {
         println!(
             "CATS|no windows|train {}|held out {}|balanced {}|sha {sha}|measured",
@@ -4002,7 +4031,7 @@ fn cats(sha: &str) -> ExitCode {
         let j_bal = bal.price * balanced.len() as f64 + weights + selection;
         let blind_j_bal = balanced.len() as f64;
         println!(
-            "CATS|set oxford-iiit-pet cats|units {width}|natural accuracy {:.4}|natural blind {:.4}|natural price {:.4} bits a window|natural blind price {blind:.4}|natural J {j_nat:.4}|natural blind J {blind_j_nat:.4}|better natural {}|balanced accuracy {:.4}|balanced blind 0.5000|balanced price {:.4}|balanced J {j_bal:.4}|balanced blind J {blind_j_bal:.0}|better balanced {}|cat recall {:.4}|cat precision {:.4}|V {bytes} bytes|8V {weights:.0}|raw natural accuracy {:.4}|raw natural price {:.4}|the bytes are paid at {pays_at:.0} windows|numbers moved by the byte {quantised}|norm {:.4}|work {work}|sha {sha}|measured",
+            "CATS|set oxford-iiit-pet cats|units {width}|natural accuracy {:.4}|natural blind {:.4}|natural price {:.4} bits a window|natural blind price {blind:.4}|natural J {j_nat:.4}|natural blind J {blind_j_nat:.4}|better natural {}|balanced accuracy {:.4}|balanced blind 0.5000|balanced price {:.4}|balanced J {j_bal:.4}|balanced blind J {blind_j_bal:.0}|better balanced {}|cat recall {:.4}|cat precision {:.4}|mask IoU {:.4}|blind mask IoU 0.0000|V {bytes} bytes|8V {weights:.0}|raw natural accuracy {:.4}|raw natural price {:.4}|the bytes are paid at {pays_at:.0} windows|numbers moved by the byte {quantised}|norm {:.4}|work {work}|sha {sha}|measured",
             nat.accuracy,
             1.0 - cat_share,
             nat.price,
@@ -4012,6 +4041,7 @@ fn cats(sha: &str) -> ExitCode {
             j_bal < blind_j_bal,
             nat.recall,
             nat.precision,
+            intersection(&carried, &for_mask),
             raw.accuracy,
             raw.price,
             carried.norm()
