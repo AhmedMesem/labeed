@@ -3,23 +3,31 @@
 The commits are the record. Each one says what it changed, what it measured and what it dropped, and a number is only a
 result when the line says what it was measured on.
 
-## The order of the arithmetic is part of the model
+## The order of the arithmetic, measured
 
-A refactor has to keep the order of the floating point additions, not only the algebra. The head adds a term for the
-place a cell sits at, and it used to be one expression - `wpos[0] * row + wpos[1] * col` - which rounds once. Written as
-a loop that adds each axis to the running value it rounds once an axis, and that last bit is not nothing: the first two
-lessons come out equal to about `1e-16`, and by the thousandth window the filter's first weights are apart in the second
-digit. The taught price moved from `3.7245` to `3.8671` bits a pixel - `0.1426` bits, 14% of a bit, out of a rounding
-difference.
-
-So a sum is accumulated in a local and added once, the order is kept, and both tasks are run before and after any change
-to the model:
+The head adds a term for the place a cell sits at, and it used to be written as one expression. This file claimed the
+order of those additions was part of the model: a rounding difference of `1e-16` said to move the taught price from
+`3.7245` to `3.8671` bits a pixel. **That was measured and it is zero.** Two builds of the same tree at `4193d3e`,
+differing only in whether the place term is summed in a local and added once or added to the score an axis at a time,
+give the same taught and held-out prices to four decimals on all three seeds on the tree and on the book:
 
 ```
-tree   held out 3.1665 bits a pixel over three seeds at `RATE=0.01` (3.3469 / 3.0558 / 3.0967, range 0.2911), V 512,
-       against the blind arm's 4.7456; the mix on the test rows +1.4013 / +1.6158 / +1.5942
-cats   mask IoU 0.4627 over three seeds at `RATE=0.02` (0.5418 / 0.4573 / 0.3891, range 0.1527) against the fixed
-       middle square's 0.5960, V 496; the number this line used to carry was the best of the three seeds
+tree    taught 2.2911 / 2.3176 / 2.2875, held out 3.0782 / 3.1417 / 3.0328, both builds
+book    taught 3.2168 / 3.2347 / 3.2123, held out 3.2578 / 3.2959 / 3.2655, both builds
+```
+
+The ranges those would have to beat are `0.1089` and `0.0381`, so the difference is a thousand times smaller than the
+noise and not a rule. The commit said to have fixed the order, `f98a8be`, gives the same number as its parent seed for
+seed, which is what a change that does nothing looks like. A refactor should still keep the order it had, so that two
+runs of the same thing are the same run, but this is not where the model's price is decided.
+
+Both tasks are run before and after any change to the model:
+
+```
+tree   held out 3.0842 bits a pixel over three seeds at the default rate (3.0782 / 3.1417 / 3.0328, range 0.1089), V 512,
+       against the blind arm's 4.7456
+cats   the pyramid path, mask IoU 0.4627 over three seeds at `RATE=0.02` (0.5418 / 0.4573 / 0.3891, range 0.1527)
+       against the fixed middle square's 0.5960, V 496
 line   level with a first-order Markov, not ahead of it: 224 bytes level with 8 kilobytes, see "The opponent's bytes"
 ```
 
@@ -31,8 +39,9 @@ of `0.05`: one seed at one rate was never a reading of the model. That was a met
 
 **A number with no mean over three seeds and no range beside it is history, not a result.** It stays in this file only
 where it is marked as the record of what was measured then, and it never decides anything: the cat task's closing
-number was one seed, `0.5418` against a fixed square's `0.6046`, and the mean over three seeds is `0.4627` against
-`0.5960` - the same verdict with twice the gap. The line's own `0.5298` was one seed too.
+number was one seed, `0.5418` against a fixed square's `0.6046` - the number the old specification carried, not one
+this file ever held - and the mean over three seeds is `0.4627` against
+`0.5960` - the same verdict with 2.7 times the gap. The line's own `0.5298` was one seed too.
 
 Every number is printed with the set it was measured on, and with the seed, the text, the set, the window and the rate
 on the same line: a number that cannot be reproduced is not a number. An in-sample number says `in-sample` on the line itself. Every
@@ -195,11 +204,13 @@ one window (MODE=cats)    0.00125   0.2354 / 0.0018 / 0.0031            0.0801  
 ```
 
 The fixed middle square scores `0.5960` on the pyramid path's images, so the model loses on `mask IoU` at every rate
-and loses most at the smallest: `0.02` is the best of the three for this task, and `0.00125` collapses the one-window
-path to `0.0801`. The cat task learns in four epochs over sixty images, so a small step is a model that has not learned
+and loses most at the smallest. On the pyramid path `0.02` is the best of the three; on the one-window path `0.005` is
+highest at `0.3978` against `0.3948`, a difference inside its own range, so the two are one level there, and `0.00125`
+collapses that path to `0.0801`. The cat task learns in four epochs over sixty images, so a small step is a model that has not learned
 rather than a model that has learned carefully.
 
-Two numbers this file carried for the cat task were one seed each: `0.5418` against `0.6046` on the pyramid path and
-`0.5298` on the one-window path. Both were the best of their three seeds, and the middle square the old line used
+Two numbers the record carried for the cat task were one seed each: `0.5418` on the pyramid path and `0.5298` on the
+one-window path. Both were the best of their three seeds, and the middle square the old specification carried
 (`0.6046`) is not what the code computes now (`0.5905`) after the shape and filter changes, so that comparison cannot be
-reproduced on this tree at all. The verdict stands and the gap was understated.
+reproduced on this tree at all. The verdict stands and the gap was understated: `0.1333` rather than `0.0487`, which
+is 2.7 times.
