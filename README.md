@@ -92,10 +92,10 @@ tree that is here now; it is kept because the record keeps what it printed.
     hard set: GAP-END|298 problems with a floor|197 have a gap|mean gap 1.4329|largest gap 4
               CURVE-PRICE 5.4200 -> 5.1800 lower true  | LEARN|the drop is learning true
 
-**`CURVE-PRICE` there is bits a cell and a cell is a byte's top six bits** (`cells = byte >> 2`, `src/bin/net.rs`), so
-those four figures are `+2` on a byte: `5.2400 -> 5.3200` on the easy set and `7.4200 -> 7.1800` on the hard one. The
-`GAP-END` figures are steps and a count of problems and do not move. The block is a record and its numbers stay as the
-commit printed them; the per-byte column is what the same record says about a byte.
+**`CURVE-PRICE` there is bits a cell, and a cell is a byte's top six bits** (`cells = byte >> 2`, `src/bin/net.rs`).
+The `GAP-END` figures are steps and a count of problems. The block is a record and its numbers stay as the commit printed
+them. What a byte costs is not these plus a constant: the two bits the cell drops are thrown away on the way in and put
+back as `01` on the way out, and `CONTRIBUTING.md` carries that arithmetic.
 
 ## The one rule a merge keeps
 
