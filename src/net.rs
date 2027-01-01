@@ -51,6 +51,13 @@ pub const OUT: usize = DIRS + REPEATS;
 /// signal the lesson is written through down with it. `0` turns it off, and every line prints the ceiling it ran under.
 pub const NORM_CEILING: f64 = 2.0;
 
+/// **The share the ceiling holds, when the ceiling is read off the prior instead of off a norm.** A fixed norm means a
+/// different thing every time the model changes shape: the same learned norm of `2.0` was worth `15.63` moves of
+/// twenty-four on the tree of 1 January and `20.50` on the tree four merges later, because what the scores spread by
+/// changed with the model and not with the number. What does not change is the property the ceiling exists for: no single
+/// move may hold more than half of the prior. `0` turns this form off and leaves `NORM_CEILING` to the fixed one.
+pub const SHARE_CEILING: f64 = 0.5;
+
 /// **What counts as a move the prior still carries.** A move below this share is a move the search will not open before
 /// the ones above it, so the count of moves above it is the count of moves the model is actually choosing between.
 pub const MOVE_FLOOR: f64 = 0.01;
@@ -562,6 +569,41 @@ impl Net {
             *value *= scale;
         }
         scale
+    }
+
+    /// **The ceiling read off the prior instead of off a norm.** The learned part is scaled down until the prior in
+    /// `state` gives no move more than `share`, found by bisection on the scale factor: the largest share falls
+    /// monotonically as the factor falls, and at zero the prior is exactly uniform, so the answer exists for any `share`
+    /// above `1/24`. The factor and the learned norm it landed on are returned, and a model already inside the share is
+    /// left exactly as it was. This is the same projection as `bound` with the ceiling solved for instead of named.
+    pub fn bound_share(&mut self, states: &[([i64; VARS], [i64; VARS])], share: f64) -> (f64, f64) {
+        let worst = |net: &Net| {
+            states
+                .iter()
+                .map(|(state, output)| net.prior(state, output, 0).largest)
+                .fold(0.0f64, f64::max)
+        };
+        if share <= 0.0 || worst(self) <= share {
+            return (1.0, self.learned_norm());
+        }
+        let (mut low, mut high) = (0.0f64, 1.0f64);
+        for _ in 0..24 {
+            let middle = (low + high) / 2.0;
+            if worst(&self.scaled(middle)) <= share {
+                low = middle;
+            } else {
+                high = middle;
+            }
+        }
+        for row in self.w2.iter_mut() {
+            for value in row.iter_mut() {
+                *value *= low;
+            }
+        }
+        for value in self.b2.iter_mut() {
+            *value *= low;
+        }
+        (low, self.learned_norm())
     }
 
     /// **The same model with the learned part at another size**: the second layer and its bias multiplied by `factor`,
