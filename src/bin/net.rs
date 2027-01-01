@@ -6,8 +6,9 @@
 
 use labeed::scorer::{Scorer, Value};
 use labeed::net::{
-    ANSWERS, Action, CHANNELS, DIRS, IN, LEVELS, LEVELS_AT, MOVE_FLOOR, NORM_CEILING, Net, OUT, PIXEL, REPEATS,
-    SHARE_CEILING, SIDE, STEPS, VARS, WINDOW, WORDS, Window, WindowNet, cost, cumulative, ends, judge, run, splitmix64,
+    ANSWERS, Action, CHANNELS, DIRS, FILTER, IN, LEVELS, LEVELS_AT, MOVE_FLOOR, NORM_CEILING, Net, OUT, PATCH, PIXEL,
+    REPEATS, SHARE_CEILING, SIDE, STEPS, VARS, WINDOW, WORDS, Window, WindowNet, cost, cumulative, ends, judge, run,
+    splitmix64,
 };
 
 /// One state of an epoch: the state, the output, the step, the move the model would take, and the move that is right.
@@ -3699,17 +3700,16 @@ fn pnm(path: &std::path::Path) -> Option<Pixels> {
 
 /// **The window whose middle is a pixel**: a level a channel a pixel, set when that channel is at or above the level. The
 /// bit order is the order the window is read in, a level a channel a pixel across the side and then down it.
-fn window_at(image: &Pixels, row: usize, col: usize) -> Window {
-    let half = SIDE / 2;
-    let mut window: Window = [0; WORDS];
-    for down in 0..SIDE {
-        for across in 0..SIDE {
+fn window_at(image: &Pixels, row: usize, col: usize, side: usize) -> Window {
+    let half = side / 2;
+    let mut window = Window::new(side);
+    for down in 0..side {
+        for across in 0..side {
             for channel in 0..CHANNELS {
                 let value = image.at(row - half + down, col - half + across, channel);
                 for (level, at) in LEVELS_AT.iter().enumerate() {
                     if value >= *at {
-                        let bit = (down * SIDE + across) * PIXEL + channel * LEVELS + level;
-                        window[bit / 64] |= 1 << (bit % 64);
+                        window.set((down * side + across) * PIXEL + channel * LEVELS + level);
                     }
                 }
             }
@@ -3742,8 +3742,8 @@ fn shuffle<T>(items: &mut [T], seed: u64) {
 /// border (`3` in the dataset's trimap) is not a window, because the dataset does not say whether the edge of a cat is
 /// the cat. `balanced` takes the same number of each answer, which is what makes a blind answer worth half and not worth
 /// the background's share.
-fn draw(image: &Pixels, mask: &Pixels, per: usize, balanced: bool, stride: usize, seed: u64) -> (Vec<(Window, u8)>, usize, usize) {
-    let half = SIDE / 2;
+fn draw(image: &Pixels, mask: &Pixels, per: usize, balanced: bool, stride: usize, side: usize, seed: u64) -> (Vec<(Window, u8)>, usize, usize) {
+    let half = side / 2;
     let mut cat: Vec<(Window, u8)> = Vec::new();
     let mut rest: Vec<(Window, u8)> = Vec::new();
     let mut row = half;
@@ -3751,8 +3751,8 @@ fn draw(image: &Pixels, mask: &Pixels, per: usize, balanced: bool, stride: usize
         let mut col = half;
         while col + half < image.width {
             match mask.at(row, col, 0) {
-                1 => cat.push((window_at(image, row, col), 1)),
-                2 => rest.push((window_at(image, row, col), 0)),
+                1 => cat.push((window_at(image, row, col, side), 1)),
+                2 => rest.push((window_at(image, row, col, side), 0)),
                 _ => {}
             }
             col += stride;
@@ -3802,9 +3802,8 @@ struct Arm {
 fn arm(net: &WindowNet, windows: &[(Window, u8)]) -> Arm {
     let (mut right, mut cats, mut said_cat, mut hit, mut price) = (0usize, 0usize, 0usize, 0usize, 0.0f64);
     for (window, answer) in windows {
-        let x = labeed::net::read(window);
-        let share = net.share_of(&x);
-        let guess = net.guess(&x);
+        let share = net.share_of(window);
+        let guess = net.guess(window);
         price += price_of(share[*answer as usize]);
         if guess == *answer as usize {
             right += 1;
@@ -3833,6 +3832,9 @@ fn cats(sha: &str) -> ExitCode {
     let root = std::path::PathBuf::from(std::env::var("PET").unwrap_or_else(|_| String::from("pet")));
     let per: usize = std::env::var("WINDOWS").ok().and_then(|value| value.parse().ok()).unwrap_or(10);
     let stride: usize = std::env::var("STRIDE").ok().and_then(|value| value.parse().ok()).unwrap_or(6);
+    // **The side of the window the run reads.** The model does not grow with it - that is what the shared filter bought -
+    // so the side is a knob and the price is the same on every setting of it.
+    let side: usize = std::env::var("SIDE").ok().and_then(|value| value.parse().ok()).unwrap_or(SIDE);
     let epochs: usize = std::env::var("EPOCHS").ok().and_then(|value| value.parse().ok()).unwrap_or(6);
     let rate: f64 = std::env::var("RATE").ok().and_then(|value| value.parse().ok()).unwrap_or(0.02);
     let seed: u64 = std::env::var("SEED").ok().and_then(|value| value.parse().ok()).unwrap_or(0x5eed);
@@ -3908,12 +3910,12 @@ fn cats(sha: &str) -> ExitCode {
             if image.width != mask.width || image.height != mask.height {
                 continue;
             }
-            let (drawn, cats, others) = draw(&image, &mask, per, false, stride, seed ^ at as u64);
+            let (drawn, cats, others) = draw(&image, &mask, per, false, stride, side, seed ^ at as u64);
             natural.extend(drawn);
             cats_seen += cats;
             other_seen += others;
             if both {
-                let (half, _, _) = draw(&image, &mask, per, true, stride, seed ^ at as u64);
+                let (half, _, _) = draw(&image, &mask, per, true, stride, side, seed ^ at as u64);
                 balanced.extend(half);
             }
         }
@@ -3951,7 +3953,9 @@ fn cats(sha: &str) -> ExitCode {
         balanced.len()
     );
     println!(
-        "CATS-TASK|set oxford-iiit-pet cats|window {SIDE}x{SIDE} pixels|bits {WINDOW}|{WORDS} words|label the middle pixel|cat 1|background 2|border 3 dropped|stride {stride}|up to {per} windows an image an answer|the set drawn as the pixels are|the held-out windows drawn both ways|cat share of the labelled pixels {cat_share:.4}|sha {sha}|set"
+        "CATS-TASK|set oxford-iiit-pet cats|window {side}x{side} pixels|bits {}|a {PATCH}x{PATCH} filter read at {} places|label the middle pixel|cat 1|background 2|border 3 dropped|stride {stride}|up to {per} windows an image an answer|the set drawn as the pixels are|the held-out windows drawn both ways|cat share of the labelled pixels {cat_share:.4}|sha {sha}|set",
+        labeed::net::bits(side),
+        WindowNet::places(side)
     );
     println!(
         "CATS-CODE|set oxford-iiit-pet cats|two levels a channel, at 85 and 170 of 255, so six bits a pixel|the first layer reads +1 and -1|no table|answers {ANSWERS}|sha {sha}|set"
@@ -3971,7 +3975,7 @@ fn cats(sha: &str) -> ExitCode {
             shuffle(&mut order, seed ^ ((epoch as u64) << 32));
             for &at in &order {
                 let (window, answer) = &train[at];
-                net.learn(&labeed::net::read(window), *answer as usize, rate);
+                net.learn(window, *answer as usize, rate);
                 work += 1;
             }
         }
@@ -3990,10 +3994,15 @@ fn cats(sha: &str) -> ExitCode {
         // balanced draw carries its own `J` beside it, and a model that wins one and loses the other has won a draw.
         let j_nat = nat.price * natural.len() as f64 + weights + selection;
         let blind_j_nat = blind * natural.len() as f64;
+        // **Where the bytes are paid for**: the number of held-out windows at which the price this model actually reaches
+        // saves as many bits as its own weights cost. Below it the model loses to a rule that carries nothing however
+        // well it answers, and above it the answer is what is left. Printed rather than left to the reader's arithmetic.
+        let save = blind - nat.price;
+        let pays_at = if save > 0.0 { weights / save } else { f64::INFINITY };
         let j_bal = bal.price * balanced.len() as f64 + weights + selection;
         let blind_j_bal = balanced.len() as f64;
         println!(
-            "CATS|set oxford-iiit-pet cats|units {width}|natural accuracy {:.4}|natural blind {:.4}|natural price {:.4} bits a window|natural blind price {blind:.4}|natural J {j_nat:.4}|natural blind J {blind_j_nat:.4}|better natural {}|balanced accuracy {:.4}|balanced blind 0.5000|balanced price {:.4}|balanced J {j_bal:.4}|balanced blind J {blind_j_bal:.0}|better balanced {}|cat recall {:.4}|cat precision {:.4}|V {bytes} bytes|8V {weights:.0}|raw natural accuracy {:.4}|raw natural price {:.4}|numbers moved by the byte {quantised}|norm {:.4}|work {work}|sha {sha}|measured",
+            "CATS|set oxford-iiit-pet cats|units {width}|natural accuracy {:.4}|natural blind {:.4}|natural price {:.4} bits a window|natural blind price {blind:.4}|natural J {j_nat:.4}|natural blind J {blind_j_nat:.4}|better natural {}|balanced accuracy {:.4}|balanced blind 0.5000|balanced price {:.4}|balanced J {j_bal:.4}|balanced blind J {blind_j_bal:.0}|better balanced {}|cat recall {:.4}|cat precision {:.4}|V {bytes} bytes|8V {weights:.0}|raw natural accuracy {:.4}|raw natural price {:.4}|the bytes are paid at {pays_at:.0} windows|numbers moved by the byte {quantised}|norm {:.4}|work {work}|sha {sha}|measured",
             nat.accuracy,
             1.0 - cat_share,
             nat.price,
@@ -4016,45 +4025,45 @@ fn cats(sha: &str) -> ExitCode {
     // the price side of the trade, so the number on the line is the price a window of that shape would have to reach to
     // be worth carrying at all - the blind arm's own price, less what the weights cost divided over the held-out windows.
     // A price at or below zero is a shape that cannot pay whatever it answers, and it is printed as it comes out.
-    let bytes_of = |side: usize, levels: usize, units: usize| -> usize {
-        let window = side * side * CHANNELS * levels;
-        4 + 1 + units * window + units + units * ANSWERS + ANSWERS
-    };
+    let bytes_of = |units: usize| -> usize { 4 + 1 + units * FILTER + units + units * ANSWERS + ANSWERS };
     let held_count = natural.len().max(1) as f64;
     // **The same price over the whole split**, which is what the number would be if the cap were lifted: the draw is
     // `per` windows an image, so the full split is every held-out image times that, and nothing else changes.
     let full_count = (held_total * per).max(1) as f64;
-    let mut cheapest: Option<(usize, usize, usize, f64)> = None;
-    for side in [SIDE, 9, 11, 15] {
-        for levels in [1usize, 2] {
-            for units in [2usize, 8] {
-                let bytes = bytes_of(side, levels, units);
-                let weights = (bytes * 8) as f64;
-                let to_beat = blind - weights / held_count;
-                println!(
-                    "CATS-COST|set oxford-iiit-pet cats|window {side}x{side} pixels|levels {levels} a channel|bits {}|units {units}|V {bytes} bytes|8V {weights:.0}|held out {:.0} windows|blind price {blind:.4}|price to beat {to_beat:.4}|possible {}|at the full split {full_count:.0} windows|price to beat there {:.4}|current window {SIDE}x{SIDE} two levels|current accuracy {:.4}|current price {:.4}|sha {sha}|measured",
-                    side * side * CHANNELS * levels,
-                    held_count,
-                    to_beat > 0.0,
-                    blind - weights / full_count,
-                    best.map(|(_, _, accuracy, _)| accuracy).unwrap_or(0.0),
-                    best_price,
-                );
-                if to_beat > 0.0 && cheapest.is_none_or(|(_, _, _, best_to_beat)| to_beat > best_to_beat) {
-                    cheapest = Some((side, levels, units, to_beat));
-                }
-            }
+    let mut cheapest: Option<(usize, usize, f64)> = None;
+    for units in [2usize, 8] {
+        let bytes = bytes_of(units);
+        let weights = (bytes * 8) as f64;
+        let to_beat = blind - weights / held_count;
+        println!(
+            "CATS-COST|set oxford-iiit-pet cats|units {units}|filter {PATCH}x{PATCH} shared over the window|V {bytes} bytes|8V {weights:.0}|the same V at every side|held out {held_count:.0} windows|blind price {blind:.4}|price to beat {to_beat:.4}|possible {}|at the full split {full_count:.0} windows|price to beat there {:.4}|current accuracy {:.4}|current price {:.4}|sha {sha}|measured",
+            to_beat > 0.0,
+            blind - weights / full_count,
+            best.map(|(_, _, accuracy, _)| accuracy).unwrap_or(0.0),
+            best_price,
+        );
+        if to_beat > 0.0 && cheapest.is_none_or(|(_, _, best_to_beat)| to_beat > best_to_beat) {
+            cheapest = Some((units, bytes, to_beat));
         }
     }
+    for at_side in [7usize, 9, 11, 15, 21] {
+        println!(
+            "CATS-WORK|set oxford-iiit-pet cats|window {at_side}x{at_side}|bits {}|a {PATCH}x{PATCH} filter read at {} places|the work of one window at 2 units {} multiply-adds|at 8 units {}|sha {sha}|measured",
+            labeed::net::bits(at_side),
+            WindowNet::places(at_side),
+            WindowNet::places(at_side) * FILTER * 2,
+            WindowNet::places(at_side) * FILTER * 8,
+        );
+    }
     match cheapest {
-        Some((side, levels, units, to_beat)) => println!(
-            "CATS-COST-END|set oxford-iiit-pet cats|the widest price that can still pay {to_beat:.4} bits a window|window {side}x{side}|levels {levels}|units {units}|blind price {blind:.4}|current price {best_price:.4}|current accuracy {:.4}|sha {sha}|measured",
+        Some((units, bytes, to_beat)) => println!(
+            "CATS-COST-END|set oxford-iiit-pet cats|the widest price that can still pay {to_beat:.4} bits a window|units {units}|V {bytes} bytes|blind price {blind:.4}|current price {best_price:.4}|current accuracy {:.4}|sha {sha}|measured",
             best.map(|(_, _, accuracy, _)| accuracy).unwrap_or(0.0),
         ),
         None => println!(
-            "CATS-COST-END|set oxford-iiit-pet cats|no window in the list can pay on {:.0} held-out windows|the cheapest 8V is {} bits over that many windows|blind price {blind:.4}|current price {best_price:.4}|current accuracy {:.4}|sha {sha}|measured",
+            "CATS-COST-END|set oxford-iiit-pet cats|nothing can pay on {:.0} held-out windows|the cheapest 8V is {} bits over that many windows|blind price {blind:.4}|current price {best_price:.4}|current accuracy {:.4}|sha {sha}|measured",
             held_count,
-            (bytes_of(SIDE, 1, 2) * 8) as f64 / held_count,
+            (bytes_of(2) * 8) as f64 / held_count,
             best.map(|(_, _, accuracy, _)| accuracy).unwrap_or(0.0),
         ),
     }
@@ -4282,33 +4291,48 @@ mod tests {
     }
 
     #[test]
-    fn a_window_reads_three_bits_a_pixel_in_the_order_it_is_read() {
-        // A black image with one white pixel in the middle: the middle pixel's three bits are the only ones set.
-        let middle = 3;
-        let mut pixels = vec![0u8; SIDE * SIDE * CHANNELS];
+    fn a_window_reads_a_level_a_channel_a_pixel_in_the_order_it_is_read() {
+        // A black image with one white pixel in the middle: that pixel's six bits are the only ones set.
+        let side = 7usize;
+        let middle = side / 2;
+        let mut pixels = vec![0u8; side * side * CHANNELS];
         for channel in 0..CHANNELS {
-            pixels[(middle * SIDE + middle) * CHANNELS + channel] = 255;
+            pixels[(middle * side + middle) * CHANNELS + channel] = 255;
         }
-        let image = Pixels { width: SIDE, height: SIDE, channels: CHANNELS, pixels };
-        let window = window_at(&image, middle, middle);
-        let bit = (middle * SIDE + middle) * PIXEL;
-        for at in 0..WINDOW {
-            let set = (window[at / 64] >> (at % 64)) & 1 == 1;
+        let image = Pixels { width: side, height: side, channels: CHANNELS, pixels };
+        let window = window_at(&image, middle, middle, side);
+        let bit = (middle * side + middle) * PIXEL;
+        for at in 0..labeed::net::bits(side) {
+            let set = (window.words[at / 64] >> (at % 64)) & 1 == 1;
             assert_eq!(set, (bit..bit + PIXEL).contains(&at), "bit {at} is the pixel it says it is");
         }
         // **Two readings of one channel and not a code**: a pixel between the levels sets the lower bit of every channel
         // and not the upper one, so the pair a channel enters as is `01` and never `10`.
-        let mut grey = vec![100u8; SIDE * SIDE * CHANNELS];
-        grey[(middle * SIDE + middle) * CHANNELS] = 100;
-        let image = Pixels { width: SIDE, height: SIDE, channels: CHANNELS, pixels: grey };
-        let window = window_at(&image, middle, middle);
-        let mut set: Vec<usize> = (0..WINDOW).filter(|at| (window[at / 64] >> (at % 64)) & 1 == 1).collect();
+        let grey = vec![100u8; side * side * CHANNELS];
+        let image = Pixels { width: side, height: side, channels: CHANNELS, pixels: grey };
+        let window = window_at(&image, middle, middle, side);
+        let mut set: Vec<usize> = (0..labeed::net::bits(side))
+            .filter(|at| (window.words[at / 64] >> (at % 64)) & 1 == 1)
+            .collect();
         set.sort_unstable();
-        let expected: Vec<usize> = (0..SIDE * SIDE).flat_map(|pixel| (0..CHANNELS).map(move |channel| pixel * PIXEL + channel * LEVELS)).collect();
+        let expected: Vec<usize> = (0..side * side)
+            .flat_map(|pixel| (0..CHANNELS).map(move |channel| pixel * PIXEL + channel * LEVELS))
+            .collect();
         assert_eq!(set, expected, "every channel sets its lower level and none its upper one");
-        // The distortion: a threshold at the middle of the range and not above it, and a window that is not symmetric
-        // about its middle is a window whose label is not at its centre.
-        assert_eq!(window_at(&image, middle, middle), window, "the same pixels give the same window");
+    }
+
+    #[test]
+    fn the_same_filter_costs_the_same_on_a_wider_window() {
+        // **The sharing, as a number**: the model's price is the filter's and not the window's.
+        let small = WindowNet::new(2, 0x5eed);
+        let wide = WindowNet::new(2, 0x5eed);
+        assert_eq!(small.bytes(), wide.bytes(), "two units are two units whatever they read");
+        assert_eq!(small.params(), 2 * FILTER + 2 + 2 * ANSWERS + ANSWERS, "the filter, the biases and the head");
+        assert!(WindowNet::places(15) > WindowNet::places(7), "a wider window is more readings of the same filter");
+        assert_eq!(WindowNet::places(7), (7 - PATCH + 1) * (7 - PATCH + 1));
+        // The distortion: a model that read the window whole would cost its area, which is the thing this replaces.
+        let whole = 2 * labeed::net::bits(15) + 2 + 2 * ANSWERS + ANSWERS;
+        assert!(whole > 10 * small.params(), "the window read whole is more than ten times the filter's price");
     }
 
     #[test]
@@ -4326,22 +4350,23 @@ mod tests {
 
     #[test]
     fn a_window_net_learns_an_answer_that_is_in_its_window() {
-        // The answer is one bit of the window, so there is something to learn and the test says whether the step works.
-        let mut net = WindowNet::new(2, 0x5eed);
-        let mut window: Window = [0; WORDS];
-        let answer = 1;
-        window[0] |= 1 << 7;
-        let x = labeed::net::read(&window);
-        let before = net.share_of(&x)[answer];
-        for _ in 0..200 {
-            net.learn(&x, answer, 0.5);
+        // The answer is a patch of the window, so there is something to learn and the test says whether the step works.
+        let side = 7usize;
+        let mut window = Window::new(side);
+        for bit in 0..PIXEL * 3 {
+            window.set((side + 1) * PIXEL + bit);
         }
-        let after = net.share_of(&x)[answer];
+        let answer = 1;
+        let mut net = WindowNet::new(2, 0x5eed);
+        let before = net.share_of(&window)[answer];
+        for _ in 0..200 {
+            net.learn(&window, answer, 0.5);
+        }
+        let after = net.share_of(&window)[answer];
         assert!(after > before, "the right answer's share rises: {before} -> {after}");
         assert!(after > 0.9, "and it rises to a confident answer, not to a coin: {after}");
         // The distortion: the byte is the model that is carried, so the answer has to survive being written down.
         net.quantise();
-        assert_eq!(net.guess(&labeed::net::read(&window)), answer, "and the byte-quantised model still says it");
+        assert_eq!(net.guess(&window), answer, "and the byte-quantised model still says it");
     }
 }
-

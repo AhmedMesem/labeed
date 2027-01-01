@@ -857,9 +857,10 @@ pub fn cost(chain: &[Action]) -> (usize, usize) {
 
 // ===== the window: what the model reads when the thing it is given is an image =====
 
-/// **The side of a window, in pixels.** Seven, because a window has to have a middle: the answer a window carries is the
-/// answer of its middle pixel, and a side of eight has four middles and they are not the same place.
-pub const SIDE: usize = 7;
+/// **The side of a window, in pixels, unless the run is told another.** A window has to have a middle and the answer it
+/// carries is the answer of that pixel, so the side is odd. The side is not what the model costs: what the model costs is
+/// the filter below, and a window twice as wide is the same model reading more of the picture.
+pub const SIDE: usize = 15;
 
 /// **The channels a pixel enters as**: three. One bit a pixel was measured first and it is not enough - a grey window is
 /// a window with the colour thrown away, and on this task the colour is most of what separates a cat from what it is
@@ -867,8 +868,7 @@ pub const SIDE: usize = 7;
 pub const CHANNELS: usize = 3;
 
 /// **The levels a channel is read against**: two, at the thirds of the range, so a channel is two bits - is it above
-/// `85`, is it above `170`. Two readings of one channel and not a code: the pair is `00`, `01` or `11` and never `10`,
-/// which is the bit a code would have spent on a band that is not there.
+/// `85`, is it above `170`. Two readings of one channel and not a code: the pair is `00`, `01` or `11` and never `10`.
 pub const LEVELS: usize = 2;
 
 /// **Where the levels sit**, in the order they are read.
@@ -877,43 +877,69 @@ pub const LEVELS_AT: [u8; LEVELS] = [85, 170];
 /// **The bits a pixel enters as**: a level for every channel, so six.
 pub const PIXEL: usize = CHANNELS * LEVELS;
 
-/// **The bits in a window**: one a level a channel a pixel, so a window is `SIDE * SIDE * PIXEL` bits. The shape is the
-/// window's and not the model's: what tells an image window from a text window is the number of bits and where they sit,
-/// and nothing else about the model changes with it.
-pub const WINDOW: usize = SIDE * SIDE * PIXEL;
+/// **The side of a filter, in pixels**: three, so a unit reads a three-by-three patch of the window and nothing else.
+pub const PATCH: usize = 3;
 
-/// **The words a window is held in**: sixty-four bits each, so the window is a run of words and the last one is not full.
-pub const WORDS: usize = WINDOW.div_ceil(64);
+/// **The numbers a filter holds**: a patch of the window's own bits, so `PATCH * PATCH * PIXEL`.
+pub const FILTER: usize = PATCH * PATCH * PIXEL;
 
 /// **The answers a window can carry**: the thing is the cat, or it is not. Two, because the question is one question and
 /// a head of two is the smallest head that can say one thing rather than another.
 pub const ANSWERS: usize = 2;
 
-/// **A window as the model holds it**: the bits, in as few words as they fit. Bit `at` is `words[at / 64] >> (at % 64)`,
-/// and the order is the order the window is read in: across the side, then down it, a level a channel a pixel.
-pub type Window = [u64; WORDS];
-
-/// **The window as the numbers the first layer reads**: `+1` for a set bit and `-1` for a clear one. Not `1` and `0`: a
-/// zero input contributes nothing whatever its weight is, so a layer reading `0` cannot tell a dark pixel from a missing
-/// one and carries one input fewer than the window has bits.
-pub fn read(window: &Window) -> [f64; WINDOW] {
-    let mut out = [-1.0; WINDOW];
-    for (at, value) in out.iter_mut().enumerate() {
-        if (window[at / 64] >> (at % 64)) & 1 == 1 {
-            *value = 1.0;
-        }
-    }
-    out
+/// **The bits a window of a given side is**: one a level a channel a pixel.
+pub fn bits(side: usize) -> usize {
+    side * side * PIXEL
 }
 
-/// **The same model, reading a window.** A first layer over the window's bits, a hidden layer of `units`, and a head of
-/// two answers: the weights, the eight bits a number, the `GRAIN` a number is written on and the price `V` are the ones
-/// the arithmetic net is held to, because they are the same model and only what it reads has changed shape. What is
-/// learned here is both layers: there is no search above this net to be handed a prior, so the first layer is the one
-/// that has to find the reading and it moves with the head.
+/// **The words a window of a given side is held in**: sixty-four bits each, and the last one is not full.
+pub fn words(side: usize) -> usize {
+    bits(side).div_ceil(64)
+}
+
+/// **A window as the model holds it**: the bits, in as few words as they fit, and the side they were read on. Bit `at` is
+/// `words[at / 64] >> (at % 64)`, and the order is the order the window is read in: a level a channel a pixel, across the
+/// side and then down it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Window {
+    pub side: usize,
+    pub words: Vec<u64>,
+}
+
+impl Window {
+    /// An empty window of a side, ready to have its bits set.
+    pub fn new(side: usize) -> Window {
+        Window { side, words: vec![0; words(side)] }
+    }
+
+    /// **One bit of the window**: `+1` when it is set and `-1` when it is not. Not `1` and `0`: a zero input contributes
+    /// nothing whatever its weight is, so a layer reading `0` cannot tell a dark pixel from a missing one.
+    pub fn at(&self, bit: usize) -> f64 {
+        if (self.words[bit / 64] >> (bit % 64)) & 1 == 1 { 1.0 } else { -1.0 }
+    }
+
+    /// Set one bit, which is what cutting a window out of an image does.
+    pub fn set(&mut self, bit: usize) {
+        self.words[bit / 64] |= 1 << (bit % 64);
+    }
+
+    /// The window as the numbers the first layer reads, in the order they sit.
+    pub fn read(&self) -> Vec<f64> {
+        (0..bits(self.side)).map(|bit| self.at(bit)).collect()
+    }
+}
+
+/// **The same model, reading a window, with its first layer shared across the window's positions.** A unit is a filter of
+/// `PATCH * PATCH * PIXEL` numbers read at every position the window allows, and the unit's answer is the largest reading
+/// it took: the model asks whether the pattern it carries is anywhere in the window and not where it is. That is what
+/// makes the window's side free: a filter costs the same on a seven-wide window and on a fifteen-wide one, so a window
+/// can grow to hold what decides the answer without the model growing with it. The weights, the eight bits a number, the
+/// `GRAIN` a number is written on, the head of two and the price `V` are the arithmetic net's, because it is the same
+/// model and only what it reads has changed shape.
 #[derive(Clone, Debug)]
 pub struct WindowNet {
-    pub w1: Vec<[f64; WINDOW]>,
+    /// One filter a unit, shared across every position of the window.
+    pub w1: Vec<[f64; FILTER]>,
     pub b1: Vec<f64>,
     /// One row a unit: what that unit says about each answer.
     pub w2: Vec<[f64; ANSWERS]>,
@@ -921,16 +947,15 @@ pub struct WindowNet {
 }
 
 impl WindowNet {
-    /// **The weights a run starts from**: drawn from the seed, small, and nothing has been learned. The first layer is
-    /// drawn at `1/sqrt(WINDOW)` a number and not at a half: a row of forty-nine half-sized weights against a window of
-    /// `+1`s is a pre-activation of about three, and a `tanh` at three is flat - the unit is at the end of its range
-    /// before the first lesson and the slope the lesson is written through is gone.
+    /// **The weights a run starts from**: drawn from the seed, small, and nothing has been learned. The filter is drawn at
+    /// `1/sqrt(FILTER)` a number and not at a half: a row of half-sized weights against a window of `+1`s is a reading of
+    /// about three, and a `tanh` at three is flat - the unit is at the end of its range before the first lesson.
     pub fn new(units: usize, seed: u64) -> WindowNet {
         let mut next = stream(seed);
-        let spread = 1.0 / (WINDOW as f64).sqrt();
+        let spread = 1.0 / (FILTER as f64).sqrt();
         let mut w1 = Vec::with_capacity(units);
         for _ in 0..units {
-            let mut row = [0.0; WINDOW];
+            let mut row = [0.0; FILTER];
             for value in row.iter_mut() {
                 *value = next() * spread;
             }
@@ -955,33 +980,77 @@ impl WindowNet {
         WindowNet { w1, b1, w2, b2 }
     }
 
+    /// **How many positions a filter is read at**: every place a patch fits inside the window.
+    pub fn places(side: usize) -> usize {
+        side.saturating_sub(PATCH - 1).pow(2)
+    }
+
+    /// **Where the patch at one place starts**: the bit of its first pixel, and the stride of the rows inside the filter.
+    fn place(side: usize, at: usize) -> usize {
+        let across = side - PATCH + 1;
+        let (row, col) = (at / across, at % across);
+        (row * side + col) * PIXEL
+    }
+
+    /// **What one filter reads at one place**: the patch, in the order the filter holds it.
+    fn patch(window: &Window, at: usize) -> [f64; FILTER] {
+        let start = WindowNet::place(window.side, at);
+        let stride = window.side * PIXEL;
+        let mut out = [-1.0; FILTER];
+        for down in 0..PATCH {
+            for across in 0..PATCH {
+                for level in 0..PIXEL {
+                    out[(down * PATCH + across) * PIXEL + level] = window.at(start + down * stride + across * PIXEL + level);
+                }
+            }
+        }
+        out
+    }
+
     /// How many units the hidden layer holds.
     pub fn units(&self) -> usize {
         self.b1.len()
     }
 
-    /// **How many numbers the model holds**: every weight and every bias, at eight bits each.
+    /// **How many numbers the model holds**: every filter, every bias, and the head, at eight bits each. The window's side
+    /// is not in this number, which is the whole point of sharing the filter.
     pub fn params(&self) -> usize {
-        self.units() * WINDOW + self.units() + self.units() * ANSWERS + ANSWERS
+        self.units() * FILTER + self.units() + self.units() * ANSWERS + ANSWERS
     }
 
-    /// **What the file that holds them weighs**: the magic, the width, and one byte a number. The shape is in the code
-    /// and not in the file, as it is for the arithmetic net.
+    /// **What the file that holds them weighs**: the magic, the width, and one byte a number.
     pub fn bytes(&self) -> usize {
         4 + 1 + self.params()
     }
 
-    /// The hidden layer: `tanh` of the first layer read against the window.
-    pub fn hidden(&self, x: &[f64; WINDOW]) -> Vec<f64> {
+    /// **The hidden layer and the place each unit read**: the largest reading of its filter over the window, put through
+    /// `tanh`. The place is returned with it because the lesson moves the filter at the place that won and nowhere else.
+    pub fn hidden_at(&self, window: &Window) -> (Vec<f64>, Vec<usize>) {
         let mut out = vec![0.0; self.b1.len()];
+        let mut where_ = vec![0usize; self.b1.len()];
         for (unit, row) in self.w1.iter().enumerate() {
-            let mut sum = self.b1[unit];
-            for (index, value) in x.iter().enumerate() {
-                sum += row[index] * value;
+            let mut best = f64::NEG_INFINITY;
+            let mut at_best = 0usize;
+            for at in 0..WindowNet::places(window.side) {
+                let patch = WindowNet::patch(window, at);
+                let mut sum = self.b1[unit];
+                for (index, value) in patch.iter().enumerate() {
+                    sum += row[index] * value;
+                }
+                if sum > best {
+                    best = sum;
+                    at_best = at;
+                }
             }
-            out[unit] = sum.tanh();
+            out[unit] = best.tanh();
+            where_[unit] = at_best;
         }
-        out
+        (out, where_)
+    }
+
+    /// The hidden layer alone, for a caller that does not need the places.
+    pub fn hidden(&self, window: &Window) -> Vec<f64> {
+        self.hidden_at(window).0
     }
 
     /// What the head says about the two answers, read off a hidden layer the caller already has.
@@ -995,8 +1064,7 @@ impl WindowNet {
         out
     }
 
-    /// **The two answers as shares**: the softmax over the head, which is the same reading the search takes of the
-    /// twenty-four moves' scores, over two answers instead of twenty-four.
+    /// **The two answers as shares**: the softmax over the head.
     pub fn shares(scores: &[f64; ANSWERS]) -> [f64; ANSWERS] {
         let largest = scores.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
         let mut out = [0.0; ANSWERS];
@@ -1017,24 +1085,22 @@ impl WindowNet {
 
     /// **The answer the model gives a window.** A tie goes to the answer that is not the cat: a model with nothing to say
     /// has not found the cat, and a coin that says it has is a coin that is right half the time by luck.
-    pub fn guess(&self, x: &[f64; WINDOW]) -> usize {
-        let h = self.hidden(x);
-        let scores = self.scores(&h);
+    pub fn guess(&self, window: &Window) -> usize {
+        let scores = self.scores(&self.hidden(window));
         usize::from(scores[1] > scores[0])
     }
 
     /// **The two answers' shares for one window**, which is what a price is read off.
-    pub fn share_of(&self, x: &[f64; WINDOW]) -> [f64; ANSWERS] {
-        let h = self.hidden(x);
-        WindowNet::shares(&self.scores(&h))
+    pub fn share_of(&self, window: &Window) -> [f64; ANSWERS] {
+        WindowNet::shares(&self.scores(&self.hidden(window)))
     }
 
     /// **Learning**: the answer that was right is raised by the share it did not hold and the other is lowered by the
-    /// share it did, which is the rule the arithmetic net's `learn` applies to the moves, read through a first layer that
-    /// moves with it. The gradient is taken through the head as it was before the head moves, so one window's step is one
-    /// step and not two.
-    pub fn learn(&mut self, x: &[f64; WINDOW], answer: usize, rate: f64) -> f64 {
-        let h = self.hidden(x);
+    /// share it did, which is the rule the arithmetic net's `learn` applies to the moves, read through a filter that moves
+    /// with the head. The filter moves only at the place that won its unit, because that is the reading the answer came
+    /// from; the gradient through the head is taken before the head moves, so one window is one step.
+    pub fn learn(&mut self, window: &Window, answer: usize, rate: f64) -> f64 {
+        let (h, where_) = self.hidden_at(window);
         let p = WindowNet::shares(&self.scores(&h));
         let mut d = [0.0; ANSWERS];
         for (at, value) in d.iter_mut().enumerate() {
@@ -1063,8 +1129,9 @@ impl WindowNet {
             moved += step.abs();
         }
         for (unit, row) in self.w1.iter_mut().enumerate() {
+            let patch = WindowNet::patch(window, where_[unit]);
             for (index, value) in row.iter_mut().enumerate() {
-                let step = rate * back[unit] * x[index];
+                let step = rate * back[unit] * patch[index];
                 *value -= step;
                 moved += step.abs();
             }
@@ -1077,7 +1144,7 @@ impl WindowNet {
 
     /// **The model the file would hold**: every number moved to the byte it would be written as, and how many numbers
     /// moved. A run that scores its own `f64` weights and prices them at eight bits a number is pricing a model it does
-    /// not carry, so the number that counts is read off this one.
+    /// not carry.
     pub fn quantise(&mut self) -> usize {
         let mut moved = 0usize;
         let mut place = |value: &mut f64| {
