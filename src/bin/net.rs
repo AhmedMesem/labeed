@@ -1558,11 +1558,11 @@ fn main() -> ExitCode {
             problem.name,
             match &learned {
                 Some(chain) => format!("{} steps, {} vars, J-PROBLEM {one:.4}", cost(chain).0, cost(chain).1),
-                None => String::from("NOTFOUND"),
+                None => format!("NOTFOUND, J-PROBLEM {one:.4}"),
             },
             match &plain {
                 Some(chain) => format!("{} steps, {} vars, J-PROBLEM {two:.4}", cost(chain).0, cost(chain).1),
-                None => String::from("NOTFOUND"),
+                None => format!("NOTFOUND, J-PROBLEM {two:.4}"),
             },
             net.bytes(),
             fresh.bytes(),
