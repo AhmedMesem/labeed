@@ -2,11 +2,10 @@
 name = "labeed"
 version = "0.1.0"
 edition = "2024"
-# The compiler this tree is built and tested with. Nothing older has been run,
-# so nothing older is promised: cargo refuses an older one by name instead of
-# failing somewhere inside the build.
+# The compiler this tree is built and tested with. Nothing older has been run, so nothing older is
+# promised: cargo refuses an older one by name instead of failing somewhere inside the build.
 rust-version = "1.100"
-description = "Two models and one price: a wiring of seventy-two bits that a search flips one bit at a time, a network that chooses an arithmetic chain, and J = price + 8*V + log2(M)"
+description = "One law and one model: a latent chain priced in bits, J = N·H + 8V + log2(M)"
 license = "MIT"
 publish = false
 
@@ -15,15 +14,6 @@ name = "labeed"
 path = "src/lib.rs"
 
 [profile.release]
-# **One object for the whole crate.** The training loop is a few functions called in a tight order and the release
-# profile keeps them in sixteen codegen units, so the step is a call the compiler could not see into. `lto = "fat"` costs
-# about five seconds of build and takes the training loop from 5.45 s to 5.10 s on the same run - the same 300 steps, the
-# same weights sha, the same 3.5752 bits. `target-cpu=native` was measured beside it and is not here: it added nothing
-# over the link-time pass on this machine, and a binary built for one CPU is a number that another machine cannot
-# reproduce.
+# One object for the whole crate. The chain is a few functions called in a tight order, and
+# `lto = "fat"` is what lets the compiler keep the inner product in a register instead of a call.
 lto = "fat"
-
-[features]
-# A cell is one bit. The text task reads a stream of bits and answers the next one, so the window is 120 bits
-# and the patch is 24, which is the same fifteen bytes of context and three bytes of filter the six-bit cell had.
-bits = []
