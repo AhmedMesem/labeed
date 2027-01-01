@@ -8,6 +8,11 @@
 //! neither. **The source that declares the shape is not a price of it**: a count of those bytes moves when
 //! the same shape is written twice behind `#[cfg]` and the shape does not, and bytes of source are not
 //! bits of weights.
+//!
+//! **What is not in the `16`.** `SHARPNESS` is one of the two in `SHARP`, so its grid is declared and it costs one bit.
+//! The four rates - `GRAIN`, `NORM_CEILING`, `SHARE_CEILING`, `MOVE_FLOOR` - have no declared grid, so they are `ASSUMED`
+//! in `tests/assumed.rs` with the run that would pick each, and they are priced at nothing: a constant a run picked and
+//! nobody priced makes `J` say the model is cheaper than it is.
 
 use labeed::net::{ANSWERS, BITS, CHANNELS, DIRS, FILTER, HIDDEN, IN, LEVELS, LEVELS_AT, OUT, PATCH, PIXEL, REPEATS, SIDE, STEPS, VARS};
 
