@@ -1642,7 +1642,7 @@ pub const POSITION: usize = 2;
 /// **What a filter holds when it reads this many axes**: `PATCH` cells an axis, each cell its own bits and one place
 /// number an axis. Two axes is the seventy-two numbers an image filter has always had; one axis is twenty-one.
 pub fn pfilter(axes: usize) -> usize {
-    PATCH.pow(axes as u32) * (PIXEL + axes)
+    PATCH.pow(axes as u32) * PIXEL
 }
 
 /// **Where a window sits in the picture**: the picture's extent, so a point's place can be read as a number between `-1`
@@ -1747,9 +1747,6 @@ impl Painter {
             let start = window.cell(&point[..axes], 0, 0);
             for channel in 0..PIXEL {
                 out.push(window.at(start + channel));
-            }
-            for (axis, value) in point.iter().enumerate().take(axes) {
-                out.push(at.pos(axis, *value));
             }
             WindowNet::next_cell(&mut cell, axes);
         }
