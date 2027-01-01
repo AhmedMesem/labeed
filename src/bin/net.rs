@@ -691,6 +691,66 @@ fn gap_here(net: &Net, state: &[i64; VARS], output: &[i64; VARS], step: usize, a
     taken - best
 }
 
+/// **Which way the eleven rows point.** The score of a move is its row evaluated at the hidden vector, so the ordering of
+/// the twenty-four moves is decided by eleven linear functions and can only differ between states if those rows point in
+/// different directions. This returns, over every pair of rows, the smallest and largest cosine between them and the mean,
+/// how many pairs sit above 0.99, the two singular values of the eleven by `units` matrix and how many of them are real,
+/// and the widest angle between any two rows in degrees. Two units put every row in one plane, so the rank is two at most
+/// and the question is how much of that plane the rows use.
+fn angles(net: &Net) -> (f64, f64, f64, usize, f64, f64, usize, f64) {
+    let units = net.units();
+    let rows: Vec<&Vec<f64>> = net.w2.iter().collect();
+    let norm = |row: &Vec<f64>| row.iter().map(|value| value * value).sum::<f64>().sqrt();
+    let (mut smallest, mut largest, mut sum, mut close, mut pairs) = (f64::INFINITY, f64::NEG_INFINITY, 0.0, 0usize, 0usize);
+    for one in 0..rows.len() {
+        for two in one + 1..rows.len() {
+            let (a, b) = (norm(rows[one]), norm(rows[two]));
+            if a == 0.0 || b == 0.0 {
+                continue;
+            }
+            let dot: f64 = rows[one].iter().zip(rows[two].iter()).map(|(x, y)| x * y).sum();
+            let cos = (dot / (a * b)).clamp(-1.0, 1.0);
+            smallest = smallest.min(cos);
+            largest = largest.max(cos);
+            sum += cos;
+            if cos.abs() > 0.99 {
+                close += 1;
+            }
+            pairs += 1;
+        }
+    }
+    // **The singular values of the matrix the rows form**: the square roots of the eigenvalues of its two by two Gram
+    // matrix, which is all a matrix with two columns can have.
+    let mut gram = vec![vec![0.0f64; units]; units];
+    for row in &rows {
+        for i in 0..units {
+            for j in 0..units {
+                gram[i][j] += row[i] * row[j];
+            }
+        }
+    }
+    let (trace, det) = if units == 2 {
+        (gram[0][0] + gram[1][1], gram[0][0] * gram[1][1] - gram[0][1] * gram[1][0])
+    } else {
+        (gram[0][0], 0.0)
+    };
+    let disc = (trace * trace / 4.0 - det).max(0.0).sqrt();
+    let big = (trace / 2.0 + disc).max(0.0).sqrt();
+    let small = (trace / 2.0 - disc).max(0.0).sqrt();
+    let rank = usize::from(big > 0.0) + usize::from(small > big * 1e-6 && small > 0.0);
+    let spread = if pairs == 0 { 0.0 } else { smallest.clamp(-1.0, 1.0).acos().to_degrees() };
+    (
+        if pairs == 0 { 0.0 } else { smallest },
+        if pairs == 0 { 0.0 } else { largest },
+        if pairs == 0 { 0.0 } else { sum / pairs as f64 },
+        close,
+        big,
+        small,
+        rank,
+        spread,
+    )
+}
+
 /// **One state, named by what the model reads there**: the state itself, the difference to the target it is worked
 /// toward, and the step. Two problems that arrive at the same reading are one state to the model, and a map keyed by
 /// anything else counts them twice.
@@ -1801,6 +1861,22 @@ fn main() -> ExitCode {
                 )
             };
             println!("GAP-SHAPE|set {set_name}|{}|{}|sha {sha}|measured", line(0), line(1));
+            // **Which way the rows point, trained and untrained**, so training that pulls them together is a number and
+            // not a guess. The untrained model is the same seed before a lesson.
+            let units = net.units();
+            let (lo, hi, mean_cos, close, big, small, rank, spread) = angles(&net);
+            println!(
+                "GAP-ANGLES|set {set_name}|trained|rows {OUT}|units {units}|cosine smallest {lo:.4} largest {hi:.4} mean {mean_cos:.4}|pairs above 0.99 {close} of {}|singular {big:.4} and {small:.4} ratio {:.4}|rank {rank}|widest angle {spread:.2} degrees|sha {sha}|measured",
+                OUT * (OUT - 1) / 2,
+                if big > 0.0 { small / big } else { 0.0 }
+            );
+            let bare = Net::new(seed);
+            let (lo, hi, mean_cos, close, big, small, rank, spread) = angles(&bare);
+            println!(
+                "GAP-ANGLES|set {set_name}|untrained|rows {OUT}|units {units}|cosine smallest {lo:.4} largest {hi:.4} mean {mean_cos:.4}|pairs above 0.99 {close} of {}|singular {big:.4} and {small:.4} ratio {:.4}|rank {rank}|widest angle {spread:.2} degrees|sha {sha}|measured",
+                OUT * (OUT - 1) / 2,
+                if big > 0.0 { small / big } else { 0.0 }
+            );
         }
         if cap.is_finite() {
             let at_cap = (0..OUT).filter(|row| spent[*row] >= cap - 1e-9).count();
