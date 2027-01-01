@@ -402,10 +402,27 @@ fn mcts(
             mark(10, &mut child_clock);
             nodes[at].first_child = first_child;
             nodes[at].child_count = ranked.len();
+            // **The answer is taken the moment it exists.** A child whose state is the output is the answer, and it is
+            // in the tree the moment it is created. Waiting for selection to walk back to it spends the rest of the
+            // budget on a tree that already holds it, which is how a problem two moves from its answer came back as
+            // `NOTFOUND` after the whole budget was spent. This opens nothing that was not opened anyway.
+            let reached = (first_child..first_child + ranked.len()).find(|index| nodes[*index].terminal);
+            if let Some(index) = reached {
+                let mut chain = Vec::new();
+                let mut cursor = Some(index);
+                while let Some(node) = cursor {
+                    if let Some(action) = nodes[node].action {
+                        chain.push(action);
+                    }
+                    cursor = nodes[node].parent;
+                }
+                chain.reverse();
+                return (Some(chain), nodes.len(), ops);
+            }
         }
         // **The value of a node**: how close its state is to the output. The distance is the problem's own definition and
         // not a hint about the answer, and it is what lets the search know whether it is near or far.
-        let value = 1.0 / (1.0 + distance(&nodes[at].state, output) as f64);
+        let value = 1.0 / (1.0 + nodes[at].step as f64 + distance(&nodes[at].state, output) as f64);
         let mut cursor = Some(at);
         while let Some(index) = cursor {
             nodes[index].n += 1;
@@ -921,6 +938,15 @@ fn main() -> ExitCode {
     let mut selections: Vec<f64> = Vec::new();
     let mut sizes: Vec<f64> = Vec::new();
     let (mut search_ops, mut search_nodes) = (0usize, 0usize);
+    // **What the search spent and what it reached, kept apart.** The problems the search finished and the problems the
+    // model answers on its own are two different counts, and the nodes are a third: a line that prints one under the
+    // other's name is a line that lies.
+    let mut plan_nodes: Vec<usize> = Vec::new();
+    // **The model's own count is two counts and not one.** `model_solved` is the problems the model alone reaches at the
+    // state the problem is worked in, before its lesson; `model_after` is the same question asked again once the lesson
+    // has been applied. Adding them gives a number that is not a number of problems - it was 305 on a set of 300 - so
+    // they are kept apart and printed apart, and neither can pass the set's length.
+    let mut model_after = 0usize;
     for (index, problem) in train.iter().enumerate() {
         let mut lap = std::time::Instant::now();
         // **The planner first**: it finds a chain that reaches without asking the model anything, and that chain is what
@@ -1148,6 +1174,9 @@ fn main() -> ExitCode {
                     after_norm - before_norm
                 );
                 let (after, after_work) = alone(&net, &problem.input, &problem.output, depth);
+                if after.is_some() {
+                    model_after += 1;
+                }
                 let (at_limit, low, high) = net.spread();
                 let (before_price, _, before_sel, before_j) = read(&before, before_work);
                 let (after_price, _, after_sel, after_j) = read(&after, after_work);
@@ -1170,8 +1199,17 @@ fn main() -> ExitCode {
                     train.len()
                 );
             }
-            None => say!("PLANNER|set {set_name}|{}|NOTFOUND|actions {plan_work}|sha {sha}|measured", problem.name),
+            None => {
+                say!("PLANNER|set {set_name}|{}|NOTFOUND|actions {plan_work}|sha {sha}|measured", problem.name);
+                // **The model is asked the question the search could not answer**, so the after count is over the whole
+                // set and not over the part of it the search happened to reach. Nothing was taught here, so this is the
+                // same model the `before` count asked.
+                if alone(&net, &problem.input, &problem.output, depth).0.is_some() {
+                    model_after += 1;
+                }
+            }
         }
+        plan_nodes.push(plan_work);
         // **The model is pruned after every problem**: a number that is nothing is not carried.
         {
             let before_params = net.params();
@@ -1344,6 +1382,29 @@ fn main() -> ExitCode {
         train.len(),
         ratio = weights / sum_price.max(1.0)
     );
+    // **How much of the set the search finished, how much the model answers, and what the search spent.** `finished` is
+    // the problems the search found a chain for; `model alone before` and `model alone after` are the problems the model
+    // reaches with no planner at all, asked either side of the problem's lesson; the nodes are what the search opened to
+    // get there. The per-problem count is already on every `PLANNER` line; this is the set's sum of it, because a total
+    // that leaves the cost out reads as free. Every count here is at most the set's length - a field called solved that
+    // can pass it is counting something else.
+    {
+        debug_assert!(
+            model_solved <= train.len() && model_after <= train.len() && prices.len() <= train.len(),
+            "a count of problems cannot be longer than the set"
+        );
+        let mut ordered = plan_nodes.clone();
+        ordered.sort_unstable();
+        let spent: usize = ordered.iter().sum();
+        println!(
+            "COVERAGE|set {set_name}|problems {}|finished {}|model alone before {model_solved}|model alone after {model_after}|nodes used {spent}|mean {:.1}|median {}|max {}|budget {nodes}|sha {sha}|measured",
+            train.len(),
+            prices.len(),
+            spent as f64 / ordered.len().max(1) as f64,
+            ordered.get(ordered.len() / 2).copied().unwrap_or(0),
+            ordered.last().copied().unwrap_or(0)
+        );
+    }
     // **The window the curve is read in**: the first fifty problems against the last fifty, so a flat line is a line and
     // not a claim.
     // **The three curves, apart.** A fall in `J-PROBLEM` can be the model getting smaller and not the model getting
