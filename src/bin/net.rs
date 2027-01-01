@@ -911,6 +911,51 @@ fn contested(pushes: &[(Vec<i64>, [usize; 2], [usize; 2])]) -> Vec<(Vec<i64>, us
 
 /// **The gap a lesson is given in one state**: the score of the move that was taken less the best score among the moves
 /// that were not. Read before a lesson and after it, it says whether that lesson helped the state or hurt it.
+/// **How well a model orders the twenty-four moves on the states the lesson is given.** Three readings of the same
+/// order: the move that came first, the mean place the floor's own move sits in, and the distance between the model's
+/// whole order and the order the moves leave the state in - the pairs the model put the wrong way round, over all `276`
+/// pairs of twenty-four moves. A count of the top is one number a state and its ceiling is `24`; the distance is every
+/// pair, so an order that improves in the middle and not at the top still shows.
+fn order_report(model: &Scorer, pairs: &[([i64; VARS], [i64; VARS], usize, Action)]) -> (usize, f64, f64) {
+    let all = labeed::scorer::moves();
+    let mut top = 0usize;
+    let mut rank_sum = 0.0f64;
+    let mut tau_sum = 0.0f64;
+    for (state, output, step, action) in pairs {
+        let ranked = model.ranked(state, output, *step);
+        if ranked.first() == Some(action) {
+            top += 1;
+        }
+        if let Some(at) = ranked.iter().position(|one| one == action) {
+            rank_sum += (at + 1) as f64;
+        }
+        // **The order the moves themselves leave the state in**: how far each one takes it from the output, and the
+        // move's own place as the tie-break so the two orders are compared on the same twenty-four.
+        let mut truth: Vec<(i64, usize)> = all
+            .iter()
+            .enumerate()
+            .map(|(index, one)| (distance(&run(&[*one], state), output), index))
+            .collect();
+        truth.sort();
+        let truth_order: Vec<usize> = truth.iter().map(|(_, index)| *index).collect();
+        let model_order: Vec<usize> = ranked.iter().map(labeed::scorer::move_index).collect();
+        let mut discordant = 0usize;
+        for left in 0..model_order.len() {
+            for right in (left + 1)..model_order.len() {
+                let a = truth_order.iter().position(|one| *one == model_order[left]).unwrap_or(0);
+                let b = truth_order.iter().position(|one| *one == model_order[right]).unwrap_or(0);
+                if a > b {
+                    discordant += 1;
+                }
+            }
+        }
+        let pairs_of_moves = (model_order.len() * model_order.len().saturating_sub(1) / 2).max(1);
+        tau_sum += discordant as f64 / pairs_of_moves as f64;
+    }
+    let count = pairs.len().max(1) as f64;
+    (top, rank_sum / count, tau_sum / count)
+}
+
 fn gap_here(net: &Net, state: &[i64; VARS], output: &[i64; VARS], step: usize, action: &Action) -> f64 {
     let taken = net.score(state, output, step, action);
     let mut best = f64::NEG_INFINITY;
@@ -1600,7 +1645,12 @@ fn main() -> ExitCode {
         }
         let steps: usize = std::env::var("STEPS").ok().and_then(|value| value.parse().ok()).unwrap_or(4000);
         let lr: f64 = std::env::var("LR").ok().and_then(|value| value.parse().ok()).unwrap_or(0.05);
+        // **What the lesson does to the order, before and after**, because a size that moved is not an order that
+        // improved: the top one is one number a state, and the whole order is every pair of moves the model put the
+        // wrong way round.
+        let (before_top, before_rank, before_tau) = order_report(model, &pairs);
         let lesson_right = model.learn_batch(&pairs, steps, lr);
+        let (after_top, after_rank, after_tau) = order_report(model, &pairs);
         let lesson_total = pairs.len();
         println!(
             "LESSON|set {set_name}|states {lesson_total}|steps {steps}|lr {lr}|from the floor|top one {lesson_right} ({:.4})|params {}|bytes {}|sha {sha}|measured",
@@ -1608,6 +1658,15 @@ fn main() -> ExitCode {
             model.params(),
             model.bytes()
         );
+        for (when, top, rank, tau) in [
+            ("before the lesson", before_top, before_rank, before_tau),
+            ("after the lesson", after_top, after_rank, after_tau),
+        ] {
+            println!(
+                "LESSON-ORDER|set {set_name}|{when}|states {lesson_total}|hit@1 {top} ({:.4})|mean rank of the floor's move {rank:.4}|whole order distance {tau:.4}|sha {sha}|measured",
+                top as f64 / lesson_total.max(1) as f64
+            );
+        }
     }
     // **What the store learns from**: the states on the chain the floor found, and the move that was right there. A block
     // is written only where the answer was checked, so nothing the search guessed its way to ends up stored as a fact.

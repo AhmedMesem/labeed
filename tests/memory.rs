@@ -302,3 +302,89 @@ fn scorer_norm(weights: &Path, seed: &str, set: &str, rate: Option<&str>, prefix
         .unwrap_or_else(|| panic!("the line has no byte count: {line}"));
     (cell("norm "), bytes)
 }
+
+/// **The lesson improves the order, and not only the size.** `norm` says the weights moved; the order says whether the
+/// moves the model puts first are the ones the floor took. Two readings of the same order: the top one, and the whole
+/// order - the pairs of the twenty-four moves the model put the wrong way round against the order the moves themselves
+/// leave the state in. A lesson that raises the first and lowers the second is a lesson; a lesson that moves the weights
+/// and leaves both where they were is a size.
+#[test]
+fn the_lesson_improves_the_order_and_not_only_the_size() {
+    let dir = dir("labeed-memory-order");
+    let path = dir.join("o.bin");
+    let still_path = dir.join("still.bin");
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(&still_path);
+    let (before, after) = lesson_order(&path, "1", "60", "1", "0.05");
+    println!(
+        "LESSON-ORDER|before hit@1 {:.4} distance {:.4}|after hit@1 {:.4} distance {:.4}",
+        before.0, before.1, after.0, after.1
+    );
+    assert!(
+        after.0 > before.0,
+        "the lesson left hit@1 at {:.4} from {:.4}: the order did not improve at the top",
+        after.0, before.0
+    );
+    assert!(
+        after.1 < before.1,
+        "the lesson left the whole order at {:.4} from {:.4}: the pairs did not come down",
+        after.1, before.1
+    );
+    // **The teeth**: the same run with the lesson's own rate at zero is the same order on both sides of it, so a run that
+    // reports an improvement with no lesson is reading something else.
+    let (still_before, still_after) = lesson_order(&still_path, "1", "60", "1", "0");
+    assert_eq!(
+        still_before.0.to_bits(),
+        still_after.0.to_bits(),
+        "a lesson at rate zero moved hit@1 from {:.4} to {:.4}",
+        still_before.0,
+        still_after.0
+    );
+    assert_eq!(
+        still_before.1.to_bits(),
+        still_after.1.to_bits(),
+        "a lesson at rate zero moved the whole order from {:.4} to {:.4}",
+        still_before.1,
+        still_after.1
+    );
+}
+
+/// **The order either side of the lesson**, from the two `LESSON-ORDER|` lines: `hit@1` and the whole-order distance.
+fn lesson_order(weights: &Path, seed: &str, set: &str, rate: &str, lr: &str) -> ((f64, f64), (f64, f64)) {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_net"));
+    command
+        .env("SET", set)
+        .env("SEED", seed)
+        .env("WEIGHTS", weights)
+        .env("RATE", rate)
+        .env("LR", lr)
+        .env_remove("HARD");
+    let out = command.output().expect("the binary runs");
+    assert!(out.status.success(), "the run failed: {}", String::from_utf8_lossy(&out.stderr));
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    let read = |when: &str| -> (f64, f64) {
+        let line = text
+            .lines()
+            .find(|line| line.starts_with("LESSON-ORDER|") && line.contains(when))
+            .unwrap_or_else(|| panic!("the run printed no `{when}` order line"));
+        let cell = |prefix: &str| -> f64 {
+            line.split('|')
+                .find_map(|cell| cell.strip_prefix(prefix))
+                .unwrap_or_else(|| panic!("the line has no `{prefix}` cell: {line}"))
+                .split_whitespace()
+                .next()
+                .and_then(|number| number.trim_matches(|c| c == '(' || c == ')').parse().ok())
+                .unwrap_or_else(|| panic!("the `{prefix}` cell is not a number: {line}"))
+        };
+        // `hit@1 88 (0.1956)` - the ratio in the bracket, and the distance after its own label.
+        let ratio = line
+            .split("hit@1 ")
+            .nth(1)
+            .and_then(|rest| rest.split('(').nth(1))
+            .and_then(|rest| rest.split(')').next())
+            .and_then(|number| number.parse().ok())
+            .unwrap_or_else(|| panic!("the line has no hit@1 ratio: {line}"));
+        (ratio, cell("whole order distance "))
+    };
+    (read("before the lesson"), read("after the lesson"))
+}
