@@ -79,9 +79,12 @@ jobs:
 
       # The sha this job built, before anything is compiled, so a red can be
       # attributed to a tree instead of to a discussion about which tree.
+      # **The sha the job built is `github.sha` and not the head.** A `pull_request` run checks out `refs/pull/N/merge`,
+      # so the tree on disk is GitHub's merge commit and `github.sha` is the sha that commit is; comparing it to the head
+      # sha compared two different commits and failed on every pull request.
       - name: the sha this job built
         env:
-          EVENT_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          EVENT_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
           built=$(git rev-parse HEAD)
