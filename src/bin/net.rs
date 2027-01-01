@@ -1638,7 +1638,11 @@ fn main() -> ExitCode {
     let mut net = match Net::load(&path) {
         Some(loaded) => {
             let on_disk = std::fs::metadata(&path).map(|meta| meta.len() as usize).unwrap_or_else(|_| loaded.bytes());
-            println!("WEIGHTS|set {set_name}|loaded|{on_disk} bytes|{} bits|{path:?}|sha {sha}|measured", loaded.bits());
+            println!(
+                "WEIGHTS|set {set_name}|loaded|{on_disk} bytes|{} bits the file|{} bits the model|{path:?}|sha {sha}|measured",
+                on_disk * 8,
+                loaded.bits()
+            );
             loaded
         }
         None => {
@@ -1795,8 +1799,8 @@ fn main() -> ExitCode {
             Some(loaded) => {
                 scorer_state = "loaded";
                 println!(
-                    "SCORER|set {set_name}|loaded|{} bytes|{} bits|norm {:.6}|{path:?}|sha {sha}|measured",
-                    loaded.section_bytes(),
+                    "SCORER|set {set_name}|loaded|{} weights|{} bits|norm {:.6}|{path:?}|sha {sha}|measured",
+                    loaded.params(),
                     loaded.bits(),
                     loaded.norm()
                 );
@@ -1806,8 +1810,8 @@ fn main() -> ExitCode {
                 scorer_state = "fresh";
                 let fresh = Scorer::new(seed);
                 println!(
-                    "SCORER|set {set_name}|fresh|{} bytes|{} bits|norm {:.6}|{path:?}|sha {sha}|measured",
-                    fresh.section_bytes(),
+                    "SCORER|set {set_name}|fresh|{} weights|{} bits|norm {:.6}|{path:?}|sha {sha}|measured",
+                    fresh.params(),
                     fresh.bits(),
                     fresh.norm()
                 );
@@ -1819,7 +1823,8 @@ fn main() -> ExitCode {
     };
     // **What the file costs beside the model's own numbers**, charged the same way and not beside it: one file, one
     // price. A run with no scorer is charged for the model alone.
-    let scorer_bytes = scorer.as_ref().map(|model| model.section_bytes()).unwrap_or(0);
+    // **What the file costs**: one file for the whole memory, so the section the scorer writes is part of the store and
+    // not a second one. Read here, after the lesson, because the lesson is what changes the table's size.
     // **The store the model writes and reads**, off unless `STORE` asks for it: the same run, with and without, is the
     // only way to say whether a block is worth its five bits.
     let mut blocks: Option<Blocks> = if std::env::var("STORE").map(|value| value != "0").unwrap_or(false) {
@@ -1870,6 +1875,9 @@ fn main() -> ExitCode {
             );
         }
     }
+
+    let tail = scorer.as_ref().map(|model| (model.shape(), model.weights()));
+    let store_bytes = |net: &Net| net.stored_bytes(tail.as_ref().map(|(shape, weights)| (shape, weights.as_slice())));
     // **What the store learns from**: the states on the chain the floor found, and the move that was right there. A block
     // is written only where the answer was checked, so nothing the search guessed its way to ends up stored as a fact.
     if let (Some(store), Some(model)) = (blocks.as_mut(), scorer.as_ref()) {
@@ -2447,20 +2455,20 @@ fn main() -> ExitCode {
             let (price, _, selection, _) = match &teacher {
                 Some(chain) => {
                     let (steps, vars) = cost(chain);
-                    judge(steps, vars, (net.bytes() + scorer_bytes) * 8, plan_work)
+                    judge(steps, vars, store_bytes(&net) * 8, plan_work)
                 }
-                None => judge(depth + 1, VARS, (net.bytes() + scorer_bytes) * 8, plan_work),
+                None => judge(depth + 1, VARS, store_bytes(&net) * 8, plan_work),
             };
             prices.push(price);
             selections.push(selection);
-            sizes.push(((net.bytes() + scorer_bytes) * 8) as f64);
+            sizes.push((store_bytes(&net) * 8) as f64);
             sum_price += price;
             sum_selection += selection;
         }
         match &teacher {
             Some(chain) => {
                 let (plan_steps, plan_vars) = cost(chain);
-                let (price, weights, selection, j) = judge(plan_steps, plan_vars, (net.bytes() + scorer_bytes) * 8, plan_work);
+                let (price, weights, selection, j) = judge(plan_steps, plan_vars, store_bytes(&net) * 8, plan_work);
                 say!(
                     "PLANNER|set {set_name}|{}|{plan_steps} steps|{plan_vars} vars|{}|actions {plan_work}|price {price:.4}|8V {weights:.4}|log2M {selection:.4}|J {j:.4}|sha {sha}|measured",
                     problem.name,
@@ -2821,7 +2829,7 @@ fn main() -> ExitCode {
                     net.params(),
                     net.bytes(),
                     before_bytes * 8,
-                    (net.bytes() + scorer_bytes) * 8
+                    store_bytes(&net) * 8
                 );
             }
             // **The size this problem was answered at**, charged where it happened and not once at the end.
@@ -3541,8 +3549,8 @@ fn main() -> ExitCode {
     );
     // **The set's own J**, with the weights counted once for all of it, beside what it would be if every problem carried
     // the model.
-    let (_, weights, _, _) = judge(0, 0, (net.bytes() + scorer_bytes) * 8, 1);
-    let total = cumulative(&prices, &selections, (net.bytes() + scorer_bytes) * 8);
+    let (_, weights, _, _) = judge(0, 0, store_bytes(&net) * 8, 1);
+    let total = cumulative(&prices, &selections, store_bytes(&net) * 8);
     let charged_mean = charged / train.len().max(1) as f64;
     let total_charged = cumulative(&prices, &selections, 0) + charged_mean;
     println!(
@@ -3650,23 +3658,23 @@ fn main() -> ExitCode {
         let one = match &learned {
             Some(chain) => {
                 let (steps, vars) = cost(chain);
-                judge(steps, vars, (net.bytes() + scorer_bytes) * 8, learned_work).3
+                judge(steps, vars, store_bytes(&net) * 8, learned_work).3
             }
             None => {
                 learned_failed += 1;
                 // **A failure is priced, not dropped.** `depth + 1` steps and every variable is the `NOTFOUND` cost the
                 // set already uses, so the two arms' means are over the same problems and a model that fails pays for it.
-                judge(depth + 1, VARS, (net.bytes() + scorer_bytes) * 8, learned_work).3
+                judge(depth + 1, VARS, store_bytes(&net) * 8, learned_work).3
             }
         };
         let two = match &plain {
             Some(chain) => {
                 let (steps, vars) = cost(chain);
-                judge(steps, vars, (fresh.bytes() + scorer_bytes) * 8, plain_work).3
+                judge(steps, vars, store_bytes(&fresh) * 8, plain_work).3
             }
             None => {
                 plain_failed += 1;
-                judge(depth + 1, VARS, (fresh.bytes() + scorer_bytes) * 8, plain_work).3
+                judge(depth + 1, VARS, store_bytes(&fresh) * 8, plain_work).3
             }
         };
         // **The comparison is the two arms on the same problem**: cheaper, the same, or dearer. A problem neither arm
@@ -3819,7 +3827,7 @@ fn main() -> ExitCode {
         let one = match &learned {
             Some(chain) => {
                 let (steps, vars) = cost(chain);
-                judge(steps, vars, (net.bytes() + scorer_bytes) * 8, learned_work).3
+                judge(steps, vars, store_bytes(&net) * 8, learned_work).3
             }
             None => {
                 cross_learned_failed += 1;
@@ -3829,7 +3837,7 @@ fn main() -> ExitCode {
         let two = match &plain {
             Some(chain) => {
                 let (steps, vars) = cost(chain);
-                judge(steps, vars, (fresh.bytes() + scorer_bytes) * 8, plain_work).3
+                judge(steps, vars, store_bytes(&fresh) * 8, plain_work).3
             }
             None => {
                 cross_plain_failed += 1;
@@ -3946,13 +3954,22 @@ fn main() -> ExitCode {
     // **What the pass learned about the order, printed before it is written**, so the file that comes back can be held
     // against the model the pass ended with and not against the seed.
     if let Some(model) = scorer.as_ref() {
-        println!("SCORER-END|set {set_name}|norm {:.6}|{} bytes|{} bits|sha {sha}|measured", model.norm(), model.section_bytes(), model.bits());
+        println!("SCORER-END|set {set_name}|norm {:.6}|{} weights|{} bits|sha {sha}|measured", model.norm(), model.params(), model.bits());
     }
     // **One file is the whole memory, and it is written whole or not at all**: the model's own numbers and the scorer's
     // section go to one temporary file, which replaces the old one only once both are on the disk.
-    let section = scorer.as_ref().map(|model| model.section());
-    match net.save_with(&path, section.as_deref()) {
-        Ok(bytes) => println!("WEIGHTS|set {set_name}|saved|{bytes} bytes|{} bits|{path:?}|sha {sha}|measured", net.bits()),
+    match net.save_with(&path, tail.as_ref().map(|(shape, weights)| (shape, weights.as_slice()))) {
+        Ok(bytes) => {
+            // **Two numbers, two scopes, and both said on the line**: the file is the model and the section beside it, and
+            // the bits are each of them, so a reader multiplying the bytes by eight is not left with a difference it
+            // cannot account for.
+            let section = scorer.as_ref().map(|model| model.bits()).unwrap_or(0);
+            println!(
+                "WEIGHTS|set {set_name}|saved|{bytes} bytes|{} bits the file|{} bits the model|{section} bits the section|{path:?}|sha {sha}|measured",
+                bytes * 8,
+                net.bits()
+            );
+        }
         Err(reason) => println!("WEIGHTS|set {set_name}|not saved|{reason}|sha {sha}|measured"),
     }
     ExitCode::SUCCESS
