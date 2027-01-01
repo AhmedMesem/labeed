@@ -4057,6 +4057,47 @@ fn line(sha: &str) -> ExitCode {
     };
     let (taught_price, taught_right) = read(&carried, &taught, &taught_at);
     let (held_price, held_right) = read(&carried, &held, &held_at);
+    // **What the model says when it is asked to keep going**: the same window the training used, its six bits read one at
+    // a time, each one the side of `0.5` it falls on, and the cell it names appended to the context. Nothing is repaired
+    // and nothing is sampled, so the same seed and the same text give the same cells.
+    if let Some(count) = std::env::var("SAY").ok().and_then(|value| value.parse::<usize>().ok()) {
+        let mut line: Vec<u8> = cells[split - side..split].to_vec();
+        let mut made: Vec<u8> = Vec::with_capacity(count);
+        let total = split + count;
+        for step in 0..count {
+            let row = line.len();
+            let mut window = Window::of(&[side]);
+            for down in 0..side {
+                for channel in 0..CHANNELS {
+                    for level in 0..LEVELS {
+                        let bit = channel * LEVELS + level;
+                        if (line[row - side + down] >> (PIXEL - 1 - bit)) & 1 == 1 {
+                            window.set(window.cell(&[down], channel, level));
+                        }
+                    }
+                }
+            }
+            let map = carried.maps(&window);
+            let here = Place { shape: [total, 1, 1], axes: 1, here: [split + step, 0, 0] };
+            let scores = carried.scores_at(&map[map.len() - 1], &here);
+            let chances = Painter::chances(&scores);
+            let mut cell = 0u8;
+            for (bit, chance) in chances.iter().enumerate() {
+                if *chance > 0.5 {
+                    cell |= 1u8 << (PIXEL - 1 - bit);
+                }
+            }
+            line.push(cell);
+            made.push(cell);
+        }
+        println!(
+            "LINE-SAY|set {}|seed {seed}|rate {rate}|window {side} cells on one axis|context the {side} cells before the first one asked|the cells after the taught {split}|cells asked {count}|chosen the higher side of 0.5 for each of the six bits, no sampling|a cell printed as the second of the four bytes it stands for|sha {sha}|measured",
+            path.display()
+        );
+        let text: Vec<u8> = made.iter().map(|cell| (cell << 2) | 1).collect();
+        print!("{}", String::from_utf8_lossy(&text));
+        println!();
+    }
     // **The mix**: one weight between the model and the taught rates, tuned on the first half of the held cells and read
     // once on the second half.
     let mixed = |net: &Painter, set: &[(Window, Vec<[u8; PIXEL]>)], where_: &[Place], weight: f64| -> (f64, f64) {
