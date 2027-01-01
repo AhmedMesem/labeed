@@ -302,3 +302,38 @@ fn the_space_is_twenty_four_actions_and_every_one_of_them_is_different() {
         assert!((net.score(&input(), &target(), 0, &action) - (out[direction] + out[DIRS + count])).abs() < 1e-12);
     }
 }
+
+#[test]
+fn the_ceiling_holds_the_learned_norm_and_leaves_the_first_layer_alone() {
+    let mut net = Net::new(0x5eed);
+    let first = net.w1.clone();
+    let fresh = net.learned_norm();
+    assert!(fresh > 1.0 && fresh < 2.0, "the fresh second layer has a size of its own: {fresh}");
+    let scale = net.bound(1.0);
+    assert!(scale < 1.0, "a ceiling under the model's size binds");
+    assert!((net.learned_norm() - 1.0).abs() < 1e-9, "and leaves it at the ceiling");
+    assert_eq!(net.w1, first, "the first layer is not the lesson's and is not scaled with it");
+    // The distortion: a ceiling the model is already under moves nothing, and zero is off.
+    let mut under = Net::new(0x5eed);
+    let held = under.w2.clone();
+    assert_eq!(under.bound(100.0), 1.0, "a ceiling above the model does not bind");
+    assert_eq!(under.w2, held, "and no weight moved");
+    assert_eq!(under.bound(0.0), 1.0, "zero is the ceiling turned off");
+    assert_eq!(under.w2, held);
+}
+
+#[test]
+fn the_prior_names_many_moves_until_the_learned_part_grows() {
+    let net = Net::new(0x5eed);
+    let flat = net.prior(&input(), &target(), 0);
+    assert!(flat.moves >= 20, "a fresh model spreads its prior over the moves: {}", flat.moves);
+    assert!(flat.largest < 0.1, "and no move holds much of it: {}", flat.largest);
+    assert!(flat.effective > 15.0, "so the prior is worth many moves: {}", flat.effective);
+    // The distortion: the same weights at a larger learned size name one move and stop choosing.
+    let sharp = net.scaled(200.0).prior(&input(), &target(), 0);
+    assert!(sharp.largest > 0.95, "a bigger second layer puts the prior on one move: {}", sharp.largest);
+    assert!(sharp.moves < flat.moves, "and the moves it still names are fewer");
+    assert!(sharp.effective < 2.0, "the prior is worth about one move: {}", sharp.effective);
+    // A prior that is exactly flat is one the search cannot order, and it reads as twenty-four moves.
+    assert!(flat.moves <= VARS * 2 * REPEATS);
+}

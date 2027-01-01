@@ -39,6 +39,31 @@ pub const REPEATS: usize = 3;
 /// Everything the network says.
 pub const OUT: usize = DIRS + REPEATS;
 
+/// **The ceiling on the size of the numbers the lesson moves**, and why it is a number and not a taste. The prior the
+/// search opens a node with is a softmax over the twenty-four moves, so the size of the second layer is the sharpness of
+/// that prior. On the easy set the lesson points the same way on every problem, the second layer's norm went from `1.32`
+/// to `6.36`, and the largest share of the prior went from `0.053` to `0.870`: at the end every one of the set's three
+/// hundred starting states put more than half of its prior on one move and the prior was worth `2.19` moves out of
+/// twenty-four. `2.0` is the largest ceiling at which no starting state on that set puts more than half on one move
+/// (`0.4816` at the ceiling, `0.6494` at `2.5`), so the number is read off the measurement. It is a projection on the
+/// weights and not a term in the price - a penalty would trade the price against the size and there would be no way to
+/// read either - and it is on the second layer alone, because a ceiling that also scaled the first layer would take the
+/// signal the lesson is written through down with it. `0` turns it off, and every line prints the ceiling it ran under.
+pub const NORM_CEILING: f64 = 2.0;
+
+/// **What counts as a move the prior still carries.** A move below this share is a move the search will not open before
+/// the ones above it, so the count of moves above it is the count of moves the model is actually choosing between.
+pub const MOVE_FLOOR: f64 = 0.01;
+
+/// **The prior in one state, as the three numbers a collapse would move**: the largest share one move holds, how many
+/// moves hold at least `MOVE_FLOOR`, and `exp(H)` - how many moves the prior is worth when one of them takes all of it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Prior {
+    pub largest: f64,
+    pub moves: usize,
+    pub effective: f64,
+}
+
 /// **One thing the model can do**: a variable, up or down, and how many times.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Action {
@@ -463,6 +488,93 @@ impl Net {
             .map(|(value, _)| value * value)
             .sum::<f64>()
             .sqrt()
+    }
+
+    /// **The prior in one state**: the model's distribution over the twenty-four moves, which is the softmax over their
+    /// scores and is the same arithmetic the search reads when it opens a node. This is where a collapse would show: a
+    /// model whose weights have grown puts `1.0` on one move and `0.0` on the rest, and the search then has one branch.
+    pub fn prior(&self, state: &[i64; VARS], output: &[i64; VARS], step: usize) -> Prior {
+        let all = self.ranked(state, output, step);
+        let scores: Vec<f64> = all.iter().map(|action| self.score(state, output, step, action)).collect();
+        let largest = scores.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+        let weights: Vec<f64> = scores.iter().map(|score| (score - largest).exp()).collect();
+        let total: f64 = weights.iter().sum();
+        let shares: Vec<f64> = if total > 0.0 {
+            weights.iter().map(|weight| weight / total).collect()
+        } else {
+            vec![1.0 / scores.len().max(1) as f64; scores.len()]
+        };
+        let top = shares.iter().cloned().fold(0.0f64, f64::max);
+        let moves = shares.iter().filter(|share| **share >= MOVE_FLOOR).count();
+        // `exp(H)` with `H` the entropy of the shares in nats: one move holding everything gives `1`, twenty-four even
+        // moves give `24`, and the number reads as "how many moves this prior is worth".
+        let entropy = -shares
+            .iter()
+            .filter(|share| **share > 0.0)
+            .map(|share| share * share.ln())
+            .sum::<f64>();
+        Prior { largest: top, moves, effective: entropy.exp() }
+    }
+
+    /// **The size of the numbers the lesson moves**: the second layer and its bias. The first layer is not in here, and
+    /// that is the whole point of the split: `learn` writes the second layer, so a ceiling that also scales the first one
+    /// takes the signal down with it - the first layer never moves, so every projection lowers it and nothing raises it
+    /// back, the hidden layer flattens, and the lesson is written through a value that has gone to nothing.
+    pub fn learned_norm(&self) -> f64 {
+        let mut total = 0.0;
+        let mut at = self.w1.len() * IN + self.b1.len();
+        for row in &self.w2 {
+            for value in row {
+                if !self.dead[at] {
+                    total += value * value;
+                }
+                at += 1;
+            }
+        }
+        for value in &self.b2 {
+            if !self.dead[at] {
+                total += value * value;
+            }
+            at += 1;
+        }
+        total.sqrt()
+    }
+
+    /// **The ceiling, applied to the numbers the lesson moves and not to the price.** Above `ceiling` the second layer
+    /// and its bias are scaled down by `ceiling / learned_norm`, so the direction of every number is kept and only its
+    /// size is bounded; the factor that was used is returned, and `1.0` means the ceiling did not bind on this model. A
+    /// ceiling of `0` or less is off.
+    pub fn bound(&mut self, ceiling: f64) -> f64 {
+        let norm = self.learned_norm();
+        if ceiling <= 0.0 || norm <= ceiling || norm <= 0.0 {
+            return 1.0;
+        }
+        let scale = ceiling / norm;
+        for row in self.w2.iter_mut() {
+            for value in row.iter_mut() {
+                *value *= scale;
+            }
+        }
+        for value in self.b2.iter_mut() {
+            *value *= scale;
+        }
+        scale
+    }
+
+    /// **The same model with the learned part at another size**: the second layer and its bias multiplied by `factor`,
+    /// which is how the sweep asks what the prior would have been at a size the run did not take. Nothing else changes,
+    /// so a difference between two of these is a difference in the learned size and in nothing else.
+    pub fn scaled(&self, factor: f64) -> Net {
+        let mut same = self.clone();
+        for row in same.w2.iter_mut() {
+            for value in row.iter_mut() {
+                *value *= factor;
+            }
+        }
+        for value in same.b2.iter_mut() {
+            *value *= factor;
+        }
+        same
     }
 
     /// **How far the bytes are pushed**: how many numbers sit at the limit of what a byte holds, and the smallest and
