@@ -16,7 +16,7 @@
 //! next problem cheaper is a printed result and not a hope.
 
 use labeed::chain::{
-    Op, RULES, SLOTS, SLOT_BITS, State, VARS, cost, reaches, rule_index, rule_step, run, step, with_step,
+    Op, RULES, SLOTS, SLOT_BITS, State, VARS, cost, reaches, rule_field, rule_index, rule_step, run, step, with_step,
 };
 use labeed::policy::Policy;
 use std::process::ExitCode;
@@ -235,6 +235,43 @@ type Solved = (Option<Found>, Option<Found>, usize);
 /// **One problem, solved and brought down.** The rollouts build chains and the first chain that lands is brought down to
 /// the cheapest chain near it; the answer is that cheaper chain, and the number of rollouts it took to find something is
 /// printed beside it.
+/// **The floor, where it can be had.** Every chain of one, two and three rules the field allows, run and compared: on a
+/// field of forty-eight rules that is a hundred and twelve thousand chains and it settles whether a shorter answer than
+/// the search's exists. Above three rules the count grows past what a run may spend, and then the floor is not known.
+fn floor(input: &[i64; VARS], output: &[i64; VARS], allowed: &[bool; RULES]) -> Option<Found> {
+    let mut rules: Vec<usize> = Vec::new();
+    for (rule, ok) in allowed.iter().enumerate() {
+        if *ok {
+            rules.push(rule);
+        }
+    }
+    let mut best: Option<Found> = None;
+    let mut consider = |chain: State| {
+        if !reaches(chain, input, output) {
+            return;
+        }
+        let (steps, vars) = cost(chain);
+        if best.map(|held| (steps, vars) < (held.0, held.1)).unwrap_or(true) {
+            best = Some((steps, vars, chain));
+        }
+    };
+    for first in &rules {
+        let mut one: State = 0;
+        one = set_field(one, 0, rule_field(*first));
+        consider(one);
+        for second in &rules {
+            let mut two = set_field(one, 1, rule_field(*second));
+            consider(two);
+            for third in &rules {
+                let three = set_field(two, 2, rule_field(*third));
+                consider(three);
+            }
+            two = 0;
+        }
+    }
+    best
+}
+
 /// One draw of the search: `rollouts` attempts, each built from the policy it was given.
 fn draw(
     input: &[i64; VARS],
@@ -359,6 +396,28 @@ fn main() -> ExitCode {
         );
     }
 
+    // **A problem bigger than the search's habit**: four variables live and four rules needed, at the same budget.
+    let big = [
+        Problem { name: "all-four", input: [2, 3, 5, 7], output: [6, 6, 10, 14] },
+        Problem { name: "all-four-again", input: [3, 2, 4, 6], output: [9, 4, 8, 12] },
+    ];
+    for problem in &big {
+        let (blind, _, blind_rollouts) = solve(&format!("N|BIG-BLIND|{}", problem.name), &problem.input, &problem.output, &Policy::new(), &naturals, rollouts, 0x5eed);
+        let (guided, _, guided_rollouts) = solve(&format!("N|BIG-GUIDED|{}", problem.name), &problem.input, &problem.output, &n_policy, &naturals, rollouts, 0x5eed);
+        let floor = floor(&problem.input, &problem.output, &naturals);
+        println!(
+            "BIG|{}|blind {} steps|{} vars|guided {} steps|{} vars|guided lower {}|floor {} steps|{} vars|rollouts blind {blind_rollouts}|rollouts guided {guided_rollouts}|sha {sha}|measured",
+            problem.name,
+            say(pick(blind, 0)),
+            say(pick(blind, 1)),
+            say(pick(guided, 0)),
+            say(pick(guided, 1)),
+            better(blind, guided),
+            say(pick(floor, 0)),
+            say(pick(floor, 1))
+        );
+    }
+
     // **The integers**, with the naturals' weights carried over as well as their own.
     let mut z_policy = Policy::new();
     let (z_rules, z_moved) = teach(&mut z_policy, &z_teach, &integers, rollouts, rate);
@@ -476,5 +535,25 @@ mod price_tests {
         assert_eq!(pick(None, 0), None);
         // The distortion: the steps are not the variables.
         assert_ne!(pick(found, 0), pick(found, 1));
+    }
+}
+
+#[cfg(test)]
+mod floor_tests {
+    use super::*;
+
+    #[test]
+    fn the_floor_finds_a_short_chain_and_says_none_when_the_field_cannot_reach() {
+        let n = allowed(Field::N);
+        let z = allowed(Field::Z);
+        // `x[0] *= 3; x[1] *= 3` reaches this in two steps, so the floor is two steps and not none.
+        let found = floor(&[2, 3, 0, 0], &[6, 9, 0, 0], &n).expect("a chain of two rules reaches this");
+        assert!(reaches(found.2, &[2, 3, 0, 0], &[6, 9, 0, 0]), "the floor is a chain that lands on the output");
+        assert_eq!((found.0, found.1), (2, 2), "two steps, one variable each");
+        // The distortion: a field without subtraction cannot reach this, and the floor must not invent one.
+        assert_eq!(floor(&[9, 5, 0, 0], &[4, 9, 0, 0], &n), None, "no chain of one, two or three rules of addition reaches it");
+        let with_sub = floor(&[9, 5, 0, 0], &[4, 9, 0, 0], &z).expect("with subtraction it is reached");
+        assert!(reaches(with_sub.2, &[9, 5, 0, 0], &[4, 9, 0, 0]));
+        assert!(with_sub.0 <= 3, "and the floor searched no further than three rules");
     }
 }
