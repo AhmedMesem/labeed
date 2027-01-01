@@ -418,7 +418,7 @@ fn main() -> ExitCode {
             moves.push(softmax_shape(n, &pairs, &mut rng));
             // **The shape that wins was chosen out of the ones that competed, and that choice is part of describing it.**
             // A winner's `J` that does not say which of the moves it is is a shape picked for free: `log2` of the number
-            // tried, `log2(19) = 4.25` bits at the default grid, charged to every move alike so the order does not move
+            // tried, `log2(17) = 4.09` bits at the default grid, charged to every move alike so the order does not move
             // and the number a shape is judged on does. This is the same rule `classkey` charges its splits by, and the
             // table shape was the one place in the tree where a search cost nothing.
             let selection = (moves.len() as f64).log2();

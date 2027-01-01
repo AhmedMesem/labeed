@@ -5,14 +5,16 @@
 //! and the sharing; everything after a node is completed by that same greedy, and the leaf's `J` is what the node is worth.
 //! The lower bound of a node is
 //!
-//! `bits(decided rules) + one bit for every undecided bit + log2(steps) + log2(n) for every transition the decided bits
-//! already get wrong`
+//! `bits(the decided bits' read sets) + their tables and the index over them + log2(n) + log2(steps) + log2(n) for every
+//! transition the decided bits already get wrong`
 //!
-//! which is a lower bound on any completion: an undecided bit still needs a table of at least one entry, and it can only add
-//! wrong transitions. **Where no such bound exists the search is a lottery, and that is printed rather than hidden.**
+//! which is a lower bound on any completion: a decided bit's weights are paid at the price `bits()` charges them,
+//! `log2 C(n, k) + k` for the `k` sources it reads and their signs; an undecided bit can still choose to read nothing and
+//! reuse a table that already exists, so it adds nothing to the floor; and the transitions the decided bits get wrong stay
+//! wrong. **Where no such bound exists the search is a lottery, and that is printed rather than hidden.**
 //!
-//! The search is compared against the greedy growth of `learn` on the same trajectory, and at twelve bits against the split
-//! enumeration of `run`, which is the only exhaustive count that exists at that width.
+//! The search is compared against the greedy growth in this file on the same trajectory, and at twelve bits against the
+//! split enumeration of `run`, which is the only exhaustive count that exists at that width.
 
 #![allow(clippy::needless_range_loop)]
 
