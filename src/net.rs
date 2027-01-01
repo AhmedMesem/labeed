@@ -326,7 +326,10 @@ fn from_byte(byte: u8) -> f64 {
 
 impl Net {
     /// Every weight and every bias, in one order: the first layer, its bias, the second layer, its bias.
-    fn each(&self) -> Vec<f64> {
+    /// **Every number the model carries, in one list**, so a reader can compare two models number by number instead of
+    /// by their size: the file a model is saved to stores each of these in the bytes it costs, and the error that
+    /// rounding leaves is a fact about the model and not about the test that reads it.
+    pub fn each(&self) -> Vec<f64> {
         let mut all = Vec::with_capacity(self.params());
         for row in &self.w1 {
             all.extend(row.iter().cloned());
