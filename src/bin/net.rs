@@ -2326,15 +2326,11 @@ Some(Scorer::new(seed))
                             h_before = net.prior(&problem.input, &problem.output, 0).effective.ln();
                             let gap_before = gap_here(&net, &walk, &problem.output, step, action);
                             let before_row = net.w2.clone();
-                            // **The lesson teaches the model the search is reading.** When the search is ranked by the
-                            // scorer, the scorer is what learns; the same lesson, the same rate.
-                            sum += if scorer.is_some() {
-                                // **The model is not taught by the search.** Its lesson is the floor's, given once
-                                // before the run; the search reads the order and nothing here moves a weight.
-                                0.0
-                            } else {
-                                net.learn(&walk, &problem.output, step, action, rate * share * scale)
-                            };
+                            // **The lesson reaches the weights whether or not a scorer is ranked above them.** The
+                            // model the file carries is the one this line teaches: while the lesson was skipped when a
+                            // scorer was present, `weights moved` was zero on every problem of a run and the file held
+                            // a model that nothing had taught.
+                            sum += net.learn(&walk, &problem.output, step, action, rate * share * scale);
                             lessons += 1;
                             // **The value's lesson is the cost left in this state**: the price of the moves still to be
                             // made, the variables still wrong, and the log2 of the work the search spent - the model's own
