@@ -3,12 +3,32 @@
 The commits are the record. Each one says what it changed, what it measured and what it dropped, and a number is only a
 result when the line says what it was measured on.
 
+## What a number here has to carry
+
+A number here is a run, and a run carries three things beside it: the `sha` of the code it was measured on, the seeds
+it was measured on, and the command that reproduces it. A number that has all three is a result. A number that does
+not is marked, beside itself and not sixty lines away, as the record of what the tree measured then, and it decides
+nothing.
+
+**The corpora are not in this tree**, and `.gitignore` says why: the book and the checkpoints are the owner's files.
+The book is pinned by `sha256` and the repository's own text by the `sha` it was read at, so a reader who has the
+files can reproduce a number and a reader who does not cannot. Every table below says which of the two it is.
+
 ## Every number here is a cell, and a cell is six bits
 
 `src/bin/net.rs` reads the text as `cells = byte >> 2`, and `PIXEL = CHANNELS * LEVELS = 6` (`src/net.rs`) is the cell
 the window holds and the price is divided by. **So every price in this file is bits a cell, and a cell is a byte's top
-six bits: the two low bits are modelled by nothing and are paid a bit each.** A figure for the whole byte is the figure
-here plus `2`, and this table is that arithmetic for the numbers this file quotes:
+six bits: the two low bits are modelled by nothing and are paid a bit each.**
+
+The `6` is the default and not the only value: `CHANNELS` and `LEVELS` are each defined twice in `src/net.rs`, `3 x 2`
+without the `bits` feature and `1 x 1` under it, so every figure here is bits a six-bit cell and the `+2` is the
+default's arithmetic.
+
+A figure for the whole byte is the figure here plus `2`, and this table is that arithmetic for the numbers this file
+quotes:
+
+**Carries:** no code `sha` and no seeds were recorded with these figures, and they were measured before `a912059`.
+They are the arithmetic of the cells for the numbers this file quotes, and a reader cannot re-run one from this tree.
 
 | figure here | what it measures | per byte |
 | --- | --- | --- |
@@ -58,15 +78,17 @@ noise and not a rule. The commit said to have fixed the order, `f98a8be`, gives 
 seed, which is what a change that does nothing looks like. A refactor should still keep the order it had, so that two
 runs of the same thing are the same run, but this is not where the model's price is decided.
 
-Both tasks are run before and after any change to the model:
+Both tasks are run before and after any change to the model.
 
 ```
-tree   held out 3.0842 bits a pixel over three seeds at the default rate (3.0782 / 3.1417 / 3.0328, range 0.1089), V 512,
-       against the blind arm's 4.7456
-cats   the pyramid path, mask IoU 0.4627 over three seeds at `RATE=0.02` (0.5418 / 0.4573 / 0.3891, range 0.1527)
-       against the fixed middle square's 0.5960, V 496
-line   level with a first-order Markov, not ahead of it: 224 bytes level with 8 kilobytes, see "The opponent's bytes"
+line   level with a first-order Markov, not ahead of it: 224 bytes against 8 kilobytes, see "The opponent's bytes"
 ```
+
+`224` is arithmetic and not a run: `8 * 18 + 8 + 8 * 6 + 6 + 6 * 2 + 6` at eight units, the filter and the head,
+against the `u16` Markov's `8192`. The tree and cat figures this block carried - `3.0842`, `4.7456`, `0.4627`,
+`0.5960` - were measured before the initialisation moved at `a912059`, and neither corpus is in this tree, so they
+cannot be re-run on the code they would be printed beside. They are measurements and not arithmetic, so they are not
+deleted: they sit in "Numbers" as the record they are, under a sentence that says what they are.
 
 ## What a run can see
 
@@ -108,6 +130,16 @@ of what it measures now, and none of them has been re-measured on the new draw.
 price was `5.2724` on seed 24301, `4.5530` and `4.6703` on two others, and `3.3469` at a learning rate of `0.01` instead
 of `0.05`: one seed at one rate was never a reading of the model. That was a method fault and not a wrong digit.
 
+**The tree and the cat task as this file last measured them, before the initialisation moved:** measured before
+`a912059`, on a corpus that is not in the tree - this is a record and not a number that can be reproduced.
+
+```
+tree   held out 3.0842 bits a pixel over three seeds at the default rate (3.0782 / 3.1417 / 3.0328, range 0.1089), V 512,
+       against the blind arm's 4.7456
+cats   the pyramid path, mask IoU 0.4627 over three seeds at `RATE=0.02` (0.5418 / 0.4573 / 0.3891, range 0.1527)
+       against the fixed middle square's 0.5960, V 496
+```
+
 **The three seeds are not named anywhere in this file, and a mean over unnamed seeds is a mean nobody can re-run.** The
 tables below give three values and a range and never the seeds they came from. Every figure in them is marked here as
 unreproducible until the seeds are written beside it: the book's `8`-unit row is `3.2800` with the mean `3.2731` and the
@@ -148,6 +180,10 @@ source  this repository at ae33d91, src/net.rs (88,713 bytes) followed by src/bi
 
 On the book, three seeds each, six epochs, eight units, a window of `15` cells:
 
+**Carries:** the book is pinned above, the seeds are not recorded, and the code `sha` is not recorded - the sweep
+predates `a912059`. The command is `MODE=line` with `RATE` as the row, `UNITS=8`, `EPOCHS=6` and a window of `15`
+cells.
+
 ```
 rate     price    range    J        against the 8-bit Markov's J of 3.6458   against the 16-bit one of 3.1282
 0.05     4.1545   0.7156   4.1615   +0.5157                                  +1.0333
@@ -182,6 +218,9 @@ charges eight bits a cell, so the main comparison is against `4096` bytes whose 
 both corpora - the model at `0.00125`, three seeds, six epochs, eight units, a window of `15` cells - with each arm
 priced on the held cells and charged for its own bytes:
 
+**Carries:** `N` is on every row, the seeds are not recorded, and the code `sha` is not recorded. The command is the
+one above with the counter width as the arm.
+
 ```
 corpus   N        arm         price    V a cell   J        the model's J   gap
 book     257493   Markov u8   3.5185   0.1273     3.6458   3.2800          -0.3658
@@ -191,6 +230,9 @@ source   125711   Markov u16  3.0682   0.5213     3.5895   3.3191          -0.27
 ```
 
 Beside those gaps, what the saturation cost the opponent and what the narrower counter saved it:
+
+**Carries:** the same run as the table above; the two columns are differences of its rows and not a second
+measurement.
 
 ```
 corpus   price paid for saturating (u16 to u8)   bytes saved by it
@@ -210,6 +252,9 @@ between `u8` and `u16` is the choice between a different predictor and a cheaper
 An earlier sweep of the units on the book, run at the rate the code shipped with, said capacity was not the problem. It
 was wrong, and the rate was what hid it: at `0.00125` every doubling of the units still pays. Three seeds each, six
 epochs, a window of `15` cells, on the book:
+
+**Carries:** three seeds each, six epochs, the default rate, window `15`; the seeds are not recorded and the code
+`sha` is not recorded.
 
 ```
 units   price (three seeds)              mean     range    V      V a cell   J
@@ -233,6 +278,9 @@ slice: the first `150,000` bytes of the book, `sha256
 on that slice and none of them is comparable to a number on the whole book; what the slice locates is where the curve
 bends, which is a property of the model and not of the length of the text.
 
+**Carries:** the slice is pinned by `sha256` above, three seeds a row, the seeds themselves are not recorded, and the
+code `sha` is not recorded.
+
 ```
 units   price (three seeds)              mean     range    V      V a cell   J        fall     bytes    net
 8       3.2969 / 3.3307 / 3.3066        3.3114   0.0338   224    0.0358     3.3472   -        -        -
@@ -253,6 +301,8 @@ against `0.0249`) and `128` still does not, which puts the bottom at `64`.
 
 The same three points at three epochs instead of six - three seeds each, the same rate and window:
 
+**Carries:** as the table above, at `EPOCHS=3`; the seeds are not recorded and the code `sha` is not recorded.
+
 ```
 units   price at six epochs   price at three epochs   range at three
 8       3.2731                3.2820                  0.0474
@@ -271,6 +321,9 @@ three epochs goes `-0.1017` then `-0.0761` while the bytes cost `0.0062` then `0
 The one-axis task wanted a rate ten to forty times smaller than the one the code shipped. The cat task wants the
 opposite, and the sweep is here because a lesson learned on one task is not a rule for another. Both paths, `IMAGES=60`,
 three seeds each, the fixed middle square as the arm to beat:
+
+**Carries:** `IMAGES=60`, three seeds a row, the seeds are not recorded, and the code `sha` is not recorded - the
+sweep predates `a912059` and the mask IoU is the arm's own number.
 
 ```
 path                      rate      mask IoU (three seeds)              mean     range
@@ -291,5 +344,9 @@ rather than a model that has learned carefully.
 Two numbers the record carried for the cat task were one seed each: `0.5418` on the pyramid path and `0.5298` on the
 one-window path. Both were the best of their three seeds, and the middle square the old specification carried
 (`0.6046`) is not what the code computes now (`0.5905`) after the shape and filter changes, so that comparison cannot be
-reproduced on this tree at all. The verdict stands and the gap was understated: `0.1333` rather than `0.0487`, which
-is 2.7 times.
+reproduced on this tree at all.
+
+`0.5905` is the one figure here that claims to be the present, and it carries no `sha`: until it is measured again on a
+named commit it is a record too.
+
+The verdict stands and the gap was understated: `0.1333` rather than `0.0487`, which is 2.7 times.
