@@ -1516,12 +1516,6 @@ Some(Scorer::new(seed))
                                 // not. The confidence is the model's own - the largest share of the twenty-four it puts on
                                 // its top move - and the threshold is the one number that decides the handover.
                                 let ranked = model.ranked(state, output, *step);
-                                let all = labeed::scorer::moves();
-                                let scores: Vec<f64> = all.iter().map(|one| model.score(state, output, *step, one)).collect();
-                                let largest = scores.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
-                                let weights: Vec<f64> = scores.iter().map(|score| (score - largest).exp()).collect();
-                                let total: f64 = weights.iter().sum();
-                                let confidence = weights.iter().cloned().fold(0.0f64, f64::max) / total.max(1e-12);
                                 let model_right = ranked.first() == Some(wanted);
                                 if model_right {
                                     slot.1 += 1;
@@ -1581,8 +1575,8 @@ Some(Scorer::new(seed))
             // **A part of the set is corrected and the rest is asked.** Every state carries its answer for one epoch and
             // then stops being told, so a block that is still in the store is carrying the cost of the epochs it stayed
             // through. The question is whether the states nobody told are answered better by the store than by the model.
-            if std::env::var("PARTIAL").map(|value| value != "0").unwrap_or(false) {
-                if let Some(model) = scorer.as_ref() {
+            if std::env::var("PARTIAL").map(|value| value != "0").unwrap_or(false)
+                && let Some(model) = scorer.as_ref() {
                     let addresses: usize = std::env::var("SLOTS").ok().and_then(|value| value.parse().ok()).unwrap_or(128);
                     let tell: usize = std::env::var("TELL").ok().and_then(|value| value.parse().ok()).unwrap_or(30);
                     let mut values: Vec<Option<usize>> = vec![None; addresses];
@@ -1632,7 +1626,7 @@ Some(Scorer::new(seed))
                             carried * 5
                         );
                     }
-                }
+
             }
             let near: f64 = std::env::var("NEAR").ok().and_then(|value| value.parse().ok()).unwrap_or(0.05);
             let age: usize = std::env::var("AGE").ok().and_then(|value| value.parse().ok()).unwrap_or(0);
