@@ -17,6 +17,7 @@
 /// The bits in a symbol. The corpus is read as bytes, and a byte is eight positions of the law.
 /// **The model is the weights**: the network that says which variable, which way and how many times.
 pub mod net;
+pub mod pattern;
 pub mod scorer;
 
 /// The bits in a symbol. The corpus is read as bytes, and a byte is eight positions of the law.
