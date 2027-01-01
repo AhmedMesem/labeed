@@ -510,16 +510,29 @@ pub struct Trace {
 /// **One forward pass.** `tokens` is at most `ctx` long, `ablate` removes one step and leaves the rest of
 /// the model where it was.
 pub fn forward_with(net: &Net, tokens: &[u16], ablate: Ablate) -> Trace {
+    forward_seq(net, &[], tokens, ablate)
+}
+
+/// **One forward pass over a memory and a run of tokens.** The memory rows come first and carry no position
+/// from the table: they are the pyramid's latents, and a latent is not a place in the text. The tokens carry
+/// their positions, the attention is causal over the whole sequence, so a token reads the memory and every
+/// token before it, and the memory reads only itself.
+pub fn forward_seq(net: &Net, mem: &[Vec<f64>], tokens: &[u16], ablate: Ablate) -> Trace {
     let cfg = net.cfg;
     let d = cfg.d;
-    let t_len = tokens.len();
-    assert!(t_len > 0 && t_len <= cfg.ctx, "a sequence of {t_len} tokens does not fit a context of {}", cfg.ctx);
+    let m = mem.len();
+    let t_len = m + tokens.len();
+    assert!(!tokens.is_empty() && tokens.len() <= cfg.ctx, "a sequence of {} tokens does not fit a context of {}", tokens.len(), cfg.ctx);
     let heads = cfg.heads;
     let dk = cfg.dk();
     let scale = 1.0 / (dk as f64).sqrt();
 
     let mut x: Vec<Vec<f64>> = Vec::with_capacity(t_len);
-    for t in 0..t_len {
+    for row in mem.iter() {
+        assert_eq!(row.len(), d, "a memory row of {} values is not a state of {d}", row.len());
+        x.push(row.clone());
+    }
+    for t in 0..tokens.len() {
         let mut row = vec![0.0; d];
         if ablate != Ablate::Token {
             let at = tokens[t] as usize * d;
@@ -832,26 +845,35 @@ impl Grad {
 /// walked forward: the residual adds the sublayer's gradient to the stream's, the norm's backward takes
 /// the direction it kept, and the attention's softmax takes the share's deviation from the mean share.
 pub fn backward(net: &Net, tokens: &[u16], targets: &[u16]) -> Grad {
+    backward_seq(net, &[], tokens, targets).0
+}
+
+/// **One backward pass over a memory and a run of tokens.** The loss is the tokens', so the memory rows carry
+/// no target; what they carry is the gradient the tokens' attention hands them, which is returned because the
+/// encoder that produced them is the thing a joint walk would train.
+pub fn backward_seq(net: &Net, mem: &[Vec<f64>], tokens: &[u16], targets: &[u16]) -> (Grad, Vec<Vec<f64>>) {
     let cfg = net.cfg;
     let d = cfg.d;
     let ff = cfg.ff;
     let heads = cfg.heads;
     let dk = cfg.dk();
     let scale = 1.0 / (dk as f64).sqrt();
-    let t_len = tokens.len();
-    assert_eq!(targets.len(), t_len, "a pass has one target a position");
-    let trace = forward(net, tokens);
+    let m = mem.len();
+    let t_len = m + tokens.len();
+    assert_eq!(targets.len(), tokens.len(), "a pass has one target a token");
+    let trace = forward_seq(net, mem, tokens, Ablate::None);
     let mut grad = Grad::zeroed(net);
 
-    let inv_t = 1.0 / t_len as f64;
+    let inv_t = 1.0 / tokens.len() as f64;
     let mut loss = 0.0;
     let mut dlogits = vec![vec![0.0; cfg.vocab]; t_len];
-    for t in 0..t_len {
+    for t in 0..tokens.len() {
+        let at = m + t;
         let target = targets[t] as usize;
-        loss += bits_at(&trace, t, targets[t]);
+        loss += bits_at(&trace, at, targets[t]);
         for v in 0..cfg.vocab {
             let y = if v == target { 1.0 } else { 0.0 };
-            dlogits[t][v] = (trace.p[t][v] - y) * (inv_t / std::f64::consts::LN_2);
+            dlogits[at][v] = (trace.p[at][v] - y) * (inv_t / std::f64::consts::LN_2);
         }
     }
     grad.loss = loss * inv_t;
@@ -998,14 +1020,15 @@ pub fn backward(net: &Net, tokens: &[u16], targets: &[u16]) -> Grad {
         dx = dxin;
     }
 
-    for t in 0..t_len {
+    for t in 0..tokens.len() {
         let at = tokens[t] as usize * d;
         for i in 0..d {
-            grad.tok[at + i] += dx[t][i];
-            grad.pos[t * d + i] += dx[t][i];
+            grad.tok[at + i] += dx[m + t][i];
+            grad.pos[t * d + i] += dx[m + t][i];
         }
     }
-    grad
+    let dmem: Vec<Vec<f64>> = dx[..m].to_vec();
+    (grad, dmem)
 }
 
 /// **`H` on a token stream, in bits a bit.** The stream is read in windows of `ctx`, each window predicting

@@ -96,6 +96,9 @@ pub struct Config {
 impl Config {
     /// A shape, refused where it cannot be built: a head must divide the width, and a shrink of zero has no
     /// level above it. A shrink of one is the flat model: one level, the same number of positions.
+    // The arguments are the shape's fields, one each: a struct of the same fields passed in and taken apart
+    // again would be a second spelling of `Config`.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(d: usize, heads: usize, ff: usize, ctx: usize, shrink: usize, levels: usize, pool: Pool, skip: bool, route: bool) -> Config {
         assert!(d > 0 && heads > 0 && ff > 0 && ctx > 1, "a shape with a zero is not a shape");
         assert!(d.is_multiple_of(heads), "d {d} is not divisible by {heads} heads");
@@ -140,7 +143,7 @@ impl Config {
 
     /// The weights of one `Cross` block, without its scales.
     pub fn block_weights(&self) -> usize {
-        13 * self.d + 4 * self.d * self.d + self.ff + 2 * self.ff * self.d
+        11 * self.d + 4 * self.d * self.d + self.ff + 2 * self.ff * self.d
     }
 
     /// The weights the shape carries, without the scales.
@@ -824,6 +827,9 @@ impl BlockGrad {
 /// **One block backward**: the gradient of the block's output, and what it hands back to the queries and to
 /// the source. The source's gradient is what makes the pyramid a stack rather than a single block: a level's
 /// error walks down to the level below it.
+// The arguments are the block, the shape, what it read, what came back, and the four switches the two
+// directions share: a struct for them would be the same list with a name.
+#[allow(clippy::too_many_arguments)]
 fn block_backward(blk: &Block, cfg: &Config, queries: &[Vec<f64>], trace: &BlockTrace, dout: &[Vec<f64>], read: bool, residual: bool, route: usize, grad: &mut BlockGrad) -> (Vec<Vec<f64>>, Vec<Vec<f64>>) {
     let d = cfg.d;
     let ff = cfg.ff;
