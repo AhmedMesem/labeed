@@ -1558,26 +1558,61 @@ impl PyramidNet {
         total.sqrt()
     }
 }
+/// **The numbers a painter's filter reads beside a point's bits**: where the point is, as two numbers, because a filter
+/// shared across every position cannot tell the middle of a picture from its corner and answers with the average of both.
+pub const POSITION: usize = 2;
+
+/// **The numbers a painter's filter holds**: a cube of a point's bits and where the point is.
+pub const PFILTER: usize = PATCH * PATCH * (PIXEL + POSITION);
+
+/// **Where a window sits in the picture**: the picture's extent, so a point's place can be read as a number between `-1`
+/// and `1`. A place and not a learned code: the decoder knows it from the order it is painting in, so nothing has to be
+/// stored to carry it, and it is a number the filter can multiply by a weight rather than a table it would have to hold.
+#[derive(Clone, Copy, Debug)]
+pub struct Place {
+    pub rows: usize,
+    pub cols: usize,
+    /// The pixel being answered, which is the one place the head can read even after the pooling has taken the largest
+    /// reading and thrown away where it came from.
+    pub here_row: usize,
+    pub here_col: usize,
+}
+
+impl Place {
+    /// Where a row sits, from `-1` at the top to `1` at the bottom.
+    pub fn row(&self, row: usize) -> f64 {
+        if self.rows <= 1 { 0.0 } else { row as f64 / (self.rows - 1) as f64 * 2.0 - 1.0 }
+    }
+
+    /// Where a column sits, from `-1` at the left to `1` at the right.
+    pub fn col(&self, col: usize) -> f64 {
+        if self.cols <= 1 { 0.0 } else { col as f64 / (self.cols - 1) as f64 * 2.0 - 1.0 }
+    }
+}
+
 /// **The painter: the same filter, a head of six bits instead of two answers.** A window goes in and the next pixel's bits
 /// come out, one score a bit, and a bit is a coin with the model's own rate - so an answer that comes next can be painted
 /// and the painting can be the window for the pixel after it. The filter, the eight bits a number and the `GRAIN` are the
 /// same model's; what changed is that the head says six things that are each true or false rather than one of two.
 #[derive(Clone, Debug)]
 pub struct Painter {
-    pub w1: Vec<[f64; FILTER]>,
+    pub w1: Vec<[f64; PFILTER]>,
     pub b1: Vec<f64>,
     /// One row a unit, a score for each of the pixel's bits.
     pub w2: Vec<[f64; PIXEL]>,
     pub b2: [f64; PIXEL],
+    /// **Where the pixel is**, two numbers a bit: the pooling takes the largest reading of each filter and throws away
+    /// which place it came from, so the place reaches the head here or not at all.
+    pub wpos: [[f64; POSITION]; PIXEL],
 }
 
 impl Painter {
     pub fn new(units: usize, seed: u64) -> Painter {
         let mut next = stream(seed);
-        let spread = 1.0 / (FILTER as f64).sqrt();
+        let spread = 1.0 / (PFILTER as f64).sqrt();
         let mut w1 = Vec::with_capacity(units);
         for _ in 0..units {
-            let mut row = [0.0; FILTER];
+            let mut row = [0.0; PFILTER];
             for value in row.iter_mut() {
                 *value = next() * spread;
             }
@@ -1599,7 +1634,13 @@ impl Painter {
         for value in b2.iter_mut() {
             *value = next() * 0.1;
         }
-        Painter { w1, b1, w2, b2 }
+        let mut wpos = [[0.0; POSITION]; PIXEL];
+        for row in wpos.iter_mut() {
+            for value in row.iter_mut() {
+                *value = next() * 0.1;
+            }
+        }
+        Painter { w1, b1, w2, b2, wpos }
     }
 
     pub fn units(&self) -> usize {
@@ -1607,28 +1648,50 @@ impl Painter {
     }
 
     pub fn params(&self) -> usize {
-        self.units() * FILTER + self.units() + self.units() * PIXEL + PIXEL
+        self.units() * PFILTER + self.units() + self.units() * PIXEL + PIXEL + PIXEL * POSITION
     }
 
     pub fn bytes(&self) -> usize {
         4 + 2 + self.params()
     }
 
+    /// **What the filter reads at one place**: the patch's bits and, beside each point, where that point is in the whole
+    /// picture. Two numbers a point and not a learned code: the place is a coordinate the decoder already holds, so it is
+    /// carried by the order and not by a table, and what the weights do with it is the model's business.
+    fn place(window: &Window, coord: &[usize], at: &Place) -> Vec<f64> {
+        let mut out = Vec::with_capacity(PFILTER);
+        for down in 0..PATCH {
+            for across in 0..PATCH {
+                let (row, col) = (coord[0] + down, coord[1] + across);
+                let point = (row * window.side + col) * PIXEL;
+                for channel in 0..PIXEL {
+                    out.push(window.at(point + channel));
+                }
+                out.push(at.row(row));
+                out.push(at.col(col));
+            }
+        }
+        out
+    }
+
     /// **The largest reading of each unit** over the window, which is the same pooling the cat model uses.
-    fn hidden(&self, window: &Window) -> (Vec<f64>, Vec<usize>) {
+    fn hidden(&self, window: &Window, at: &Place) -> (Vec<f64>, Vec<usize>) {
         let places = WindowNet::places(window.side, 1);
-        let map = window.read();
         let mut out = vec![0.0; self.units()];
         let mut where_ = vec![0usize; self.units()];
         for (unit, row) in self.w1.iter().enumerate() {
             let mut best = f64::NEG_INFINITY;
             let mut at_best = 0usize;
-            for at in 0..places {
-                let (down, right) = WindowNet::at(window.side, 1, at);
-                let sum = self.b1[unit] + WindowNet::dot(&map, window.side, PIXEL, down, right, row);
+            for place in 0..places {
+                let coord = WindowNet::at(window.side, 1, place);
+                let values = Painter::place(window, &[coord.0, coord.1], at);
+                let mut sum = self.b1[unit];
+                for (index, value) in values.iter().enumerate() {
+                    sum += row[index] * value;
+                }
                 if sum > best {
                     best = sum;
-                    at_best = at;
+                    at_best = place;
                 }
             }
             out[unit] = best.tanh();
@@ -1638,13 +1701,16 @@ impl Painter {
     }
 
     /// The six scores a window gives the pixel after it.
-    pub fn scores(&self, window: &Window) -> [f64; PIXEL] {
-        let (h, _) = self.hidden(window);
+    pub fn scores(&self, window: &Window, at: &Place) -> [f64; PIXEL] {
+        let (h, _) = self.hidden(window, at);
         let mut out = self.b2;
         for (unit, row) in self.w2.iter().enumerate() {
             for (bit, value) in out.iter_mut().enumerate() {
                 *value += row[bit] * h[unit];
             }
+        }
+        for (bit, value) in out.iter_mut().enumerate() {
+            *value += self.wpos[bit][0] * at.row(at.here_row) + self.wpos[bit][1] * at.col(at.here_col);
         }
         out
     }
@@ -1659,8 +1725,8 @@ impl Painter {
     }
 
     /// **The bits the model would set**, which is the pixel it would paint.
-    pub fn paint(&self, window: &Window) -> [u8; PIXEL] {
-        let scores = self.scores(window);
+    pub fn paint(&self, window: &Window, at: &Place) -> [u8; PIXEL] {
+        let scores = self.scores(window, at);
         let mut out = [0u8; PIXEL];
         for (at, score) in scores.iter().enumerate() {
             out[at] = u8::from(*score > 0.0);
@@ -1670,9 +1736,9 @@ impl Painter {
 
     /// **Learning**: each bit is a coin and the step is the difference between the coin and the bit that was there, which
     /// is the same rule the cat model's two answers are moved by, once a bit.
-    pub fn learn(&mut self, window: &Window, target: [u8; PIXEL], rate: f64) -> f64 {
-        let (h, where_) = self.hidden(window);
-        let p = Painter::chances(&self.scores(window));
+    pub fn learn(&mut self, window: &Window, target: [u8; PIXEL], rate: f64, at: &Place) -> f64 {
+        let (h, where_) = self.hidden(window, at);
+        let p = Painter::chances(&self.scores(window, at));
         let mut d = [0.0; PIXEL];
         for (at, value) in d.iter_mut().enumerate() {
             *value = p[at] - target[at] as f64;
@@ -1690,16 +1756,23 @@ impl Painter {
             *value -= step;
             moved += step.abs();
         }
-        let map = window.read();
+        let (row_at, col_at) = (at.row(at.here_row), at.col(at.here_col));
+        for (bit, row) in self.wpos.iter_mut().enumerate() {
+            for (which, value) in row.iter_mut().enumerate() {
+                let input = if which == 0 { row_at } else { col_at };
+                let step = rate * d[bit] * input;
+                *value -= step;
+                moved += step.abs();
+            }
+        }
         for (unit, row) in self.w1.iter_mut().enumerate() {
             let mut back = 0.0;
             for (bit, blame) in d.iter().enumerate() {
                 back += blame * self.w2[unit][bit];
             }
             let delta = back * (1.0 - h[unit] * h[unit]);
-            let (down, right) = WindowNet::at(window.side, 1, where_[unit]);
-            let patch = WindowNet::patch(&map, window.side, PIXEL, where_[unit], 1);
-            let _ = (down, right);
+            let coord = WindowNet::at(window.side, 1, where_[unit]);
+            let patch = Painter::place(window, &[coord.0, coord.1], at);
             for (index, value) in row.iter_mut().enumerate() {
                 let step = rate * delta * patch[index];
                 *value -= step;
@@ -1736,6 +1809,11 @@ impl Painter {
         }
         for value in self.b2.iter_mut() {
             place(value);
+        }
+        for row in self.wpos.iter_mut() {
+            for value in row.iter_mut() {
+                place(value);
+            }
         }
         moved
     }

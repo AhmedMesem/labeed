@@ -7,7 +7,7 @@
 use labeed::scorer::{Scorer, Value};
 use labeed::net::{
     ANSWERS, Action, CHANNELS, DIRS, FILTER, IN, LEVELS, LEVELS_AT, MOVE_FLOOR, NORM_CEILING, Net, OUT, PATCH, PIXEL,
-    Painter, PyramidNet, REPEATS, SHARE_CEILING, SIDE, STEPS, VARS, WINDOW, WORDS, Window, WindowNet, cost,
+    Painter, Place, PyramidNet, REPEATS, SHARE_CEILING, SIDE, STEPS, VARS, WINDOW, WORDS, Window, WindowNet, cost,
     cumulative, ends, judge, run, splitmix64,
 };
 
@@ -3936,6 +3936,7 @@ fn tree(sha: &str) -> ExitCode {
     }
     // **The pixels and what each one's bits are**: the block up and to the left of the pixel, and the pixel itself.
     let mut pairs: Vec<(Window, [u8; PIXEL])> = Vec::new();
+    let mut places: Vec<Place> = Vec::new();
     for row in side..image.height {
         for col in side..image.width {
             let mut window = Window::new(side);
@@ -3959,6 +3960,7 @@ fn tree(sha: &str) -> ExitCode {
                 }
             }
             pairs.push((window, target));
+            places.push(Place { rows: image.height, cols: image.width, here_row: row, here_col: col });
         }
     }
     let mut net = Painter::new(units, seed);
@@ -3969,7 +3971,7 @@ fn tree(sha: &str) -> ExitCode {
         shuffle(&mut order, seed ^ ((epoch as u64) << 32));
         for &at in &order {
             let (window, target) = &pairs[at];
-            net.learn(window, *target, rate);
+            net.learn(window, *target, rate, &places[at]);
             work += 1;
         }
     }
@@ -3977,8 +3979,8 @@ fn tree(sha: &str) -> ExitCode {
     carried.quantise();
     let price = |net: &Painter| -> f64 {
         let mut total = 0.0;
-        for (window, target) in &pairs {
-            let p = Painter::chances(&net.scores(window));
+        for (at, (window, target)) in pairs.iter().enumerate() {
+            let p = Painter::chances(&net.scores(window, &places[at]));
             for (bit, want) in target.iter().enumerate() {
                 let share = if *want == 1 { p[bit] } else { 1.0 - p[bit] };
                 total += price_of(share);
@@ -3988,8 +3990,8 @@ fn tree(sha: &str) -> ExitCode {
     };
     let right = |net: &Painter| -> f64 {
         let mut hit = 0usize;
-        for (window, target) in &pairs {
-            let painted = net.paint(window);
+        for (at, (window, target)) in pairs.iter().enumerate() {
+            let painted = net.paint(window, &places[at]);
             for (bit, want) in target.iter().enumerate() {
                 if painted[bit] == *want {
                     hit += 1;
@@ -4034,7 +4036,8 @@ fn tree(sha: &str) -> ExitCode {
                     }
                 }
             }
-            let bits = carried.paint(&window);
+            let here = Place { rows: image.height, cols: image.width, here_row: row, here_col: col };
+            let bits = carried.paint(&window, &here);
             for channel in 0..CHANNELS {
                 let mut value = 0u8;
                 for (level, at) in LEVELS_AT.iter().enumerate() {
