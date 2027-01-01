@@ -5233,13 +5233,13 @@ fn learning_slice(path: &str, take: usize) -> (String, Vec<char>) {
         eprintln!("{path}: {e}");
         std::process::exit(2);
     });
-    let text: String = if take > 0 { whole.chars().take(take).collect() } else { whole.clone() };
     // **The alphabet, declared or inherited.** One language could take its alphabet from the text it read first; two
     // cannot, because the set is then whatever the first `TRAIN_CHARS` characters happened to hold - an Arabic-first corpus
     // gives an alphabet with no Latin in it, and a longer slice gives a bigger one, so two numbers taken on one model would
     // be two numbers on two alphabets. `ALPHABET` names a file whose first line is the symbols, in the order the tables are
     // built in, and the line below says which of the two a run used. With no file the set is the distinct characters of the
-    // slice, which is what every run before this did.
+    // file - not of the `TRAIN_CHARS` slice, which is what every run before 1 January did and why two runs on one file
+    // printed two `A`.
     // **The declared alphabet is a file, and the key says so.** `ALPHABET` was this path here and a name that
     // `Alphabet::named` resolves (`latin`) in `ledger`: one key, two meanings, two fallbacks, and no line that could see
     // both. The name keeps `ALPHABET` because a name is what a run writes; the file is `ALPHABET_FILE`.
@@ -5303,6 +5303,10 @@ fn learning_slice(path: &str, take: usize) -> (String, Vec<char>) {
     if !symbols.contains(&'\u{fffd}') {
         symbols.push('\u{fffd}');
     }
+    // **The slice is a copy only when it is shorter than the file.** `TRAIN_CHARS` of `0` is the whole file, and the whole
+    // file is `whole`: cloning it there held two copies of a corpus in memory at once, which is the same defect the tree
+    // removed in two other places on 1 January. `whole` is moved here and borrowed nowhere after this line.
+    let text: String = if take > 0 { whole.chars().take(take).collect() } else { whole };
     (text, symbols)
 }
 

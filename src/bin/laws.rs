@@ -634,7 +634,11 @@ fn check_names(lines: &[&str]) -> BTreeMap<String, Vec<(usize, f64)>> {
 /// by at most half a unit in the last place, so the total is off by at most half a unit times the number of terms. This
 /// is one bit at the scale of `J` and the `0.0012` floor below it, which is half a unit at four decimals.
 fn tolerance_of(total: f64) -> f64 {
-    (total.abs() * 1e-6).max(0.0012)
+    // **The number, not the adjective.** `3e-7` of `J = 3,719,375` is `1.12` bits, and the correct total sits `0.4` bits
+    // from the product, so the budget is a bit and a bit is what this is. The line above said "one bit" over `1e-6`,
+    // which is `3.72` bits - a sentence three times the number it described, which is the defect this file exists to
+    // catch.
+    (total.abs() * 3e-7).max(0.0012)
 }
 
 /// A line that states `J = x` beside three or more other numbers: some subset of them has to add to `x`. This is the
@@ -1062,8 +1066,9 @@ mod tests {
 
     #[test]
     fn the_tolerance_at_the_scale_of_j_is_about_a_bit_and_not_five_per_cent() {
-        assert!(tolerance_of(3_719_375.0) < 4.0, "{}", tolerance_of(3_719_375.0));
-        assert!(tolerance_of(16_214.8) < 0.02, "{}", tolerance_of(16_214.8));
+        let at_j = tolerance_of(3_719_375.0);
+        assert!((at_j - 1.12).abs() < 0.02, "{at_j} is not the 1.12 bits the comment says");
+        assert!(tolerance_of(16_214.8) < 0.01, "{}", tolerance_of(16_214.8));
         assert!(tolerance_of(0.5) >= 0.0012, "{}", tolerance_of(0.5));
     }
 
