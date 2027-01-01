@@ -1000,6 +1000,10 @@ fn main() -> ExitCode {
     let start_params = net.params();
     let start_bytes = net.bytes();
     let (mut max_params, mut min_params) = (start_params, start_params);
+    // **What the model did to its own size, and what that cost where it happened.** A size that changes during the set is
+    // paid for once by `8V once` and once per problem by `8V charged`, and the two numbers are different by exactly the
+    // problems that were answered at another size.
+    let (mut prune_events, mut params_dropped, mut charged) = (0usize, 0usize, 0.0f64);
     let mut gaps: Vec<i64> = Vec::new();
     let mut bounded = 0usize;
     let mut credited_all: Vec<usize> = Vec::new();
@@ -1277,8 +1281,10 @@ fn main() -> ExitCode {
                 last_steps = after.as_ref().map(|chain| cost(chain).0).unwrap_or(depth + 1);
                 let (_, weights, _, _) = judge(0, 0, net.bytes() * 8, 1);
                 let together = cumulative(&prices, &selections, net.bytes() * 8);
+                let charged_mean = charged / train.len().max(1) as f64;
+                let together_charged = cumulative(&prices, &selections, 0) + charged_mean;
                 println!(
-                    "J-CUMULATIVE|set {set_name}|problems {}|taught {taught}|model solved {model_solved}|price sum {sum_price:.4}|8V once {weights:.4}|log2M sum {sum_selection:.4}|J-CUMULATIVE {together:.4}|sha {sha}|measured",
+                    "J-CUMULATIVE|set {set_name}|problems {}|taught {taught}|model solved {model_solved}|price sum {sum_price:.4}|8V once {weights:.4}|8V mean over the set {charged_mean:.4}|log2M sum {sum_selection:.4}|J-CUMULATIVE {together:.4}|J-CUMULATIVE charged {together_charged:.4}|sha {sha}|measured",
                     train.len()
                 );
             }
@@ -1313,6 +1319,8 @@ fn main() -> ExitCode {
             max_params = max_params.max(net.params());
             min_params = min_params.min(net.params());
             if dropped > 0 {
+                prune_events += 1;
+                params_dropped += before_params.saturating_sub(net.params());
                 println!(
                     "PRUNE|set {set_name}|{}|params {before_params} -> {}|V {before_bytes} bytes -> {} bytes|dropped {dropped}|8V {} -> {}|sha {sha}|measured",
                     problem.name,
@@ -1322,6 +1330,8 @@ fn main() -> ExitCode {
                     net.bytes() * 8
                 );
             }
+            // **The size this problem was answered at**, charged where it happened and not once at the end.
+            charged += net.bytes() as f64 * 8.0;
         }
         mark(4, &mut lap);
     }
@@ -1449,7 +1459,7 @@ fn main() -> ExitCode {
         }
     }
     println!(
-        "SIZE-END|set {set_name}|max params {max_params}|min params {min_params}|final {}|V {start_bytes} bytes -> {} bytes|units {}|sha {sha}|measured",
+        "SIZE-END|set {set_name}|max params {max_params}|min params {min_params}|final {}|V {start_bytes} bytes -> {} bytes|units {}|prune events {prune_events}|params dropped {params_dropped}|grow events 0|sha {sha}|measured",
         net.params(),
         net.bytes(),
         net.units()
@@ -1473,8 +1483,10 @@ fn main() -> ExitCode {
     // the model.
     let (_, weights, _, _) = judge(0, 0, net.bytes() * 8, 1);
     let total = cumulative(&prices, &selections, net.bytes() * 8);
+    let charged_mean = charged / train.len().max(1) as f64;
+    let total_charged = cumulative(&prices, &selections, 0) + charged_mean;
     println!(
-        "J-CUMULATIVE|set {set_name}|problems {}|taught {taught}|model solved {model_solved}|price sum {sum_price:.4}|8V once {weights:.4}|log2M sum {sum_selection:.4}|J-CUMULATIVE {total:.4}|8V/price {ratio:.1}x|sha {sha}|measured",
+        "J-CUMULATIVE|set {set_name}|problems {}|taught {taught}|model solved {model_solved}|price sum {sum_price:.4}|8V once {weights:.4}|8V mean over the set {charged_mean:.4}|log2M sum {sum_selection:.4}|J-CUMULATIVE {total:.4}|J-CUMULATIVE charged {total_charged:.4}|8V/price {ratio:.1}x|sha {sha}|measured",
         train.len(),
         ratio = weights / sum_price.max(1.0)
     );
