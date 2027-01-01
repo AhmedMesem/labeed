@@ -32,6 +32,7 @@ fn solve(
     tries: usize,
     seed: u64,
     rate: f64,
+    depth: usize,
 ) -> (Option<Vec<Action>>, usize, f64, usize) {
     let mut best: Option<Vec<Action>> = None;
     let mut work = 0usize;
@@ -67,7 +68,7 @@ fn solve(
         // **A few chains at a time and not one**: the model's top actions at each step are followed in parallel, so the
         // search is the model's opinion widened and not a single guess.
         let mut open: Vec<(Vec<Action>, [i64; VARS])> = vec![(Vec::new(), *input)];
-        for step in 0..STEPS {
+        for step in 0..depth {
             let mut next_open: Vec<(Vec<Action>, [i64; VARS])> = Vec::new();
             for (chain, state) in &open {
                 // **The width is per variable**: the model's best action for each of the four, so a problem that needs a
@@ -164,11 +165,11 @@ fn short_chain(input: &[i64; VARS], output: &[i64; VARS]) -> Option<Vec<Action>>
 /// **The floor**: the fewest actions that reach the output, found by walking every state one action reaches and never
 /// walking one twice. This is the cheapest any arm could be on this problem with these actions and this length, and a
 /// planner that reaches it has nothing left for a model to teach it.
-fn floor(input: &[i64; VARS], output: &[i64; VARS]) -> Option<usize> {
+fn floor(input: &[i64; VARS], output: &[i64; VARS], depth: usize) -> Option<usize> {
     let mut seen: HashSet<[i64; VARS]> = HashSet::new();
     seen.insert(*input);
     let mut frontier = vec![*input];
-    for depth in 1..=STEPS {
+    for reach in 1..=depth {
         let mut next: Vec<[i64; VARS]> = Vec::new();
         for state in &frontier {
             for var in 0..VARS {
@@ -176,7 +177,7 @@ fn floor(input: &[i64; VARS], output: &[i64; VARS]) -> Option<usize> {
                     for times in 1..=REPEATS as i64 {
                         let step = run(&[Action::new(var, up, times)], state);
                         if step == *output {
-                            return Some(depth);
+                            return Some(reach);
                         }
                         if seen.insert(step) {
                             next.push(step);
@@ -208,12 +209,12 @@ struct Problem {
 /// **A harder set**: the same shape of problem with chains of three to five moves across three variables and starting
 /// states further out, so the planner has somewhere to lose. A problem whose chain is longer than the planner's habit is
 /// the only kind that can say whether a model is worth carrying.
-fn hard_set(count: usize) -> (Vec<Problem>, Vec<Problem>) {
+fn hard_set(count: usize, chain_len: usize) -> (Vec<Problem>, Vec<Problem>) {
     let mut train = Vec::new();
     let mut next = 0usize;
     while train.len() < count {
         let input = [2 + (next % 5) as i64, 3 + ((next * 3) % 5) as i64, 1 + (next % 3) as i64, 0];
-        let length = 3 + next % 3;
+        let length = chain_len;
         let mut chain = Vec::new();
         for move_at in 0..length {
             let var = (next + move_at) % 3;
@@ -229,7 +230,7 @@ fn hard_set(count: usize) -> (Vec<Problem>, Vec<Problem>) {
     let mut extra = 100usize;
     while held.len() < 22 {
         let input = [4 + (extra % 5) as i64, 5 + ((extra * 3) % 5) as i64, 2 + (extra % 3) as i64, 0];
-        let length = 3 + extra % 3;
+        let length = chain_len;
         let mut chain = Vec::new();
         for move_at in 0..length {
             let var = (extra + move_at) % 3;
@@ -328,9 +329,11 @@ fn main() -> ExitCode {
     let seed: u64 = std::env::var("SEED").ok().and_then(|value| value.parse().ok()).unwrap_or(0x5eed);
     let count: usize = std::env::var("SET").ok().and_then(|value| value.parse().ok()).unwrap_or(300);
     let hard = std::env::var("HARD").map(|value| value == "1").unwrap_or(false);
-    let (train, held) = if hard { hard_set(count) } else { set(count) };
+    let chain: usize = std::env::var("CHAIN").ok().and_then(|value| value.parse().ok()).unwrap_or(3);
+    let depth: usize = std::env::var("DEPTH").ok().and_then(|value| value.parse().ok()).unwrap_or(STEPS);
+    let (train, held) = if hard { hard_set(count, chain) } else { set(count) };
 
-    println!("SET|{} problems to work through|{} held out|hard {hard}|sha {sha}|set", train.len(), held.len());
+    println!("SET|{} problems to work through|{} held out|hard {hard}|chain {chain}|depth {depth}|sha {sha}|set", train.len(), held.len());
     println!("BUDGET|tries {tries}|rate {rate}|seed {seed}|beam {BEAM}|sha {sha}|set");
     // **What is expected, written before the run.** The steps are expected to start high and fall as the weights move, and
     // the work is expected to fall with them; if the curve comes out flat, that is the result and it is printed as it is.
@@ -372,13 +375,13 @@ fn main() -> ExitCode {
     let mut selections: Vec<f64> = Vec::new();
     let mut sizes: Vec<f64> = Vec::new();
     for (index, problem) in train.iter().enumerate() {
-        let (found, work, moved, raised) = solve(&mut net, &problem.input, &problem.output, tries, seed, rate);
+        let (found, work, moved, raised) = solve(&mut net, &problem.input, &problem.output, tries, seed, rate, depth);
         match &found {
             Some(chain) => {
                 let j = line("RUN", problem.name, chain, work, raised, &net, sha);
                 // **What the cheapest chain there is costs**, beside what this search reached. A problem where the two are
                 // the same has nothing for a model to teach the planner.
-                let cheapest = floor(&problem.input, &problem.output);
+                let cheapest = floor(&problem.input, &problem.output, depth);
                 let (steps, vars) = cost(chain);
                 match cheapest {
                     Some(floor_steps) => {
@@ -580,8 +583,8 @@ fn main() -> ExitCode {
     let (mut wins, mut ties, mut losses) = (0usize, 0usize, 0usize);
     let (mut learned_failed, mut plain_failed) = (0usize, 0usize);
     for problem in &held {
-        let (learned, learned_work, _, _) = solve(&mut net.clone(), &problem.input, &problem.output, tries, seed, 0.0);
-        let (plain, plain_work, _, _) = solve(&mut fresh, &problem.input, &problem.output, tries, seed, 0.0);
+        let (learned, learned_work, _, _) = solve(&mut net.clone(), &problem.input, &problem.output, tries, seed, 0.0, depth);
+        let (plain, plain_work, _, _) = solve(&mut fresh, &problem.input, &problem.output, tries, seed, 0.0, depth);
         let one = match &learned {
             Some(chain) => {
                 let (steps, vars) = cost(chain);
@@ -667,6 +670,24 @@ fn main() -> ExitCode {
         median(&plain_sorted)
     );
 
+    // **One line for the size this run worked at**, so a ladder of runs is a ladder of lines: how far the planner is from
+    // the floor, what the answers cost at the start and at the end, and which arm was cheaper on the held-out set.
+    if let (Some(gap_mean), Some(price_ends)) = (
+        if gaps.is_empty() { None } else { Some(gaps.iter().sum::<i64>() as f64 / gaps.len() as f64) },
+        ends(&prices, window),
+    ) {
+        println!(
+            "LADDER|chain {chain}|depth {depth}|set {} problems|counted {}|mean gap {gap_mean:.4}|price first {:.4}|price last {:.4}|price change {:.4}|wins {wins}|ties {ties}|losses {losses}|V learned {} bytes|V plain {} bytes|same V {}|sha {sha}|measured",
+            train.len(),
+            prices.len(),
+            price_ends.0,
+            price_ends.1,
+            price_ends.0 - price_ends.1,
+            net.bytes(),
+            fresh.bytes(),
+            net.bytes() == fresh.bytes()
+        );
+    }
     match net.save(&path) {
         Ok(bytes) => println!("WEIGHTS|saved|{bytes} bytes|{} bits|{path:?}|sha {sha}|measured", net.bits()),
         Err(reason) => println!("WEIGHTS|not saved|{reason}|sha {sha}|measured"),
@@ -683,13 +704,13 @@ mod tests {
         let mut net = Net::new(0x5eed);
         let before = net.w2.clone();
         // Nothing can reach this: the output is a hundred away and the longest chain is six moves of three.
-        let (found, _, moved, raised) = solve(&mut net, &[2, 3, 0, 0], &[102, 3, 0, 0], 20, 0x5eed, 1.0);
+        let (found, _, moved, raised) = solve(&mut net, &[2, 3, 0, 0], &[102, 3, 0, 0], 20, 0x5eed, 1.0, STEPS);
         assert!(found.is_none(), "no chain reaches it");
         assert_eq!(raised, 0, "and no move was raised for it");
         assert_eq!(moved, 0.0, "so the weights did not move");
         assert_eq!(net.w2, before, "a problem that did not reach leaves the weights as they were");
         // The distortion: a problem that does reach raises every move of the chain that reached.
-        let (found, _, moved, raised) = solve(&mut net, &[2, 3, 0, 0], &[5, 3, 0, 0], 20, 0x5eed, 1.0);
+        let (found, _, moved, raised) = solve(&mut net, &[2, 3, 0, 0], &[5, 3, 0, 0], 20, 0x5eed, 1.0, STEPS);
         assert!(found.is_some(), "this one is one move away");
         assert!(raised > 0, "a chain that reached raises its moves");
         assert!(moved > 0.0, "and the weights moved");
