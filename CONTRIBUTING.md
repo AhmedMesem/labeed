@@ -69,6 +69,13 @@ not reached that plateau at `0.00125`: there the model's `J` is `3.3191` against
 16-bit one's `3.5895`, so it is ahead of the opponent on `J` while the price itself is still falling with the rate.
 Both corpora are named above.
 
+The default the code shipped with was `0.05`, and where that number came from is not recorded anywhere in this tree. It
+is `0.00125` now, by the plateau above, in both the one-axis and the tree paths. Measured at the new default with no
+`RATE` set: the book `3.2731` over three seeds (`3.2578` / `3.2959` / `3.2655`), the source `3.3048` (`3.2929` / `3.3039`
+/ `3.3176`), and the tree `3.0842` (`3.0782` / `3.1417` / `3.0328`, range `0.1089`) against `3.1665` at `0.01` and a
+blind arm of `4.7456`. The rates left where they were: the pyramid and cats paths at `0.02`, which is the rate those
+were measured at, and the arithmetic path at `1.0`, which is a different scale altogether.
+
 So the rate the code shipped with is ten to forty times the plateau on the book, and on the tree the difference between `0.05` and
 `0.01` was `1.66` bits a pixel (`4.8319` against `3.1665`). Every number in this file measured at `0.05` is a number
 measured at a rate that was too big, and is worth re-measuring.
@@ -125,6 +132,30 @@ is level with the 16-bit Markov (`3.1227` against `3.1282`) on `824` bytes again
 The lesson is not about units. A parameter that is measured at the wrong rate is measured at the wrong point in the
 curve, and every sweep on top of it reads the rate's ceiling as the model's. The units were "not the problem" for as
 long as the rate was the problem.
+
+The whole book cannot carry the larger counts inside one measurement window, so the top of the sweep runs on a fixed
+slice: the first `150,000` bytes of the book, `sha256
+2b263735689bf74d8db86048a15d00d142ab1e6bcc058f538a6a953f911b83f9`, `50000` held-out cells. Every point in this table is
+on that slice and none of them is comparable to a number on the whole book; what the slice locates is where the curve
+bends, which is a property of the model and not of the length of the text.
+
+```
+units   price (three seeds)              mean     range    V      V a cell   J        fall     bytes    net
+8       3.2969 / 3.3307 / 3.3066        3.3114   0.0338   224    0.0358     3.3472   -        -        -
+16      3.1849 / 3.1886 / 3.2153        3.1963   0.0304   424    0.0678     3.2641   -0.1151  +0.0320  -0.0831
+32      3.1069 / 3.1227 / 3.1343        3.1213   0.0274   824    0.1318     3.2531   -0.0750  +0.0640  -0.0110
+64      3.0755 / 3.0621 / 3.0705        3.0694   0.0134   1624   0.2598     3.3292   -0.0519  +0.1280  +0.0761
+128     3.1455 / 3.0741 / 3.1084        3.1093   0.0714   3224   0.5158     3.6251   +0.0399  +0.2560  +0.2959
+```
+
+The fall per doubling shrinks - `-0.1151`, `-0.0750`, `-0.0519` - and then stops: at `128` units the mean is `0.0399`
+above `64`, and the range at `128` (`0.0714`) is wider than that rise, so the price has stopped falling rather than
+turned up. On `J` the bend is between `32` and `64`: past `32` the extra bytes cost more than the bits they buy.
+
+The bend in `J` sits lower on this slice than it will on the whole book, because the bytes are charged against `50000`
+held-out cells here and `257493` there: a doubling from `32` to `64` costs `0.1280` of `J` on the slice and `0.0249` on
+the whole book. So the prediction, written before it is measured, is that on the whole book `64` still pays (`-0.0519`
+against `0.0249`) and `128` still does not, which puts the bottom at `64`.
 
 The same three points at three epochs instead of six - three seeds each, the same rate and window:
 
