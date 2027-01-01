@@ -651,9 +651,19 @@ fn check_prose_sums(lines: &[&str]) -> (usize, Vec<(usize, f64, String)>) {
             continue;
         };
         let chars: Vec<char> = line.chars().collect();
-        let Some((total, _)) = scan_number(&chars, at) else {
+        let Some((total, end)) = scan_number(&chars, at) else {
             continue;
         };
+        // **A list of values is not a sum of them.** `J` = `256.000000`, `253.000000`, `192.000000` states four
+        // alternatives and the check read the first as a total the rest should add to. A number followed by a comma -
+        // past the closing backtick and the spaces - is one of a list, so there is no sum to check.
+        let mut after = end;
+        while after < chars.len() && (chars[after].is_whitespace() || chars[after] == '`') {
+            after += 1;
+        }
+        if after < chars.len() && chars[after] == ',' {
+            continue;
+        }
         let numbers = all_numbers(&chars);
         let others: Vec<f64> = numbers.into_iter().filter(|v| (*v - total).abs() > f64::EPSILON).collect();
         if others.len() < 3 {
@@ -1070,6 +1080,17 @@ mod tests {
         assert!((at_j - 1.12).abs() < 0.02, "{at_j} is not the 1.12 bits the comment says");
         assert!(tolerance_of(16_214.8) < 0.01, "{}", tolerance_of(16_214.8));
         assert!(tolerance_of(0.5) >= 0.0012, "{}", tolerance_of(0.5));
+    }
+
+    /// **The list form is not a sum.** `specs/laws.md` states one `J` for each of four grounds on one line, and the
+    /// rule read the first as a total: `256` should have been `253 + 192 + 448`. A number followed by a comma is one of
+    /// a list, and there is nothing there to add up.
+    #[test]
+    fn a_line_that_lists_j_values_is_not_a_sum_claim() {
+        let lines = vec!["- the linear arm: `H` = `3.000000`, `3.000000`; `J` = `256.000000`, `253.000000`, `192.000000`, `448.000000` bits."];
+        let (checked, flags) = check_prose_sums(&lines);
+        assert_eq!(checked, 0);
+        assert!(flags.is_empty(), "{flags:?}");
     }
 
     #[test]
