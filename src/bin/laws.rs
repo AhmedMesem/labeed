@@ -337,7 +337,7 @@ fn check_sums(lines: &[&str]) -> (usize, Vec<RowFail>, Vec<RowFail>) {
         }
         checked += 1;
         let sum: f64 = terms.iter().sum();
-        let tolerance = (total.abs() * 0.0005).max(0.0012);
+        let tolerance = tolerance_of(total);
         if (sum - total).abs() > tolerance {
             let snippet: String = lines[i].trim().chars().take(110).collect();
             if named {
@@ -406,7 +406,7 @@ fn some_choice_sums(cells: &[Vec<f64>], total: f64) -> bool {
         }
         false
     }
-    let tol = (total.abs() * 0.0005).max(0.0012);
+    let tol = tolerance_of(total);
     walk(cells, 0, 0.0, total, tol)
 }
 
@@ -440,7 +440,7 @@ fn check_pure_sums(lines: &[&str]) -> (usize, Vec<RowFail>, Vec<RowFail>) {
         let total = *vals.last().unwrap();
         let sum: f64 = vals[..vals.len() - 1].iter().sum();
         checked += 1;
-        let tolerance = (total.abs() * 0.0005).max(0.0012);
+        let tolerance = tolerance_of(total);
         if (sum - total).abs() > tolerance {
             let snippet: String = lines[i].trim().chars().take(110).collect();
             let named = header_of(lines, i).is_some_and(|h| {
@@ -627,6 +627,16 @@ fn check_names(lines: &[&str]) -> BTreeMap<String, Vec<(usize, f64)>> {
     out
 }
 
+/// **How far a stated total may sit from the numbers beside it: about a bit, not five per cent of the total.**
+/// `total * 0.0005` is `1,859.7` bits at `J = 3,719,375`, and that is not a tolerance, it is room for the error the
+/// checks exist to catch - a `H` wrong in its sixth digit is `8.7` bits out, a `V` wrong by `232` bytes is `1,856`, and
+/// both passed. What a printed sum can be wrong by is the rounding of its terms: a term written to `d` decimals is off
+/// by at most half a unit in the last place, so the total is off by at most half a unit times the number of terms. This
+/// is one bit at the scale of `J` and the `0.0012` floor below it, which is half a unit at four decimals.
+fn tolerance_of(total: f64) -> f64 {
+    (total.abs() * 1e-6).max(0.0012)
+}
+
 /// A line that states `J = x` beside three or more other numbers: some subset of them has to add to `x`. This is the
 /// shape that carried `2.5291` beside `2.5315` in §17.4, and no table check sees it.
 fn check_prose_sums(lines: &[&str]) -> (usize, Vec<(usize, f64, String)>) {
@@ -646,7 +656,7 @@ fn check_prose_sums(lines: &[&str]) -> (usize, Vec<(usize, f64, String)>) {
             continue;
         }
         checked += 1;
-        let tolerance = (total.abs() * 0.0005).max(0.0012);
+        let tolerance = tolerance_of(total);
         // **The product relation gets one bit, not five per cent.** `total * 0.0005` is `1,859.7` bits at
         // `J = 3,719,375`, which would have accepted the error this relation exists to catch: the four-digit `H` puts
         // `N·H` `51` bits out, a wrong sixth digit puts it `8.7` out, and a `V` wrong by `232` bytes is `1,856`. The
@@ -1025,6 +1035,36 @@ mod tests {
         let (checked, flags) = check_prose_sums(&lines);
         assert_eq!(checked, 1);
         assert!(flags.is_empty(), "{flags:?}");
+    }
+
+    /// **The tolerance is the first thing tried, and it is tried on the three errors it exists for.** Five per cent of
+    /// `J` is `1,859.7` bits, and under it a total `8.7` bits out passed, one `51` bits out passed, and a `V` too large
+    /// by `232` bytes - `1,856` bits - passed. All three are refused at a bit, and the exact total is still accepted.
+    #[test]
+    fn the_three_errors_the_tolerance_exists_for_are_all_refused() {
+        // `51` bits: the four printed digits of `H`. `8.7` bits: a sixth digit wrong. `1,856`: `V` by `232` bytes.
+        for (stated, why) in [
+            ("3,719,426.0", "51 bits out"),
+            ("3,719,383.7", "8.7 bits out"),
+            ("3,721,231.0", "1,856 bits out"),
+        ] {
+            let line = format!("`a = 1,000,000`, `b = 2,000,000`, `c = 719,375` and `J = {stated}`.");
+            let lines = vec![line.as_str()];
+            let (checked, flags) = check_prose_sums(&lines);
+            assert_eq!(checked, 1);
+            assert_eq!(flags.len(), 1, "{why} was accepted: {flags:?}");
+        }
+        let exact = vec!["`a = 1,000,000`, `b = 2,000,000`, `c = 719,375` and `J = 3,719,375.0`."];
+        let (checked, flags) = check_prose_sums(&exact);
+        assert_eq!(checked, 1);
+        assert!(flags.is_empty(), "{flags:?}");
+    }
+
+    #[test]
+    fn the_tolerance_at_the_scale_of_j_is_about_a_bit_and_not_five_per_cent() {
+        assert!(tolerance_of(3_719_375.0) < 4.0, "{}", tolerance_of(3_719_375.0));
+        assert!(tolerance_of(16_214.8) < 0.02, "{}", tolerance_of(16_214.8));
+        assert!(tolerance_of(0.5) >= 0.0012, "{}", tolerance_of(0.5));
     }
 
     #[test]
