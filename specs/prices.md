@@ -29,8 +29,9 @@ no price, so they are not rows here.
 | `extract`: a factor's name | which of the family's factors it is: a power, a shift, a logarithm | `log2(7 + 8 + 1) = 4` bits, one code over the union | the three kinds were priced as three codes (`log2 7`, `log2 8`, `log2 2`), whose Kraft sum is `2.5`: not a prefix code, and the factor's kind was free. `1.32` bits short | `extract` `NAMES|name bits 4.00|kraft sum 1.000|one code true` |
 | `run`: the split mask | which `h` of the `n` bits are the low half | `log2 C(8,4) - 1 = 5.13` bits | was `0`; fixed in this change | `run` `SEARCH ... law bits 133` |
 | `rules`: the window width | the width the law reads at | `log2(widths tried)`: `2` at four widths | was `log2(w+1)`, a code for `w` and not the selection: equal at `w = 3` and a bit short at `w = 1`; the law at `MAXW=2` goes `42 → 41` bits | `rules` `WIDTH|widths tried 4|choice 2.00 bits` |
-| `kepler`: the exponent | `k = 1.497808` | `log2(4 / 1e-6) = 21.93` bits on a declared grid `[0,4]` at a part in a million, and the law is predicted on it | was `8` bits with no grid at all while the law was predicted with the `f64`: the planets' law `23 → 37` bits and the moons' `18 → 32`, margins `57 → 43` and `22 → 8` | `kepler` `EXPONENT|bits 21.93`, `VERDICT|law 37 bits` |
-| `kepler`: the method that found it | the fitting routine, `5,376` bits; the binary, `17,632` | nothing: printed beside the verdict and excluded from `L(rule)` | **the verdict is decided by this**: `37` bits of law against the table's `80` is a win of `43`; `37 + 5,376` against `80` is a loss of `5,333` | `kepler` `VERDICT law 37 bits|table 80 bits` |
+| `kepler`: the exponent | `k = 1.497808` | `log2(4 / 1e-6) = 21.93` bits on a declared grid `[0,4]` at a part in a million, and the law is predicted on it | was `8` bits with no grid at all while the law was predicted with the `f64` | `kepler` `EXPONENT|bits 21.93` |
+| `kepler`: the constant | `c = 0.201792` | `log2((1 - 1e-3) / 1e-6) = 19.93` bits on `[0.001, 1]`, the range the coefficient lives on | was `10` bits on `log2(T range / t_step)`, the grid of a *period*: quantised onto it, `c = 0.2` lands at `-28.6` and the law predicts negative periods. **The moons' verdict flips with it**: `42` bits of law against the table's `40`, a loss of `2` | `kepler` `CONSTANT|bits 19.93`, `MOONS VERDICT|law 42 bits|table 40 bits|cheaper by -2` |
+| `kepler`: the method that found it | the fitting routine, `5,376` bits; the binary, `17,632` | nothing: printed beside the verdict and excluded from `L(rule)` | **the verdict is decided by this**: `47` bits of law against the table's `80` is a win of `33`; `47 + 5,376` against `80` is a loss of `5,323` | `kepler` `VERDICT law 47 bits|table 80 bits` |
 | `laws`: the same four domains | exponent, constant, residuals | `8 + 10 + residual` bits per domain | same two rows as `kepler`, four times | `laws` `DOMAIN ... L(rule) 54` |
 | `attention`: the trained parameters | `10n` integers in `{-2..2}` | `log2 5` each, `279` bits at n=12 | the weights are charged; the bucket structure that reads them is a family choice and is not | `attention` `ATTENTION ... weight bits 279` |
 | `planet`: the per-band law `M2` | amplitude, lag and level for every band: `3 × 18 = 54` | `54` - the price is the model's own count | 0, decided: the score stays on all 18 bands | the planet run, `M2 16214.8` |
@@ -49,7 +50,21 @@ parameters are `26.7` bits, which is the whole difference between the two verdic
 judged on, every parameter it carries for those positions. The fourteen-band accounting is written above as a row so
 that a reader can see what the choice costs; it is not the result.
 
-## The exponent's grid, and what the three readings were
+## Two numbers, two grids, and the moons' verdict
+
+The exponent and the constant were both charged as if their grids were the data's: the exponent `8` bits with no grid
+named, the constant `10` bits on the grid a *period* lives on. Both are now written on grids of their own - `k` on
+`[0,4]` at a part in a million, `c` on `[0.001, 1]` at a part in a million - and both laws are predicted on them.
+
+| | law | table | verdict |
+| --- | --- | --- | --- |
+| the planets | `47` | `80` | the law wins by `33` |
+| the moons | `42` | `40` | **the law loses by `2`** |
+
+On four measured moons the law is dearer than writing the four periods down. That is the result the old price hid by
+charging the constant a grid that was not its own: with `c` at `10` bits the moons' law read `32` and won by `8`.
+
+## What the three exponent readings were
 
 The exponent was charged `8` bits with no grid named, and the law was then predicted with the full-precision `f64`:
 the price and the object were two different things. It is now written on a declared grid - `[0, 4]` at a part in a

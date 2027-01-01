@@ -55,8 +55,11 @@ fn the_factor_names_are_one_code() {
 fn the_exponent_is_written_on_a_declared_grid() {
     let (_, text) = lines(env!("CARGO_BIN_EXE_kepler"), &[]);
     assert!(text.contains("EXPONENT|range 0..4|step 0.000001|grid 4000000|bits 21.93|"), "the grid is declared: {text}");
-    assert!(text.contains("VERDICT|law 37 bits|table 80 bits|"), "the planets' law carries the grid: {text}");
-    assert!(text.contains("MOONS VERDICT|law 32 bits|table 40 bits|"), "and so does the moons': {text}");
+    assert!(text.contains("CONSTANT|range 0.001..1|step 0.000001|grid 999000|bits 19.93|"), "and the constant's: {text}");
+    assert!(text.contains("VERDICT|law 47 bits|table 80 bits|"), "the planets' law carries both grids: {text}");
+    // **And on four moons the law is dearer than the table once both numbers pay their own grids**: `42` against `40`.
+    // That is the result the old price was hiding by charging the constant a period's grid.
+    assert!(text.contains("MOONS VERDICT|law 42 bits|table 40 bits|cheaper by -2|"), "the moons' verdict: {text}");
 }
 
 /// **The width is a choice out of the widths the run tries.** The price was `log2(w+1)`, which is a code for `w` and
