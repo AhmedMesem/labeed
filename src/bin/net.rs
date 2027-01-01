@@ -1256,6 +1256,74 @@ fn ranked_by_count(right: &std::collections::HashMap<usize, usize>) -> Vec<(usiz
     by_count
 }
 
+/// **Every variable this binary reads, and what a run that does not set it gets.** A run that ignores a store it was
+/// given and a run that never had one print the same numbers, and the only thing that tells them apart is the variable
+/// that was unset: `CONFIG` names every one of these and prints the default the run fell back to. A default that is not
+/// one value is `(per path)`: `RATE` has three of them, `1.0`, `0.02` and `0.00125`, across five read sites, and
+/// `DEPTH` is `STEPS` at one site and `1` at another.
+pub const READS: [(&str, &str); 60] = [
+    ("ADDRESS", "false"),
+    ("AGE", "0"),
+    ("BATCH24", "false"),
+    ("BLOCKS", "64"),
+    ("CAP", "(per path)"),
+    ("CHAIN", "3"),
+    ("CHANGING", "false"),
+    ("CONF", "0.5"),
+    ("DEPTH", "(per path)"),
+    ("ENCODE", "(unset)"),
+    ("EPOCHS", "(per path)"),
+    ("EVAL_ONLY", "false"),
+    ("GATE", "(unset)"),
+    ("H", "2"),
+    ("HARD", "false"),
+    ("IMAGES", "(per path)"),
+    ("LABEL", "(computed)"),
+    ("LINE", "SIDE"),
+    ("LR", "0.05"),
+    ("MASK", "(per path)"),
+    ("MEMORY", "false"),
+    ("MODE", "(unset)"),
+    ("NEAR", "0.05"),
+    ("NHOLD", "10"),
+    ("NODES", "200"),
+    ("ONESHOT", "false"),
+    ("ORDER", "(per path)"),
+    ("OTHER", "(unset)"),
+    ("PAINT", "(computed)"),
+    ("PARTIAL", "false"),
+    ("PASSES", "1"),
+    ("PET", "(computed)"),
+    ("PLACES", "1"),
+    ("PROBE", "(computed)"),
+    ("PROFILE", "false"),
+    ("PYR", "(unset)"),
+    ("QUIET", "false"),
+    ("RATE", "(per path)"),
+    ("SAY", "(unset)"),
+    ("SCORE", "false"),
+    ("SEED", "0x5eed"),
+    ("SEEN", "1024"),
+    ("SET", "300"),
+    ("SET_SOURCE", "\"\""),
+    ("SHARE", "(unset)"),
+    ("SHUFFLE", "false"),
+    ("SIDE", "SIDE"),
+    ("SLOTS", "(per path)"),
+    ("STEPS", "4000"),
+    ("STORE", "false"),
+    ("STRIDE", "6"),
+    ("SWEEP", "false"),
+    ("TELL", "30"),
+    ("TEXT", "(computed)"),
+    ("TREE", "(computed)"),
+    ("TRIES", "200"),
+    ("UNITS", "(per path)"),
+    ("VALUE", "true"),
+    ("WEIGHTS", "(computed)"),
+    ("WINDOWS", "(per path)"),
+];
+
 fn main() -> ExitCode {
     let sha = env!("LABEED_HEAD");
     // **Which thing the binary was asked about.** The arithmetic set is what this binary has always been, so the mode is
@@ -1943,12 +2011,23 @@ Some(Scorer::new(seed))
                 hash = splitmix64(hash, value.to_bits());
             }
         }
-        let mut settings: Vec<String> = std::env::vars()
+        let mut given: Vec<String> = std::env::vars()
             .filter(|(name, _)| !name.starts_with("WEIGHTS"))
             .map(|(name, value)| format!("{name}={value}"))
             .collect();
-        settings.sort();
-        println!("CONFIG|set {set_name}|seed {seed}|weights {hash:016x}|sha {sha}|{}|measured", settings.join(" "));
+        given.sort();
+        // **The ones that were not given, with what they fell back to.** A run that ignores a store it was given and a
+        // run that never had one are two different runs, and this is the field that says which one printed the numbers.
+        let unset: Vec<String> = READS
+            .iter()
+            .filter(|(name, _)| std::env::var(name).is_err())
+            .map(|(name, default)| format!("{name}={default}"))
+            .collect();
+        println!(
+            "CONFIG|set {set_name}|seed {seed}|weights {hash:016x}|sha {sha}|given {}|unset {}|measured",
+            given.join(" "),
+            unset.join(" ")
+        );
     }
     let mut first_steps = 0usize;
     let mut last_steps = 0usize;
@@ -5054,6 +5133,49 @@ fn cats(sha: &str) -> ExitCode {
 
 #[cfg(test)]
 mod tests {
+    /// **`CONFIG` may not quietly stop naming a variable.** The table is the list `CONFIG` prints; this keeps it equal
+    /// to the list the binary actually reads. Add an `env::var("X")` and forget the table and this falls; delete a read
+    /// and leave the table and this falls; print a default the source does not have and this falls.
+    #[test]
+    fn config_names_every_variable_the_binary_reads_and_no_others() {
+        // The scanner reads this file, so it stops before the tests: they name the variables too.
+        let source = include_str!("net.rs");
+        let body = source.split("#[cfg(test)]").next().unwrap_or(source);
+        let mut read: Vec<&str> = Vec::new();
+        for (at, _) in body.match_indices("env::var(\"") {
+            let rest = &body[at + "env::var(\"".len()..];
+            let end = rest.find('"').expect("a name ends");
+            let name = &rest[..end];
+            if !read.contains(&name) {
+                read.push(name);
+            }
+        }
+        read.sort();
+        let mut named: Vec<&str> = READS.iter().map(|(name, _)| *name).collect();
+        named.sort();
+        assert_eq!(read, named, "READS and the env::var calls disagree");
+
+        // A literal default has to be the one the code falls back to: the same statement, the same text.
+        for (name, default) in READS.iter() {
+            if matches!(*default, "(unset)" | "(computed)" | "(per path)") {
+                continue;
+            }
+            let at = body.find(&format!("env::var(\"{name}\")")).expect("listed above");
+            let statement = &body[at..(at + 240).min(body.len())];
+            if *default == "\"\"" {
+                assert!(
+                    statement.contains("unwrap_or_default()"),
+                    "{name} prints an empty default the code does not fall back to"
+                );
+            } else {
+                assert!(
+                    statement.contains(default),
+                    "{name} prints the default {default} but the code beside it does not"
+                );
+            }
+        }
+    }
+
     use super::*;
     use labeed::net::reaches;
 
