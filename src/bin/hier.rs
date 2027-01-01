@@ -5229,11 +5229,11 @@ impl Voice<'_> {
 static DECLARED: std::sync::Once = std::sync::Once::new();
 
 fn learning_slice(path: &str, take: usize) -> (String, Vec<char>) {
-    let text: String = std::fs::read_to_string(path).unwrap_or_else(|e| {
+    let whole: String = std::fs::read_to_string(path).unwrap_or_else(|e| {
         eprintln!("{path}: {e}");
         std::process::exit(2);
     });
-    let text: String = if take > 0 { text.chars().take(take).collect() } else { text };
+    let text: String = if take > 0 { whole.chars().take(take).collect() } else { whole.clone() };
     // **The alphabet, declared or inherited.** One language could take its alphabet from the text it read first; two
     // cannot, because the set is then whatever the first `TRAIN_CHARS` characters happened to hold - an Arabic-first corpus
     // gives an alphabet with no Latin in it, and a longer slice gives a bigger one, so two numbers taken on one model would
@@ -5246,7 +5246,11 @@ fn learning_slice(path: &str, take: usize) -> (String, Vec<char>) {
     let declared = labeed::knobs::path_of("ALPHABET_FILE", "");
     let mut symbols: Vec<char> = Vec::new();
     if declared.is_empty() {
-        for character in text.chars() {
+        // **The alphabet is the text's and not the slice's.** It was read off `text`, the `TRAIN_CHARS` slice, so a longer
+        // slice was a bigger alphabet and two runs on one file printed two `A` and two `V` - the store charged for the
+        // slice that happened to be read and not for the text the number is about. The slice is what the walk learns on;
+        // the alphabet is what the file holds, which is the set the price reads the held-out text against.
+        for character in whole.chars() {
             if !symbols.contains(&character) {
                 symbols.push(character);
             }
