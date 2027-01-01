@@ -151,6 +151,12 @@ from `0.0383` (sd `0.0624`, se `0.0180`) to `0.9796` (sd `0.0321`, se `0.0093`),
 `0.0059`), `-0.1896` a seed (se `0.0209`), right sign on `12` of `12`. The floor's own move sits at `12.3` of `24` before
 the lesson and `1.05` after.
 
+**A count of distinct top moves is not the number of orderings.** On `c8a575c` at `SET=300 EPOCHS=1 STORE=0`, the top move
+is confined to `11` of `24`, and the order itself does change with the state: `288` distinct full orderings over `300`
+distinct states. `hit@1` on the same run is `0.9889` on the teacher path and `0.495` / `0.522` on tree states, seeds `1`-`3`.
+A top-one count cannot exceed `24` - it reaches `8`-`10` on random points in two dimensions and `22`-`24` in eight or more
+- so it says nothing about the state and it is never read as `D`, the count of full orderings.
+
 ## Numbers
 
 **Every number in this file that was measured on a single seed is a mean waiting to be written.** The tree's held-out
