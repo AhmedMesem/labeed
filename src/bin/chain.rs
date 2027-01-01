@@ -133,7 +133,13 @@ fn describe(state: State) -> String {
         if held.op == Op::Nop {
             continue;
         }
-        out.push(format!("{:?}(a={},b={},c={})", held.op, held.a, held.b, held.c));
+        // **Only the step that reads a constant prints one.** `Add` and `Sub` name two variables and `Swap` names two;
+        // printing a `c` beside them would say the chain uses a number it never reads.
+        out.push(match held.op {
+            Op::Inc | Op::Mul | Op::Set => format!("{:?}(a={},c={})", held.op, held.a, held.c),
+            Op::Add | Op::Sub | Op::Swap => format!("{:?}(a={},b={})", held.op, held.a, held.b),
+            Op::Nop => continue,
+        });
     }
     out.join(" -> ")
 }

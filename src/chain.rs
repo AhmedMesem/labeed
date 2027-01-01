@@ -77,18 +77,30 @@ pub fn with_step(state: State, index: usize, step: Step) -> State {
 
 /// **What a chain costs**: the steps that are not `Nop`, and the variables those steps name. A `Nop` is an empty slot and
 /// costs nothing, so a shorter chain is cheaper and the search has a reason to end one.
+///
+/// **A constant is not a variable.** `x[0] *= 3` names one variable and the number three, so it costs one and not two;
+/// `Inc`, `Mul` and `Set` read their constant from the field `b` and never name a second variable. `Add`, `Sub` and `Swap`
+/// name two, or one when they name the same variable twice.
 pub fn cost(state: State) -> (usize, usize) {
     let mut steps = 0usize;
     let mut vars = 0usize;
     for index in 0..SLOTS {
         let step = step(state, index);
-        if step.op == Op::Nop {
-            continue;
-        }
-        steps += 1;
-        let mut named = [step.a, step.b];
-        named.sort_unstable();
-        vars += if named[0] == named[1] { 1 } else { 2 };
+        steps += match step.op {
+            Op::Nop => 0,
+            _ => 1,
+        };
+        vars += match step.op {
+            Op::Nop => 0,
+            Op::Inc | Op::Mul | Op::Set => 1,
+            Op::Add | Op::Sub | Op::Swap => {
+                if step.a == step.b {
+                    1
+                } else {
+                    2
+                }
+            }
+        };
     }
     (steps, vars)
 }
