@@ -100,7 +100,6 @@ impl Scorer {
         vec![true; self.w1.len()]
     }
 
-    /// **What the model reads**: the state's numbers, and nothing about the move. The move is chosen by the readout.
     pub fn features(state: &[i64; VARS], output: &[i64; VARS], step: usize, _action: &Action) -> [f64; STATE_IN] {
         let mut out = [0.0; STATE_IN];
         for index in 0..VARS {
@@ -297,7 +296,6 @@ impl Value {
         Value { w1, b1, w2, b2: draw(seed, V_B2_AT) * 0.1 }
     }
 
-    /// **What the value reads**: the state's numbers, and nothing about a move.
     pub fn state_features(state: &[i64; VARS], output: &[i64; VARS], step: usize) -> [f64; STATE_IN] {
         let mut out = [0.0; STATE_IN];
         for index in 0..VARS {
