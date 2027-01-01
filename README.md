@@ -10,8 +10,10 @@ the same `J` (`objective` in `src/lib.rs`).
 
 The model that was here before 1 January - the two-level transformer with a count in its logits, and
 every number it printed - is in the history at `b343ed2f36b850a228f44c96eaf8cf5a8689d6f3`. The crate
-came in from `AhmedMesem/rutrix` as `crates/rutrix` and was renamed `labeed`; the history is the
-commits that touched that path - two hundred and thirty-three of them - and not a fresh copy.
+came out of `sigha-app/Sigha` as `crates/rutrix` and was renamed `labeed`: `a1fe9d0` is the commit that
+says where it came from, the oldest commit here is `7509f49` on 27 December and its message still names
+that path, the split rewrote the paths to the repository root, and `357be9f` on 31 December is the
+rename. The history came with the crate and is not a fresh copy.
 
 ## The wiring
 
