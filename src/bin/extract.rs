@@ -46,13 +46,13 @@ enum Factor {
 }
 
 impl Factor {
-    /// **What it costs to name.** The power is one of `POWERS`, a shift is one of the `S` offsets on the grid it came from.
+    /// **What it costs to name.** A factor's name is one symbol out of the family the search draws from: `POWERS.len()`
+    /// powers, `shifts` offsets and one logarithm. Pricing each kind separately gave three codes - `log2 7`, `log2 8` and
+    /// `log2 2` - and their Kraft sum is `7/2^2.81 + 8/2^3 + 1/2 = 2.5`, which is over one: three separate codes cannot be
+    /// one prefix code, and the factor's *kind* rode along for free. One code over the union is `log2(7 + 8 + 1) = 4` bits,
+    /// and `1.32` bits more than the three names were charging.
     fn bits(&self, shifts: usize) -> f64 {
-        match self {
-            Factor::Power { .. } => (POWERS.len() as f64).log2(),
-            Factor::Shift { .. } => (shifts as f64).log2(),
-            Factor::Log { .. } => (2.0f64).log2(),
-        }
+        ((POWERS.len() + shifts + 1) as f64).log2()
     }
 
     fn value(&self, columns: &[Vec<f64>], at: usize) -> f64 {
@@ -156,6 +156,17 @@ fn main() -> ExitCode {
 
     // **The table is the alternative**: eight periods written at that precision.
     let table_bits = 8.0 * ((t_high - t_low) / t_step).log2();
+    // **The names are one code, and the Kraft sum says whether they are one code.** `<= 1` is what makes a prefix code;
+    // three names priced separately summed to `2.5` and the kind of factor was free.
+    let kraft = (POWERS.len() as f64) * 2f64.powf(-Factor::Power { column: 0, power: 0.5 }.bits(SHIFTS))
+        + (SHIFTS as f64) * 2f64.powf(-Factor::Shift { column: 0, shift: 0.0 }.bits(SHIFTS))
+        + 2f64.powf(-Factor::Log { column: 0 }.bits(SHIFTS));
+    println!(
+        "NAMES|power {}|shift {SHIFTS}|log 1|name bits {:.2}|kraft sum {kraft:.3}|one code {}|measured",
+        POWERS.len(),
+        Factor::Power { column: 0, power: 0.5 }.bits(SHIFTS),
+        kraft <= 1.0
+    );
     println!("TABLE|bits {table_bits:.0}|eight periods written down|measured");
 
     // **The empty model**: a constant, and every residual.

@@ -404,6 +404,12 @@ fn main() -> ExitCode {
     );
 
     // **Claim 3**: the class key's price against the law a band.
+    // **Choosing the model is part of the model.** The run settles on one of `M1`, `M2` and `M3`, and the one it settles
+    // on has to say which - `log2 3 = 1.58` bits. Without it the line reads as "M3 is the model", which is a choice made
+    // for free; the margin between `M2` and `M3` does not move, the price of the answer does.
+    let choice = 3f64.log2();
+    let settled = if j3 < j2 { j3 } else { j2 };
+    println!("CHOICE|models 3|bits {choice:.2}|paid by the settled model|J settled {:.1}|measured", settled + choice);
     let margin = j2 - j3;
     // **What the class key saves and what it pays.** It saves `b·(V2 - V3)` in parameters and pays `log2 C(18,6)` for
     // saying which bands are one class, so the model term is the saving less the split, and the break-even is where the
@@ -416,7 +422,8 @@ fn main() -> ExitCode {
         f64::INFINITY
     };
     println!(
-        "CLAIM3|J2 {j2:.1}|J3 {j3:.1}|margin {margin:.1}|saved {saved:.2}|split {split_cost:.2}|model term {model_term:.2}|data term {:.1}|break even N {break_even:.0}|cheaper {}|measured",
+        "CLAIM3|J2 {j2:.1}|J3 {j3:.1}|margin {margin:.1}|choice {choice:.2}|margin after choice {:.1}|saved {saved:.2}|split {split_cost:.2}|model term {model_term:.2}|data term {:.1}|break even N {break_even:.0}|cheaper {}|measured",
+        margin - choice,
         n * (entropy(var3) - entropy(var2)),
         j3 < j2
     );

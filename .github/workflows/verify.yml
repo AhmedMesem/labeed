@@ -101,6 +101,39 @@ jobs:
           fi
           RANGE="$BASE..$TIP" cargo run --locked --bin commits
 
+      # **The numbers `specs/prices.md` quotes, checked rather than believed.** Every row in that file names the line its
+      # number comes from, and this step runs the binary and holds the line to the number. A price that moves without the
+      # file moving fails here; a row whose binary stops printing its line fails here too. This is the only guard for a
+      # number the audit quotes: a step elsewhere in this workflow is for a number the file does not carry.
+      - name: the prices the audit quotes are the prices the binaries print
+        run: |
+          set -euo pipefail
+          check() {
+            bin="$1"
+            want="$2"
+            out=$(cargo run --release --locked --quiet --bin "$bin")
+            if ! printf '%s\n' "$out" | grep -qF "$want"; then
+              echo "::error::$bin: missing or changed: $want"
+              exit 1
+            fi
+            echo "price|$bin|checked"
+          }
+          check mcts      'MCTS|c 0.7|sims 4000|graph nodes 45|created before the best 40|deepest 12 of 12|bits 272|wrong 110|J 1763|reads a bit 3.0|measured'
+          check classkey  'CLASSKEY|classes 2|window 3|description 28|search 2.00|total 30.00|wrong 136|J 1873|measured'
+          check classkey  'POSITION|classes 12|window 3|law bits 96|wrong 110|J 1587|the assignment is the position itself|measured'
+          check shapes    'BEST|world parity|window 4|per-position table w4|J 19230|'
+          check shapes    'BEST|world single|window 4|shared table w5|J 19006|'
+          check run       'VERDICT|search 1546|runner up 4269|margin 2723|truth 1546|'
+          check rules     'WIDTH|widths tried 4|choice 2.00 bits|'
+          check rules     'LAW|n 12|window 3|rules 2|use [0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1]|bits 30|set'
+          check extract   'NAMES|power 7|shift 8|log 1|name bits 4.00|kraft sum 1.000|one code true|measured'
+          check kepler    'EXPONENT|range 0..4|step 0.000001|grid 4000000|bits 21.93|'
+          check kepler    'VERDICT|law 37 bits|table 80 bits|'
+          check kepler    'MOONS VERDICT|law 32 bits|table 40 bits|'
+          check attention 'ATTENTION|adam steps 4|rounds 4|weight bits 279|table bits 56|wrong 1000|J 13886|measured'
+          check planet    'CHOICE|models 3|bits 1.58|paid by the settled model|J settled 16194.9|measured'
+          check planet    'CLAIM3|J2 16214.8|J3 16193.3|margin 21.5|choice 1.58|margin after choice 20.0|'
+
       - name: a fresh clone builds every target
         run: cargo build --all-targets --locked
 
