@@ -6,8 +6,8 @@
 
 use labeed::scorer::{Scorer, Value};
 use labeed::net::{
-    ANSWERS, Action, CHANNELS, DIRS, FILTER, IN, LEVELS, LEVELS_AT, MOVE_FLOOR, NORM_CEILING, Net, OUT, PATCH, PIXEL,
-    Painter, Place, PyramidNet, REPEATS, SHARE_CEILING, SIDE, STEPS, VARS, WINDOW, WORDS, Window, WindowNet, cost,
+    ANSWERS, Action, CHANNELS, DIRS, FILTER, IN, LEVELS, LEVELS_AT, MOVE_FLOOR, Net, OUT, PATCH, PIXEL,
+    Painter, Place, PyramidNet, REPEATS, SHARE_CEILING, SIDE, STEPS, VARS, Window, WindowNet, cost,
     cumulative, ends, judge, run, splitmix64,
 };
 

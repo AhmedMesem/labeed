@@ -98,6 +98,17 @@ pub struct Net {
     pub dead: Vec<bool>,
 }
 
+/// A small deterministic stream, so a run with a seed can be run again and land on the same weights.
+fn stream(seed: u64) -> impl FnMut() -> f64 {
+    let mut state = seed | 1;
+    move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state % 2_000_001) as f64 / 1_000_000.0 - 1.0
+    }
+}
+
 /// **A number by its own address and not by its turn.** The draw is a hash of the seed and the parameter's position, so a
 /// parameter gets the same number however many parameters come before it. A change of shape no longer shifts the weights
 /// a comparison is standing on: two builds of the same seed agree wherever they carry the same number.
