@@ -3,42 +3,65 @@
 The commits are the record. Each one says what it changed, what it measured and what it dropped, and a number is only a
 result when the line says what it was measured on.
 
-## Every number here is a cell, and a cell is six bits
+## Every price here is a cell, and a cell is six bits
 
 `src/bin/net.rs` reads the text as `cells = byte >> 2`, and `PIXEL = CHANNELS * LEVELS = 6` (`src/net.rs`) is the cell
 the window holds and the price is divided by. **So every price in this file is bits a cell, and a cell is a byte's top
-six bits: the two low bits are modelled by nothing and are paid a bit each.** A figure for the whole byte is the figure
-here plus `2`, and this table is that arithmetic for the numbers this file quotes:
+six bits.** A reader takes "bits a pixel" for bits a byte; a cell is one byte of text, so a printed price is the model's
+cost of the six bits it reads from that byte and says nothing about the two it does not read.
 
-| figure here | what it measures | per byte |
-| --- | --- | --- |
-| `3.2731` | the book at the default `0.00125`, `8` units | `5.2731` |
-| `3.1804` | the book at `16` units | `5.1804` |
-| `3.0971` | the book at `32` units | `5.0971` |
-| `3.4560` | the book at `0.01` | `5.4560` |
-| `4.1545` | the book at `0.05` | `6.1545` |
-| `3.2776` / `3.2873` | the book at `0.005` / `0.0025` | `5.2776` / `5.2873` |
-| `3.3048` | the source | `5.3048` |
-| `3.0842` | the tree | `5.0842` |
-| `4.7456` | the blind arm | `6.7456` |
-| `3.5185` | the `64 x 64` Markov over the same cells | `5.5185` |
+**The two bits the cell drops are not a `+2` on the price.** The encoder throws them away and the decoder this tree uses
+puts `01` back (`src/bin/rep.rs`), so a byte comes back whole only where it ended in `01`: in the rep run `28` of `52`
+bytes came back, share `0.5385`, and the two texts are not hit equally: `ROUNDTRIP|en|bytes 20|survived 8` and
+`ROUNDTRIP|ar|bytes 32|survived 20`. Where a byte does not come back, the answer has to be written again whole, so the price
+of getting text out depends on the share of answers that do not return and on how long each answer is, not on a
+constant added per byte.
 
-**The `+2` is on the price and on nothing else.** `8V` is the model's store in bytes and a byte is eight bits
-whatever the cell is, so it does not move. A difference between two arms measured on the same cell does not move either,
-because both sides carry the same `+2`. What moves is one number: the price of one arm, when it is quoted per byte.
+**Both directions are in the tree's own lines.** A text whose every byte ends in `01` comes back from the cells alone, so
+the representation carries twelve bytes in `72` bits where the bytes are `96`, and the six-bit cell is cheaper there and
+lossless. A text that has to come back and does not is dearer: the rep run's `52` bytes cost `312` bits of cell, and
+writing its `24` lost bytes again at eight bits each adds `192` - `504` against the `416` the bytes themselves cost
+(`J|bytes 52|bits a byte 8|J 416 bits|J per byte 8.0000|the cell is 6 bits of a byte and the other 2 are paid again`).
+The four lines quoted above are one run of `cargo run --release --bin rep`, which reads no file and takes no seed;
+the sums beside them are arithmetic on those lines.
 
-**The comparisons in this file do not move with the `+2`.** The Markov is a first-order model over the same six-bit
-cells (`symbols = 1 << PIXEL`, `src/bin/net.rs`), so its price and the model's are both bits a cell and both are `+2` on
-a byte. What would move is a sentence comparing this model to something measured on eight bits, and there is none here:
-the `u8` and `u16` in the Markov rows are the width of a count and not the width of a cell.
+**So a price here is the price of the cells and nothing more.** It is the model's cost of predicting the next six bits;
+it is not a claim that a byte of text travels in `3.2731` bits. A sentence about what a byte costs has to name the
+encoder and the decoder beside it, because the two bits are thrown away on the way in and invented on the way out.
+
+**The comparisons in this file do not move.** The Markov is a first-order model over the same six-bit cells (`symbols =
+1 << PIXEL`, `src/bin/net.rs`), so its price and the model's are the same kind of number on the same cell, and the arms
+are compared on the same windows.
 
 **`0.2546` in the Markov row is `8V/N` and `V` is `8192` bytes**: the `64 x 64` table at two bytes a count,
 `65536 / 257493 = 0.2546`, and the `u8` row's `0.1273` is the same table at one byte, `32768 / 257493 = 0.1273`. Both are
 the column's own arithmetic and not a printed line; `LINE-BIGRAM` prints the price and nothing about its table's size.
 
 **`3.6458` is not a separate measurement.** It is the Markov's `J`: its price `3.5185` plus its table's `8V/N`, which is
-`32768 / 257493 = 0.1273`, and the `paid for saturating` column beside it prints that term. The `64 x 64` table is the
-`4096` bytes the paragraph below names.
+`32768 / 257493 = 0.1273`, the term the `paid for saturating` column beside it prints.
+
+**Under `--features bits` the cell is one bit** (`Cargo.toml`): `CHANNELS`, `LEVELS` and `PIXEL` are one, a price there
+is bits a bit, and `LINE-BYTE` prints the same three arms a byte at a time. Nothing in the tables below is measured
+under it; the default build is the six-bit cell.
+
+## Every table here names its seeds: `24301`, `1`, `2`
+
+**Every figure in the tables below was measured before `#566`** (`keyed-init`), which moved the initialisation from
+`stream(seed)` to `draw(seed, address)`. The three seeds are `24301`, `1` and `2`, and a row's three values are in that
+order.
+
+The numbers reproduce exactly on `6b7862a`, the tree they were measured on: the book's `8`-unit row at `24301` / `1` /
+`2` is `3.2578` / `3.2959` / `3.2655`, mean `3.2731`, range `0.0381`, and the `u16` Markov prints `2.8736` at all three.
+`#566` is what moved them on `main`, not the measurement: at `24301` on `5f31150` the same row reads `3.2977` on the
+whole held-out and `3.3432` on the last third, against `3.2578` on the tree it was measured on.
+
+**Every number in this file is published with the seeds it was measured on and with the kind of measure it is** - a
+mean, a range, a standard deviation, or one run named as one. A figure with neither is not a result, whatever it is
+worth.
+
+**The two held-out lines are not the same measurement.** `LINE-MIX-ALL` prices the whole held-out set, and it is the
+only line that does; `LINE-TEST` prices the last third of it, read once at the weight the tuning half chose. A figure is
+the held-out price only if it says `LINE-MIX-ALL`.
 
 ## The order of the arithmetic, measured
 
@@ -70,30 +93,36 @@ line   level with a first-order Markov, not ahead of it: 224 bytes level with 8 
 
 ## What a run can see
 
-The node count is a measurement with a floor, and the floor is a number. On `SET=150 NODES=400`, over forty seeds with
-fresh weights each, the learned arm costs `37.2` to `39.9` nodes a problem on the thirty-seven seeds whose `LESSON` line
-reads `top one 220 (0.9778)` - a spread of `1.5%`. That is the smallest difference one run of that setting can show; below
-it the line is reading the draw and not the change.
+The node count is a measurement with a floor, and the floor is a number. On `SET=150 NODES=400`, over seeds `1..40`
+with fresh weights each, the learned arm costs `37.2` to `39.9` nodes a problem on the thirty-seven seeds whose `LESSON`
+line reads `top one 220 (0.9778)` - a range of `7.3%`, and a standard deviation of `0.553` on a mean of `38.05`, which
+is `1.5%` of the mean. That standard deviation is the smallest difference one run of that setting can show; below it the
+line is reading the draw and not the change.
 
-The other three seeds read `218`, `213` and `213` and cost `42.8`, `40.7` and `42.3`, `10.2%` above the rest. A twentieth
-seed outside that sweep reads `172` and costs `51.4`, `35%` above. Across all forty-one the correlation between the
-`LESSON` top one and the node count is `-0.923`, so the number that says a seed is a bad draw is printed before the
-measurement and is not read off it.
+The other three seeds - `27`, `35` and `39` - read `218`, `213` and `213` and cost `42.8`, `40.7` and `42.3`, `10.2%`
+above the mean of the thirty-seven. A seed outside that sweep, `90`, reads `196` and costs `50.0`, `31%` above it. Across
+the forty-one - seeds `1..40` and `90` - the correlation between the `LESSON` top one and the node count is `-0.928`, so
+the number that says a seed is a bad draw is printed before the measurement and is not read off it. **The section first
+printed `-0.923`, on a point that read `172` and cost `51.4`; no seed at this setting does, so the figure moved with the
+point and not with the measurement.**
 
 **The rule, written before it was applied:** a seed whose `LESSON` top one is below `220` is dropped, and `220` of `225` is
-the ceiling - five states are never right. On the thirty-seven that pass, a `1%` difference in the learned arm needs `17`
-seeds; without the filter it needs `479`.
+the ceiling - five states are never right. A `1%` difference in the learned arm needs `7.84 × (σ / 1%)²` seeds, which is
+`17` on the thirty-seven that pass (`σ` `1.45%` of the mean) and `76` on all forty (`σ` `3.10%`). The `479` this paragraph
+first printed was on a spread the tree does not measure: the unfiltered spread is `3.10%`, `2.14×` the filtered one and
+not the `5.3×` that `479 / 17` implies.
 
 **The `220` ceiling is measured on `SET=150 NODES=400`; refit the filter on whatever setting you are publishing from.**
 
 The setting the prices in this file are published from is the one that matters, and its floor is not the same one. On
-`SET=300 NODES=2000`, over forty seeds with fresh weights each, the ceiling is `top one 445` of `450`, and the thirty-three
-seeds that reach it cost `37.7` to `42.0` nodes a problem - a spread of `2.4%`, mean `39.44`. The seven that fall short
-cost `42.6`, `42.7`, `54.5`, `39.3`, `44.2`, `42.4` and `47.1`: six of the seven are worse than the band and one, at
+`SET=300 NODES=2000`, over seeds `1..40` with fresh weights each, the ceiling is `top one 445` of `450`, and the
+thirty-three seeds that reach it cost `37.7` to `42.0` nodes a problem - a standard deviation of `0.920` on a mean of
+`39.43`, which is `2.33%` of the mean. The seven that fall short - seeds `8`, `17`, `27`, `29`, `34`, `35` and `39` -
+cost `42.6`, `42.5`, `54.4`, `39.3`, `44.2`, `42.4` and `47.1`: six of the seven are worse than the band and one, at
 `39.3`, is inside it, so the filter is right six times in seven here. The correlation between the top one and the node
-count is `-0.765` over the forty, weaker than the `-0.923` at the smaller setting.
+count is `-0.764` over the forty, weaker than the correlation at the smaller setting.
 
-So the floor at the published setting is `2.4%` and a `1%` difference needs `43` seeds through the filter and `410`
+So the floor at the published setting is `2.33%` and a `1%` difference needs `43` seeds through the filter and `405`
 without it. A comparison on three seeds cannot read anything this file calls a difference.
 
 **Every number below that is not a run reported beside its own seed was measured on the sequential draw, before the
@@ -107,14 +136,6 @@ of what it measures now, and none of them has been re-measured on the new draw.
 **Every number in this file that was measured on a single seed is a mean waiting to be written.** The tree's held-out
 price was `5.2724` on seed 24301, `4.5530` and `4.6703` on two others, and `3.3469` at a learning rate of `0.01` instead
 of `0.05`: one seed at one rate was never a reading of the model. That was a method fault and not a wrong digit.
-
-**The three seeds are not named anywhere in this file, and a mean over unnamed seeds is a mean nobody can re-run.** The
-tables below give three values and a range and never the seeds they came from. Every figure in them is marked here as
-unreproducible until the seeds are written beside it: the book's `8`-unit row is `3.2800` with the mean `3.2731` and the
-range `3.2578 / 3.2959 / 3.2655`, and a run at the code's own default seed `24301` with the conditions this file states
-gives `3.2977` on the whole held-out and `3.3432` on the test third, both above the top of that range. What does
-reproduce is the harness: the `u16` Markov prints `2.8736` at that seed, which is the figure in the table, so the corpus
-and the run are right and what is missing is the seed list.
 
 **A number with no mean over three seeds and no range beside it is history, not a result.** It stays in this file only
 where it is marked as the record of what was measured then, and it never decides anything: the cat task's closing
