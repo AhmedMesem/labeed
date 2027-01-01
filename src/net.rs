@@ -372,6 +372,18 @@ impl Net {
         4 + 1 + self.total().div_ceil(8) + self.bits() / 8
     }
 
+    /// **How big the model is, as one number**: the root of the sum of the squares of every number it carries. Two of
+    /// these either side of a lesson say whether the lesson moved anything at all.
+    pub fn norm(&self) -> f64 {
+        self.each()
+            .iter()
+            .zip(self.dead.iter())
+            .filter(|(_, dead)| !**dead)
+            .map(|(value, _)| value * value)
+            .sum::<f64>()
+            .sqrt()
+    }
+
     /// **How far the bytes are pushed**: how many numbers sit at the limit of what a byte holds, and the smallest and
     /// largest of them. A weight that is clipped is a weight the run did not choose, so the count is printed.
     pub fn spread(&self) -> (usize, f64, f64) {
