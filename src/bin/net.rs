@@ -438,6 +438,7 @@ fn main() -> ExitCode {
     let set_name = if hard { "hard" } else { "easy" };
     let chain: usize = std::env::var("CHAIN").ok().and_then(|value| value.parse().ok()).unwrap_or(3);
     let depth: usize = std::env::var("DEPTH").ok().and_then(|value| value.parse().ok()).unwrap_or(STEPS);
+    let norm_max: f64 = std::env::var("NORMMAX").ok().and_then(|value| value.parse().ok()).unwrap_or(4.0);
     let nodes: usize = std::env::var("NODES").ok().and_then(|value| value.parse().ok()).unwrap_or(200);
     let (train, held) = if hard { hard_set(count, chain) } else { set(count) };
 
@@ -473,12 +474,17 @@ fn main() -> ExitCode {
     // is worth its size.
     let mut sum_price = 0.0f64;
     let mut sum_selection = 0.0f64;
-    let mut solved = 0usize;
+    // **`taught`** is the problems where the run found a chain and a lesson was given. **`model_solved`** is the problems
+    // the model reached on its own. They are different numbers and neither is "solved".
+    let mut taught = 0usize;
+    let mut model_solved = 0usize;
     let mut per_problem: Vec<f64> = Vec::new();
     let start_params = net.params();
     let start_bytes = net.bytes();
     let (mut max_params, mut min_params) = (start_params, start_params);
     let mut gaps: Vec<i64> = Vec::new();
+    let mut bounded = 0usize;
+    let mut credited_all: Vec<usize> = Vec::new();
     // **Whether the lesson is applied at all**: the updates that fired, and the model's size either side of them.
     let (mut updates, mut norm_start, mut norm_end) = (0usize, 0.0f64, 0.0f64);
     let mut prices: Vec<f64> = Vec::new();
@@ -518,7 +524,10 @@ fn main() -> ExitCode {
                 // path are reinforced in the share the model's own prior gave them; if it lost, nothing is reinforced.
                 // Nothing the search chose is copied - the outcome is the signal and the prior is the weight.
                 // The model's own solve rate is a diagnostic now, not the gate on learning.
-                let (_mine, _mine_work) = alone(&net, &problem.input, &problem.output, depth);
+                let (mine, _mine_work) = alone(&net, &problem.input, &problem.output, depth);
+                if mine.is_some() {
+                    model_solved += 1;
+                }
                 let (_theirs, _theirs_work) = alone(&fresh, &problem.input, &problem.output, depth);
                 let j_of = |found: &Option<Vec<Action>>, work: usize, bytes: usize| {
                     judge(
@@ -572,6 +581,7 @@ fn main() -> ExitCode {
                 };
                 // **How spread the credit is**: how many distinct moves were reinforced, and the largest share one of
                 // them took. A near-uniform prior spreads the lesson thin and this is the number that shows it.
+                credited_all.extend(credited.iter().cloned());
                 let distinct = {
                     let mut seen: Vec<usize> = Vec::new();
                     for id in &credited {
@@ -595,6 +605,11 @@ fn main() -> ExitCode {
                     "OUTCOME|set {set_name}|{}|run J {run_j:.4}|fresh run J {fresh_j:.4}|won {won}|credited {raised} moves|distinct {distinct}|largest share {largest_share:.4}|sha {sha}|measured",
                     problem.name
                 );
+                // **The bound**: a model that grows without one flattens its own prior, and a prior with one move in it
+                // has nothing left to choose between.
+                if net.clamp_norm(norm_max) {
+                    bounded += 1;
+                }
                 let after_norm = net.norm();
                 updates += raised;
                 if norm_start == 0.0 {
@@ -622,7 +637,7 @@ fn main() -> ExitCode {
                 per_problem.push(after_j);
                 sum_price += after_price;
                 sum_selection += after_sel;
-                solved += 1;
+                taught += 1;
                 if index == 0 {
                     first_steps = after.as_ref().map(|chain| cost(chain).0).unwrap_or(depth + 1);
                 }
@@ -630,8 +645,7 @@ fn main() -> ExitCode {
                 let (_, weights, _, _) = judge(0, 0, net.bytes() * 8, 1);
                 let together = cumulative(&prices, &selections, net.bytes() * 8);
                 println!(
-                    "J-CUMULATIVE|set {set_name}|{} of {} problems|price sum {sum_price:.4}|8V once {weights:.4}|log2M sum {sum_selection:.4}|J-CUMULATIVE {together:.4}|sha {sha}|measured",
-                    index + 1,
+                    "J-CUMULATIVE|set {set_name}|taught {taught} of {} problems|model solved {model_solved}|price sum {sum_price:.4}|8V once {weights:.4}|log2M sum {sum_selection:.4}|J-CUMULATIVE {together:.4}|sha {sha}|measured",
                     train.len()
                 );
             }
@@ -658,9 +672,44 @@ fn main() -> ExitCode {
     }
     println!("CURVE-END|set {set_name}|first {first_steps} steps|last {last_steps} steps|lower {}|sha {sha}|measured", last_steps < first_steps);
     // **Does the model get smaller as the set goes on.** If it does not, there is no pruning and that is printed.
+    // **What the policy can choose from and how sharp it is**: the moves in the space, how many ever took credit, and at
+    // the end of the set the largest probability and how many moves are still worth considering.
+    {
+        let mut largest = 0.0f64;
+        let mut alive = 0usize;
+        let mut states = 0usize;
+        for problem in train.iter().take(50) {
+            let scores: Vec<f64> = net
+                .ranked(&problem.input, 0)
+                .iter()
+                .map(|action| net.score(&problem.input, 0, action))
+                .collect();
+            let top = scores.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+            let weight: Vec<f64> = scores.iter().map(|score| (score - top).exp()).collect();
+            let total: f64 = weight.iter().sum();
+            if total > 0.0 {
+                let best = weight.iter().cloned().fold(0.0, f64::max) / total;
+                largest = largest.max(best);
+                alive += weight.iter().filter(|one| **one / total > 0.01).count();
+                states += 1;
+            }
+        }
+        let mut distinct: Vec<usize> = Vec::new();
+        for id in &credited_all {
+            if !distinct.contains(id) {
+                distinct.push(*id);
+            }
+        }
+        println!(
+            "POLICY|set {set_name}|moves in the space {}|moves ever credited {}|largest probability at the end {largest:.4}|moves above one percent per state {:.2}|states sampled {states}|norm bound {norm_max}|times bounded {bounded}|sha {sha}|measured",
+            VARS * 2 * REPEATS,
+            distinct.len(),
+            if states > 0 { alive as f64 / states as f64 } else { 0.0 }
+        );
+    }
     // **Whether the lesson fires at all**: the updates that were applied and the model's size either side of them.
     println!(
-        "UPDATE-END|set {set_name}|{solved} problems taught|updates applied {updates}|norm start {norm_start:.6}|norm end {norm_end:.6}|changed {}|sha {sha}|measured",
+        "UPDATE-END|set {set_name}|taught {taught}|model solved {model_solved}|updates applied {updates}|norm start {norm_start:.6}|norm end {norm_end:.6}|changed {}|sha {sha}|measured",
         updates > 0 && (norm_end - norm_start).abs() > 1e-9
     );
     println!(
@@ -689,7 +738,7 @@ fn main() -> ExitCode {
     let (_, weights, _, _) = judge(0, 0, net.bytes() * 8, 1);
     let total = cumulative(&prices, &selections, net.bytes() * 8);
     println!(
-        "J-CUMULATIVE|set {set_name}|{solved} of {} solved|price sum {sum_price:.4}|8V once {weights:.4}|log2M sum {sum_selection:.4}|J-CUMULATIVE {total:.4}|8V/price {ratio:.1}x|sha {sha}|measured",
+        "J-CUMULATIVE|set {set_name}|taught {taught} of {} problems|model solved {model_solved}|price sum {sum_price:.4}|8V once {weights:.4}|log2M sum {sum_selection:.4}|J-CUMULATIVE {total:.4}|8V/price {ratio:.1}x|sha {sha}|measured",
         train.len(),
         ratio = weights / sum_price.max(1.0)
     );
@@ -704,7 +753,7 @@ fn main() -> ExitCode {
     let work_ends = ends(&selections, window);
     if let (Some(price_ends), Some(size_ends), Some(work_ends)) = (price_ends, size_ends, work_ends) {
         println!(
-            "CURVE-PRICE|set {set_name}|problems {}|processed {}|solved {solved}|first {window} mean price {:.4}|last {window} mean price {:.4}|lower {}|sha {sha}|measured",
+            "CURVE-PRICE|set {set_name}|problems {}|processed {}|taught {taught}|model solved {model_solved}|first {window} mean price {:.4}|last {window} mean price {:.4}|lower {}|sha {sha}|measured",
             train.len(),
             prices.len(),
             price_ends.0,
@@ -712,7 +761,7 @@ fn main() -> ExitCode {
             price_ends.1 < price_ends.0
         );
         println!(
-            "CURVE-SIZE|set {set_name}|problems {}|processed {}|solved {solved}|first {window} mean 8V {:.4}|last {window} mean 8V {:.4}|lower {}|sha {sha}|measured",
+            "CURVE-SIZE|set {set_name}|problems {}|processed {}|taught {taught}|model solved {model_solved}|first {window} mean 8V {:.4}|last {window} mean 8V {:.4}|lower {}|sha {sha}|measured",
             train.len(),
             sizes.len(),
             size_ends.0,
@@ -720,7 +769,7 @@ fn main() -> ExitCode {
             size_ends.1 < size_ends.0
         );
         println!(
-            "CURVE-WORK|set {set_name}|problems {}|processed {}|solved {solved}|first {window} mean log2M {:.4}|last {window} mean log2M {:.4}|lower {}|sha {sha}|measured",
+            "CURVE-WORK|set {set_name}|problems {}|processed {}|taught {taught}|model solved {model_solved}|first {window} mean log2M {:.4}|last {window} mean log2M {:.4}|lower {}|sha {sha}|measured",
             train.len(),
             selections.len(),
             work_ends.0,
@@ -740,7 +789,7 @@ fn main() -> ExitCode {
         let first: f64 = per_problem[..50].iter().sum::<f64>() / 50.0;
         let last: f64 = per_problem[per_problem.len() - 50..].iter().sum::<f64>() / 50.0;
         println!(
-            "WINDOW|set {set_name}|problems {}|processed {}|solved {solved}|first 50 mean J-PROBLEM {first:.4}|last 50 mean J-PROBLEM {last:.4}|lower {}|sha {sha}|measured",
+            "WINDOW|set {set_name}|problems {}|processed {}|taught {taught}|model solved {model_solved}|first 50 mean J-PROBLEM {first:.4}|last 50 mean J-PROBLEM {last:.4}|lower {}|sha {sha}|measured",
             train.len(),
             per_problem.len(),
             last < first
@@ -845,7 +894,7 @@ fn main() -> ExitCode {
     let same = net.bytes() == fresh.bytes();
     let lower = same && wins > losses && median(&learned_sorted) < median(&plain_sorted);
     println!(
-        "HELD-END|set {set_name}|problems {}|processed {}|solved {solved}|held out|learned solved {}|learned failed {learned_failed}|plain solved {}|plain failed {plain_failed}|V learned {} bytes|V plain {} bytes|same V {same}|wins {wins}|ties {ties}|losses {losses}|mean learned {:.4}|mean plain {:.4}|median learned {:.4}|median plain {:.4}|lower {lower}|sha {sha}|measured",
+        "HELD-END|set {set_name}|problems {}|processed {}|taught {taught}|model solved {model_solved}|held out|learned solved {}|learned failed {learned_failed}|plain solved {}|plain failed {plain_failed}|V learned {} bytes|V plain {} bytes|same V {same}|wins {wins}|ties {ties}|losses {losses}|mean learned {:.4}|mean plain {:.4}|median learned {:.4}|median plain {:.4}|lower {lower}|sha {sha}|measured",
         held.len(),
         learned_j.len(),
         held.len() - learned_failed,
