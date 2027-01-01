@@ -7,8 +7,8 @@
 use labeed::scorer::{Scorer, Value};
 use labeed::net::{
     ANSWERS, Action, CHANNELS, DIRS, FILTER, IN, LEVELS, LEVELS_AT, MOVE_FLOOR, NORM_CEILING, Net, OUT, PATCH, PIXEL,
-    PyramidNet, REPEATS, SHARE_CEILING, SIDE, STEPS, VARS, WINDOW, WORDS, Window, WindowNet, cost, cumulative, ends,
-    judge, run, splitmix64,
+    Painter, PyramidNet, REPEATS, SHARE_CEILING, SIDE, STEPS, VARS, WINDOW, WORDS, Window, WindowNet, cost,
+    cumulative, ends, judge, run, splitmix64,
 };
 
 /// One state of an epoch: the state, the output, the step, the move the model would take, and the move that is right.
@@ -3891,7 +3891,9 @@ fn bit_price(rate: f64) -> f64 {
     -rate.log2() * rate - (1.0 - rate).log2() * (1.0 - rate)
 }
 
-/// **The tree task, from the image on disk to the number the blind arm sets.** `MODE=tree` runs this.
+/// **The tree task, from the image on disk to the number the blind arm sets.** `MODE=tree` runs this: the model reads the
+/// block up and to the left of a pixel and answers the pixel's six bits, the price of those answers is read against the
+/// arm that answers from the marginals, and then the model paints a picture of its own one pixel at a time.
 fn tree(sha: &str) -> ExitCode {
     let path = std::path::PathBuf::from(std::env::var("TREE").unwrap_or_else(|_| String::from("tree/oak.ppm")));
     let Some(image) = pnm(&path) else {
@@ -3899,17 +3901,20 @@ fn tree(sha: &str) -> ExitCode {
         return ExitCode::FAILURE;
     };
     let side = SIDE;
-    let half = side; // the block up and to the left of the pixel, so the whole block is behind it
-    if image.width <= half || image.height <= half {
+    let units: usize = std::env::var("UNITS").ok().and_then(|value| value.parse().ok()).unwrap_or(8);
+    let epochs: usize = std::env::var("EPOCHS").ok().and_then(|value| value.parse().ok()).unwrap_or(4);
+    let rate: f64 = std::env::var("RATE").ok().and_then(|value| value.parse().ok()).unwrap_or(0.05);
+    let seed: u64 = std::env::var("SEED").ok().and_then(|value| value.parse().ok()).unwrap_or(0x5eed);
+    let out = std::path::PathBuf::from(std::env::var("PAINT").unwrap_or_else(|_| String::from("tree/made.ppm")));
+    if image.width <= side || image.height <= side {
         println!("TREE|the image is smaller than the block|{}x{}|sha {sha}|measured", image.width, image.height);
         return ExitCode::FAILURE;
     }
     // **What the blind arm answers from**: how often each of a pixel's six bits is set over the pixels that get predicted.
-    // A model that reads nothing can do no better than that, and its price is what the task has to beat.
-    let (rows, cols) = (image.height - half, image.width - half);
     let mut ones = [0usize; PIXEL];
-    for row in half..image.height {
-        for col in half..image.width {
+    let mut pixels = 0usize;
+    for row in side..image.height {
+        for col in side..image.width {
             for channel in 0..CHANNELS {
                 let value = image.at(row, col, channel);
                 for (level, at) in LEVELS_AT.iter().enumerate() {
@@ -3918,9 +3923,10 @@ fn tree(sha: &str) -> ExitCode {
                     }
                 }
             }
+            pixels += 1;
         }
     }
-    let count = (rows * cols).max(1) as f64;
+    let count = pixels.max(1) as f64;
     let mut blind = 0.0;
     let mut rates = Vec::new();
     for bit in ones {
@@ -3928,25 +3934,124 @@ fn tree(sha: &str) -> ExitCode {
         rates.push(rate);
         blind += bit_price(rate);
     }
+    // **The pixels and what each one's bits are**: the block up and to the left of the pixel, and the pixel itself.
+    let mut pairs: Vec<(Window, [u8; PIXEL])> = Vec::new();
+    for row in side..image.height {
+        for col in side..image.width {
+            let mut window = Window::new(side);
+            for down in 0..side {
+                for across in 0..side {
+                    for channel in 0..CHANNELS {
+                        let value = image.at(row - side + down, col - side + across, channel);
+                        for (level, at) in LEVELS_AT.iter().enumerate() {
+                            if value >= *at {
+                                window.set((down * side + across) * PIXEL + channel * LEVELS + level);
+                            }
+                        }
+                    }
+                }
+            }
+            let mut target = [0u8; PIXEL];
+            for channel in 0..CHANNELS {
+                let value = image.at(row, col, channel);
+                for (level, at) in LEVELS_AT.iter().enumerate() {
+                    target[channel * LEVELS + level] = u8::from(value >= *at);
+                }
+            }
+            pairs.push((window, target));
+        }
+    }
+    let mut net = Painter::new(units, seed);
+    let mut order: Vec<usize> = (0..pairs.len()).collect();
+    let mut work = 0usize;
+    let started = std::time::Instant::now();
+    for epoch in 0..epochs {
+        shuffle(&mut order, seed ^ ((epoch as u64) << 32));
+        for &at in &order {
+            let (window, target) = &pairs[at];
+            net.learn(window, *target, rate);
+            work += 1;
+        }
+    }
+    let mut carried = net.clone();
+    carried.quantise();
+    let price = |net: &Painter| -> f64 {
+        let mut total = 0.0;
+        for (window, target) in &pairs {
+            let p = Painter::chances(&net.scores(window));
+            for (bit, want) in target.iter().enumerate() {
+                let share = if *want == 1 { p[bit] } else { 1.0 - p[bit] };
+                total += price_of(share);
+            }
+        }
+        total / pairs.len().max(1) as f64
+    };
+    let right = |net: &Painter| -> f64 {
+        let mut hit = 0usize;
+        for (window, target) in &pairs {
+            let painted = net.paint(window);
+            for (bit, want) in target.iter().enumerate() {
+                if painted[bit] == *want {
+                    hit += 1;
+                }
+            }
+        }
+        hit as f64 / (pairs.len() * PIXEL).max(1) as f64
+    };
+    let taken = started.elapsed().as_secs_f64();
     println!(
-        "TREE-SET|set oak|image {}x{} pixels|{} channels|a pixel is {PIXEL} bits|the block is {side}x{side} up and to the left|predicted pixels {rows}x{cols} = {}|sha {sha}|set",
-        image.width,
-        image.height,
-        image.channels,
-        rows * cols
+        "TREE-SET|set oak|image {}x{} pixels|{} channels|a pixel is {PIXEL} bits|the block is {side}x{side} up and to the left|predicted pixels {pixels}|sha {sha}|set",
+        image.width, image.height, image.channels
     );
     println!(
         "TREE-BLIND|set oak|answers every bit at its own rate|rates {}|price {blind:.4} bits a pixel|no model|no work|sha {sha}|measured",
         rates.iter().map(|rate| format!("{rate:.3}")).collect::<Vec<String>>().join(",")
     );
     println!(
-        "TREE-BUDGET|set oak|pixels {}|the blind arm's whole price {:.0} bits|a model has to price below {blind:.4} a pixel and pay for its own bytes|a {} byte model over {} pixels costs {:.4} a pixel|sha {sha}|measured",
-        rows * cols,
-        blind * count,
-        WindowNet::new(2, 1, 0x5eed).bytes(),
-        rows * cols,
-        (WindowNet::new(2, 1, 0x5eed).bytes() * 8) as f64 / count
+        "TREE|set oak|units {units}|bits right {:.4}|price {:.4} bits a pixel|blind price {blind:.4}|better {:.4}|V {} bytes|8V {} bits|{:.4} bits a pixel of model|work {work}|seconds {taken:.1}|sha {sha}|measured",
+        right(&carried),
+        price(&carried),
+        blind - price(&carried),
+        carried.bytes(),
+        carried.bytes() * 8,
+        (carried.bytes() * 8) as f64 / count
     );
+    // **The painting**: the same weights, asked one pixel at a time on a picture of its own. The first block is mid-grey,
+    // because there is nothing behind the first pixel to read, and every pixel after it is read off what was painted.
+    let mut made: Vec<u8> = vec![128; image.width * image.height * image.channels];
+    for row in side..image.height {
+        for col in side..image.width {
+            let mut window = Window::new(side);
+            for down in 0..side {
+                for across in 0..side {
+                    for channel in 0..CHANNELS {
+                        let value = made[((row - side + down) * image.width + col - side + across) * image.channels + channel];
+                        for (level, at) in LEVELS_AT.iter().enumerate() {
+                            if value >= *at {
+                                window.set((down * side + across) * PIXEL + channel * LEVELS + level);
+                            }
+                        }
+                    }
+                }
+            }
+            let bits = carried.paint(&window);
+            for channel in 0..CHANNELS {
+                let mut value = 0u8;
+                for (level, at) in LEVELS_AT.iter().enumerate() {
+                    if bits[channel * LEVELS + level] == 1 {
+                        value = *at;
+                    }
+                }
+                made[(row * image.width + col) * image.channels + channel] = value;
+            }
+        }
+    }
+    let mut bytes = format!("P6\n{} {}\n255\n", image.width, image.height).into_bytes();
+    bytes.extend_from_slice(&made);
+    match std::fs::write(&out, &bytes) {
+        Ok(()) => println!("TREE-PAINT|set oak|written|{}|{}x{}|sha {sha}|measured", out.display(), image.width, image.height),
+        Err(reason) => println!("TREE-PAINT|set oak|not written|{reason}|sha {sha}|measured"),
+    }
     ExitCode::SUCCESS
 }
 

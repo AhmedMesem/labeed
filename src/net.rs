@@ -1558,3 +1558,185 @@ impl PyramidNet {
         total.sqrt()
     }
 }
+/// **The painter: the same filter, a head of six bits instead of two answers.** A window goes in and the next pixel's bits
+/// come out, one score a bit, and a bit is a coin with the model's own rate - so an answer that comes next can be painted
+/// and the painting can be the window for the pixel after it. The filter, the eight bits a number and the `GRAIN` are the
+/// same model's; what changed is that the head says six things that are each true or false rather than one of two.
+#[derive(Clone, Debug)]
+pub struct Painter {
+    pub w1: Vec<[f64; FILTER]>,
+    pub b1: Vec<f64>,
+    /// One row a unit, a score for each of the pixel's bits.
+    pub w2: Vec<[f64; PIXEL]>,
+    pub b2: [f64; PIXEL],
+}
+
+impl Painter {
+    pub fn new(units: usize, seed: u64) -> Painter {
+        let mut next = stream(seed);
+        let spread = 1.0 / (FILTER as f64).sqrt();
+        let mut w1 = Vec::with_capacity(units);
+        for _ in 0..units {
+            let mut row = [0.0; FILTER];
+            for value in row.iter_mut() {
+                *value = next() * spread;
+            }
+            w1.push(row);
+        }
+        let mut b1 = vec![0.0; units];
+        for value in b1.iter_mut() {
+            *value = next() * 0.1;
+        }
+        let mut w2 = Vec::with_capacity(units);
+        for _ in 0..units {
+            let mut row = [0.0; PIXEL];
+            for value in row.iter_mut() {
+                *value = next() * 0.5;
+            }
+            w2.push(row);
+        }
+        let mut b2 = [0.0; PIXEL];
+        for value in b2.iter_mut() {
+            *value = next() * 0.1;
+        }
+        Painter { w1, b1, w2, b2 }
+    }
+
+    pub fn units(&self) -> usize {
+        self.b1.len()
+    }
+
+    pub fn params(&self) -> usize {
+        self.units() * FILTER + self.units() + self.units() * PIXEL + PIXEL
+    }
+
+    pub fn bytes(&self) -> usize {
+        4 + 2 + self.params()
+    }
+
+    /// **The largest reading of each unit** over the window, which is the same pooling the cat model uses.
+    fn hidden(&self, window: &Window) -> (Vec<f64>, Vec<usize>) {
+        let places = WindowNet::places(window.side, 1);
+        let map = window.read();
+        let mut out = vec![0.0; self.units()];
+        let mut where_ = vec![0usize; self.units()];
+        for (unit, row) in self.w1.iter().enumerate() {
+            let mut best = f64::NEG_INFINITY;
+            let mut at_best = 0usize;
+            for at in 0..places {
+                let (down, right) = WindowNet::at(window.side, 1, at);
+                let sum = self.b1[unit] + WindowNet::dot(&map, window.side, PIXEL, down, right, row);
+                if sum > best {
+                    best = sum;
+                    at_best = at;
+                }
+            }
+            out[unit] = best.tanh();
+            where_[unit] = at_best;
+        }
+        (out, where_)
+    }
+
+    /// The six scores a window gives the pixel after it.
+    pub fn scores(&self, window: &Window) -> [f64; PIXEL] {
+        let (h, _) = self.hidden(window);
+        let mut out = self.b2;
+        for (unit, row) in self.w2.iter().enumerate() {
+            for (bit, value) in out.iter_mut().enumerate() {
+                *value += row[bit] * h[unit];
+            }
+        }
+        out
+    }
+
+    /// **The chance each bit is set**, which is what a price is read off.
+    pub fn chances(scores: &[f64; PIXEL]) -> [f64; PIXEL] {
+        let mut out = [0.0; PIXEL];
+        for (at, score) in scores.iter().enumerate() {
+            out[at] = 1.0 / (1.0 + (-score).exp());
+        }
+        out
+    }
+
+    /// **The bits the model would set**, which is the pixel it would paint.
+    pub fn paint(&self, window: &Window) -> [u8; PIXEL] {
+        let scores = self.scores(window);
+        let mut out = [0u8; PIXEL];
+        for (at, score) in scores.iter().enumerate() {
+            out[at] = u8::from(*score > 0.0);
+        }
+        out
+    }
+
+    /// **Learning**: each bit is a coin and the step is the difference between the coin and the bit that was there, which
+    /// is the same rule the cat model's two answers are moved by, once a bit.
+    pub fn learn(&mut self, window: &Window, target: [u8; PIXEL], rate: f64) -> f64 {
+        let (h, where_) = self.hidden(window);
+        let p = Painter::chances(&self.scores(window));
+        let mut d = [0.0; PIXEL];
+        for (at, value) in d.iter_mut().enumerate() {
+            *value = p[at] - target[at] as f64;
+        }
+        let mut moved = 0.0;
+        for (unit, row) in self.w2.iter_mut().enumerate() {
+            for (bit, value) in row.iter_mut().enumerate() {
+                let step = rate * d[bit] * h[unit];
+                *value -= step;
+                moved += step.abs();
+            }
+        }
+        for (bit, value) in self.b2.iter_mut().enumerate() {
+            let step = rate * d[bit];
+            *value -= step;
+            moved += step.abs();
+        }
+        let map = window.read();
+        for (unit, row) in self.w1.iter_mut().enumerate() {
+            let mut back = 0.0;
+            for (bit, blame) in d.iter().enumerate() {
+                back += blame * self.w2[unit][bit];
+            }
+            let delta = back * (1.0 - h[unit] * h[unit]);
+            let (down, right) = WindowNet::at(window.side, 1, where_[unit]);
+            let patch = WindowNet::patch(&map, window.side, PIXEL, where_[unit], 1);
+            let _ = (down, right);
+            for (index, value) in row.iter_mut().enumerate() {
+                let step = rate * delta * patch[index];
+                *value -= step;
+                moved += step.abs();
+            }
+            let step = rate * delta;
+            self.b1[unit] -= step;
+            moved += step.abs();
+        }
+        moved
+    }
+
+    pub fn quantise(&mut self) -> usize {
+        let mut moved = 0usize;
+        let mut place = |value: &mut f64| {
+            let byte = from_byte(as_byte(*value));
+            if byte != *value {
+                moved += 1;
+                *value = byte;
+            }
+        };
+        for row in self.w1.iter_mut() {
+            for value in row.iter_mut() {
+                place(value);
+            }
+        }
+        for value in self.b1.iter_mut() {
+            place(value);
+        }
+        for row in self.w2.iter_mut() {
+            for value in row.iter_mut() {
+                place(value);
+            }
+        }
+        for value in self.b2.iter_mut() {
+            place(value);
+        }
+        moved
+    }
+}
