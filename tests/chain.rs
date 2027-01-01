@@ -1,0 +1,71 @@
+//! **The chain and the search held by tests that fail when the thing they test is distorted.**
+//!
+//! Every function that enters the judgement - naming a step, running a chain, costing it, deciding whether it reaches -
+//! has a test here, and each test is written so that changing the thing it holds turns it red.
+
+use labeed::chain::{Op, SLOT_BITS, State, VARS, cost, reaches, run, step, with_step};
+
+/// The chain `x[0] *= 3; x[1] *= 3` on `[2, 3, 0, 0]`, built by naming its two steps.
+fn times_three() -> State {
+    let mut state: State = 0;
+    state = with_step(state, 0, labeed::chain::Step { op: Op::Mul, a: 0, b: 3, c: 3 });
+    with_step(state, 1, labeed::chain::Step { op: Op::Mul, a: 1, b: 3, c: 3 })
+}
+
+#[test]
+fn a_chain_reaches_only_when_running_it_lands_on_the_output() {
+    let input: [i64; VARS] = [2, 3, 0, 0];
+    let output: [i64; VARS] = [6, 9, 0, 0];
+    assert_eq!(run(times_three(), &input), output, "the chain multiplies both numbers by three");
+    assert!(reaches(times_three(), &input, &output));
+    // The distortion: an output one off is not reached, so `reaches` cannot be a yes that never says no.
+    let near: [i64; VARS] = [6, 8, 0, 0];
+    assert!(!reaches(times_three(), &input, &near), "a chain one off does not reach");
+}
+
+#[test]
+fn a_step_survives_the_bits_and_slots_do_not_bleed() {
+    let mut state: State = 0;
+    state = with_step(state, 2, labeed::chain::Step { op: Op::Sub, a: 3, b: 1, c: 1 });
+    state = with_step(state, 4, labeed::chain::Step { op: Op::Swap, a: 2, b: 0, c: 0 });
+    let second = step(state, 2);
+    assert_eq!((second.op, second.a, second.b, second.c), (Op::Sub, 3, 1, 1), "slot two holds what was written to it");
+    let fourth = step(state, 4);
+    assert_eq!((fourth.op, fourth.a, fourth.b), (Op::Swap, 2, 0), "slot four holds what was written to it");
+    assert_eq!(step(state, 0).op, Op::Nop, "a slot never written is empty");
+    assert_eq!(step(state, 1).op, Op::Nop, "writing one slot does not fill its neighbour");
+}
+
+#[test]
+fn the_eighth_operation_value_is_an_empty_slot_and_not_a_panic() {
+    // Three bits name eight values and there are seven operations: the last one must be a `Nop`.
+    let state: State = 7u64 << (5 * SLOT_BITS);
+    assert_eq!(step(state, 5).op, Op::Nop);
+    assert_eq!(cost(state), (0, 0), "an empty slot costs nothing");
+}
+
+#[test]
+fn cost_counts_steps_and_the_variables_they_name() {
+    // `x[0] *= 3` names two variables, the one it multiplies and the one it takes the three from.
+    assert_eq!(cost(times_three()), (2, 4), "two steps, two variables each");
+    let input: [i64; VARS] = [2, 3, 0, 0];
+    let mut doubled: State = 0;
+    doubled = with_step(doubled, 0, labeed::chain::Step { op: Op::Add, a: 0, b: 0, c: 0 });
+    assert_eq!(run(doubled, &input)[0], 4);
+    assert_eq!(cost(doubled), (1, 1), "a step that adds a variable to itself names one variable");
+    // The distortion: two steps are not one, and a chain that names two variables does not cost one.
+    assert_ne!(cost(times_three()), (1, 1));
+    assert_ne!(cost(doubled), (1, 2));
+}
+
+#[test]
+fn a_longer_chain_that_reaches_is_not_better_than_a_shorter_one() {
+    let input: [i64; VARS] = [2, 3, 0, 0];
+    let output: [i64; VARS] = [6, 9, 0, 0];
+    let mut long: State = 0;
+    long = with_step(long, 0, labeed::chain::Step { op: Op::Inc, a: 0, b: 1, c: 1 });
+    long = with_step(long, 1, labeed::chain::Step { op: Op::Add, a: 0, b: 0, c: 0 });
+    long = with_step(long, 2, labeed::chain::Step { op: Op::Add, a: 1, b: 0, c: 0 });
+    assert!(reaches(long, &input, &output), "three steps also reach the output");
+    assert!(cost(times_three()) < cost(long), "two steps beat three, so the measure is not the number of bits");
+}
