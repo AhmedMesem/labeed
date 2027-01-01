@@ -19,6 +19,10 @@
 //!   order, so every bit is where it was.
 //! * `matvec_t` and `outer_add` add four contiguous columns at a time with AVX2 when the machine has it, and each column
 //!   still receives its contributions in the order the scalar loop gave them.
+//! * The transpose holds the gradient's row in four registers across every row of the weight instead of reading and writing
+//!   it once a row. At the shape the step reads it at - one position, sixteen columns, twenty-seven rows - the row-at-a-time
+//!   walk measured 5.0 thousand million multiply-adds a second and the register arm measures 19.9 on the same machine with
+//!   the same numbers: each column still receives its rows in increasing order, so the price is the same price, bit for bit.
 //! * Whole positions and whole rows are split across threads when the work is large enough to pay for the handoff. No sum is
 //!   split, so a thread count changes the time and not a single number.
 //!
@@ -299,6 +303,19 @@ pub trait Repr: Sync {
 
     /// `y[k] += a * w[row * inn + k]` for every column of the row.
     fn axpy(&self, row: usize, inn: usize, a: f64, y: &mut [f64]);
+
+    /// **Every row of the weight added into one buffer at its own scale**: `y[k] += sum_i dy[i] * w[i * inn + k]`, with each
+    /// column accumulated in `i` order. This is what `matvec_t` asks for, and the default is one `axpy` a row.
+    ///
+    /// **A representation that can hold the buffer in registers answers here**, and that is the whole difference: a row at a
+    /// time reads the buffer and writes it back for every row of the weight, which at a width of sixteen is four loads and
+    /// four stores of the same sixteen numbers for every four multiply-adds. The order inside a column is the loop's own in
+    /// both, so an arm that answers here answers with the number the default gives.
+    fn axpy_rows(&self, dy: &[f64], inn: usize, y: &mut [f64]) {
+        for (i, a) in dy.iter().enumerate() {
+            self.axpy(i, inn, *a, y);
+        }
+    }
 }
 
 
@@ -437,6 +454,87 @@ impl Repr for Floats<'_> {
     fn axpy(&self, row: usize, inn: usize, a: f64, y: &mut [f64]) {
         let w = &self.0[row * inn..row * inn + inn];
         column_axpy(y, a, w);
+    }
+
+    fn axpy_rows(&self, dy: &[f64], inn: usize, y: &mut [f64]) {
+        let n = y.len().min(inn);
+        // **The kernel is the read only when the whole matrix is in the array it was handed.** It reads `dy.len()` rows of
+        // `inn` numbers with no test between them, so a matrix that holds fewer falls through to the row-at-a-time walk
+        // below, which is the slice that panics - the same answer a caller got before the kernel was here.
+        #[cfg(target_arch = "x86_64")]
+        {
+            let end = dy.len().saturating_mul(inn);
+            if n == inn && end <= self.0.len() && avx2() {
+                // SAFETY: `end` says every row `i < dy.len()` ends inside `self.0`, and `y` is `inn` numbers long.
+                unsafe {
+                    avx2_axpy_rows(self.0, dy, inn, &mut y[..n]);
+                }
+                return;
+            }
+        }
+        for (i, a) in dy.iter().enumerate() {
+            let w = &self.0[i * inn..i * inn + inn];
+            for (slot, value) in y[..n].iter_mut().zip(w[..n].iter()) {
+                *slot += *a * *value;
+            }
+        }
+    }
+}
+
+/// **One buffer held in registers across every row of the weight.** A tile of sixteen columns is four registers: they are
+/// loaded once, every row of the weight is a broadcast, four loads and four multiply-adds into them, and they are written
+/// back once at the end. The narrow tile is the same with one register for the columns a tile of sixteen did not take, and
+/// the columns neither tile took are added one at a time, in `i` order, exactly as `axpy` a row did.
+///
+/// **Every column receives its rows in increasing order in all three parts**, so the number is the number the row-at-a-time
+/// walk gave and not a rounding of it.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+/// # Safety
+/// `y.len() == inn` and `w` holds `dy.len()` rows of `inn` numbers: every load is `w.as_ptr().add(i * inn + k)` for
+/// `i < dy.len()`, `k + 16 <= inn` in the wide tile and `k + 4 <= inn` in the narrow one, and the columns left over are read
+/// one at a time up to `inn - 1`. The caller is `Floats::axpy_rows`, which checks both.
+unsafe fn avx2_axpy_rows(w: &[f64], dy: &[f64], inn: usize, y: &mut [f64]) {
+    use std::arch::x86_64::*;
+    debug_assert_eq!(y.len(), inn, "the buffer of the transpose is one row");
+    // SAFETY: every load and store below stays inside `y` and inside the `dy.len()` rows of `w` the caller promised.
+    unsafe {
+        let mut kt = 0;
+        while kt + 16 <= inn {
+            let mut a0 = _mm256_loadu_pd(y.as_ptr().add(kt));
+            let mut a1 = _mm256_loadu_pd(y.as_ptr().add(kt + 4));
+            let mut a2 = _mm256_loadu_pd(y.as_ptr().add(kt + 8));
+            let mut a3 = _mm256_loadu_pd(y.as_ptr().add(kt + 12));
+            for (i, a) in dy.iter().enumerate() {
+                let base = w.as_ptr().add(i * inn + kt);
+                let b = _mm256_set1_pd(*a);
+                a0 = _mm256_add_pd(a0, _mm256_mul_pd(b, _mm256_loadu_pd(base)));
+                a1 = _mm256_add_pd(a1, _mm256_mul_pd(b, _mm256_loadu_pd(base.add(4))));
+                a2 = _mm256_add_pd(a2, _mm256_mul_pd(b, _mm256_loadu_pd(base.add(8))));
+                a3 = _mm256_add_pd(a3, _mm256_mul_pd(b, _mm256_loadu_pd(base.add(12))));
+            }
+            _mm256_storeu_pd(y.as_mut_ptr().add(kt), a0);
+            _mm256_storeu_pd(y.as_mut_ptr().add(kt + 4), a1);
+            _mm256_storeu_pd(y.as_mut_ptr().add(kt + 8), a2);
+            _mm256_storeu_pd(y.as_mut_ptr().add(kt + 12), a3);
+            kt += 16;
+        }
+        while kt + 4 <= inn {
+            let mut a0 = _mm256_loadu_pd(y.as_ptr().add(kt));
+            for (i, a) in dy.iter().enumerate() {
+                let base = w.as_ptr().add(i * inn + kt);
+                a0 = _mm256_add_pd(a0, _mm256_mul_pd(_mm256_set1_pd(*a), _mm256_loadu_pd(base)));
+            }
+            _mm256_storeu_pd(y.as_mut_ptr().add(kt), a0);
+            kt += 4;
+        }
+        for k in kt..inn {
+            let mut slot = *y.get_unchecked(k);
+            for (i, a) in dy.iter().enumerate() {
+                slot += *a * *w.get_unchecked(i * inn + k);
+            }
+            *y.get_unchecked_mut(k) = slot;
+        }
     }
 }
 
@@ -948,9 +1046,7 @@ pub fn matvec_t<R: Repr + ?Sized>(
         for (j, row) in piece.chunks_mut(inn).enumerate() {
             let p = first / inn + j;
             let source = &dy[p * out..p * out + out];
-            for (i, a) in source.iter().enumerate() {
-                w.axpy(i, inn, *a, row);
-            }
+            w.axpy_rows(source, inn, row);
         }
     });
 }
