@@ -3778,11 +3778,26 @@ fn pyramid_run(sha: &str) -> ExitCode {
                 all.truncate(sample_per.max(per));
                 // **A budget an image and not a run**: the sample is what the mask arms are scored on, and a cap on the
                 // whole run would score every arm on the first image's windows.
+                // **The middle arm is the square whose area is the cat's own, centred**, and not the top-left quadrant
+                // a shortcut left there: a square that knows how big a cat is and nothing else is the opponent that wins
+                // if the model only knows where the middle is, and a quadrant is not that opponent.
+                let mut cat_pixels = 0usize;
+                for row in 0..mask.height {
+                    for col in 0..mask.width {
+                        if mask.at(row, col, 0) == 1 {
+                            cat_pixels += 1;
+                        }
+                    }
+                }
+                let side_of_square = (cat_pixels as f64).sqrt();
+                let (middle_row, middle_col) = (image.height as f64 / 2.0, image.width as f64 / 2.0);
                 let mut mine = 0usize;
                 for (windows, answer, row, col) in &all {
                     if mine < sample_per {
                         mine += 1;
-                        sample.push((windows.clone(), *answer, u8::from(*row < image.height / 2 && *col < image.width / 2)));
+                        let inside = (*row as f64 - middle_row).abs() <= side_of_square / 2.0
+                            && (*col as f64 - middle_col).abs() <= side_of_square / 2.0;
+                        sample.push((windows.clone(), *answer, u8::from(inside)));
                     }
                 }
                 for (windows, answer, _, _) in &all {
