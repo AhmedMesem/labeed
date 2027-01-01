@@ -91,9 +91,10 @@ Both tasks are run before and after any change to the model:
 line   level with a first-order Markov, not ahead of it: 224 bytes against 8 kilobytes, see "The opponent's bytes"
 ```
 
-`224` is arithmetic and not a run: `8 * 18 + 8 + 8 * 6 + 6 + 6 * 2 + 6` at eight units, the filter and the head,
-against the `u16` Markov's `8192`. The tree and cat figures this block carried are measurements and not arithmetic, so
-they are not deleted: they sit in "Numbers" as the record they are, under a sentence that says what they are.
+`224` is arithmetic and not a run: `8 * 18 + 8 + 8 * 6 + 6 + 6 * 2 + 6` at eight units - the filter and the head,
+which is `params() = 218`, and the header's `4 + 2` - against the `u16` Markov's `8192`. The tree and cat figures this
+block carried are measurements and not arithmetic, so they are not deleted: they sit in "Numbers" as the record they
+are, under a sentence that says what they are.
 
 ## What a run can see
 
