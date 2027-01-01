@@ -62,11 +62,17 @@ impl ClassKey {
         out
     }
 
-    /// **What the shape costs**: `C·2^w` entries at one bit each, plus `n·log2(C)` to say which class each position reads.
+    /// **What the shape costs**: `C·2^w` entries at one bit each. **The assignment is not a second term**: which class
+    /// each position reads is the program that produced the split, and `search` already charges it - `log2(classes *
+    /// index_bits)`, two bits at `C = 2, n = 12` against the twelve a set of twelve assignments would cost.
     /// The shape itself: the tables and the class of each position, with no search in it.
     fn description(&self) -> f64 {
+        // **The assignment is the program, and the program is already charged.** Which class each position reads is
+        // implied by the splits that made the classes - each accepted split costs `log2(classes * index_bits)` in
+        // `search` - so a second term for the set (`n*log2(C)`) charged the same information twice. At `C = 2, n = 12`
+        // that was `12` bits against the program's `2`, and it was the twelve that refused the split at `SEED=22`.
         let classes = self.classes as f64;
-        classes * (1usize << self.w) as f64 + (self.n as f64) * classes.log2()
+        classes * (1usize << self.w) as f64
     }
 
     /// The shape and the search that found it. This is what `J` is charged.
@@ -243,11 +249,10 @@ fn main() -> ExitCode {
         println!("{}", grown.line("CLASSKEY", &pairs, position));
         println!("PATH|{world}|{}|measured", path.join(" "));
         println!(
-            "SPLIT|{world}|classes {}|assignment bits {:.2}|description now {:.0}|search now {:.2}|description shared {:.0}|measured",
+            "SPLIT|{world}|classes {}|search now {:.2}|description now {:.0}|description shared {:.0}|measured",
             grown.classes,
-            (n as f64) * (grown.classes as f64).log2(),
-            grown.description(),
             grown.search,
+            grown.description(),
             (1usize << w) as f64
         );
         let classkey_j = grown.bits() + position * grown.wrong(&pairs) as f64;
