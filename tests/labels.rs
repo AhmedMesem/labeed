@@ -81,3 +81,25 @@ fn the_held_out_mean_and_median_are_the_numbers_they_name() {
     let count: usize = get(end, "held").split(' ').nth(1).unwrap().parse().unwrap();
     assert_eq!(held.len(), count, "one HELD line per held-out problem");
 }
+
+/// **A line does not print one name twice.** Two fields carrying the same word are two numbers a reader has to choose
+/// between with nothing to choose by, which is how `J-CUMULATIVE` came to be printed twice on one line.
+#[test]
+fn no_line_carries_the_same_field_name_twice() {
+    for line in lines() {
+        let mut names: Vec<&str> = Vec::new();
+        for field in line.split('|').skip(2) {
+            // **A field's name is the field with its value taken off**: the value is the last word when it reads as a
+            // number, so `taught 3` names `taught`, `8V once 304.0000` names `8V once`, and a bare marker like `set` at
+            // the end of a line names itself and nothing else.
+            let name = match field.rsplit_once(' ') {
+                Some((head, value)) if value.parse::<f64>().is_ok() => head,
+                _ => field,
+            };
+            if names.contains(&name) {
+                panic!("`{name}` is printed twice on {line}");
+            }
+            names.push(name);
+        }
+    }
+}

@@ -1286,7 +1286,7 @@ fn main() -> ExitCode {
                 let (before_price, _, before_sel, before_j) = read(&before, before_work);
                 let (after_price, _, after_sel, after_j) = read(&after, after_work);
                 say!(
-                    "MODEL|set {set_name}|{}|before {} steps|price {before_price:.4}|log2M {before_sel:.4}|J {before_j:.4}|after {} steps|price {after_price:.4}|log2M {after_sel:.4}|J {after_j:.4}|taught {raised} moves|weights moved {moved:.4}|at limit {at_limit}|lowest {low:.4}|highest {high:.4}|sha {sha}|measured",
+                    "MODEL|set {set_name}|{}|before {} steps|price before {before_price:.4}|log2M before {before_sel:.4}|J before {before_j:.4}|after {} steps|price after {after_price:.4}|log2M after {after_sel:.4}|J after {after_j:.4}|taught {raised} moves|weights moved {moved:.4}|at limit {at_limit}|lowest {low:.4}|highest {high:.4}|sha {sha}|measured",
                     problem.name,
                     before.as_ref().map(|chain| cost(chain).0).map(|steps| steps.to_string()).unwrap_or_else(|| String::from("NOTFOUND")),
                     after.as_ref().map(|chain| cost(chain).0).map(|steps| steps.to_string()).unwrap_or_else(|| String::from("NOTFOUND")),
@@ -1302,7 +1302,7 @@ fn main() -> ExitCode {
                 let charged_mean = charged / train.len().max(1) as f64;
                 let together_charged = cumulative(&prices, &selections, 0) + charged_mean;
                 println!(
-                    "J-CUMULATIVE|set {set_name}|problems {}|taught {taught}|model solved {model_solved}|price sum {sum_price:.4}|8V once {weights:.4}|8V mean over the set {charged_mean:.4}|log2M sum {sum_selection:.4}|J-CUMULATIVE {together:.4}|J-CUMULATIVE charged {together_charged:.4}|sha {sha}|measured",
+                    "J-CUMULATIVE|set {set_name}|problems {}|taught {taught}|model solved {model_solved}|price sum {sum_price:.4}|8V once {weights:.4}|8V mean over the set {charged_mean:.4}|log2M sum {sum_selection:.4}|J-CUMULATIVE {together_charged:.4}|J-CUMULATIVE at the final size throughout {together:.4}|sha {sha}|measured",
                     train.len()
                 );
             }
@@ -1505,7 +1505,7 @@ fn main() -> ExitCode {
     let charged_mean = charged / train.len().max(1) as f64;
     let total_charged = cumulative(&prices, &selections, 0) + charged_mean;
     println!(
-        "J-CUMULATIVE|set {set_name}|problems {}|taught {taught}|model solved {model_solved}|price sum {sum_price:.4}|8V once {weights:.4}|8V mean over the set {charged_mean:.4}|log2M sum {sum_selection:.4}|J-CUMULATIVE {total:.4}|J-CUMULATIVE charged {total_charged:.4}|8V/price {ratio:.1}x|sha {sha}|measured",
+        "J-CUMULATIVE|set {set_name}|problems {}|taught {taught}|model solved {model_solved}|price sum {sum_price:.4}|8V once {weights:.4}|8V mean over the set {charged_mean:.4}|log2M sum {sum_selection:.4}|J-CUMULATIVE {total_charged:.4}|J-CUMULATIVE at the final size throughout {total:.4}|8V/price {ratio:.1}x|sha {sha}|measured",
         train.len(),
         ratio = weights / sum_price.max(1.0)
     );
