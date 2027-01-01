@@ -98,7 +98,19 @@ impl Law {
             }
         }
         let tables: f64 = distinct.iter().map(|(_, table)| table.len() as f64).sum();
-        (self.n * self.n) as f64 * 3f64.log2()
+        // **The read set is a set, and it is priced as one**: which `k` of the `n` sources a bit reads costs
+        // `log2 C(n, k)` and their signs cost `k`. The flat `n^2*log2 3` charged every weight whether a bit read three
+        // sources or none - 19 bits a bit at n=12 against 10.78 for a three-read bit.
+        let mut reads_cost = 0.0f64;
+        for bit in 0..self.n {
+            let k = self.reads(bit);
+            let mut choose = 1.0f64;
+            for i in 0..k {
+                choose = choose * (self.n - i) as f64 / (i + 1) as f64;
+            }
+            reads_cost += choose.log2() + k as f64;
+        }
+        reads_cost
             + tables
             + (self.n as f64) * (distinct.len() as f64).log2()
             + (self.n as f64).log2()
@@ -123,7 +135,18 @@ impl Law {
         }
         let tables: f64 = distinct.iter().map(|table| table.len() as f64).sum();
         let index = if distinct.is_empty() { 0.0 } else { (self.n as f64) * (distinct.len() as f64).log2() };
-        let bits_so_far = (self.n * self.n) as f64 * 3f64.log2() + tables + index + (self.n as f64).log2();
+        // The decided bits' read sets, at the same price `bits()` charges them; an undecided bit can still choose to
+        // read nothing, so it adds nothing here and the floor stays a floor.
+        let mut reads_cost = 0.0f64;
+        for bit in 0..bits_decided {
+            let k = self.reads(bit);
+            let mut choose = 1.0f64;
+            for i in 0..k {
+                choose = choose * (self.n - i) as f64 / (i + 1) as f64;
+            }
+            reads_cost += choose.log2() + k as f64;
+        }
+        let bits_so_far = reads_cost + tables + index + (self.n as f64).log2();
         let mask = if bits_decided >= 16 { u16::MAX } else { (1u16 << bits_decided) - 1 };
         let mut wrong = 0usize;
         for (state, next) in pairs {
