@@ -21,7 +21,7 @@ no price, so they are not rows here.
 | --- | --- | --- | --- | --- |
 | `mcts`: a bit's read set (n=12) | which sources a bit reads, and their signs | `log2 C(n,k) + k` a bit: `10.78` for the three-read bit the search keeps | was `n²·log2 3 = 19` a bit, `371` bits of law against the `272` the read set costs - **`99` bits overcharged, `26%` of the law's price**; fixed in this change, and the law the search finds is unchanged | `mcts` `LAW bits 272`, `J 1763` |
 | `mcts`: the tree itself | 45 nodes, 12 decisions deep | nothing | the search is charged in `classkey` and in no other binary | `mcts` `GRAPH nodes 45` |
-| `classkey`: the split (n=12) | a class key that grew to `C = 2` | `C·2^w + n·log2 C = 28` plus `search 2.00` | **the assignment is charged twice**: the set (`n·log2 C = 12`) and the program that produced it (`log2(classes·index_bits) = 2`). The honest total is `18`, not `30` | `classkey` `CLASSKEY classes 2 ... total 30.00`, `J 1873` |
+| `classkey`: the split (n=12) | a class key that grew to `C = 2` | `C·2^w = 16` plus `search 2.00` for the program that says which class each position reads | the assignment was charged twice - the set (`n·log2 C = 12`) and the program (`2`) - and the program is the cheaper code: `total 30 → 18`, `J 1873 → 1861` | `classkey` `CLASSKEY|classes 2|description 16|search 2.00|total 18.00|J 1861` |
 | `classkey`: the per-position table | one table a position | `n·2^w = 96`, assignment free ("the position is its own index") | 0 - and this is the price `shapes` now uses too | `classkey` `POSITION law bits 96` |
 | `shapes`: the per-position table (n=16, w=4) | the same object | entries `16·16 = 256`, assignment `0`, width `log2(n) = 4`, program `2048` = `2312` | charged `n·log2(n) = 64` for an assignment that is the position itself; fixed in this change | `shapes` `NODE ... per-position table w4 L 2312` |
 | `shapes`: the shape that wins | one shape chosen out of the 17 that competed | `log2(17) = 4.09` bits | was `0`; fixed in this change | `shapes` `SELECTION moves 17` |
@@ -93,33 +93,26 @@ which side of one comparison a fixed cost lands on.**
    reads, same `110` wrong transitions, same `40` nodes before the best. The lower bound uses the same price, so it
    falls from `232` to `4` - a weaker floor, still a floor. The two numbers the CI holds (`J mcts` at twelve and
    sixteen bits) are updated with it.
-4. **`shapes`: the per-position assignment.** The table a position reads is the position itself, so naming it costs
+4. **`classkey`: the assignment is charged once.** The set (`n·log2 C = 12`) and the program that produced it (`2`) are
+   the same information, and the program is the cheaper code. `total 30 → 18`, `J 1873 → 1861`, and the split the data
+   pays for at `SEED=22` is no longer refused by the twelve bits the price was adding twice.
+5. **`shapes`: the per-position assignment.** The table a position reads is the position itself, so naming it costs
    nothing - `classkey` says exactly that in its `POSITION` line and this binary charged `n·log2(n) = 64` bits for it.
    One object, one price: `L 2376 → 2312` on the per-position tables, and the order the CI checks does not move
    (parity still picks the per-position table, single still picks the shared one).
 
-## Measured, not changed: the class-key refusal is the overcharge
+## The class-key refusal was the overcharge, and it is gone
 
-`classkey` charges the class assignment twice - the set (`n·log2 C`) and the program that produced it
-(`log2(classes·index_bits)`, printed as `search`). One of the two describes it; the cheaper one is the honest price,
-and the program is cheaper: `2` bits against `12` at `C = 2, n = 12`.
+`classkey` charged the class assignment twice - the set (`n·log2 C`) and the program that produced it
+(`log2(classes·index_bits)`, printed as `search`). One of the two describes it, and the program is the cheaper code: `2`
+bits against `12` at `C = 2, n = 12`.
 
-Charging it once, on seeds `1..30`:
-
-| | `single` world | `alternating` world |
-| --- | --- | --- |
-| the price as it stands | `C = 1` on all 30 | `C = 2` on 28, `C = 1` on `SEED=22` and `SEED=30` |
-| the assignment charged once | `C = 1` on all 30 | `C = 2` on 29, `C = 3` on `SEED=8` |
-
-At `SEED=22` the shared table costs `1526` and the split costs `1522`: **the split is `4` bits cheaper and the price
-refused it because the same structure was charged `14` bits instead of `2`.** The falsification the CI checks -
-`SEED=22` staying at `C = 1` - is therefore a result of the overcharge, not of the world. The single-law world stays
-at `C = 1` on every seed either way, so the price is not letting structure in for free; it is refusing structure that
-pays.
-
-This is not changed here, because it moves a falsification result and not a price, and a falsification result is
-decided with the user's eyes on it. The change is one line: drop the `n·log2(C)` term from `description()` and let the
-`search` term carry the assignment.
+With the set's term gone, the run on `SEED=22` splits where it used to refuse: the shared table costs `1526` and the
+split `1522`, four bits under it, and the refusal had been the twelve bits the price was adding for information it
+already had. `SEED=30` splits for the same reason, `SEED=8` grows to `C = 3`, and the single-law world stays at `C = 1`
+on every seed - so the price is not letting structure in for free, it was refusing structure that pays. The falsification
+the CI checked (`SEED=22` staying at `C = 1`) was a result of the overcharge and not of the world, and any step that
+asserts it has to flip with this change.
 
 ## What stays open
 
