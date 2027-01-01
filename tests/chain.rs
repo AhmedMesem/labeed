@@ -96,3 +96,37 @@ fn a_constant_costs_nothing_and_the_step_that_reads_one_names_one_variable() {
     assert_eq!(cost(add), (1, 2));
     assert_ne!(cost(inc), cost(add), "the two are not the same price");
 }
+
+#[test]
+fn a_composed_pair_is_one_step_and_the_same_pair_reversed_is_not() {
+    let mut state: State = 0;
+    // `x[0] -= x[1]` then `x[1] <-> x[0]`, in the first two slots.
+    state = with_step(state, 0, labeed::chain::Step { op: Op::Sub, a: 0, b: 1, c: 1 });
+    state = with_step(state, 1, labeed::chain::Step { op: Op::Swap, a: 1, b: 0, c: 0 });
+    let sub = labeed::chain::rule_index(&labeed::chain::step(state, 0)).expect("a rule");
+    let swap = labeed::chain::rule_index(&labeed::chain::step(state, 1)).expect("a rule");
+    assert_eq!(labeed::chain::cost_with(state, &[]), (2, 4), "two rules, four variables, before any composition");
+    assert_eq!(labeed::chain::cost_with(state, &[(sub, swap)]), (1, 4), "the pair is one rule and the same variables");
+    // The distortions: the pair the other way round is a different rule, and a pair that is not this one changes nothing.
+    assert_eq!(labeed::chain::cost_with(state, &[(swap, sub)]), (2, 4), "the same two rules reversed are not this rule");
+    assert_eq!(labeed::chain::cost_with(state, &[(sub, sub)]), (2, 4), "a pair the chain does not hold composes nothing");
+    // And the two rules do not have to sit in neighbouring slots: an empty slot is nothing.
+    let mut spread: State = 0;
+    spread = with_step(spread, 0, labeed::chain::Step { op: Op::Sub, a: 0, b: 1, c: 1 });
+    spread = with_step(spread, 3, labeed::chain::Step { op: Op::Swap, a: 1, b: 0, c: 0 });
+    assert_eq!(labeed::chain::cost_with(spread, &[(sub, swap)]), (1, 4), "the rules are in order, the empty slots are nothing");
+}
+
+#[test]
+fn a_constant_names_one_variable_and_a_step_that_names_two_costs_two() {
+    let mut state: State = 0;
+    state = with_step(state, 0, labeed::chain::Step { op: Op::Mul, a: 0, b: 3, c: 3 });
+    assert_eq!(labeed::chain::named(&labeed::chain::step(state, 0)), 1);
+    let mut add: State = 0;
+    add = with_step(add, 0, labeed::chain::Step { op: Op::Add, a: 0, b: 1, c: 1 });
+    assert_eq!(labeed::chain::named(&labeed::chain::step(add, 0)), 2);
+    let mut same: State = 0;
+    same = with_step(same, 0, labeed::chain::Step { op: Op::Add, a: 1, b: 1, c: 1 });
+    assert_eq!(labeed::chain::named(&labeed::chain::step(same, 0)), 1, "a step that adds a variable to itself names one");
+    assert_eq!(labeed::chain::named(&labeed::chain::step(0, 0)), 0, "an empty slot names none");
+}

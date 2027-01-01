@@ -176,3 +176,57 @@ pub fn rule_step(at: usize) -> Step {
     let b = ((field >> 5) & 0b11) as usize;
     Step { op: OPS[bits], a, b, c: b as i64 }
 }
+
+/// **What a chain costs when some of its steps have become one rule.** A composed rule is two steps the transformer has
+/// learned to see as one: a slot holding the first and the slot after it holding the second are counted as one step, and
+/// the variables are the ones the two name together. Every other step counts as it did.
+pub fn cost_with(state: State, composed: &[(usize, usize)]) -> (usize, usize) {
+    // **The chain as the rules it runs**, in order and with the empty slots left out: an empty slot is nothing, and the
+    // two rules of a composed step are next to each other in the chain and not necessarily in neighbouring slots.
+    let mut chain: Vec<Step> = Vec::new();
+    for index in 0..SLOTS {
+        let held = step(state, index);
+        if held.op != Op::Nop {
+            chain.push(held);
+        }
+    }
+    let mut steps = 0usize;
+    let mut vars = 0usize;
+    let mut index = 0usize;
+    while index < chain.len() {
+        let held = chain[index];
+        let first = rule_index(&held);
+        if index + 1 < chain.len() {
+            let next = chain[index + 1];
+            let second = rule_index(&next);
+            let joined = first.zip(second).filter(|(first, second)| composed.contains(&(*first, *second)));
+            if joined.is_some() {
+                // **Two steps, one rule.** The pair counts once and the variables are both rules' variables.
+                steps += 1;
+                vars += named(&held) + named(&next);
+                index += 2;
+                continue;
+            }
+        }
+        steps += 1;
+        vars += named(&held);
+        index += 1;
+    }
+    (steps, vars)
+}
+
+/// The variables a step names: one for the steps that read a constant, two for the steps that name two variables, and one
+/// when a step names the same variable twice.
+pub fn named(step: &Step) -> usize {
+    match step.op {
+        Op::Nop => 0,
+        Op::Inc | Op::Mul | Op::Set => 1,
+        Op::Add | Op::Sub | Op::Swap => {
+            if step.a == step.b {
+                1
+            } else {
+                2
+            }
+        }
+    }
+}

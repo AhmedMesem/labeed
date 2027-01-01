@@ -16,7 +16,7 @@
 //! next problem cheaper is a printed result and not a hope.
 
 use labeed::chain::{
-    Op, RULES, SLOTS, SLOT_BITS, State, VARS, cost, reaches, rule_index, rule_step, run, step, with_step,
+    Op, RULES, SLOTS, SLOT_BITS, State, VARS, cost, cost_with, reaches, rule_index, rule_step, run, step, with_step,
 };
 use labeed::policy::Policy;
 use std::process::ExitCode;
@@ -126,6 +126,27 @@ fn descend(chain: State, input: &[i64; VARS], output: &[i64; VARS]) -> (usize, u
     (steps, vars, held)
 }
 
+/// One rule, written the way a chain writes a step.
+fn describe_rule(rule: usize) -> String {
+    let held = rule_step(rule);
+    match held.op {
+        Op::Inc | Op::Mul | Op::Set => format!("{:?}(a={},c={})", held.op, held.a, held.c),
+        Op::Add | Op::Sub | Op::Swap => format!("{:?}(a={},b={})", held.op, held.a, held.b),
+        Op::Nop => String::from("Nop"),
+    }
+}
+
+/// The rules a chain holds, in the order it runs them: what composition reads, because a pair is a pair only in order.
+fn rules(state: State) -> Vec<usize> {
+    let mut out = Vec::new();
+    for index in 0..SLOTS {
+        if let Some(rule) = rule_index(&step(state, index)) {
+            out.push(rule);
+        }
+    }
+    out
+}
+
 fn describe(state: State) -> String {
     let mut out = Vec::new();
     for index in 0..SLOTS {
@@ -212,8 +233,8 @@ fn main() -> ExitCode {
     let rate: f64 = std::env::var("RATE").ok().and_then(|value| value.parse().ok()).unwrap_or(1.0);
 
     // **The first problem**: two numbers in and two numbers out, and nothing else in the vector.
-    let first_in: [i64; VARS] = [2, 3, 0, 0];
-    let first_out: [i64; VARS] = [6, 9, 0, 0];
+    let first_in: [i64; VARS] = numbers("IN1").unwrap_or([2, 3, 0, 0]);
+    let first_out: [i64; VARS] = numbers("OUT1").unwrap_or([6, 9, 0, 0]);
     // **The second problem, of the same kind**: the question is whether the weights the first problem left make it
     // cheaper.
     let second_in: [i64; VARS] = numbers("IN2").unwrap_or([4, 5, 0, 0]);
@@ -240,6 +261,34 @@ fn main() -> ExitCode {
 
     // **And the second problem again**, same budget, same seed, same everything but the weights.
     let (after, after_rollouts) = solve("AFTER", &second_in, &second_out, &taught, rollouts, 0x5eed, sha);
+
+    // **Composition**: the rules the two problems needed, in the order they ran. A pair that came back from the second
+    // problem is one rule now, and the decisive number is the second problem's chain priced with that rule and without it.
+    // **A pair has to come back from a different problem.** The first problem's chain is observed as problem one and the
+    // second problem's chain as problem two, so a pair that only repeats inside one problem composes nothing.
+    let mut pairs = Vec::new();
+    if let Some((_, _, chain)) = first {
+        pairs.extend(taught.observe(1, &rules(chain)));
+    }
+    for chain in [before.map(|(_, _, chain)| chain), after.map(|(_, _, chain)| chain)].into_iter().flatten() {
+        pairs.extend(taught.observe(2, &rules(chain)));
+    }
+    for pair in &pairs {
+        println!(
+            "COMPOSED|{} -> {}|came back from two problems|sha {sha}|measured",
+            describe_rule(pair.0),
+            describe_rule(pair.1)
+        );
+    }
+    if let Some((_, _, chain)) = after {
+        let (plain_steps, plain_vars) = cost(chain);
+        let (composed_steps, composed_vars) = cost_with(chain, &taught.composed);
+        println!(
+            "COMPOSEDCOST|the second problem|before {plain_steps} steps|{plain_vars} vars|after {composed_steps} steps|{composed_vars} vars|lower {}|composed {}|sha {sha}|measured",
+            composed_steps < plain_steps,
+            taught.composed.len()
+        );
+    }
 
     let steps_before = before.map(|(steps, _, _)| steps);
     let steps_after = after.map(|(steps, _, _)| steps);
