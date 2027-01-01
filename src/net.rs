@@ -1,0 +1,255 @@
+//! **The model is the weights.** There is no list of rules to choose from: the network reads the numbers and the step it is
+//! on, and it says what to do - which variable, up or down, and how many times. That sentence is the whole rule set.
+//!
+//! Input `[x0, x1, x2, x3, k]`: the four numbers and the step the chain is on, divided by eight so a run on bigger numbers
+//! cannot swamp the weights. One hidden layer with `tanh`. Output: eight scores for the variable and the direction, and
+//! three scores for how many times - one, two or three. The action is the most likely of the two heads together.
+//!
+//! A chain is a sequence of actions, and it is a chain because running it lands on the output. Learning is the weights
+//! moving: an action that was part of a chain that reached is raised in the state it was taken in.
+
+/// The numbers a chain works on.
+pub const VARS: usize = 4;
+
+/// The longest chain a run may build.
+pub const STEPS: usize = 6;
+
+/// The hidden units.
+pub const HIDDEN: usize = 8;
+
+/// What the network reads: the four numbers and the step.
+pub const IN: usize = VARS + 1;
+
+/// The direction scores: two for each variable.
+pub const DIRS: usize = 2 * VARS;
+
+/// How many times an action may be repeated: one, two or three.
+pub const REPEATS: usize = 3;
+
+/// Everything the network says.
+pub const OUT: usize = DIRS + REPEATS;
+
+/// **One thing the model can do**: a variable, up or down, and how many times.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Action {
+    pub var: usize,
+    pub up: bool,
+    pub times: i64,
+}
+
+impl Action {
+    pub fn new(var: usize, up: bool, times: i64) -> Action {
+        Action { var, up, times }
+    }
+}
+
+/// **The weights, and nothing else.** A first layer, a hidden bias, a second layer, an output bias.
+#[derive(Clone, Debug)]
+pub struct Net {
+    pub w1: Vec<[f64; IN]>,
+    pub b1: [f64; HIDDEN],
+    pub w2: Vec<[f64; HIDDEN]>,
+    pub b2: [f64; OUT],
+}
+
+/// A small deterministic stream, so a run with a seed can be run again and land on the same weights.
+fn stream(seed: u64) -> impl FnMut() -> f64 {
+    let mut state = seed | 1;
+    move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state % 2_000_001) as f64 / 1_000_000.0 - 1.0
+    }
+}
+
+impl Net {
+    /// **The weights a run starts from.** Small and drawn from the seed: nothing has been learned, and the first actions
+    /// are the network's guess and not a rule anybody wrote.
+    pub fn new(seed: u64) -> Net {
+        let mut next = stream(seed);
+        let mut w1 = Vec::with_capacity(HIDDEN);
+        for _ in 0..HIDDEN {
+            let mut row = [0.0; IN];
+            for value in row.iter_mut() {
+                *value = next() * 0.5;
+            }
+            w1.push(row);
+        }
+        let mut b1 = [0.0; HIDDEN];
+        for value in b1.iter_mut() {
+            *value = next() * 0.1;
+        }
+        let mut w2 = Vec::with_capacity(OUT);
+        for _ in 0..OUT {
+            let mut row = [0.0; HIDDEN];
+            for value in row.iter_mut() {
+                *value = next() * 0.5;
+            }
+            w2.push(row);
+        }
+        let mut b2 = [0.0; OUT];
+        for value in b2.iter_mut() {
+            *value = next() * 0.1;
+        }
+        Net { w1, b1, w2, b2 }
+    }
+
+    /// **What the network reads**: the numbers and the step, divided by eight so they sit beside the weights.
+    pub fn features(state: &[i64; VARS], step: usize) -> [f64; IN] {
+        let mut out = [0.0; IN];
+        for index in 0..VARS {
+            out[index] = state[index] as f64 / 8.0;
+        }
+        out[VARS] = step as f64 / 8.0;
+        out
+    }
+
+    /// The hidden layer: `tanh` of the first layer read against the features.
+    pub fn hidden(&self, state: &[i64; VARS], step: usize) -> [f64; HIDDEN] {
+        let f = Net::features(state, step);
+        let mut out = [0.0; HIDDEN];
+        for (unit, row) in self.w1.iter().enumerate() {
+            let mut sum = self.b1[unit];
+            for (index, value) in f.iter().enumerate() {
+                sum += row[index] * value;
+            }
+            out[unit] = sum.tanh();
+        }
+        out
+    }
+
+    /// Everything the network says in a state: eight direction scores and three counts.
+    pub fn forward(&self, state: &[i64; VARS], step: usize) -> [f64; OUT] {
+        let h = self.hidden(state, step);
+        let mut out = [0.0; OUT];
+        for (unit, row) in self.w2.iter().enumerate() {
+            let mut sum = self.b2[unit];
+            for (index, value) in h.iter().enumerate() {
+                sum += row[index] * value;
+            }
+            out[unit] = sum;
+        }
+        out
+    }
+
+    /// **The score of an action**: the direction's score plus the count's score. The two heads are added and not
+    /// multiplied, so a strong direction can carry a weak count and the action is still one thing the network said.
+    pub fn score(&self, state: &[i64; VARS], step: usize, action: &Action) -> f64 {
+        let out = self.forward(state, step);
+        let direction = action.var * 2 + usize::from(!action.up);
+        let count = (action.times.clamp(1, REPEATS as i64) - 1) as usize;
+        out[direction] + out[DIRS + count]
+    }
+
+    /// **Every action, the likeliest first.** Twenty-four of them: four variables, two directions, three counts.
+    pub fn ranked(&self, state: &[i64; VARS], step: usize) -> Vec<Action> {
+        let mut all = Vec::with_capacity(VARS * 2 * REPEATS);
+        for var in 0..VARS {
+            for up in [true, false] {
+                for times in 1..=REPEATS as i64 {
+                    all.push(Action::new(var, up, times));
+                }
+            }
+        }
+        let out = self.forward(state, step);
+        all.sort_by(|left, right| {
+            let one = out[left.var * 2 + usize::from(!left.up)] + out[DIRS + (left.times - 1) as usize];
+            let two = out[right.var * 2 + usize::from(!right.up)] + out[DIRS + (right.times - 1) as usize];
+            two.partial_cmp(&one).unwrap_or(std::cmp::Ordering::Equal)
+        });
+        all
+    }
+
+    /// **A flip**: the weights move by a little noise, so the next proposal is a different one. This is the search's
+    /// hand, and it is on the weights and not on a list.
+    pub fn perturb(&mut self, scale: f64, seed: u64) {
+        let mut next = stream(seed);
+        for row in self.w1.iter_mut() {
+            for value in row.iter_mut() {
+                *value += next() * scale;
+            }
+        }
+        for row in self.w2.iter_mut() {
+            for value in row.iter_mut() {
+                *value += next() * scale;
+            }
+        }
+    }
+
+    /// **What learning is here**: the direction and the count that were used are raised in the state they were used in,
+    /// and the ones that were not are lowered by the share they held.
+    pub fn learn(&mut self, state: &[i64; VARS], step: usize, action: &Action, rate: f64) -> f64 {
+        let h = self.hidden(state, step);
+        let out = self.forward(state, step);
+        let direction = action.var * 2 + usize::from(!action.up);
+        let count = (action.times.clamp(1, REPEATS as i64) - 1) as usize;
+        let mut moved = 0.0;
+        for head in 0..2 {
+            let (chosen, size, offset) = if head == 0 { (direction, DIRS, 0) } else { (count, REPEATS, DIRS) };
+            let largest = out[offset..offset + size].iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+            let mut total = 0.0;
+            let mut shares = [0.0; OUT];
+            for at in 0..size {
+                let value = (out[offset + at] - largest).exp();
+                shares[at] = value;
+                total += value;
+            }
+            for at in 0..size {
+                let share = if total > 0.0 { shares[at] / total } else { 1.0 / size as f64 };
+                let move_by = if at == chosen { 1.0 - share } else { -share };
+                for (index, value) in h.iter().enumerate() {
+                    let step_size = rate * move_by * value;
+                    self.w2[offset + at][index] += step_size;
+                    moved += step_size.abs();
+                }
+            }
+        }
+        moved
+    }
+}
+
+impl Net {
+    /// **What the weights cost to carry**, in bytes: every weight and every bias, at eight bytes each. A model that is
+    /// free to hold everything it has seen wins every comparison, and this is the term that stops it.
+    pub fn size(&self) -> usize {
+        let weights = self.w1.len() * IN + self.b1.len() + self.w2.len() * HIDDEN + self.b2.len();
+        weights * std::mem::size_of::<f64>()
+    }
+}
+
+/// **`J`, the one number the tree is judged on**: the price of the solutions, plus the weights' size in bytes at eight
+/// bits a byte, plus the log of the actions the search tried. The first term is what the answers cost, the second is what
+/// the model costs to carry, and the third is what it cost to find them.
+pub fn judge(steps: usize, vars: usize, bytes: usize, tried: usize) -> (f64, f64, f64, f64) {
+    let price = (steps + vars) as f64;
+    let weights = 8.0 * bytes as f64;
+    let selection = (tried.max(1) as f64).log2();
+    (price, weights, selection, price + weights + selection)
+}
+
+/// **Running a chain**: each action adds to a variable or takes away from it, in order.
+pub fn run(chain: &[Action], input: &[i64; VARS]) -> [i64; VARS] {
+    let mut state = *input;
+    for action in chain {
+        let delta = if action.up { action.times } else { -action.times };
+        state[action.var] = state[action.var].wrapping_add(delta);
+    }
+    state
+}
+
+/// Whether the chain lands on the output.
+pub fn reaches(chain: &[Action], input: &[i64; VARS], output: &[i64; VARS]) -> bool {
+    run(chain, input) == *output
+}
+
+/// **What a chain costs**: its steps, and how many variables it touched.
+pub fn cost(chain: &[Action]) -> (usize, usize) {
+    let mut vars = Vec::new();
+    for action in chain {
+        if !vars.contains(&action.var) {
+            vars.push(action.var);
+        }
+    }
+    (chain.len(), vars.len())
+}
