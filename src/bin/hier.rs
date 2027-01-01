@@ -506,7 +506,7 @@ fn weight_count(w: &Weights) -> usize {
 fn dormant(w: &Weights) -> usize {
     // The prediction term is read from the knob as well as from the mode: a run sets the mode from `JEPA` after it has
     // built the walk, so a count taken at the top would say the predictor is dormant in a run that goes on to train it.
-    let predicting = number("JEPA") > 0 || jepa_mode() > 0;
+    let predicting = false;
     dormant_of(w.pred.len(), w.chan.len(), predicting, real("LAMBDA") > 0.0)
 }
 
@@ -1694,47 +1694,6 @@ fn forward_mixed(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len
     let mut logits = vec![0.0f64; out.len() * alphabet];
     row_times_block(if tied() { &w.embed } else { &w.head }, &states, out.len(), d, alphabet, &mut logits);
     let mut logits: Vec<Vec<f64>> = logits.chunks(alphabet.max(1)).map(|row| row.to_vec()).collect();
-    // **The count, added in the logit.** `z = H·h + lambda·ln p`: the term carries no weight of the model, so nothing
-    // downstream of the logits changes and the gradient of the network's own parameters is the one it always was.
-    let lambda = real("MIX");
-    if mix_on && (lambda != 0.0 || number("CURVE") > 0) {
-        let stream: Vec<usize> = words.iter().flat_map(|word| word.symbols.iter().copied()).collect();
-        let mix = mix_from_env();
-        let orders = number("ORDERS").max(1);
-        let mut state = MixState {
-            counts: (0..=orders).map(|_| CountTable::new(1usize << mix.slots_log, number("ESCAPE") > 0)).collect(),
-            weights: vec![1.0f64; orders + 1],
-            hist: Vec::with_capacity(orders),
-            context: vec![0u64; orders + 1],
-        };
-        // **The same rule here as in the weighted price.** `FROZENCOUNTER=1` counts the training stream once and then reads
-        // the held-out without counting it, so a counter alone can be priced the way a network alone is.
-        if number("FROZENCOUNTER") > 0 {
-            if let Ok(guard) = TRAIN_STREAM.lock()
-                && let Some(train) = guard.as_ref()
-            {
-                let mut dummy: Vec<Vec<f64>> = vec![vec![0.0f64; alphabet]; train.len().max(1)];
-                count_logprobs(train, alphabet, &mix, &mut dummy, &mut state, false, true);
-            }
-            // **The cut, between the walk that fills the table and the price that reads it.** Only here is the table
-            // closed before it is read, which is what makes a cell's count final and its `n` known.
-            let cut = real("COUNTCUT");
-            if cut > 0.0 {
-                let before: usize = state.counts.iter().map(|table| table.occupied()).sum();
-                let mut removed = 0usize;
-                for table in state.counts.iter_mut() {
-                    removed += table.prune(alphabet, cut);
-                }
-                let after: usize = state.counts.iter().map(|table| table.occupied()).sum();
-                println!(
-                    "COUNTCUT|threshold {cut}|cells {before} -> {after}|removed {removed}|the cells whose own bits are below the price of a cell|measured"
-                );
-            }
-            COUNTER_FROZEN.store(true, std::sync::atomic::Ordering::Relaxed);
-        }
-        count_logprobs(&stream, alphabet, &mix, &mut logits, &mut state, true, !number("FROZENCOUNTER").eq(&1));
-        COUNTER_FROZEN.store(false, std::sync::atomic::Ordering::Relaxed);
-    }
     if diag_on() {
         let big_logit = logits.iter().flat_map(|row| row.iter()).fold(0.0f64, |a, v| a.max(v.abs()));
         let big_state = states.iter().fold(0.0f64, |a, v| a.max(v.abs()));
