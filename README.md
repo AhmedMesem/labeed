@@ -48,6 +48,25 @@ Every model is a bet on how many problems it will be asked. A store of `8·V` bi
 bits of answers to pay for itself, so the number of problems a model is carried across belongs beside
 the number it printed, not left out of it.
 
+## What the two sets print
+
+The run works through a set of problems and prints, for each one, the cheapest chain that exists and the chain the
+search reached:
+
+    cargo run --release --bin net                        # the easy set
+    SET=300 TRIES=200 HARD=1 cargo run --release --bin net   # the hard set
+
+Measured on `553187e7228b7c38d753f98f81198ebf66d2dcd8`:
+
+    easy set: GAP-END|297 problems with a floor|97 have a gap|mean gap 0.3300|largest gap 2
+              CURVE-PRICE 3.2400 -> 3.3200 lower false | LEARN|the drop is learning false
+    hard set: GAP-END|298 problems with a floor|197 have a gap|mean gap 1.4329|largest gap 4
+              CURVE-PRICE 5.4200 -> 5.1800 lower true  | LEARN|the drop is learning true
+
+So the easy set is not a set with no gap: a third of it has one, worth a third of a step on average, and the answers'
+price does not fall over it. The hard set has a gap on two thirds of it and the price does fall there. The gap is what
+says whether a set can measure a model at all.
+
 ## The one rule a merge keeps
 
 **Nothing merges before `build, suite, clippy` and `the identity the commits carry` are `success` on the same sha that
