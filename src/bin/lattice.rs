@@ -96,7 +96,7 @@ fn main() -> ExitCode {
     image.dedup();
 
     println!(
-        "WORLD|n {n}|states {states}|law window {w}|even-weight lattice asked {even}|the ambient space covers itself|rho 0|degenerate|measured"
+        "WORLD|n {n}|states {states}|law window {w}|even-weight lattice asked {even}|the ambient space covers itself|measured"
     );
     let even_points: Vec<u16> = (0..states).map(|state| state as u16).filter(|state| state.count_ones() % 2 == 0).collect();
     let cycle_span = span(&on_cycle, n);

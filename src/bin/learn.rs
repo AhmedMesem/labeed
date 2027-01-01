@@ -129,6 +129,18 @@ fn window_fit(n: usize, w: usize, pairs: &[(u16, u16)]) -> (Vec<u8>, usize, f64)
         }
     }
     let wrong = pairs.iter().filter(|(state, next)| window_step(n, w, &tables, *state) != *next).count();
+    let law_bits = window_bits(n, w, &tables);
+    (tables, wrong, law_bits)
+}
+
+/// **The price of a fixed window law, in one place.** A window of `w` bits is a table of `2^w` entries a bit; two bits
+/// whose tables agree share one table, so the store is the distinct tables, the `n` choices of which table each bit reads
+/// (`log2` of the distinct count a bit), and the `n!` assignment of tables to bits. The planted law and the fitted law are
+/// the same object and are priced by the same function: a run that printed the planted law at `n·2^w` and the fitted one at
+/// this price would be quoting two prices for one law, and the `J` it compares them on would be the difference between the
+/// two prices and not between the two laws.
+fn window_bits(n: usize, w: usize, tables: &[u8]) -> f64 {
+    let width = 1usize << w;
     let mut distinct: Vec<&[u8]> = Vec::new();
     for bit in 0..n {
         let table = &tables[bit * width..(bit + 1) * width];
@@ -136,8 +148,7 @@ fn window_fit(n: usize, w: usize, pairs: &[(u16, u16)]) -> (Vec<u8>, usize, f64)
             distinct.push(table);
         }
     }
-    let law_bits = (distinct.len() * width) as f64 + (n as f64) * (distinct.len() as f64).log2() + (n as f64).log2();
-    (tables, wrong, law_bits)
+    (distinct.len() * width) as f64 + (n as f64) * (distinct.len() as f64).log2() + (n as f64).log2()
 }
 
 fn wrong_of(law: &Learned, pairs: &[(u16, u16)]) -> usize {
@@ -201,7 +212,7 @@ fn main() -> ExitCode {
     let world_b = Trajectory::walk_local(|state| planted.step(state), n, start_b, steps, noise, &mut rng);
 
     for (name, trajectory, truth_bits) in [
-        ("A fixed window planted", &world_a, (n * width) as f64),
+        ("A fixed window planted", &world_a, window_bits(n, planted_w, &fixed_tables)),
         ("B selection planted", &world_b, planted.bits()),
     ] {
         let pairs = trajectory.pairs();
