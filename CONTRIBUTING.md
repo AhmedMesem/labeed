@@ -86,6 +86,12 @@ seeds; without the filter it needs `479`.
 
 **The `220` ceiling is measured on `SET=150 NODES=400`; refit the filter on whatever setting you are publishing from.**
 
+**Every number below was measured on the sequential draw, before the initialisation moved.** Each model used to draw its
+weights from one `stream(seed)` in the order they sit, so a change of shape shifted every number after it. The weights are
+now drawn at their own addresses, the stream is gone, and the same seed draws a different model: re-running any line here
+gives a different number. These are the record of what the tree measured then and not of what it measures now, and none of
+them has been re-measured on the new draw.
+
 ## Numbers
 
 **Every number in this file that was measured on a single seed is a mean waiting to be written.** The tree's held-out
