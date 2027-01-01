@@ -18,7 +18,8 @@ to the model:
 ```
 tree   held out 3.1665 bits a pixel over three seeds at `RATE=0.01` (3.3469 / 3.0558 / 3.0967, range 0.2911), V 512,
        against the blind arm's 4.7456; the mix on the test rows +1.4013 / +1.6158 / +1.5942
-cats   mask IoU 0.5418, middle square 0.5905, all pixels 0.4784, V 496, work 912
+cats   mask IoU 0.4627 over three seeds at `RATE=0.02` (0.5418 / 0.4573 / 0.3891, range 0.1527) against the fixed
+       middle square's 0.5960, V 496; the number this line used to carry was the best of the three seeds
 line   level with a first-order Markov, not ahead of it: 224 bytes level with 8 kilobytes, see "The opponent's bytes"
 ```
 
@@ -27,6 +28,11 @@ line   level with a first-order Markov, not ahead of it: 224 bytes level with 8 
 **Every number in this file that was measured on a single seed is a mean waiting to be written.** The tree's held-out
 price was `5.2724` on seed 24301, `4.5530` and `4.6703` on two others, and `3.3469` at a learning rate of `0.01` instead
 of `0.05`: one seed at one rate was never a reading of the model. That was a method fault and not a wrong digit.
+
+**A number with no mean over three seeds and no range beside it is history, not a result.** It stays in this file only
+where it is marked as the record of what was measured then, and it never decides anything: the cat task's closing
+number was one seed, `0.5418` against a fixed square's `0.6046`, and the mean over three seeds is `0.4627` against
+`0.5960` - the same verdict with twice the gap. The line's own `0.5298` was one seed too.
 
 Every number is printed with the set it was measured on, and with the seed, the text, the set, the window and the rate
 on the same line: a number that cannot be reproduced is not a number. An in-sample number says `in-sample` on the line itself. Every
@@ -171,3 +177,29 @@ Two of the three differences are inside the range across seeds; the third, `0.00
 range: a sweep buys more points by spending its time on units rather than on epochs. The per-doubling fall in price at
 three epochs goes `-0.1017` then `-0.0761` while the bytes cost `0.0062` then `0.0124`, so `32` is still buying
 `0.0637` of `J` for its doubling and nothing measured here has bent.
+
+## The cat task, and the rate that does not transfer
+
+The one-axis task wanted a rate ten to forty times smaller than the one the code shipped. The cat task wants the
+opposite, and the sweep is here because a lesson learned on one task is not a rule for another. Both paths, `IMAGES=60`,
+three seeds each, the fixed middle square as the arm to beat:
+
+```
+path                      rate      mask IoU (three seeds)              mean     range
+pyramid (PYR=1)           0.02      0.5418 / 0.4573 / 0.3891            0.4627   0.1527
+pyramid (PYR=1)           0.005     0.1685 / 0.4093 / 0.4453            0.3410   0.2768
+pyramid (PYR=1)           0.00125   0.5197 / 0.4506 / 0.1053            0.3585   0.4144
+one window (MODE=cats)    0.02      0.4788 / 0.4001 / 0.3054            0.3948   0.1734
+one window (MODE=cats)    0.005     0.4978 / 0.3388 / 0.3567            0.3978   0.1590
+one window (MODE=cats)    0.00125   0.2354 / 0.0018 / 0.0031            0.0801   0.2336
+```
+
+The fixed middle square scores `0.5960` on the pyramid path's images, so the model loses on `mask IoU` at every rate
+and loses most at the smallest: `0.02` is the best of the three for this task, and `0.00125` collapses the one-window
+path to `0.0801`. The cat task learns in four epochs over sixty images, so a small step is a model that has not learned
+rather than a model that has learned carefully.
+
+Two numbers this file carried for the cat task were one seed each: `0.5418` against `0.6046` on the pyramid path and
+`0.5298` on the one-window path. Both were the best of their three seeds, and the middle square the old line used
+(`0.6046`) is not what the code computes now (`0.5905`) after the shape and filter changes, so that comparison cannot be
+reproduced on this tree at all. The verdict stands and the gap was understated.
