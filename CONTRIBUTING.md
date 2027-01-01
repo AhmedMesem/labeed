@@ -115,13 +115,14 @@ not the `5.3×` that `479 / 17` implies.
 **The `220` ceiling is measured on `SET=150 NODES=400`; refit the filter on whatever setting you are publishing from.**
 
 The setting the prices in this file are published from is the one that matters, and its floor is not the same one. On
-`SET=300 NODES=2000`, over forty seeds with fresh weights each, the ceiling is `top one 445` of `450`, and the thirty-three
-seeds that reach it cost `37.7` to `42.0` nodes a problem - a spread of `2.4%`, mean `39.44`. The seven that fall short
-cost `42.6`, `42.7`, `54.5`, `39.3`, `44.2`, `42.4` and `47.1`: six of the seven are worse than the band and one, at
+`SET=300 NODES=2000`, over seeds `1..40` with fresh weights each, the ceiling is `top one 445` of `450`, and the
+thirty-three seeds that reach it cost `37.7` to `42.0` nodes a problem - a standard deviation of `0.920` on a mean of
+`39.43`, which is `2.33%` of the mean. The seven that fall short - seeds `8`, `17`, `27`, `29`, `34`, `35` and `39` -
+cost `42.6`, `42.5`, `54.4`, `39.3`, `44.2`, `42.4` and `47.1`: six of the seven are worse than the band and one, at
 `39.3`, is inside it, so the filter is right six times in seven here. The correlation between the top one and the node
-count is `-0.765` over the forty, weaker than the `-0.923` at the smaller setting.
+count is `-0.764` over the forty, weaker than the correlation at the smaller setting.
 
-So the floor at the published setting is `2.4%` and a `1%` difference needs `43` seeds through the filter and `410`
+So the floor at the published setting is `2.33%` and a `1%` difference needs `43` seeds through the filter and `405`
 without it. A comparison on three seeds cannot read anything this file calls a difference.
 
 **Every number below that is not a run reported beside its own seed was measured on the sequential draw, before the
