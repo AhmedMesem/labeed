@@ -38,7 +38,9 @@ bigram's `J` says so on its last line and keeps searching.
 divided by eight so a run on bigger numbers cannot swamp the weights. One hidden layer of `HIDDEN`
 units with `tanh`, and two heads: `DIRS` scores for the variable and the direction, `REPEATS` scores for
 how many times. A weight is one byte - `BITS` bits at `GRAIN` steps - and the run reads exactly what it
-wrote: the file carries the magic `LBDW`.
+wrote: the file carries the magic `LBDW`, and after the model's own numbers it may carry the scorer's
+section - the magic `LBDS`, the three bytes of its shape, and one byte a weight - so one file holds both
+what the search learned and the order it learned it in. A tail that is not `LBDS` is refused.
 
 A chain is a sequence of actions and it is a chain because running it lands on the output: `run` applies
 it, `reaches` says whether it lands, and `cost` prices it. `NORM_CEILING` and `SHARE_CEILING` are the
