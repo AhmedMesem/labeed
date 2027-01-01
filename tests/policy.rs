@@ -82,3 +82,21 @@ fn learning_makes_the_rule_it_was_shown_the_one_the_policy_prefers() {
     let (other, _) = policy.best(&[100, 100, 0, 0], &[1, 1, 0, 0], 5);
     assert!(other < RULES);
 }
+
+#[test]
+fn a_pair_composes_only_when_a_second_problem_needs_it() {
+    let mut policy = Policy::new();
+    let (a, b, c) = (5, 40, 77);
+    // The same pair twice inside one problem is one problem's shape, and nothing is composed from it.
+    assert!(policy.observe(1, &[a, b]).is_empty());
+    assert!(policy.observe(1, &[a, b]).is_empty());
+    assert!(!policy.knows((a, b)), "a pair seen in one problem is not a rule yet");
+    // The same pair in a different problem is.
+    assert_eq!(policy.observe(2, &[a, b]), vec![(a, b)]);
+    assert!(policy.knows((a, b)));
+    // The distortions: the pair the other way round is a different rule, and a composed pair is not composed twice.
+    assert!(!policy.knows((b, a)));
+    assert!(policy.observe(2, &[a, b]).is_empty(), "a pair already composed is not composed again");
+    assert!(policy.observe(1, &[b, c]).is_empty(), "a new pair in one problem composes nothing");
+    assert_eq!(policy.composed.len(), 1);
+}

@@ -17,6 +17,12 @@ pub const FEATURES: usize = 2 + 2 * VARS;
 #[derive(Clone, PartialEq, Debug)]
 pub struct Policy {
     pub w: Vec<[f64; FEATURES]>,
+    /// **The pairs seen once, and the problem each was seen in.** A pair seen in one problem is not yet a rule: it has to
+    /// come back in a **different** problem that needed it before it is composed. A pair that only repeats inside one
+    /// problem is one problem's shape and not something the tree has learned.
+    pub seen: Vec<(usize, usize, usize)>,
+    /// **The composed rules**: pairs that came back, and are now one rule each.
+    pub composed: Vec<(usize, usize)>,
 }
 
 /// The features of a state: the slot being filled, the numbers, and how far each number is from its target. Everything is
@@ -36,7 +42,34 @@ impl Policy {
     /// **Nothing learned yet**: every weight zero, so every rule scores the same and the distribution is flat. A fresh
     /// policy has no preference and the search has to find one.
     pub fn new() -> Policy {
-        Policy { w: vec![[0.0; FEATURES]; RULES] }
+        Policy { w: vec![[0.0; FEATURES]; RULES], seen: Vec::new(), composed: Vec::new() }
+    }
+
+    /// **What composition is here**: the adjacent pairs of a chain that reached are written down, and a pair that comes
+    /// back from a second problem is stored as one rule. The order of the chain is what makes a pair a pair: the same two
+    /// rules the other way round is a different rule.
+    pub fn observe(&mut self, problem: usize, chain: &[usize]) -> Vec<(usize, usize)> {
+        let mut fresh = Vec::new();
+        for pair in chain.windows(2) {
+            let held = (pair[0], pair[1]);
+            if self.composed.contains(&held) {
+                continue;
+            }
+            match self.seen.iter().find(|(first, second, _)| (*first, *second) == held) {
+                Some((_, _, from)) if *from != problem => {
+                    self.composed.push(held);
+                    fresh.push(held);
+                }
+                Some(_) => {}
+                None => self.seen.push((held.0, held.1, problem)),
+            }
+        }
+        fresh
+    }
+
+    /// Whether a pair is one rule now.
+    pub fn knows(&self, pair: (usize, usize)) -> bool {
+        self.composed.contains(&pair)
     }
 
     /// The score of every rule in a state: the weights' row for the rule, read against the state's features.
