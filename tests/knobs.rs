@@ -81,7 +81,7 @@ fn value_of(key: &str) -> Option<&'static str> {
         "ALPHABET" => "28",
         "ALPHABET_FILE" => DECLARED,
         "KEYS_FILE" => DECLARED,
-        "ATTN" | "CHARMASK" | "GRADCHECK" | "PERTURB" | "TIE" | "TIEAVG" | "TOPN" => "1",
+        "ATTN" | "CHARMASK" | "GRADCHECK" | "PERTURB" | "TIE" | "TIEAVG" | "TOPN" | "GRADS" => "1",
         "PERTURB_IN" => "0.001",
         "BLOCKS" => "4",
         "ALLOCS" => "1",
