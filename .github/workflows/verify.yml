@@ -1,19 +1,22 @@
 name: verify
 #
-# The three things a change has to keep true: a fresh clone builds every target,
-# the suite passes, and clippy has nothing to say. They run on every pull request
-# and on main, and nothing here is advisory - a red run is a tree that does not
-# build or does not pass, and there is no fourth job that could pass around it.
+# The four things a change has to keep true: a fresh clone builds every target,
+# the suite passes, clippy has nothing to say, and the numbers the binaries print
+# are the numbers written down in this file. They run on every pull request and on
+# main, and nothing here is advisory - a red run is a tree that does not build,
+# does not pass, or prints a number nobody chose, and no job here can pass around
+# another.
 #
 # No cache step, deliberately: the tree is one crate with no dependencies, a cold
 # build is seconds, and a cache that goes stale is a way for a green run to be
 # about something other than the commit it names.
 #
-# Nothing here reads a corpus. The binaries under src/bin do - `labeed` and its
-# `block` command - and they need a text on disk, which is not in this repository
-# and is not on a runner. The suite does not: no test reads a file, an
-# environment variable or a socket, so `cargo test` is the whole suite and not a
-# subset chosen to fit.
+# Only one binary under src/bin is left without a step, and the reason is a file:
+# `hier` reads a corpus, and a corpus is not in this repository and not on a
+# runner, so its `H`, `J`, `N`, `k` and `V` stay in `specs/state-law.md` where they
+# were measured. Everything else that prints a number is run below and held to it.
+# The suite reads nothing: no test reads a file, an environment variable or a
+# socket, so `cargo test` is the whole suite and not a subset chosen to fit.
 
 # **The protection on `main`, and the one setting that is not optional.** The branch is protected: a pull request is
 # required, `build, suite, clippy` and `the identity the commits carry` must pass, the branch must be up to date, and
@@ -109,6 +112,375 @@ jobs:
 
       - name: clippy, every warning an error
         run: cargo clippy --all-targets --locked -- -D warnings
+
+  # **The numbers, held to the numbers.** Until 1 January this workflow built the tree and ran the suite and stopped:
+  # nothing here ran a binary, so every number the binaries print was a claim nothing checked. The steps below run
+  # each binary at the widths and seeds its own output names and compare the printed number against the number written
+  # here. **The expected value is written in this file and never read out of the program**: a step that compares a
+  # program against its own output proves that it printed something, not that the number is right.
+  #
+  # A red here is not a broken test, it is a number that moved. Every one of these was found by reading a run instead of
+  # a check: `J mcts` was described as `1861` in a comment while the code printed `1763`, `compute.rs:407` panicked at
+  # `d = 8` in a path no test called, and four prices were corrected in one night with the numbers updated by hand each
+  # time. What this job changes is that the next edit cannot be silent.
+  #
+  # **What is not covered here, and why.** `hier` reads a corpus, and a corpus is not in this repository and not on a
+  # runner: its numbers (`H`, `J`, `N`, `k`, `V`) live in `specs/state-law.md` and in the runs named there, and they are
+  # the one group below that has no step. Every other binary under `src/bin` has one.
+  numbers:
+    name: the numbers the tree prints
+    runs-on: ubuntu-latest
+    # Every step below is seconds; the build is the only thing that takes a minute.
+    timeout-minutes: 20
+    env:
+      # As in the build job: a fresh checkout, and an incremental cache keyed to the tree before it.
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: the toolchain the tree names
+        run: |
+          rustup show
+          rustc --version
+          cargo --version
+
+      # One build for every step below. The binaries are then run from `target/release` rather than through
+      # `cargo run`, so a step's number is the number the binary prints and not the number a wrapper printed.
+      - name: the binaries, built once
+        run: cargo build --release --locked --bins
+
+      # `mcts` is the search, and its two results are `J mcts` and the bits the law costs. Both widths are named
+      # because the law's price is a function of `n` - the read set is `log2 C(n,k) + k` a bit, which is `272` bits at
+      # `n = 12` and `390` at `n = 16` - so a change to that formula moves one and not the other. `wrong 110` is the
+      # noise the world planted: it is not a number the search is allowed to move.
+      - name: the law the search finds is the law it found
+        run: |
+          set -euo pipefail
+          run() {
+            n="$1"
+            j="$2"
+            bits="$3"
+            nodes="$4"
+            out=$(N="$n" ./target/release/mcts)
+            printf '%s\n' "$out" | grep -E '^(GRAPH|BOUND|MCTS|VERDICT)\|' || true
+            line=$(printf '%s\n' "$out" | grep -E '^MCTS\|' || true)
+            if [ -z "$line" ]; then
+              echo "::error::no MCTS line at n=$n"
+              exit 1
+            fi
+            for want in "|graph nodes $nodes|" "|bits $bits|" "|wrong 110|" "|J $j|"; do
+              if ! printf '%s' "$line" | grep -qF "$want"; then
+                echo "::error::mcts at n=$n: missing $want: $line"
+                exit 1
+              fi
+            done
+            verdict=$(printf '%s\n' "$out" | grep -E '^VERDICT\|' || true)
+            if ! printf '%s' "$verdict" | grep -qF "|J mcts $j|"; then
+              echo "::error::VERDICT at n=$n: J mcts is not $j: $verdict"
+              exit 1
+            fi
+            echo "search|n $n|J mcts $j|law bits $bits|graph nodes $nodes|checked"
+          }
+          run 12 1763 272 45
+          run 16 1926 390 62
+
+      # **The nodes, at two widths, and the default is not the better one.** `WIDEN` is how many moves a node opens:
+      # `40` nodes are created before the best leaf at the default `3`, `23` at `2`, and both reach the same `J`. The
+      # numbers are written here, so a change to the default - or a change that makes the search need more nodes to
+      # reach the same law - fails rather than passes quietly.
+      - name: the search reaches the law in the nodes it says
+        run: |
+          set -euo pipefail
+          run() {
+            widen="$1"
+            nodes="$2"
+            graph="$3"
+            out=$(WIDEN="$widen" ./target/release/mcts)
+            line=$(printf '%s\n' "$out" | grep -E '^MCTS\|' || true)
+            if [ -z "$line" ]; then
+              echo "::error::no MCTS line at WIDEN=$widen"
+              exit 1
+            fi
+            for want in "|graph nodes $graph|" "|created before the best $nodes|" "|J 1763|"; do
+              if ! printf '%s' "$line" | grep -qF "$want"; then
+                echo "::error::WIDEN=$widen: missing $want: $line"
+                exit 1
+              fi
+            done
+            echo "search|WIDEN $widen|graph nodes $graph|nodes before the best $nodes|J 1763|checked"
+          }
+          run 3 40 45
+          run 2 23 25
+
+      # **Kepler's third law, priced against the table it replaces.** `T = c * a^k` is fitted from the eight planets and
+      # from the moons of Jupiter, and each is held to the two numbers that are its result: the law costs `23` bits
+      # against the planets' table's `80`, and `18` against the moons' `40`. The fit's error is a tolerance and not a
+      # number, so what is checked is that every `worst ...%` the run prints is under one per cent, and that the two
+      # printed worsts are the ones this file names.
+      - name: the law found on the planets is the law Kepler wrote
+        run: |
+          set -euo pipefail
+          out=$(./target/release/kepler)
+          printf '%s\n' "$out" | grep -E '^(DATA|TABLE|LAW|PREDICTION|VERDICT|MOONS|MOONS VERDICT)\|' || true
+          for want in 'VERDICT|law 23 bits|table 80 bits|' 'MOONS VERDICT|law 18 bits|table 40 bits|' \
+                      '|worst relative error 0.50%|' '|worst 0.84%|' '|worst 0.01%|'; do
+            if ! printf '%s\n' "$out" | grep -qF "$want"; then
+              echo "::error::missing or changed: $want"
+              exit 1
+            fi
+          done
+          printf '%s\n' "$out" | awk '/worst/ {
+            for (i = 1; i <= NF; i++) {
+              if ($i ~ /%$/) {
+                v = $i
+                sub(/%$/, "", v)
+                if (v + 0 >= 1.00) { printf "::error::worst error %s is not under 1%%\n", $i; bad = 1 }
+              }
+            }
+          } END { exit bad }'
+
+      # **The order the shapes come in, and not the gap between them.** The seventeen shapes are priced the same way and
+      # the difference between the best and the runner up is small enough to move with any edit, so what is checked is
+      # which shape wins where, the `J` that shape comes in at, and how many nodes it took to find. A step on the bit
+      # count alone would fail for a reason nobody cares about; the order and the `J` together fail when the competition
+      # changes. The last two lines are the price audit's own numbers: the selection pays `log2(17)` for being the one
+      # chosen, and the per-position table at `n = 16, w = 4` costs `2312` bits because naming the position costs zero.
+      - name: the shapes come in the order they come in
+        run: |
+          set -euo pipefail
+          out=$(./target/release/shapes)
+          printf '%s\n' "$out" | grep -E '^(BEST|SELECTION)\|' || true
+          best() {
+            world="$1"
+            window="$2"
+            want="$3"
+            j="$4"
+            nodes="$5"
+            line=$(printf '%s\n' "$out" | grep -F "BEST|world $world|window $window|" || true)
+            if [ -z "$line" ]; then
+              echo "::error::no BEST line for world $world window $window"
+              exit 1
+            fi
+            for w in "|$want|" "|J $j|" "|nodes before the best $nodes|"; do
+              if ! printf '%s' "$line" | grep -qF "$w"; then
+                echo "::error::world $world window $window: missing $w: $line"
+                exit 1
+              fi
+            done
+          }
+          best parity 4 "per-position table w4" 19230 6
+          best parity 6 "per-position table w6" 20338 10
+          best single 4 "shared table w5" 19006 7
+          best single 6 "shared table w6" 19072 9
+          for want in 'SELECTION|moves 17|' '|per-position table w4|L 2312|'; do
+            if ! printf '%s\n' "$out" | grep -qF "$want"; then
+              echo "::error::missing or changed: $want"
+              exit 1
+            fi
+          done
+
+      # **The class key splits where the price falls and nowhere else.** A world planted by one law must stay at `C = 1`
+      # and land on the shared table's `J` exactly; a world planted by two laws alternating by position must reach
+      # `C = 2` and come in under both ends; and `SEED=22`, where the two planted rules agree on every window its
+      # trajectory visits, must refuse - a split there would be a shape the world does not have. The relation is checked
+      # and the numbers are printed, because the numbers move with the seed and the seed is named here. `total 30.00`
+      # is the split's price as it stands: `n·log2 C = 12` for the set and `search 2.00` for the program, which is the
+      # double count `specs/prices.md` measures and does not change.
+      - name: the class key splits where the price falls and nowhere else
+        run: |
+          set -euo pipefail
+          check() {
+            seed="$1"
+            world="$2"
+            want_classes="$3"
+            want_under="$4"
+            want_total="$5"
+            out=$(SEED="$seed" ./target/release/classkey)
+            printf '%s\n' "$out" | grep -E '^(SHARED|POSITION|CLASSKEY|VERDICT)\|' || true
+            if ! printf '%s\n' "$out" | grep -qF 'POSITION|classes 12|window 3|law bits 96|'; then
+              echo "::error::SEED=$seed: the per-position table is not charged 96 bits"
+              exit 1
+            fi
+            line=$(printf '%s\n' "$out" | grep -F "VERDICT|$world|" || true)
+            if [ -z "$line" ]; then
+              echo "::error::SEED=$seed: no VERDICT line for the $world world"
+              exit 1
+            fi
+            fields=$(printf '%s' "$line" | sed -E 's/^VERDICT\|[a-z]+\|shared ([0-9]+)\|position ([0-9]+)\|classkey ([0-9]+)\|classes ([0-9]+)\|.*/\1 \2 \3 \4/')
+            set -- $fields
+            shared="$1"
+            position="$2"
+            classkey="$3"
+            classes="$4"
+            if [ "$classes" != "$want_classes" ]; then
+              echo "::error::SEED=$seed $world: classes $classes, not $want_classes: $line"
+              exit 1
+            fi
+            case "$want_under" in
+              both)
+                if [ "$classkey" -ge "$shared" ] || [ "$classkey" -ge "$position" ]; then
+                  echo "::error::SEED=$seed $world: classkey $classkey is not under shared $shared and position $position: $line"
+                  exit 1
+                fi
+                ;;
+              none)
+                if [ "$classkey" -ne "$shared" ]; then
+                  echo "::error::SEED=$seed $world: classkey $classkey is not the shared table's $shared: $line"
+                  exit 1
+                fi
+                ;;
+            esac
+            if [ -n "$want_total" ]; then
+              if ! printf '%s\n' "$out" | grep -qF "|total $want_total|"; then
+                echo "::error::SEED=$seed $world: the split's price is not $want_total"
+                exit 1
+              fi
+            fi
+            echo "classkey|SEED=$seed|$world|classes $classes|shared $shared|position $position|classkey $classkey|checked"
+          }
+          check 11 single 1 none ""
+          check 11 alternating 2 both 30.00
+          check 22 alternating 1 none ""
+
+      # **The split mask is charged what it costs.** `run`'s law is two tables and which `h` of the `n` bits is the low
+      # half: `log2 C(8,4) - 1 = 5.13` bits, because a mask and its complement with the tables swapped are the same law.
+      # Before that term existed the same search cost `J 1541`; the number here is `1546` on both sides, and the margin
+      # over the runner up is `2723`. A price that goes back to costing nothing moves the `J` and fails this step.
+      - name: the split mask is charged what it costs
+        run: |
+          set -euo pipefail
+          out=$(./target/release/run)
+          printf '%s\n' "$out" | grep -E '^(SEARCH|TRUTH|SHAPE|VERDICT)\|' || true
+          search=$(printf '%s\n' "$out" | grep -E '^SEARCH\|' || true)
+          verdict=$(printf '%s\n' "$out" | grep -E '^VERDICT\|' || true)
+          if [ -z "$search" ] || [ -z "$verdict" ]; then
+            echo "::error::run printed no SEARCH or no VERDICT line"
+            exit 1
+          fi
+          for want in "|splits 35|" "|law bits 133|" "|J 1546|"; do
+            if ! printf '%s' "$search" | grep -qF "$want"; then
+              echo "::error::SEARCH: missing $want: $search"
+              exit 1
+            fi
+          done
+          for want in "|runner up 4269|" "|margin 2723|" "|whole 6858|" "|memorize 8008|" "|above truth 0|"; do
+            if ! printf '%s' "$verdict" | grep -qF "$want"; then
+              echo "::error::VERDICT: missing $want: $verdict"
+              exit 1
+            fi
+          done
+          echo "run|law bits 133|J 1546|margin 2723|checked"
+
+      # **The width the law reads at.** `rules` searches four widths and recovers the planted one: `window 3`, two
+      # rules, `30` bits, `J 1521`, the same as the truth. `above truth 0` is the number that says the search did not
+      # buy a better fit than the world has.
+      - name: the window the law reads at is the one planted
+        run: |
+          set -euo pipefail
+          out=$(./target/release/rules)
+          printf '%s\n' "$out" | grep -E '^(LAW|SEARCH|TRUTH|VERDICT)\|' || true
+          law=$(printf '%s\n' "$out" | grep -E '^LAW\|' || true)
+          search=$(printf '%s\n' "$out" | grep -E '^SEARCH\|' || true)
+          verdict=$(printf '%s\n' "$out" | grep -E '^VERDICT\|' || true)
+          for want in "|window 3|" "|bits 30|"; do
+            if ! printf '%s' "$law" | grep -qF "$want"; then
+              echo "::error::LAW: missing $want: $law"
+              exit 1
+            fi
+          done
+          if ! printf '%s' "$search" | grep -qF "|J 1521|"; then
+            echo "::error::SEARCH: J is not 1521: $search"
+            exit 1
+          fi
+          for want in "|window recovered true|" "|above truth 0|" "|memorize 12012|"; do
+            if ! printf '%s' "$verdict" | grep -qF "$want"; then
+              echo "::error::VERDICT: missing $want: $verdict"
+              exit 1
+            fi
+          done
+
+      # **The trained parameters are charged.** `10n` integers in `{-2..2}` cost `log2 5` each, which is `279` bits at
+      # `n = 12`, and the two worlds come in at `J 13886` and `J 6284` with `439` wrong transitions in the second - the
+      # selection world is the one the attention gets right, and the number is the point.
+      - name: the trained parameters are charged what they cost
+        run: |
+          set -euo pipefail
+          out=$(./target/release/attention)
+          printf '%s\n' "$out" | grep -E '^(WORLD|ATTENTION)\|' || true
+          if [ "$(printf '%s\n' "$out" | grep -cF '|weight bits 279|')" != "2" ]; then
+            echo "::error::the weight bits are not 279 in both runs"
+            exit 1
+          fi
+          for want in "|wrong 1000|J 13886|" "|wrong 439|J 6284|"; do
+            if ! printf '%s\n' "$out" | grep -qF "$want"; then
+              echo "::error::missing or changed: $want"
+              exit 1
+            fi
+          done
+
+      # **The planet's two models, and the margin between them.** `M2` charges `54` parameters and comes in at
+      # `J 16214.8`; `M3` charges `22` and a split of `14.18` and comes in at `J 16193.3`, a margin of `21.5` bits for
+      # the class key on all eighteen bands. The earlier `-5.1` came from charging `50` parameters for a model that
+      # carries `54`, so the number this step holds is the one that says the score and the price cover the same set.
+      - name: the planet's margin is the one the audit measured
+        run: |
+          set -euo pipefail
+          out=$(./target/release/planet)
+          printf '%s\n' "$out" | grep -E '^(WORLD|M1|M2|M3|PRICE|CLAIM3)\|' || true
+          for want in "M2|V 54|H 1.52919|J 16214.8|" "M3|V 22|split 14.18|H 1.54633|J 16193.3|" \
+                      "|J2 16214.8|J3 16193.3|margin 21.5|" "PRICE|b 6.6699|N 10368|bands scored 18|M2 parameters 54|"; do
+            if ! printf '%s\n' "$out" | grep -qF "$want"; then
+              echo "::error::missing or changed: $want"
+              exit 1
+            fi
+          done
+
+      # **A law as a product of priced factors, found and not fitted.** `extract` starts from the empty model at `61.3`
+      # bits, adds one factor, and refuses the second because it does not pay: `17.9` bits against the table's `80`. The
+      # refusal is the result - a search that keeps adding factors is a search whose price is not doing anything.
+      - name: the extractor stops when the next factor does not pay
+        run: |
+          set -euo pipefail
+          out=$(./target/release/extract)
+          printf '%s\n' "$out" | grep -E '^(TABLE|STEP|REFUSE|LAW|VERDICT)\|' || true
+          for want in "STEP|1 factors|added Power { column: 0, power: 1.5 }|bits 17.9|" \
+                      "LAW|y = c * a^1.5|constant 0.199075|bits 17.9|factors 1|" \
+                      "REFUSE|2 factors|" "VERDICT|law 17.9|table 80|cheaper true|"; do
+            if ! printf '%s\n' "$out" | grep -qF "$want"; then
+              echo "::error::missing or changed: $want"
+              exit 1
+            fi
+          done
+
+      # **The numbers in the specs are arithmetic that holds.** `laws` reads a spec and checks every sum, total and
+      # identity it states; the counts are written here so a spec that loses its arithmetic - or gains a row nobody
+      # checked - is a red and not a paragraph. `specs/state-law.md` is **not** in this list: its reference line states
+      # `N = 1,175,999`, `H = 2.7938`, `V = 54,240` and `J = 3,719,375.0`, which is `J = N·H + 8·V` with `H` at full
+      # precision (`2.793764…`) and does not add up from the four printed digits; the checker's "no subset adds to J"
+      # is right about what it can see and wrong about the line. That is a fix to the checker or to the printed digits,
+      # and it is not made here.
+      - name: the numbers in the specs are arithmetic that holds
+        run: |
+          set -euo pipefail
+          for pair in "specs/prices.md 5" "specs/units.md 1"; do
+            set -- $pair
+            file="$1"
+            want="$2"
+            out=$(./target/release/laws "$file")
+            printf '%s\n' "$out" | sed "s|^|$file: |"
+            if ! printf '%s\n' "$out" | grep -qF "arithmetic: $want identities checked, 0 failed"; then
+              echo "::error::$file: the arithmetic count is not $want with 0 failed"
+              exit 1
+            fi
+            # **Every line that mentions a failure has to say zero.** The counts lines carry zeros of their own and
+            # are not failures; a line that reports a failed identity, sum or total is, and it is printed before the
+            # step stops so the log says which one.
+            if printf '%s\n' "$out" | grep -E 'failed|to review' | grep -qvE '( 0 failed| 0 to review)'; then
+              printf '%s\n' "$out" | grep -E 'failed|to review' | grep -vE '( 0 failed| 0 to review)'
+              echo "::error::$file: a check in laws reported a failure"
+              exit 1
+            fi
+          done
 
   # **The identity a commit carries, as its own job so its name is a name.** This ran inside the build job until
   # 1 January: GitHub reports a check under its job's name, so a required check called "the identity the commits carry"
