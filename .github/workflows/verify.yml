@@ -80,19 +80,91 @@ jobs:
       # The sha this job built, before anything is compiled, so a red can be
       # attributed to a tree instead of to a discussion about which tree.
       - name: the sha this job built
+        env:
+          EVENT_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
-          echo "built-sha: $(git rev-parse HEAD)"
-          echo "event-sha: ${{ github.event.pull_request.head.sha || github.sha }}"
-          echo "event-ref: ${{ github.ref }}"
+          set -euo pipefail
+          built=$(git rev-parse HEAD)
+          echo "built-sha: $built"
+          echo "event-sha: $EVENT_SHA"
+          if [ -z "${EVENT_SHA:-}" ]; then
+            echo "::error::no event sha to compare the built tree against"
+            exit 1
+          fi
+          if [ "$built" != "$EVENT_SHA" ]; then
+            echo "::error::the tree built is $built and the event names $EVENT_SHA"
+            exit 1
+          fi
 
       # rust-toolchain.toml names the channel and the components, so this is the
       # compiler the owner's machine and the agents use, installed rather than
       # assumed. --locked below is what makes the lock file part of the check.
+      # **The channel the manifest names, compared and not printed.** `rust-toolchain.toml` pins the channel and the three
+      # components; a run on another channel is a run whose numbers belong to another compiler, and three `echo`s said
+      # nothing about it. The components are read out of the manifest and each one has to answer.
       - name: the toolchain the tree names
         run: |
-          rustup show
-          rustc --version
-          cargo --version
+          set -euo pipefail
+          want=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)
+          have=$(rustc --version)
+          echo "channel wanted: $want"
+          echo "compiler: $have"
+          case "$have" in
+            *"$want"*) ;;
+            *) echo "::error::rustc is '$have' and rust-toolchain.toml names '$want'"; exit 1 ;;
+          esac
+          for component in $(sed -n 's/^components = \[\(.*\)\]$/\1/p' rust-toolchain.toml | tr -d '"' | tr ',' ' '); do
+            rustup component list --installed | grep -qx "$component" || {
+              echo "::error::the manifest names $component and it is not installed"
+              exit 1
+            }
+          done
+
+      # **The three lines a content commit carries**, checked as code and not remembered: `ORIGIN:` where the pattern
+      # came from, `REASON:` why it worked and whether the same reason holds here, `DROPPED:` what of the old example did
+      # not come with it. It ran as a Rust binary until 1 January and left with `src/`; it is a shell step now, because
+      # the rule is about the commit message and a commit message needs no compiler. `ORIGIN: standard - <reference>` is
+      # the form for a pattern documented outside this tree, and it carries the label like any other.
+      - name: the protocol a content commit carries
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
+          TIP: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          # **A range that cannot be read is a red, not a pass.** A `merge_group` run has no `pull_request` payload, so
+          # `BASE` came back empty and this step printed "no range" and exited zero: a required check that reported on
+          # nothing. The base is the merge group's own base sha now, and a base that is still empty, or a range with no
+          # content commit in it, fails.
+          if [ -z "${BASE:-}" ] || [ "$BASE" = "0000000000000000000000000000000000000000" ]; then
+            echo "::error::no base commit to compare against, so there is no range to check"
+            exit 1
+          fi
+          if [ -z "${TIP:-}" ]; then
+            echo "::error::no tip commit to compare against"
+            exit 1
+          fi
+          bad=0
+          commits=0
+          if ! listed=$(git rev-list --no-merges "$BASE..$TIP"); then
+            echo "::error::cannot walk $BASE..$TIP"
+            exit 1
+          fi
+          for sha in $listed; do
+            commits=$((commits + 1))
+            body=$(git log -1 --format=%B "$sha")
+            for label in ORIGIN: REASON: DROPPED:; do
+              if ! printf '%s\n' "$body" | grep -q "^$label"; then
+                echo "::error::$sha carries no $label line"
+                bad=1
+              fi
+            done
+          done
+          echo "protocol|range $BASE..$TIP|$commits commits|$bad missing a line"
+          if [ "$commits" -eq 0 ]; then
+            echo "::error::no content commit in $BASE..$TIP, so nothing was checked"
+            exit 1
+          fi
+          exit $bad
 
       # **The three lines a content commit carries**, checked as code and not remembered. It runs before anything is
       # compiled, so a commit message is the first thing a red run is about rather than a discussion after it.
@@ -100,52 +172,22 @@ jobs:
       - name: a fresh clone builds every target
         run: cargo build --all-targets --locked
 
+      # **A suite that runs nothing is not a check.** The old tests left with `src/` and this step passed on zero tests for
+      # two commits; a run that reports `0 passed` is a green light over an empty set, so the count is read and refused.
       - name: the suite
-        run: cargo test --locked
+        run: |
+          set -euo pipefail
+          cargo test --locked -- --nocapture 2>&1 | tee /tmp/suite.log
+          passed=$(grep -oE 'test result: ok\. [0-9]+ passed' /tmp/suite.log | awk '{sum += $4} END {print sum + 0}')
+          echo "tests passed: $passed"
+          if [ "$passed" -eq 0 ]; then
+            echo "::error::the suite ran no tests, so it checked nothing"
+            exit 1
+          fi
 
       - name: clippy, every warning an error
         run: cargo clippy --all-targets --locked -- -D warnings
 
-      # **The five binaries the new base is made of, one line each.** Every one of them prints a line tagged `measured`,
-      # and until this step nothing compared a single cell of any of them: a number a program prints and nobody reads is
-      # the same as a number in a comment. **The expected value is written here and never read out of the program** - a
-      # step that compares a program against its own output proves that it printed something, not that the number is
-      # right. `mixed`'s `bits 59` is the price of the order at `log2(m!)` (`m = 2` is one bit, and `m·log2 m` charged
-      # two), and `dimension`'s `cycle rank 9` is `dim_F(C)` and not the twelve states on the cycles.
-      - name: the numbers the five binaries print are the numbers written here
-        run: |
-          set -euo pipefail
-          cargo build --release --locked --bins
-          check() {
-            bin="$1"
-            want="$2"
-            out=$(./target/release/"$bin")
-            if ! printf '%s\n' "$out" | grep -qF "$want"; then
-              echo "::error::$bin: missing or changed: $want"
-              printf '%s\n' "$out" | head -20
-              exit 1
-            fi
-            echo "line|$bin|checked"
-          }
-          check mixed     'LAW|n 12|rules 2|scopes 3/3,f/c|bits 59|set'
-          check mixed     'VERDICT|search 1564|truth 1549|memorize 12012|below memorize true|same rules false|above truth 14|measured'
-          check learn     'WORLD|A fixed window planted|n 8|steps 1000|noise rate 0.125|noise events 110|truth bits 27|measured'
-          check lattice   'LATTICE|cycle span|dim d 9|points 512|lambda1 1|rho 2|k 0.250000|2 + 2/d 2.222222|slack 1.972222|holds true|measured'
-          check dimension 'DIMENSION|d = mu + dim_F(C) = 34|mu 25|cycle states 12|cycle rank 9|bound 2 + 2/d 2.058824|holds true|measured'
-          check codes     'CODES|n 8|subspaces 417198|enumerated exactly once|measured'
-
-  # **The identity a commit carries, as its own job so its name is a name.** This ran inside the build job until
-  # 1 January: GitHub reports a check under its job's name, so a required check called "the identity the commits carry"
-  # was a check no job would ever send, and every pull request would have waited for it forever. The split is not
-  # cosmetic - a required status check has to have a job that reports it under exactly that name, and that name was
-  # read off a real run's `check-runs` before it was added to the branch protection.
-  identity:
-    name: the identity the commits carry
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      # The range is a range of commits, so the history it names has to be here: the default checkout is one commit
-      # deep and has no base to compare against.
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
@@ -172,7 +214,7 @@ jobs:
       # before anything is compiled, because both are facts about the commits and not about the code they carry.
       - name: the identity the commits carry
         env:
-          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
           TIP: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
           if [ -z "$BASE" ] || [ "$BASE" = "0000000000000000000000000000000000000000" ]; then

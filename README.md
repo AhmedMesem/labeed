@@ -3,15 +3,19 @@
 A model in the integers: two levels, the characters inside a word and the words between each other,
 and a count table mixed into its logits.
 
-The model is `src/bin/hier.rs`: the encoder, the attention and the matrix, the softmax, the count
-mixture, and the runs the log's numbers come from, with one tensor read as a 2D slice, a 3D
-contraction, a 4D composition and a 5D one. `src/lib.rs` is the crate root and holds its
-documentation and nothing else. The crate is the model work that used to live in `sigha-app/Sigha`
-as `crates/labeed`, moved out with its history; the commits are the ones that touched that path,
-not a fresh copy.
+**The tree carries no code on 1 January.** Every file under `src/` left in the commit that carries
+this paragraph, and `src/lib.rs` is empty so the crate still builds and the two required checks still
+report. What the model was, and every number it printed, is in the history at
+`b343ed2f36b850a228f44c96eaf8cf5a8689d6f3`. The crate is the model work that used to live in
+`sigha-app/Sigha` as `crates/labeed`, moved out with its history; the commits are the ones that
+touched that path, not a fresh copy.
 
-There is no build-time width: `build.rs` and `LABEED_D` are gone. The block reads its width from `D` (32 when
-unset) and the counts path carries none, so nothing in the tree is fixed by a build script.
+There is no build-time width: `LABEED_D` is gone and no width is fixed when the crate is built.
+`build.rs` is still here, and it does not set a width: it reads `git rev-parse HEAD`, whether the tree
+was dirty, and the build time, and hands them to the crate as `LABEED_HEAD`, `LABEED_DIRTY` and
+`LABEED_BUILT`, so a binary can say which tree it was built from instead of which tree it is sitting
+in. With `src/` empty nothing reads the three yet; the script stays because it is the build's identity
+and not the model's.
 
 The model's persistent state is a file the run names with `SAVE` and reads back with `LOAD`; the
 tree carries none.
@@ -51,6 +55,5 @@ change has to keep true are `cargo build --all-targets --locked`, `cargo test --
 `cargo clippy --all-targets --locked -- -D warnings`, and `.github/workflows/verify.yml` runs them
 on every pull request and on main.
 
-The run requires its texts and defaults none: it reads `CORPUS` and `EVAL`, prints one line and exits
-2 if one is missing. A path under `/tmp` is not a corpus the tree can reproduce, so there is no
-fallback to one. Neither file is in the repository, and no test reads one.
+There is no run to require a text: the binary that read `CORPUS` and `EVAL` left with `src/`, and the
+history at `b343ed2f36b850a228f44c96eaf8cf5a8689d6f3` is where it runs from.
