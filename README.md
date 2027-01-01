@@ -53,5 +53,5 @@ change has to keep true are `cargo build --all-targets --locked`, `cargo test --
 `cargo clippy --all-targets --locked -- -D warnings`, and `.github/workflows/verify.yml` runs them
 on every pull request and on main.
 
-The run requires its text and defaults none: `flip` and `depth` read `CORPUS`, print their lines and exit 2 if it is
+The run requires its text and defaults none: `flip` reads `CORPUS`, prints its lines and exits 2 if it is
 missing. A text is not in this repository and not on a runner, so no step in `verify.yml` runs them.
