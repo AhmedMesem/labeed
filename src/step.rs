@@ -26,6 +26,7 @@ use crate::Balance;
 macro_rules! step {
     (
         name: $name:ident,
+        model: $model:ty,
         formula: $formula:literal,
         reads: [$($read:literal),* $(,)?],
         law: $law:literal,
@@ -33,7 +34,6 @@ macro_rules! step {
         earns: $earns:path $(,)?
     ) => {
         pub mod $name {
-            use $crate::latent::Map;
             use $crate::Balance;
 
             /// What the step computes, in the spelling the derivation uses.
@@ -44,23 +44,23 @@ macro_rules! step {
             pub const LAW: &str = $law;
 
             /// What the step pays, in bits.
-            pub fn pays(map: &Map, steps: usize) -> f64 {
-                $pays(map, steps)
+            pub fn pays(model: &$model, steps: usize) -> f64 {
+                $pays(model, steps)
             }
 
             /// What the step earns, in bits, measured on the text it is given.
-            pub fn earns(map: &Map, text: &[u8], steps: usize) -> f64 {
-                $earns(map, text, steps)
+            pub fn earns(model: &$model, text: &[u8], steps: usize) -> f64 {
+                $earns(model, text, steps)
             }
 
             /// The balance: pays and earns, in bits, and nothing counted.
-            pub fn balance(map: &Map, text: &[u8], steps: usize) -> Balance {
-                Balance::new(pays(map, steps), earns(map, text, steps))
+            pub fn balance(model: &$model, text: &[u8], steps: usize) -> Balance {
+                Balance::new(pays(model, steps), earns(model, text, steps))
             }
 
             /// The line the run prints for this declaration.
-            pub fn line(map: &Map, text: &[u8], steps: usize) -> String {
-                let b = balance(map, text, steps);
+            pub fn line(model: &$model, text: &[u8], steps: usize) -> String {
+                let b = balance(model, text, steps);
                 format!(
                     "STEP|{}|pays {:.4}|earns {:.4}|balance {:.4}|{}|law {}|reads {}|formula {}|measured",
                     stringify!($name),
@@ -76,8 +76,8 @@ macro_rules! step {
 
             /// The check the generated test runs: the balance is measured, and a balance that is not a
             /// number is a red. The verdict travels in the line; the measurement is what a test can hold.
-            pub fn check(map: &Map, text: &[u8], steps: usize) -> Balance {
-                let b = balance(map, text, steps);
+            pub fn check(model: &$model, text: &[u8], steps: usize) -> Balance {
+                let b = balance(model, text, steps);
                 assert!(
                     b.pays.is_finite() && b.earns.is_finite(),
                     "{} pays {} and earns {}: a balance that is not a number is not a balance",
@@ -94,6 +94,7 @@ macro_rules! step {
 
 step! {
     name: chain,
+    model: crate::latent::Map,
     formula: "h <- h + eta*(tanh(W.h + b) - h)",
     reads: ["W", "b", "eta", "h"],
     law: "state",
@@ -103,6 +104,7 @@ step! {
 
 step! {
     name: attention,
+    model: crate::latent::Map,
     formula: "c = W.h_T + sum_s A_s*W.h_s, A = softmax((W.h_T).(W.h_s)/sqrt(d))",
     reads: ["W", "h_T", "h_s"],
     law: "destiny",
@@ -112,6 +114,7 @@ step! {
 
 step! {
     name: readout,
+    model: crate::latent::Map,
     formula: "p(bit=1) = sigmoid(u.c)",
     reads: ["u", "c"],
     law: "state",
