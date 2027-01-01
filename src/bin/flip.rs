@@ -10,7 +10,7 @@
 //! It stops when no legal flip lowers `J`, or when `J` is under the unigram baseline the run prints first. Either way the
 //! best state it reached is printed with the tree's sha, and a run that did not beat the baseline prints that too.
 
-use labeed::{BITS, Law, State, legal, objective, price};
+use labeed::{BITS, State, bigram, legal, objective, price_rule, rule_bytes};
 use std::process::ExitCode;
 
 /// How far below the current state a round may look. A round is a search over sequences of up to this many flips, and the
@@ -36,17 +36,15 @@ struct Tree {
 
 impl Tree {
     fn new(state: State, text: &[u8]) -> Tree {
-        let (h, n) = price(&Law::fit(state, text), text);
-        let j = objective(h, n, Law::fit(state, text).bytes());
+        let (h, n) = price_rule(state, text);
+        let j = objective(h, n, rule_bytes());
         Tree { nodes: vec![Node { state, j, visits: 0, reward: 0.0, children: Vec::new(), tried: Vec::new() }] }
     }
 
-    /// The state a flip leads to, measured.
+    /// The state a flip leads to, measured with the same code the baseline is measured with.
     fn measure(&self, state: State, text: &[u8]) -> (f64, f64, usize, usize) {
-        let law = Law::fit(state, text);
-        let (h, n) = price(&law, text);
-        let v = law.bytes();
-        (objective(h, n, v), h, v, n)
+        let (h, n) = price_rule(state, text);
+        (objective(h, n, rule_bytes()), h, rule_bytes(), n)
     }
 
     /// One descent and back, expanding at most one node.
@@ -115,24 +113,7 @@ impl Tree {
     }
 }
 
-/// **The unigram baseline on the same text**, so the number the run has to beat is measured here and not quoted from
-/// somewhere else: order zero, one table of 256 entries, and the same `J` formula.
-fn unigram(text: &[u8]) -> (f64, f64, usize) {
-    let mut counts = [0usize; 256];
-    for byte in text {
-        counts[*byte as usize] += 1;
-    }
-    let total = text.len().max(1) as f64;
-    let h: f64 = counts
-        .iter()
-        .filter(|held| **held > 0)
-        .map(|held| {
-            let p = *held as f64 / total;
-            -p * p.log2()
-        })
-        .sum();
-    (h, objective(h, text.len(), 256 / 8), text.len())
-}
+
 
 fn main() -> ExitCode {
     let path = std::env::var("CORPUS").unwrap_or_else(|_| "corpus/train.txt".to_string());
@@ -146,8 +127,11 @@ fn main() -> ExitCode {
     let take: usize = std::env::var("BYTES").ok().and_then(|value| value.parse().ok()).unwrap_or(text.len());
     let text = &text[..take.min(text.len())];
     let sha = env!("LABEED_HEAD");
-    let (base_h, base_j, n) = unigram(text);
-    println!("BASELINE|unigram|H {base_h:.6}|N {n}|J {base_j:.4}|sha {sha}|measured");
+    // **The model this one has to beat, on the same text and through the same code.** A counted bigram, its table paid
+    // for at `256 * 256` bytes: the comparison is between two models and not between two coders.
+    let (base_h, n, base_v) = bigram(text);
+    let base_j = objective(base_h, n, base_v);
+    println!("BASELINE|bigram counted|H {base_h:.6}|V {base_v} bytes|N {n}|J {base_j:.4}|sha {sha}|measured");
 
     // **The state the search starts from**: every output reads the bit in its own place, which is a wiring that describes
     // a model and is the identity of the eight outputs. A start that were not `wired` would be a state `legal` refuses.
@@ -157,9 +141,8 @@ fn main() -> ExitCode {
     }
     assert!(labeed::wired(state), "the starting wiring reads something in every output and every input");
 
-    let law = Law::fit(state, text);
-    let (mut h, mut count) = price(&law, text);
-    let mut v = law.bytes();
+    let (mut h, mut count) = price_rule(state, text);
+    let mut v = rule_bytes();
     let mut j = objective(h, count, v);
     println!("START|state {state:016x}|H {h:.6}|V {v} bytes|N {count}|J {j:.4}|sha {sha}|measured");
 
@@ -187,9 +170,8 @@ fn main() -> ExitCode {
             println!("STOP|no legal flip lowers J {j:.4}|rounds {rounds}|sha {sha}|measured");
             break;
         };
-        let next_law = Law::fit(next_state, text);
-        let (next_h, next_count) = price(&next_law, text);
-        let next_v = next_law.bytes();
+        let (next_h, next_count) = price_rule(next_state, text);
+        let next_v = rule_bytes();
         let next_j = objective(next_h, next_count, next_v);
         rounds += 1;
         println!(

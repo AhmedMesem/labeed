@@ -4,7 +4,7 @@
 //! the parts of the tree a run cannot see for itself - which states the rule refuses, what a perfect law costs, and the
 //! one arithmetic every printed `J` goes through.
 
-use labeed::{BITS, Law, objective, price, reads, wired};
+use labeed::{BITS, objective, predict, price_rule, reads, wired};
 
 fn identity() -> u64 {
     let mut state: u64 = 0;
@@ -43,16 +43,15 @@ fn a_context_bit_no_output_reads_is_a_wire_to_nowhere() {
 }
 
 #[test]
-fn a_law_that_predicts_the_text_costs_nothing() {
+fn a_rule_is_computed_from_the_state_and_not_taken_from_the_text() {
+    // The identity wiring on a constant text: every output reads one bit of a byte that is always the same, so the rule
+    // names that byte and the code charges the right bit at `-log2 q` for each of the eight. Nothing was counted.
     let text = vec![0b1010_1010u8; 512];
     let state = identity();
-    let law = Law::fit(state, &text);
-    let (h, n) = price(&law, &text);
+    assert_eq!(predict(state, 0b1010_1010), 0b1010_1010, "the rule gives the bit it reads");
+    let (h, n) = price_rule(state, &text);
     assert_eq!(n, 511, "every position after the first is priced");
-    // **The half-vote the price carries.** `H` smooths with `+0.5` over `+1`, so a law that is never wrong costs
-    // `-log2(1 - 0.5/(bits+1))` a bit and not exactly zero: the smoothing is what keeps a rate of zero out of a
-    // logarithm, and the number it leaves is small enough to read as nothing without being a division by zero.
-    assert!(h < 0.01, "a law that is never wrong costs next to nothing: {h}");
+    assert!((h - 8.0 * -(labeed::Q.log2())).abs() < 1e-12, "eight bits at the code's chance: {h}");
     assert_eq!(reads(state, 0), vec![0], "output zero reads input zero");
 }
 

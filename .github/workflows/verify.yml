@@ -217,9 +217,16 @@ jobs:
           BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
           TIP: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
+          # **A range that cannot be read is a red.** This step passed over nothing for as long as it has existed: an
+          # empty `BASE` printed "no range" and exited zero, and so did a range with no commit in it. A required check
+          # that reports success on nothing is worse than no check, because it reads like one.
           if [ -z "$BASE" ] || [ "$BASE" = "0000000000000000000000000000000000000000" ]; then
-            echo "no base commit to compare against, so there is no range to check"
-            exit 0
+            echo "::error::no base commit to compare against, so there is no range to check"
+            exit 1
+          fi
+          if [ -z "$TIP" ]; then
+            echo "::error::no tip commit to compare against"
+            exit 1
           fi
           # **The addresses this repository has already been wrong about.** They are refused before the account list is
           # read, so adding one to that list by mistake does not let it back in: `agent@instinct.local` was authored on
@@ -247,4 +254,8 @@ jobs:
             fi
           done < <(git log --format='%H%x09%ae%x09%ce' "$BASE..$TIP")
           echo "identity|$BASE..$TIP|$commits commits|$bad not the account"
+          if [ "$commits" -eq 0 ]; then
+            echo "::error::no commit in $BASE..$TIP, so no identity was checked"
+            exit 1
+          fi
           [ "$bad" -eq 0 ]

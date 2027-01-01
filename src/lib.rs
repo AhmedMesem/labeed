@@ -67,91 +67,83 @@ pub fn key(context: u8, reads: &[usize]) -> usize {
     key
 }
 
-/// **The law a state describes, fitted on the text by majority.** One table an output, `2^reads` entries of one bit: the
-/// bit the output takes when it sees that pattern. This is a fit and not a count table - what is kept is the decision,
-/// and the votes it came from are thrown away.
-pub struct Law {
-    pub tables: Vec<Vec<u8>>,
-    pub reads: Vec<Vec<usize>>,
+/// **The rule a state is.** For each of the eight output bits, the bit it gives is the parity of the context bits it
+/// reads: a gate over wires and nothing else. The value is **computed** from the state, never taken from the data - a
+/// table filled by majority would be a counted distribution wearing a wiring's name, and the tree is not a counter.
+pub fn predict(state: State, context: u8) -> u8 {
+    let mut out = 0u8;
+    for output in 0..BITS {
+        let mut parity = 0u8;
+        for k in reads(state, output) {
+            parity ^= (context >> k) & 1;
+        }
+        out |= parity << output;
+    }
+    out
 }
 
-impl Law {
-    pub fn fit(state: State, text: &[u8]) -> Law {
-        let reads: Vec<Vec<usize>> = (0..BITS).map(|output| reads(state, output)).collect();
-        let mut tables: Vec<Vec<u8>> = reads
-            .iter()
-            .map(|held| vec![0u8; 1usize << held.len()])
-            .collect();
-        let mut votes: Vec<Vec<(u32, u32)>> = reads
-            .iter()
-            .map(|held| vec![(0u32, 0u32); 1usize << held.len()])
-            .collect();
-        for at in 1..text.len() {
-            let context = text[at - 1];
-            let next = text[at];
-            for output in 0..BITS {
-                let key = key(context, &reads[output]);
-                if (next >> output) & 1 == 1 {
-                    votes[output][key].1 += 1;
-                } else {
-                    votes[output][key].0 += 1;
-                }
-            }
-        }
-        for output in 0..BITS {
-            for (entry, (zeros, ones)) in votes[output].iter().enumerate() {
-                tables[output][entry] = u8::from(ones > zeros);
-            }
-        }
-        Law { tables, reads }
-    }
-
-    /// The bit the law gives for a context.
-    pub fn step(&self, context: u8, output: usize) -> u8 {
-        self.tables[output][key(context, &self.reads[output])]
-    }
-
-    /// The whole byte the law gives for a context.
-    pub fn predict(&self, context: u8) -> u8 {
-        let mut out = 0u8;
-        for output in 0..BITS {
-            out |= self.step(context, output) << output;
-        }
-        out
-    }
-
-    /// **`V`, the store in bytes.** One bit an entry, and the entries are the tables the law is: `sum 2^reads` bits,
-    /// rounded up to bytes because a byte is what the model ships as.
-    pub fn bytes(&self) -> usize {
-        let bits: usize = self.reads.iter().map(|held| 1usize << held.len()).sum();
-        bits.div_ceil(8)
-    }
+/// **`V`, the store in bytes.** The model is the sixty-four wires and nothing else, so the store is eight bytes: a rule
+/// costs what its state costs, and there is no table to carry.
+pub fn rule_bytes() -> usize {
+    (BITS * BITS).div_ceil(8)
 }
 
-/// **`H`, the bits a position the law costs.** A position is one byte of the text, and its cost is the sum over the
-/// eight bits of `-log2` of the chance the law gives the bit it did not choose - the law is deterministic, so the chance
-/// it assigns the wrong bit is the rate at which it is wrong on this text and the chance it assigns the right one is one
-/// minus that. The rate is measured on the same positions the price is taken over, so `H` is the law's own error read as
-/// bits and not an estimate from somewhere else.
-pub fn price(law: &Law, text: &[u8]) -> (f64, usize) {
+/// **The chance the code gives the bit a model names.** One number for both models, because the comparison is between
+/// two models and not between two coders: a bit a model gets right costs `-log2(q)` and a bit it gets wrong costs
+/// `-log2(1-q)`. A model that is right more often pays less, and neither model gets a code of its own.
+pub const Q: f64 = 0.75;
+
+/// The bits one predicted byte costs under that code.
+pub fn code(guessed: u8, actual: u8) -> f64 {
+    let wrong = (guessed ^ actual).count_ones() as usize;
+    let right = BITS - wrong;
+    (right as f64) * -(Q.log2()) + (wrong as f64) * -((1.0 - Q).log2())
+}
+
+/// **`H` for the wiring**, the bits a position, and the positions it was measured on. The same `code` the bigram is
+/// measured with, called on the same text: two models, one ruler.
+pub fn price_rule(state: State, text: &[u8]) -> (f64, usize) {
     if text.len() < 2 {
         return (0.0, 0);
     }
-    let mut wrong = 0usize;
-    let mut positions = 0usize;
+    let mut bits = 0.0;
     for at in 1..text.len() {
-        let guessed = law.predict(text[at - 1]);
-        let differs = (guessed ^ text[at]).count_ones() as usize;
-        wrong += differs;
-        positions += 1;
+        bits += code(predict(state, text[at - 1]), text[at]);
     }
-    let bits = positions * BITS;
-    let rate = (wrong as f64 + 0.5) / (bits as f64 + 1.0);
-    let cost = -((1.0 - rate).log2()) * (bits - wrong) as f64 - rate.log2() * wrong as f64;
-    (cost / positions.max(1) as f64, positions)
+    let positions = text.len() - 1;
+    (bits / positions as f64, positions)
 }
 
-/// **`J`, the one number.** `H·N + 8·V`: what the law costs to predict the text, plus what it costs to carry.
+/// **The counted bigram, on the same ruler.** Its prediction for a byte is the byte that followed the same byte most often
+/// in this text, and its store is the table it needs: `256 * 256` entries of a byte each. This is the model the wiring has
+/// to beat, and it is measured by the same `code` so the comparison is a comparison of models.
+pub fn bigram(text: &[u8]) -> (f64, usize, usize) {
+    if text.len() < 2 {
+        return (0.0, 0, 256 * 256);
+    }
+    let mut counts = vec![vec![0u32; 256]; 256];
+    for at in 1..text.len() {
+        counts[text[at - 1] as usize][text[at] as usize] += 1;
+    }
+    let mut guess = vec![0u8; 256];
+    for (context, row) in counts.iter().enumerate() {
+        let mut best = 0usize;
+        for (byte, held) in row.iter().enumerate() {
+            if *held > row[best] {
+                best = byte;
+            }
+        }
+        guess[context] = best as u8;
+    }
+    let mut bits = 0.0;
+    for at in 1..text.len() {
+        bits += code(guess[text[at - 1] as usize], text[at]);
+    }
+    let positions = text.len() - 1;
+    (bits / positions as f64, positions, 256 * 256)
+}
+
+/// **`J`, the one number.** `H·N + 8·V`: what the model costs to predict the text, plus what it costs to carry.
 pub fn objective(h: f64, n: usize, v_bytes: usize) -> f64 {
     h * n as f64 + 8.0 * v_bytes as f64
 }
