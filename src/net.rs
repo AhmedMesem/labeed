@@ -77,6 +77,11 @@ fn stream(seed: u64) -> impl FnMut() -> f64 {
     }
 }
 
+/// **Where a move is built among the twenty-four**: variable, direction, count, in the order the ranking builds them.
+fn place(action: &Action) -> (usize, usize, i64) {
+    (action.var, usize::from(!action.up), action.times)
+}
+
 impl Net {
     /// **The weights a run starts from.** Small and drawn from the seed: nothing has been learned, and the first actions
     /// are the network's guess and not a rule anybody wrote.
@@ -169,7 +174,8 @@ impl Net {
         out[direction] + out[DIRS + count]
     }
 
-    /// **Every action, the likeliest first.** Twenty-four of them: four variables, two directions, three counts.
+
+/// **Every action, the likeliest first.** Twenty-four of them: four variables, two directions, three counts.
     pub fn ranked(&self, state: &[i64; VARS], step: usize) -> Vec<Action> {
         // **The shape a caller already has.** `ranked` keeps giving the moves and nothing else: the score travels with
         // them in `ranked_of`, which is what a caller that wants both asks for, and a caller that only wants the order is
@@ -197,7 +203,16 @@ impl Net {
                 }
             }
         }
-        all.sort_by(|left, right| right.0.partial_cmp(&left.0).unwrap_or(std::cmp::Ordering::Equal));
+        // **The same order, sorted without the buffer.** A stable sort keeps the order two equal scores were built in and
+        // pays for a scratch buffer to do it; the key is made total instead - the score first, then the place the move was
+        // built in - so the unstable sort gives the same order and allocates nothing.
+        all.sort_unstable_by(|left, right| {
+            right
+                .0
+                .partial_cmp(&left.0)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| place(&left.1).cmp(&place(&right.1)))
+        });
         all
     }
 
