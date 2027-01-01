@@ -493,6 +493,8 @@ fn main() -> ExitCode {
     let (mut max_params, mut min_params) = (start_params, start_params);
     let mut gaps: Vec<i64> = Vec::new();
     let (mut acc_before, mut acc_after, mut acc_states) = (0usize, 0usize, 0usize);
+    // **Whether the lesson is applied at all**: the updates that fired, and the model's size either side of them.
+    let (mut updates, mut norm_start, mut norm_end) = (0usize, 0.0f64, 0.0f64);
     let mut prices: Vec<f64> = Vec::new();
     let mut selections: Vec<f64> = Vec::new();
     let mut sizes: Vec<f64> = Vec::new();
@@ -526,7 +528,19 @@ fn main() -> ExitCode {
                     gaps.push((plan_steps as i64 - cheapest as i64).max(0));
                 }
                 let (hits_before, states) = accuracy(&net, chain, &problem.input);
+                let before_norm = net.norm();
                 let (raised, moved) = teach(&mut net, chain, &problem.input, rate);
+                let after_norm = net.norm();
+                updates += raised;
+                if norm_start == 0.0 {
+                    norm_start = before_norm;
+                }
+                norm_end = after_norm;
+                println!(
+                    "UPDATE|set {set_name}|{}|updates applied {raised}|norm before {before_norm:.6}|norm after {after_norm:.6}|delta {:.6}|weights moved {moved:.6}|sha {sha}|measured",
+                    problem.name,
+                    after_norm - before_norm
+                );
                 let (hits_after, _) = accuracy(&net, chain, &problem.input);
                 acc_before += hits_before;
                 acc_after += hits_after;
@@ -598,6 +612,11 @@ fn main() -> ExitCode {
             acc_after as f64 / acc_states as f64 > acc_before as f64 / acc_states as f64
         );
     }
+    // **The answer to "does it learn online"**: how many updates fired, and whether the model they fired on changed size.
+    println!(
+        "UPDATE-END|set {set_name}|{solved} problems taught|updates applied {updates}|norm start {norm_start:.6}|norm end {norm_end:.6}|changed {}|sha {sha}|measured",
+        updates > 0 && (norm_end - norm_start).abs() > 1e-9
+    );
     println!(
         "SIZE-END|set {set_name}|max params {max_params}|min params {min_params}|final {}|V {start_bytes} bytes -> {} bytes|units {}|sha {sha}|measured",
         net.params(),
