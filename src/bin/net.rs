@@ -2345,6 +2345,10 @@ fn main() -> ExitCode {
     let (mut in_one, mut in_three, mut in_eight, mut path_moves) = (0usize, 0usize, 0usize, 0usize);
     // **Whether the lesson is applied at all**: the updates that fired, and the model's size either side of them.
     let (mut updates, mut norm_start, mut norm_end) = (0usize, 0.0f64, 0.0f64);
+    // **What the lesson actually moved**, summed: `updates` counts the times `learn` was called and says nothing about
+    // whether it moved a number. A stage where every call returns zero has taught nothing, and the norm can still drift
+    // by a rounding error while the file that is carried comes out byte for byte the one that went in.
+    let mut weight_moved = 0.0f64;
     // **Whether the ceiling ever bound, and how hard**: a run whose ceiling never binds is the unbounded run whatever the
     // flag said, and the count is the number that says so.
     let (mut bound_hits, mut smallest_scale, mut largest_scale) = (0usize, 1.0f64, 1.0f64);
@@ -2741,6 +2745,7 @@ fn main() -> ExitCode {
                 }
                 let after_norm = net.norm();
                 updates += raised;
+                weight_moved += moved;
                 if norm_start == 0.0 {
                     norm_start = before_norm;
                 }
@@ -3482,8 +3487,8 @@ fn main() -> ExitCode {
     );
     // **Whether the lesson fires at all**: the updates that were applied and the model's size either side of them.
     println!(
-        "UPDATE-END|set {set_name}|taught {taught}|model solved {model_solved}|updates applied {updates}|norm start {norm_start:.6}|norm end {norm_end:.6}|changed {}|sha {sha}|measured",
-        updates > 0 && (norm_end - norm_start).abs() > 1e-9
+        "UPDATE-END|set {set_name}|taught {taught}|model solved {model_solved}|updates applied {updates}|weights moved {weight_moved:.6}|norm start {norm_start:.6}|norm end {norm_end:.6}|changed {}|sha {sha}|measured",
+        updates > 0 && weight_moved > 0.0
     );
     // **Whether the ceiling did anything**, printed even when it did nothing: a run under a ceiling that never bound is a
     // run that says so, and the two arms of a comparison are told apart by this line and not by their names.
