@@ -9,7 +9,7 @@
 //! different moves are told apart by construction and the question is only whether the lesson can use what it is given.
 
 use crate::net::{
-    Action, BITS, DIRS, GRAIN, GATE_AT, REPEATS, S_B1_AT, S_B2_AT, S_W1_AT, S_W2_AT, VARS, V_B1_AT, V_B2_AT, V_W1_AT,
+    Action, BITS, DIRS, GRAIN, REPEATS, S_B1_AT, S_B2_AT, S_W1_AT, S_W2_AT, VARS, V_B1_AT, V_B2_AT, V_W1_AT,
     V_W2_AT,
     draw,
 };
@@ -159,7 +159,6 @@ impl Scorer {
         steps: usize,
         rate: f64,
     ) -> usize {
-        let all = moves();
         let n = pairs.len().max(1) as f64;
         let units = self.w1.len();
         for _ in 0..steps {

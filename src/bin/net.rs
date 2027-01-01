@@ -1407,7 +1407,6 @@ Some(Scorer::new(seed))
     // teaches it nothing. A label taken from the search's own chain is not the cheapest move at that state - it cost
     // fifty-five to sixty-five points of top one against the floor's label on the same four hundred and fifty questions -
     // and a model taught that way is taught a confident wrong answer.
-    let (mut lesson_right, mut lesson_total) = (0usize, 0usize);
     if let Some(model) = scorer.as_mut() {
         let mut pairs: Vec<([i64; VARS], [i64; VARS], usize, Action)> = Vec::new();
         for problem in &train {
@@ -1422,8 +1421,8 @@ Some(Scorer::new(seed))
         }
         let steps: usize = std::env::var("STEPS").ok().and_then(|value| value.parse().ok()).unwrap_or(4000);
         let lr: f64 = std::env::var("LR").ok().and_then(|value| value.parse().ok()).unwrap_or(0.05);
-        lesson_right = model.learn_batch(&pairs, steps, lr);
-        lesson_total = pairs.len();
+        let lesson_right = model.learn_batch(&pairs, steps, lr);
+        let lesson_total = pairs.len();
         println!(
             "LESSON|set {set_name}|states {lesson_total}|steps {steps}|lr {lr}|from the floor|top one {lesson_right} ({:.4})|params {}|bytes {}|sha {sha}|measured",
             lesson_right as f64 / lesson_total.max(1) as f64,
@@ -2510,7 +2509,7 @@ Some(Scorer::new(seed))
                         }
                     }
                     let mut by_count: Vec<(usize, usize)> = right.iter().map(|(id, count)| (*id, *count)).collect();
-                    by_count.sort_by(|one, two| two.1.cmp(&one.1));
+                    by_count.sort_by_key(|one| std::cmp::Reverse(one.1));
                     let best: Vec<usize> = by_count.iter().take(8).map(|(id, _)| *id).collect();
                     let covered = pairs.iter().filter(|(_, correct)| best.contains(correct)).count();
                     let first_right = pairs.iter().filter(|(first, correct)| first == correct).count();
