@@ -10,6 +10,9 @@ use labeed::net::{
     splitmix64,
 };
 
+/// One state of an epoch: the state, the output, the step, the move the model would take, and the move that is right.
+type EpochState = ([i64; VARS], [i64; VARS], usize, Action, Action);
+
 /// How many actions the search follows at each step, and how many chains it keeps open.
 const BEAM: usize = 8;
 
@@ -1435,9 +1438,9 @@ Some(Scorer::new(seed))
     // Each epoch streams its states twice, so a state that came back has an answer the memory can have written and the
     // model, taught on epoch one only, cannot know. This is the set the store is worth measuring on: the model is far from
     // the ceiling, the states repeat exactly, and the answer changes with time.
-    if std::env::var("CHANGING").map(|value| value != "0").unwrap_or(false) {
-        if let Some(model) = scorer.as_ref() {
-            let mut epoch_states: Vec<Vec<([i64; VARS], [i64; VARS], usize, Action, Action)>> = Vec::new();
+    if std::env::var("CHANGING").map(|value| value != "0").unwrap_or(false)
+        && let Some(model) = scorer.as_ref() {
+            let mut epoch_states: Vec<Vec<EpochState>> = Vec::new();
             for epoch in 0..3 {
                 let mut states = Vec::new();
                 for problem in &train {
@@ -1463,8 +1466,8 @@ Some(Scorer::new(seed))
             // that land on the same address read the same value, and that is declared, not hidden: the model already puts
             // four hundred and fifty states on sixty-nine keys, so a collision is the price of a cheaper store and not a
             // bug in it.
-            if std::env::var("ADDRESS").map(|value| value != "0").unwrap_or(false) {
-                if let Some(model) = scorer.as_ref() {
+            if std::env::var("ADDRESS").map(|value| value != "0").unwrap_or(false)
+        && let Some(model) = scorer.as_ref() {
                     let addresses: usize = std::env::var("SLOTS").ok().and_then(|value| value.parse().ok()).unwrap_or(128);
                     let mut values: Vec<Option<usize>> = vec![None; addresses];
                     let mut used = vec![0usize; addresses];
@@ -1534,7 +1537,7 @@ Some(Scorer::new(seed))
                         second = (0, 0, 0, 0);
                         together = 0;
                     }
-                }
+
             }
             let near: f64 = std::env::var("NEAR").ok().and_then(|value| value.parse().ok()).unwrap_or(0.05);
             let age: usize = std::env::var("AGE").ok().and_then(|value| value.parse().ok()).unwrap_or(0);
@@ -1651,15 +1654,15 @@ Some(Scorer::new(seed))
                     keys.len() * (labeed::scorer::HIDDEN * 8 + 5)
                 );
             }
-        }
+
     }
     // **The memory: fixed-size blocks, a key and a value.** The key is the vector the model computes from the state, the
     // value is the move that was right there, a read is the nearest block by distance, a write happens when a state comes
     // back and its move is known, and a full store forgets its oldest block. Nothing here is trained: it is a store the
     // model reads and writes, and the question is only whether a state it has seen before is answered better than the
     // model answers it alone.
-    if std::env::var("MEMORY").map(|value| value != "0").unwrap_or(false) {
-        if let Some(model) = scorer.as_ref() {
+    if std::env::var("MEMORY").map(|value| value != "0").unwrap_or(false)
+        && let Some(model) = scorer.as_ref() {
             let capacity: usize = std::env::var("BLOCKS").ok().and_then(|value| value.parse().ok()).unwrap_or(64);
             let near: f64 = std::env::var("NEAR").ok().and_then(|value| value.parse().ok()).unwrap_or(0.05);
             let mut stream: Vec<([i64; VARS], [i64; VARS], usize, Action)> = Vec::new();
@@ -1735,7 +1738,7 @@ Some(Scorer::new(seed))
                 alone as f64 / stream.len().max(1) as f64,
                 distinct.len()
             );
-        }
+
     }
     // **The weights a comparison stands on, and the settings it was run with.** A hash of every number the models hold
     // after they were drawn, and every variable the run was given. Two numbers from two different hashes are not two
