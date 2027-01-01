@@ -125,3 +125,17 @@ is level with the 16-bit Markov (`3.1227` against `3.1282`) on `824` bytes again
 The lesson is not about units. A parameter that is measured at the wrong rate is measured at the wrong point in the
 curve, and every sweep on top of it reads the rate's ceiling as the model's. The units were "not the problem" for as
 long as the rate was the problem.
+
+The same three points at three epochs instead of six - three seeds each, the same rate and window:
+
+```
+units   price at six epochs   price at three epochs   range at three
+8       3.2731                3.2820                  0.0474
+16      3.1804                3.1803                  0.0221
+32      3.0971                3.1042                  0.0042
+```
+
+Every difference is inside the range across seeds, so the epoch count is not a variable in this range: a sweep buys
+more points by spending its time on units rather than on epochs. The per-doubling fall in price at three epochs goes
+`-0.1017` then `-0.0761` while the bytes cost `0.0062` then `0.0124`, so `32` is still buying `0.0637` of `J` for its
+doubling and nothing measured here has bent.
