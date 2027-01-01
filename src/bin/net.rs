@@ -24,6 +24,11 @@ use std::process::ExitCode;
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
+/// **The same search on the same model, with the model taken out of the prior.** The measurement needs the two priors
+/// on one net and not on two runs, so the arm is a switch here and not an environment read that a whole process is
+/// started under.
+static UNIFORM_ARM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// **Where the run's time goes, when a run asks.** `PROFILE=1` puts a clock on the boundaries of a problem's work: the
 /// planner, the model alone, the credit and the update, and the rest of the loop. The share of the run in the search
 /// against the share in the update is what a speed change is read against, and it is a clock and not a model number, so
@@ -461,7 +466,8 @@ fn mcts(
             // read by it, and on the set it was measured on its order cost forty percent more nodes than no order at all
             // (27540 against 18468 on the same seed and budget). So the model stays in the tree and out of the search:
             // `ORDER=net` puts the table back and `ORDER=score` the scorer, and the default is no ranking at all.
-            let uniform = std::env::var("ORDER").map(|value| value == "uniform").unwrap_or(false)
+            let uniform = UNIFORM_ARM.load(Ordering::Relaxed)
+                || std::env::var("ORDER").map(|value| value == "uniform").unwrap_or(false)
                 || std::env::var("SHUFFLE").map(|value| value != "0").unwrap_or(false);
             let ranked = if uniform {
                 // **No model at all**: every move gets the same number, so the prior is uniform and the order carries
@@ -2380,6 +2386,8 @@ fn main() -> ExitCode {
     // run can see at all.
     let mut arm_learned: Vec<f64> = Vec::new();
     let mut arm_fresh: Vec<f64> = Vec::new();
+    let mut arm_uniform: Vec<f64> = Vec::new();
+    let mut uniform_seen: Vec<([i64; VARS], [i64; VARS])> = Vec::new();
     // **The model's own count is two counts and not one.** `model_solved` is the problems the model alone reaches at the
     // state the problem is worked in, before its lesson; `model_after` is the same question asked again once the lesson
     // has been applied. Adding them gives a number that is not a number of problems - it was 305 on a set of 300 - so
@@ -2512,6 +2520,13 @@ fn main() -> ExitCode {
                 let fresh_run = (fresh_chain, fresh_nodes);
                 let fresh_j = j_of(&fresh_run.0, fresh_run.1, fresh.bytes());
                 arm_learned.push(plan_work as f64);
+                // **The same net under the other prior**: the model's ranking against no ranking at all, on this
+                // problem, in this process, at this budget. This is the comparison the measurement is about, and the
+                // pairing is what takes the problem's own scatter out of it.
+                UNIFORM_ARM.store(true, Ordering::Relaxed);
+                let (_, uniform_work, _) = mcts((&net, scorer.as_ref(), if use_value { Some(&value) } else { None }), &problem.input, &problem.output, nodes, depth, EXPLORE, &mut uniform_seen);
+                UNIFORM_ARM.store(false, Ordering::Relaxed);
+                arm_uniform.push(uniform_work as f64);
                 arm_fresh.push(fresh_run.1 as f64);
                 let won = run_j < fresh_j;
                 let mut h_before = f64::NAN;
@@ -2850,11 +2865,22 @@ fn main() -> ExitCode {
             (values.iter().map(|value| (value - m) * (value - m)).sum::<f64>() / (n - 1.0)).sqrt()
         };
         let differences: Vec<f64> = arm_learned.iter().zip(arm_fresh.iter()).map(|(learned, fresh)| learned - fresh).collect();
+        let against_uniform: Vec<f64> = arm_learned.iter().zip(arm_uniform.iter()).map(|(learned, uniform)| learned - uniform).collect();
         let learned_mean = mean(&arm_learned);
         let paired_se = spread(&differences) / n.sqrt();
         let alone_se = (spread(&arm_learned).powi(2) + spread(&arm_fresh).powi(2)).sqrt() / n.sqrt();
         let readable = if learned_mean > 0.0 { 2.8 * paired_se / learned_mean * 100.0 } else { f64::NAN };
         let taken_out = if paired_se > 0.0 { alone_se / paired_se } else { f64::NAN };
+        let uniform_se = spread(&against_uniform) / n.sqrt();
+        let uniform_readable = if learned_mean > 0.0 { 2.8 * uniform_se / learned_mean * 100.0 } else { f64::NAN };
+        let uniform_taken = if uniform_se > 0.0 { alone_se / uniform_se } else { f64::NAN };
+        println!(
+            "PAIRED-UNIFORM|set {set_name}|problems {}|learned mean {learned_mean:.1}|uniform mean {:.1}|mean difference {:.1}|sd of the difference {:.1}|se paired {uniform_se:.2}|se unpaired {alone_se:.2}|pairing takes out {uniform_taken:.2}x|readable at 2.8 se {uniform_readable:.2}%|sha {sha}|measured",
+            arm_learned.len(),
+            mean(&arm_uniform),
+            mean(&against_uniform),
+            spread(&against_uniform),
+        );
         println!(
             "PAIRED|set {set_name}|problems {}|learned mean {learned_mean:.1}|fresh mean {:.1}|mean difference {:.1}|sd of the difference {:.1}|se paired {paired_se:.2}|se unpaired {alone_se:.2}|pairing takes out {taken_out:.2}x|readable at 2.8 se {readable:.2}%|sha {sha}|measured",
             arm_learned.len(),
