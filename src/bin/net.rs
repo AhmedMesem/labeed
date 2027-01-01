@@ -4,7 +4,7 @@
 //! chain is built from what it says, and the chain is run. What is printed is the chain, its steps and variables, and how
 //! many actions were actually tried - before learning and after it, on the same model.
 
-use labeed::net::{Action, DIRS, IN, MOVE_FLOOR, NORM_CEILING, Net, OUT, REPEATS, STEPS, VARS, cost, cumulative, ends, judge, run};
+use labeed::net::{SHARE_CEILING, Action, DIRS, IN, MOVE_FLOOR, NORM_CEILING, Net, OUT, REPEATS, STEPS, VARS, cost, cumulative, ends, judge, run};
 
 /// How many actions the search follows at each step, and how many chains it keeps open.
 const BEAM: usize = 8;
@@ -813,6 +813,9 @@ fn main() -> ExitCode {
     // and says so on every line it prints about the prior.
     let cap: f64 = std::env::var("CAP").ok().and_then(|value| value.parse().ok()).unwrap_or(NORM_CEILING);
     let sweep = std::env::var("SWEEP").map(|value| value == "1").unwrap_or(false);
+    // **The ceiling as a property of the prior and not as a norm**: `SHARE` holds the largest share one move may take,
+    // and it wins over `CAP` when it is set, because a number in norm units means a different thing on every model.
+    let share: f64 = std::env::var("SHARE").ok().and_then(|value| value.parse().ok()).unwrap_or(SHARE_CEILING);
     let (mut train, mut held) = if hard { hard_set(count, chain) } else { set(count) };
     // **The surface the set is given on, and the one it is tested on.** `ENCODE` is where the set is written; `OTHER` is
     // the surface the same weights are asked about afterwards, and it defaults to the other of the two the set is not on.
@@ -865,7 +868,7 @@ fn main() -> ExitCode {
             if moves == 0 { 0.0 } else { answerable as f64 / moves as f64 }
         );
     }
-    println!("CAP|set {set_name}|ceiling {cap:.6}|off {}|sha {sha}|set", cap <= 0.0);
+    println!("CAP|set {set_name}|ceiling {cap:.6}|off {}|share {share:.6}|share off {}|sha {sha}|set", cap <= 0.0, share <= 0.0);
     // **What is expected, written before the run.** The steps are expected to start high and fall as the weights move, and
     // the work is expected to fall with them; if the curve comes out flat, that is the result and it is printed as it is.
     // **What the search knows and the model does not**: the beam is ordered by the distance to the output, so the planner
@@ -888,6 +891,13 @@ fn main() -> ExitCode {
             Net::new(seed)
         }
     };
+    // **The states the ceiling is held against**: a fixed sample of the set's own starting states, so the bound is a
+    // property of the model on the set and not of the one problem that happened to be in hand. A bound taken at one
+    // state leaves the others where they were, which is the whole reason a per-state bound reads open and ends closed.
+    let probes: Vec<([i64; VARS], [i64; VARS])> = train
+        .iter()
+        .map(|problem| (problem.input, problem.output))
+        .collect();
     let mut fresh = Net::new(seed);
     // **The prior before the set learns anything**, on the same states the set will start from, so the line after the set
     // is the same measurement on the same states.
@@ -923,6 +933,7 @@ fn main() -> ExitCode {
     // **Whether the ceiling ever bound, and how hard**: a run whose ceiling never binds is the unbounded run whatever the
     // flag said, and the count is the number that says so.
     let (mut bound_hits, mut smallest_scale, mut largest_scale) = (0usize, 1.0f64, 1.0f64);
+    let (mut smallest_ceiling, mut largest_ceiling) = (f64::INFINITY, 0.0f64);
     let mut prices: Vec<f64> = Vec::new();
     let mut selections: Vec<f64> = Vec::new();
     let mut sizes: Vec<f64> = Vec::new();
@@ -1134,16 +1145,21 @@ fn main() -> ExitCode {
                 // moves and not on the whole vector, because scaling the first layer too takes the hidden layer down with
                 // nothing to raise it back.
                 let before_bound = net.norm();
-                let scale = net.bound(cap);
+                let (scale, ceiling_at) = if share > 0.0 {
+                    net.bound_share(&probes, share)
+                } else {
+                    (net.bound(cap), net.learned_norm())
+                };
+                smallest_ceiling = smallest_ceiling.min(ceiling_at);
+                largest_ceiling = largest_ceiling.max(ceiling_at);
                 if scale < 1.0 {
                     bound_hits += 1;
                     bounded += 1;
                     smallest_scale = smallest_scale.min(scale);
                     largest_scale = largest_scale.max(scale);
                     println!(
-                        "BOUND|set {set_name}|{}|ceiling {cap:.6}|norm before bound {before_bound:.6}|scale {scale:.6}|norm after bound {:.6}|sha {sha}|measured",
-                        problem.name,
-                        net.norm()
+                        "BOUND|set {set_name}|{}|ceiling {cap:.6}|share {share:.6}|norm before bound {before_bound:.6}|scale {scale:.6}|learned norm after bound {ceiling_at:.6}|sha {sha}|measured",
+                        problem.name
                     );
                 }
                 let after_norm = net.norm();
@@ -1320,7 +1336,9 @@ fn main() -> ExitCode {
     // **Whether the ceiling did anything**, printed even when it did nothing: a run under a ceiling that never bound is a
     // run that says so, and the two arms of a comparison are told apart by this line and not by their names.
     println!(
-        "BOUND-END|set {set_name}|ceiling {cap:.6}|bound {bound_hits}|of {taught} problems taught|smallest scale {smallest_scale:.6}|largest scale {largest_scale:.6}|sha {sha}|measured"
+        "BOUND-END|set {set_name}|ceiling {cap:.6}|share {share:.6}|bound {bound_hits}|of {taught} problems taught|smallest scale {smallest_scale:.6}|largest scale {largest_scale:.6}|learned norm at bind {:.6} to {:.6}|sha {sha}|measured",
+        smallest_ceiling.min(largest_ceiling),
+        largest_ceiling
     );
     // **The prior the set left**, and - when asked - the same prior at other norms, which is the curve that says whether
     // the size of the weights is what closed the choice.
@@ -1450,6 +1468,9 @@ fn main() -> ExitCode {
     let mut learned_j: Vec<f64> = Vec::new();
     let mut plain_j: Vec<f64> = Vec::new();
     let (mut wins, mut ties, mut losses) = (0usize, 0usize, 0usize);
+    // **Which term a win was won on**: a win on size alone, with the steps and the work tied, is not a win on the answer
+    // and the count says so instead of pooling it with the rest.
+    let (mut wins_price, mut wins_work, mut wins_size, mut wins_unreached) = (0usize, 0usize, 0usize, 0usize);
     let (mut learned_failed, mut plain_failed) = (0usize, 0usize);
     // **Whether the winning moves were in the search's first eight on this surface**, so the other surface has a number to
     // be compared against and not only a count of wins.
@@ -1465,7 +1486,9 @@ fn main() -> ExitCode {
             }
             None => {
                 learned_failed += 1;
-                f64::INFINITY
+                // **A failure is priced, not dropped.** `depth + 1` steps and every variable is the `NOTFOUND` cost the
+                // set already uses, so the two arms' means are over the same problems and a model that fails pays for it.
+                judge(depth + 1, VARS, net.bytes() * 8, learned_work).3
             }
         };
         let two = match &plain {
@@ -1475,7 +1498,7 @@ fn main() -> ExitCode {
             }
             None => {
                 plain_failed += 1;
-                f64::INFINITY
+                judge(depth + 1, VARS, fresh.bytes() * 8, plain_work).3
             }
         };
         // **The comparison is the two arms on the same problem**: cheaper, the same, or dearer. A problem neither arm
@@ -1493,15 +1516,40 @@ fn main() -> ExitCode {
                 "win on size"
             }
         };
-        let verdict = if one < two {
-            wins += 1;
-            on(&learned, learned_work, &plain, plain_work)
-        } else if one > two {
-            losses += 1;
-            "loss on the same terms"
-        } else {
-            ties += 1;
-            "tie"
+        // **A priced failure is not a cheaper answer**: the price orders the two arms, and whether either arm reached at
+        // all is a different question that the price alone would answer wrong when both of them failed.
+        let verdict = match (learned.is_some(), plain.is_some()) {
+            (true, false) => {
+                wins += 1;
+                wins_unreached += 1;
+                "win on the answer, the other arm did not reach"
+            }
+            (false, true) => {
+                losses += 1;
+                "loss on the answer, this arm did not reach"
+            }
+            (false, false) => {
+                ties += 1;
+                "tie, neither arm reached"
+            }
+            (true, true) => {
+                if one < two {
+                    wins += 1;
+                    let term = on(&learned, learned_work, &plain, plain_work);
+                    match term {
+                        "win on price" => wins_price += 1,
+                        "win on work" => wins_work += 1,
+                        _ => wins_size += 1,
+                    }
+                    term
+                } else if one > two {
+                    losses += 1;
+                    "loss on the same terms"
+                } else {
+                    ties += 1;
+                    "tie"
+                }
+            }
         };
         learned_j.push(one);
         plain_j.push(two);
@@ -1568,7 +1616,7 @@ fn main() -> ExitCode {
         "neither the count nor the median"
     };
     println!(
-        "HELD-END|set {set_name}|held out {} problems|processed {}|learned solved {}|learned failed {learned_failed}|plain solved {}|plain failed {plain_failed}|V learned {} bytes|V plain {} bytes|same V {same}|wins {wins}|ties {ties}|losses {losses}|mean learned {:.4} informational|mean plain {:.4} informational|median learned {:.4}|median plain {:.4}|lower {lower} because {why}|sha {sha}|measured",
+        "HELD-END|set {set_name}|held out {} problems|processed {}|learned solved {}|learned failed {learned_failed}|plain solved {}|plain failed {plain_failed}|V learned {} bytes|V plain {} bytes|same V {same}|wins {wins}|wins on price {wins_price}|wins on work {wins_work}|wins on size {wins_size}|wins on the answer alone {wins_unreached}|ties {ties}|losses {losses}|mean learned {:.4} of {}|mean plain {:.4} of {}|median learned {:.4}|median plain {:.4}|lower {lower} because {why}|sha {sha}|measured",
         held.len(),
         learned_j.len(),
         held.len() - learned_failed,
@@ -1576,7 +1624,9 @@ fn main() -> ExitCode {
         net.bytes(),
         fresh.bytes(),
         mean(&learned_j),
+        learned_j.len(),
         mean(&plain_j),
+        plain_j.len(),
         median(&learned_sorted),
         median(&plain_sorted)
     );
