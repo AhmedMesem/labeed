@@ -13,11 +13,10 @@
 //! costs on the text, `N` the positions it was measured on, and `V` the law's store in bytes - one bit an entry, over the
 //! `2^reads` patterns each output's table carries.
 
-/// **The rules and the chain a search builds out of them**: the model with no training stage.
-pub mod chain;
 
-/// **The transformer**: the state in, a distribution over the rules out, and its weights are the only memory.
-pub mod policy;
+/// The bits in a symbol. The corpus is read as bytes, and a byte is eight positions of the law.
+/// **The model is the weights**: the network that says which variable, which way and how many times.
+pub mod net;
 
 /// The bits in a symbol. The corpus is read as bytes, and a byte is eight positions of the law.
 pub const BITS: usize = 8;
