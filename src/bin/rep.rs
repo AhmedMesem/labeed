@@ -43,6 +43,17 @@ fn byte_of(cell: u8) -> u8 {
     (cell << (8 - PIXEL)) | 1
 }
 
+/// **The encoder at any width**: the top `width` bits of the symbol.
+fn cell_of_width(byte: u8, width: usize) -> u8 {
+    byte >> (8 - width)
+}
+
+/// **The decoder at any width**: the cell back, with the bits the encoder did not carry put back as `01`. At eight bits
+/// there are none and it is the encoder's inverse.
+fn byte_of_width(cell: u8, width: usize) -> u8 {
+    if width == 8 { cell } else { (cell << (8 - width)) | 1 }
+}
+
 /// The hex of a byte string.
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect::<Vec<String>>().join(" ")
@@ -119,6 +130,72 @@ fn main() -> ExitCode {
         8 - PIXEL
     );
 
+    // **What the representation lets the model discriminate, before a weight is touched.** The model reads cells, so
+    // the byte values a text is made of arrive as at most `2^PIXEL` inputs: two symbols that land on the same cell are
+    // the same symbol to every weight the model can carry, and no amount of training separates them again. This is the
+    // representation's half of "it discriminates and does not memorise": a model cannot discriminate what the encoder
+    // has already merged.
+    let distinct_cells: std::collections::BTreeSet<u8> = (0..=255u8).map(cell_of).collect();
+    println!(
+        "CELLS|byte values 256|distinct cells {}|bytes a cell {}|the ceiling on discrimination is the cell and not the weights|measured",
+        distinct_cells.len(),
+        256 / distinct_cells.len().max(1)
+    );
+    for language in ["en", "ar"] {
+        let mut seen: std::collections::BTreeMap<u8, std::collections::BTreeSet<u8>> = std::collections::BTreeMap::new();
+        for (lang, prompt, truth) in PROBLEMS {
+            if lang != language {
+                continue;
+            }
+            for byte in format!("{prompt}{truth}").into_bytes() {
+                seen.entry(cell_of(byte)).or_default().insert(byte);
+            }
+        }
+        // The distinct byte values the text is made of, counted once each: a field named for what it counts, because
+        // `symbols` is a word this program uses for the answer's length as well.
+        let symbols: usize = seen.values().map(|held| held.len()).sum();
+        let merged: usize = seen.values().filter(|held| held.len() > 1).map(|held| held.len()).sum();
+        println!(
+            "DISCRIMINATE|{language}|distinct symbols {symbols}|cells {}|symbols merged with another {merged}|a merged symbol is one input to every weight|measured",
+            seen.len()
+        );
+    }
+
+    // **The price of the width, on the text path.** A cell is `WIDTH` bits of the symbol. At the symbol's own width the
+    // decoder gives the text back and nothing is written twice; below it the text comes back wrong, and a wrong answer is
+    // paid for again in full because it has to be asked for again. So the two bits a narrower cell saves are not saved:
+    // they are spent on the answers that have to be sent a second time. The arithmetic below is the whole of it - the bits
+    // written at each width, the answers each width loses, and what those answers cost when they are asked for again.
+    let symbols: usize = PROBLEMS.iter().map(|(_, _, truth)| truth.len()).sum();
+    let mut report: Vec<(usize, usize, usize, f64)> = Vec::new();
+    for width in [8usize, 6] {
+        let mut lost_symbols = 0usize;
+        let mut lost = 0usize;
+        for (_, _, truth) in PROBLEMS {
+            let answer = truth.as_bytes();
+            let keeps = answer.iter().all(|byte| byte_of_width(cell_of_width(*byte, width), width) == *byte);
+            if !keeps {
+                lost += 1;
+                lost_symbols += answer.len();
+            }
+        }
+        let written = (width * symbols) as f64;
+        // A lost answer is asked for again, and the second ask writes the same symbols at the same width.
+        let retry = (width * lost_symbols) as f64;
+        report.push((width, lost, lost_symbols, written + retry));
+        println!(
+            "WIDTH|{width} bits a cell|answer symbols {symbols}|answers lost {lost}|answer symbols lost {lost_symbols}|bits written {written:.0}|retry {retry:.0}|J {:.0} bits|a lost answer is paid for twice|measured",
+            written + retry
+        );
+    }
+    let (wide, _, _, j_wide) = report[0];
+    let (narrow, _, _, j_narrow) = report[1];
+    let cheaper = if j_wide < j_narrow { wide } else { narrow };
+    println!(
+        "VERDICT|J {j_wide:.0} bits at {wide}|J {j_narrow:.0} bits at {narrow}|cheaper {cheaper}|the {narrow}-bit cell saves {} bits a symbol and spends them on the answers it loses|measured",
+        wide - narrow
+    );
+
     // **The price of the representation, in the tree's units.** A cell is `PIXEL` bits and the two the encoder dropped are
     // paid again by any text that has to come back, so the representation costs `PIXEL + (8 - PIXEL) = 8` bits a byte:
     // the same eight a byte always cost, with six of them in the model's store and two of them outside it. `V` is zero
@@ -157,6 +234,35 @@ mod tests {
         }
         assert_eq!(byte_of(cell_of(b'a')), b'a');
         assert_ne!(byte_of(cell_of(b'b')), b'b');
+    }
+
+    /// **The cell is the ceiling on what the model can tell apart.** Two hundred and fifty-six byte values arrive as
+    /// sixty-four inputs, so four symbols are one symbol to every weight; a text whose symbols land on the same cell is a
+    /// text the model cannot discriminate, whatever it is trained on.
+    #[test]
+    fn the_cell_is_the_ceiling_on_discrimination() {
+        let cells: std::collections::BTreeSet<u8> = (0..=255u8).map(cell_of).collect();
+        assert_eq!(cells.len(), 1 << PIXEL);
+        assert_eq!(256 / cells.len(), 4);
+        assert_eq!(cell_of(0x61), cell_of(0x62), "a and b are one cell");
+        assert_ne!(cell_of(0x61), cell_of(0x71));
+    }
+
+    /// **Eight bits a cell keep the text and six do not.** At eight the decoder is the encoder's inverse; at six only the
+    /// bytes that ended in `01` come back, so the width decides whether the text survives and the two bits the narrow
+    /// cell saves are paid again on every answer it loses.
+    #[test]
+    fn eight_bits_keep_the_text_and_six_do_not() {
+        for byte in 0..=255u8 {
+            assert_eq!(byte_of_width(cell_of_width(byte, 8), 8), byte);
+            assert_eq!(
+                byte_of_width(cell_of_width(byte, 6), 6) == byte,
+                byte & 0b11 == 0b01,
+                "{byte:02x}"
+            );
+        }
+        assert_eq!(byte_of_width(cell_of_width(b'J', 8), 8), b'J');
+        assert_ne!(byte_of_width(cell_of_width(b'J', 6), 6), b'J');
     }
 
     /// **The representation is eight bits a byte and not six.** Six of them are the cell and two are the bits the encoder
