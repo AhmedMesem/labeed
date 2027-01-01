@@ -33,6 +33,8 @@ pub mod latent;
 pub mod step;
 /// The tokenizer: a byte is a token, and the round trip is the identity.
 pub mod token;
+/// The pyramid: a window read at fewer and fewer positions, and the decoder that reads it back.
+pub mod pyramid;
 /// The model that reads a window: tokens, blocks, and the same price.
 pub mod transformer;
 

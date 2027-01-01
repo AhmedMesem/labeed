@@ -218,7 +218,7 @@ fn the_fresh_model_is_a_coin() {
 fn training_lowers_the_loss() {
     let mut net = Net::new(Config::new(32, 1, 2, 64, 16), 11);
     let tokens = Tokenizer.encode(&text());
-    let mut adam = Adam::new(&net);
+    let mut adam = Adam::new(&net.tensors());
     let schedule = Schedule {
         steps: 60,
         batch: 2,
@@ -241,7 +241,7 @@ fn training_lowers_the_loss() {
 fn the_checkpoint_round_trips() {
     let cfg = Config::new(8, 2, 2, 16, 4);
     let mut net = Net::new(cfg, 13);
-    let mut adam = Adam::new(&net);
+    let mut adam = Adam::new(&net.tensors());
     let tokens = Tokenizer.encode(&text()[..64]);
     let schedule = Schedule {
         steps: 3,
@@ -282,7 +282,7 @@ fn the_checkpoint_round_trips() {
 fn the_grain_costs_little() {
     let mut net = Net::new(Config::new(16, 1, 2, 32, 8), 11);
     let tokens = Tokenizer.encode(&text());
-    let mut adam = Adam::new(&net);
+    let mut adam = Adam::new(&net.tensors());
     let schedule = Schedule {
         steps: 20,
         batch: 2,
@@ -319,8 +319,8 @@ fn the_seed_is_the_model() {
     let tokens = Tokenizer.encode(&text()[..64]);
     let mut left = a;
     let mut right = b;
-    let mut adam_left = Adam::new(&left);
-    let mut adam_right = Adam::new(&right);
+    let mut adam_left = Adam::new(&left.tensors());
+    let mut adam_right = Adam::new(&right.tensors());
     let schedule = Schedule {
         steps: 3,
         batch: 2,
@@ -342,7 +342,7 @@ fn the_seed_is_the_model() {
 fn every_declaration_is_measured() {
     let mut net = Net::new(Config::new(16, 1, 2, 32, 8), 11);
     let tokens = Tokenizer.encode(&text());
-    let mut adam = Adam::new(&net);
+    let mut adam = Adam::new(&net.tensors());
     let schedule = Schedule {
         steps: 10,
         batch: 2,

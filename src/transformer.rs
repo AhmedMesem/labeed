@@ -50,6 +50,15 @@ pub const SCALE: usize = 8;
 /// The width of the draw a fresh weight is initialised from.
 pub const INIT_STD: f64 = 0.02;
 
+/// Adam's first moment's decay.
+pub const ADAM_BETA1: f64 = 0.9;
+/// Adam's second moment's decay.
+pub const ADAM_BETA2: f64 = 0.999;
+/// The floor inside Adam's square root.
+pub const ADAM_EPS: f64 = 1e-8;
+/// The share of the peak rate the cosine schedule ends at.
+pub const RATE_FLOOR: f64 = 0.1;
+
 /// The address space one tensor owns. A parameter keeps the draw its own address gives it, so a change of
 /// shape does not shift the numbers a comparison is standing on.
 const TENSOR_STRIDE: u64 = 1 << 32;
@@ -379,7 +388,7 @@ impl Net {
                 *targets[at] = values;
             }
         }
-        let mut adam = Adam::new(&net);
+        let mut adam = Adam::new(&net.tensors());
         if moments_m.len() == adam.m.len() && moments_v.len() == adam.v.len() {
             adam.m = moments_m;
             adam.v = moments_v;
@@ -447,7 +456,7 @@ pub fn gelu_grad(x: f64) -> f64 {
 }
 
 /// One row of `w` times `v`, plus `b`, written into `out`.
-fn row_into(w: &[f64], rows: usize, cols: usize, v: &[f64], b: &[f64], out: &mut [f64]) {
+pub fn row_into(w: &[f64], rows: usize, cols: usize, v: &[f64], b: &[f64], out: &mut [f64]) {
     for i in 0..rows {
         let mut acc = b[i];
         for j in 0..cols {
@@ -1046,21 +1055,23 @@ pub struct Adam {
 }
 
 impl Adam {
-    pub fn new(net: &Net) -> Adam {
+    /// The moments, one per tensor, in the order the model lists them. The optimiser is shape-agnostic:
+    /// the transformer's tensors and the pyramid's are the same kind of thing to it.
+    pub fn new(tensors: &[&Vec<f64>]) -> Adam {
         Adam {
-            m: net.tensors().iter().map(|t| vec![0.0; t.len()]).collect(),
-            v: net.tensors().iter().map(|t| vec![0.0; t.len()]).collect(),
+            m: tensors.iter().map(|t| vec![0.0; t.len()]).collect(),
+            v: tensors.iter().map(|t| vec![0.0; t.len()]).collect(),
             t: 0,
-            beta1: 0.9,
-            beta2: 0.999,
-            eps: 1e-8,
+            beta1: ADAM_BETA1,
+            beta2: ADAM_BETA2,
+            eps: ADAM_EPS,
         }
     }
 
     /// One step, after the gradient has been accumulated over a batch.
-    pub fn apply(&mut self, net: &mut Net, grad: &Grad, rate: f64, weight_decay: f64, clip: f64) {
+    pub fn apply(&mut self, tensors: Vec<&mut Vec<f64>>, grad: &[&Vec<f64>], rate: f64, weight_decay: f64, clip: f64) {
         let mut norm = 0.0;
-        for tensor in grad.tensors() {
+        for tensor in grad.iter() {
             for value in tensor.iter() {
                 norm += value * value;
             }
@@ -1070,10 +1081,9 @@ impl Adam {
         self.t += 1;
         let c1 = 1.0 - self.beta1.powi(self.t as i32);
         let c2 = 1.0 - self.beta2.powi(self.t as i32);
-        let tensors = grad.tensors();
-        for (k, tensor) in net.tensors_mut().into_iter().enumerate() {
+        for (k, tensor) in tensors.into_iter().enumerate() {
             for i in 0..tensor.len() {
-                let g = tensors[k][i] * scale;
+                let g = grad[k][i] * scale;
                 self.m[k][i] = self.beta1 * self.m[k][i] + (1.0 - self.beta1) * g;
                 self.v[k][i] = self.beta2 * self.v[k][i] + (1.0 - self.beta2) * g * g;
                 let mh = self.m[k][i] / c1;
@@ -1114,7 +1124,7 @@ impl Schedule {
         }
         let span = (self.total.saturating_sub(self.warmup)).max(1) as f64;
         let phase = ((at - self.warmup) as f64 / span).min(1.0);
-        self.rate * (0.1 + 0.9 * 0.5 * (1.0 + (std::f64::consts::PI * phase).cos()))
+        self.rate * (RATE_FLOOR + (1.0 - RATE_FLOOR) * 0.5 * (1.0 + (std::f64::consts::PI * phase).cos()))
     }
 }
 
@@ -1138,7 +1148,7 @@ pub fn train(net: &mut Net, tokens: &[u16], schedule: &Schedule, adam: &mut Adam
         }
         grad.scale(schedule.batch as f64);
         let loss = grad.loss;
-        adam.apply(net, &grad, schedule.rate_at(at), schedule.weight_decay, schedule.clip);
+        adam.apply(net.tensors_mut(), &grad.tensors(), schedule.rate_at(at), schedule.weight_decay, schedule.clip);
         if step < 20 {
             first += loss;
         }
