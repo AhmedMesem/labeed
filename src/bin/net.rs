@@ -4,7 +4,7 @@
 //! chain is built from what it says, and the chain is run. What is printed is the chain, its steps and variables, and how
 //! many actions were actually tried - before learning and after it, on the same model.
 
-use labeed::net::{Action, DIRS, Net, OUT, REPEATS, STEPS, VARS, cost, cumulative, ends, judge, run};
+use labeed::net::{Action, DIRS, MOVE_FLOOR, NORM_CEILING, Net, OUT, REPEATS, STEPS, VARS, cost, cumulative, ends, judge, run};
 
 /// How many actions the search follows at each step, and how many chains it keeps open.
 const BEAM: usize = 8;
@@ -568,6 +568,37 @@ fn set(count: usize) -> (Vec<Problem>, Vec<Problem>) {
     (train, held)
 }
 
+/// **The prior over the set's starting states, as the numbers a collapse would move.** The search opens a node with the
+/// model's softmax over the twenty-four moves, so the model's choice is only as wide as that softmax is: one line here
+/// before the set and one after it says whether the lesson sharpened the choice or took it away.
+fn prior_over(net: &Net, problems: &[Problem]) -> (f64, f64, usize, f64, f64) {
+    let (mut largest_mean, mut largest_max, mut collapsed, mut moves, mut effective) = (0.0f64, 0.0f64, 0usize, 0.0f64, 0.0f64);
+    for problem in problems {
+        let prior = net.prior(&problem.input, 0);
+        largest_mean += prior.largest;
+        largest_max = largest_max.max(prior.largest);
+        if prior.largest > 0.5 {
+            collapsed += 1;
+        }
+        moves += prior.moves as f64;
+        effective += prior.effective;
+    }
+    let count = problems.len().max(1) as f64;
+    (largest_mean / count, largest_max, collapsed, moves / count, effective / count)
+}
+
+/// **One `PRIOR` line**, so the before, the after and every point of the sweep are the same sentence with a different
+/// `where` and a different model behind it.
+fn print_prior(net: &Net, problems: &[Problem], where_: &str, set_name: &str, cap: f64, sha: &str) {
+    let (largest_mean, largest_max, collapsed, moves, effective) = prior_over(net, problems);
+    println!(
+        "PRIOR|set {set_name}|where {where_}|problems {}|largest mean {largest_mean:.4}|largest max {largest_max:.4}|one move over half {collapsed}|moves at or above {MOVE_FLOOR} {moves:.2}|effective {effective:.2}|norm {:.6}|learned norm {:.6}|cap {cap:.6}|sha {sha}|measured",
+        problems.len(),
+        net.norm(),
+        net.learned_norm()
+    );
+}
+
 fn main() -> ExitCode {
     let sha = env!("LABEED_HEAD");
     let tries: usize = std::env::var("TRIES").ok().and_then(|value| value.parse().ok()).unwrap_or(200);
@@ -582,8 +613,11 @@ fn main() -> ExitCode {
     let space = VARS * 2 * REPEATS;
     let chain: usize = std::env::var("CHAIN").ok().and_then(|value| value.parse().ok()).unwrap_or(3);
     let depth: usize = std::env::var("DEPTH").ok().and_then(|value| value.parse().ok()).unwrap_or(STEPS);
-    let norm_max: f64 = std::env::var("NORMMAX").ok().and_then(|value| value.parse().ok()).unwrap_or(4.0);
     let nodes: usize = std::env::var("NODES").ok().and_then(|value| value.parse().ok()).unwrap_or(200);
+    // **The ceiling the run is held under**, and whether the sweep is printed: a run with `CAP=0` is the unbounded run
+    // and says so on every line it prints about the prior.
+    let cap: f64 = std::env::var("CAP").ok().and_then(|value| value.parse().ok()).unwrap_or(NORM_CEILING);
+    let sweep = std::env::var("SWEEP").map(|value| value == "1").unwrap_or(false);
     let (train, held) = if hard { hard_set(count, chain) } else { set(count) };
 
     println!(
@@ -591,6 +625,7 @@ fn main() -> ExitCode {
     );
     println!("SET|set {set_name}|{} problems to work through|{} held out|hard {hard}|chain {chain}|depth {depth}|sha {sha}|set", train.len(), held.len());
     println!("BUDGET|set {set_name}|tries {tries}|rate {rate}|seed {seed}|beam {BEAM}|sha {sha}|set");
+    println!("CAP|set {set_name}|ceiling {cap:.6}|off {}|sha {sha}|set", cap <= 0.0);
     // **What is expected, written before the run.** The steps are expected to start high and fall as the weights move, and
     // the work is expected to fall with them; if the curve comes out flat, that is the result and it is printed as it is.
     // **What the search knows and the model does not**: the beam is ordered by the distance to the output, so the planner
@@ -614,6 +649,9 @@ fn main() -> ExitCode {
         }
     };
     let mut fresh = Net::new(seed);
+    // **The prior before the set learns anything**, on the same states the set will start from, so the line after the set
+    // is the same measurement on the same states.
+    print_prior(&net, &train, "start", set_name, cap, sha);
     let mut first_steps = 0usize;
     let mut last_steps = 0usize;
     // **The model is paid for once.** Every problem carries its own `J-PROBLEM`, with the whole model on it, and the set
@@ -642,6 +680,9 @@ fn main() -> ExitCode {
     let (mut in_one, mut in_three, mut in_eight, mut path_moves) = (0usize, 0usize, 0usize, 0usize);
     // **Whether the lesson is applied at all**: the updates that fired, and the model's size either side of them.
     let (mut updates, mut norm_start, mut norm_end) = (0usize, 0.0f64, 0.0f64);
+    // **Whether the ceiling ever bound, and how hard**: a run whose ceiling never binds is the unbounded run whatever the
+    // flag said, and the count is the number that says so.
+    let (mut bound_hits, mut smallest_scale, mut largest_scale) = (0usize, 1.0f64, 1.0f64);
     let mut prices: Vec<f64> = Vec::new();
     let mut selections: Vec<f64> = Vec::new();
     let mut sizes: Vec<f64> = Vec::new();
@@ -839,10 +880,22 @@ fn main() -> ExitCode {
                     "OUTCOME|set {set_name}|{}|run J {run_j:.4}|fresh run J {fresh_j:.4}|won {won}|credited {raised} moves|distinct {distinct} of {raised}|largest share {largest_share:.4}|prior share mean {prior_mean:.4}|prior share max {prior_max:.4}|moves above 1% {above_mean:.1} of {space}|sha {sha}|measured",
                     problem.name
                 );
-                // **The bound**: a model that grows without one flattens its own prior, and a prior with one move in it
-                // has nothing left to choose between.
-                if net.clamp_norm(norm_max) {
+                // **The bound on the part the lesson moves**: a model that grows without one flattens its own prior, and a
+                // prior with one move in it has nothing left to choose between. The bound is on the numbers `learn`
+                // moves and not on the whole vector, because scaling the first layer too takes the hidden layer down with
+                // nothing to raise it back.
+                let before_bound = net.norm();
+                let scale = net.bound(cap);
+                if scale < 1.0 {
+                    bound_hits += 1;
                     bounded += 1;
+                    smallest_scale = smallest_scale.min(scale);
+                    largest_scale = largest_scale.max(scale);
+                    println!(
+                        "BOUND|set {set_name}|{}|ceiling {cap:.6}|norm before bound {before_bound:.6}|scale {scale:.6}|norm after bound {:.6}|sha {sha}|measured",
+                        problem.name,
+                        net.norm()
+                    );
                 }
                 let after_norm = net.norm();
                 updates += raised;
@@ -934,7 +987,7 @@ fn main() -> ExitCode {
             }
         }
         println!(
-            "POLICY|set {set_name}|moves in the space {}|moves ever credited {}|largest probability at the end {largest:.4}|moves above one percent per state {:.2}|states sampled {states}|norm bound {norm_max}|times bounded {bounded}|sha {sha}|measured",
+            "POLICY|set {set_name}|moves in the space {}|moves ever credited {}|largest probability at the end {largest:.4}|moves above one percent per state {:.2}|states sampled {states}|ceiling {cap:.6}|times bounded {bounded}|sha {sha}|measured",
             VARS * 2 * REPEATS,
             distinct.len(),
             if states > 0 { alive as f64 / states as f64 } else { 0.0 }
@@ -1003,6 +1056,23 @@ fn main() -> ExitCode {
         "UPDATE-END|set {set_name}|taught {taught}|model solved {model_solved}|updates applied {updates}|norm start {norm_start:.6}|norm end {norm_end:.6}|changed {}|sha {sha}|measured",
         updates > 0 && (norm_end - norm_start).abs() > 1e-9
     );
+    // **Whether the ceiling did anything**, printed even when it did nothing: a run under a ceiling that never bound is a
+    // run that says so, and the two arms of a comparison are told apart by this line and not by their names.
+    println!(
+        "BOUND-END|set {set_name}|ceiling {cap:.6}|bound {bound_hits}|of {taught} problems taught|smallest scale {smallest_scale:.6}|largest scale {largest_scale:.6}|sha {sha}|measured"
+    );
+    // **The prior the set left**, and - when asked - the same prior at other norms, which is the curve that says whether
+    // the size of the weights is what closed the choice.
+    print_prior(&net, &train, "end", set_name, cap, sha);
+    if sweep {
+        let learned = net.learned_norm();
+        if learned > 0.0 {
+            for target in [0.5f64, 1.0, 1.35, 1.5, 2.0, 2.5, 3.0, 4.0, 5.0, 6.0, 8.0] {
+                let same = net.scaled(target / learned);
+                print_prior(&same, &train, &format!("scaled to {target:.2}"), set_name, cap, sha);
+            }
+        }
+    }
     println!(
         "SIZE-END|set {set_name}|max params {max_params}|min params {min_params}|final {}|V {start_bytes} bytes -> {} bytes|units {}|sha {sha}|measured",
         net.params(),
