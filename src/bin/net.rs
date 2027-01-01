@@ -691,6 +691,34 @@ fn gap_here(net: &Net, state: &[i64; VARS], output: &[i64; VARS], step: usize, a
     taken - best
 }
 
+/// **What the set asks the model to separate, in pairs.** Every state the set walks through offers twenty-four moves, so
+/// the model is asked for twenty-four scores there and the chain it has to prefer is one of them. This counts the states,
+/// the pairs that follow from them, the pairs the winning chain actually needs, how many different moves those pairs are,
+/// and how many different first eights the walked states get: a table of eleven rows can give at most eleven different
+/// answers, and the last number is how many it gives.
+fn pairs(net: &Net, train: &[Problem], depth: usize) -> (usize, usize, usize, usize, usize) {
+    let mut states = 0usize;
+    let mut moves: Vec<usize> = Vec::new();
+    let mut tops: Vec<Vec<usize>> = Vec::new();
+    for problem in train {
+        let Some(chain) = floor_chain(&problem.input, &problem.output, depth) else {
+            continue;
+        };
+        let mut state = problem.input;
+        for (step, action) in chain.iter().enumerate() {
+            states += 1;
+            let id = move_id(action);
+            if !moves.contains(&id) {
+                moves.push(id);
+            }
+            tops.push(net.ranked(&state, &problem.output, step).iter().take(BEAM).map(move_id).collect());
+            state = run(&[*action], &state);
+        }
+    }
+    let asked = states * VARS * 2 * REPEATS;
+    (states, asked, states, moves.len(), distinct_tops(&tops).0)
+}
+
 /// **Which way the eleven rows point.** The score of a move is its row evaluated at the hidden vector, so the ordering of
 /// the twenty-four moves is decided by eleven linear functions and can only differ between states if those rows point in
 /// different directions. This returns, over every pair of rows, the smallest and largest cosine between them and the mean,
@@ -1870,6 +1898,16 @@ fn main() -> ExitCode {
                 OUT * (OUT - 1) / 2,
                 if big > 0.0 { small / big } else { 0.0 }
             );
+            // **What the set asks for, and what the untrained model makes of it**: the states, the pairs, the pairs the
+            // winning chain needs, the moves they are made of, and how many different first eights the states get.
+            {
+                let (states, asked, winning, moves, eights) = pairs(&net, &train, depth);
+                let bare = Net::new(seed);
+                let (_, _, _, _, eights_bare) = pairs(&bare, &train, depth);
+                println!(
+                    "GAP-PAIRS|set {set_name}|states {states}|pairs asked {asked}|winning pairs {winning}|distinct moves on the winning chains {moves}|distinct first eights {eights} of {states} trained|{eights_bare} untrained|rows in the table {OUT}|sha {sha}|measured"
+                );
+            }
             let bare = Net::new(seed);
             let (lo, hi, mean_cos, close, big, small, rank, spread) = angles(&bare);
             println!(
