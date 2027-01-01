@@ -92,6 +92,12 @@ tree that is here now; it is kept because the record keeps what it printed.
     hard set: GAP-END|298 problems with a floor|197 have a gap|mean gap 1.4329|largest gap 4
               CURVE-PRICE 5.4200 -> 5.1800 lower true  | LEARN|the drop is learning true
 
+The block is a run in a directory where `memory.bin` is not there yet. `net` writes the weights it saved
+to `memory.bin` - or to the path `WEIGHTS` names - and reads that file back at the start of the next run,
+so a clean directory prints `WEIGHTS|...|fresh|nothing to load at "memory.bin"` and the run after it
+prints `WEIGHTS|...|loaded|53 bytes|328 bits`. The second run does not print the numbers the first one
+printed, so a figure is a figure with the directory it was measured in.
+
 ## The one rule a merge keeps
 
 **Nothing merges before `build, suite, clippy` and `the identity the commits carry` are `success` on the same sha that
