@@ -1260,6 +1260,9 @@ fn main() -> ExitCode {
     if std::env::var("MODE").is_ok_and(|mode| mode == "tree") {
         return tree(sha);
     }
+    if std::env::var("MODE").is_ok_and(|mode| mode == "line") {
+        return line(sha);
+    }
     let tries: usize = std::env::var("TRIES").ok().and_then(|value| value.parse().ok()).unwrap_or(200);
     let rate: f64 = std::env::var("RATE").ok().and_then(|value| value.parse().ok()).unwrap_or(1.0);
     let seed: u64 = std::env::var("SEED").ok().and_then(|value| value.parse().ok()).unwrap_or(0x5eed);
@@ -3888,6 +3891,236 @@ fn pyramid_run(sha: &str) -> ExitCode {
 /// never seen: the price is read on the held-out rows with the picture's own context, the picture is painted from the
 /// trained rows down, and the two numbers together are what says whether the model copies or memorises - close is a
 /// copy, a held-out number far above the trained one is a model that only knows the rows it was shown.
+/// **The line task: a byte string read on one axis.** `MODE=line` runs this. The file is read as cells, a cell is one
+/// byte's top six bits - the six bits a pixel carries - and the model is taught on the first two thirds and measured on the
+/// last third, which it never sees. Nothing here is special-cased for two axes: the window is `[LINE]`, a place is one
+/// number, and the filter is `PATCH^1 * (PIXEL + 1)` = twenty-one numbers.
+fn line(sha: &str) -> ExitCode {
+    let path = std::path::PathBuf::from(std::env::var("TEXT").unwrap_or_else(|_| String::from("corpus.txt")));
+    let Some(bytes) = std::fs::read(&path).ok() else {
+        println!("LINE|nothing to read|{}|sha {sha}|measured", path.display());
+        return ExitCode::FAILURE;
+    };
+    let side: usize = std::env::var("LINE").ok().and_then(|value| value.parse().ok()).unwrap_or(SIDE);
+    let units: usize = std::env::var("UNITS").ok().and_then(|value| value.parse().ok()).unwrap_or(8);
+    let epochs: usize = std::env::var("EPOCHS").ok().and_then(|value| value.parse().ok()).unwrap_or(6);
+    let rate: f64 = std::env::var("RATE").ok().and_then(|value| value.parse().ok()).unwrap_or(0.05);
+    let seed: u64 = std::env::var("SEED").ok().and_then(|value| value.parse().ok()).unwrap_or(0x5eed);
+    if bytes.len() < side * 2 + PATCH {
+        println!("LINE|the file is too short for a window and a held-out part|{} bytes|sha {sha}|measured", bytes.len());
+        return ExitCode::FAILURE;
+    }
+    // **A cell is a byte's top six bits**, which is the six bits a pixel has. The bottom two bits are not modelled, and
+    // the price is per cell and not per byte for exactly that reason.
+    let cells: Vec<u8> = bytes.iter().map(|byte| byte >> 2).collect();
+    let bits_of = |at: usize| -> [u8; PIXEL] {
+        let mut out = [0u8; PIXEL];
+        for (bit, value) in out.iter_mut().enumerate() {
+            *value = u8::from((cells[at] >> (PIXEL - 1 - bit)) & 1 == 1);
+        }
+        out
+    };
+    let split = cells.len() * 2 / 3;
+    let window_of = |row: usize| -> Window {
+        let mut window = Window::of(&[side]);
+        for down in 0..side {
+            for channel in 0..CHANNELS {
+                for level in 0..LEVELS {
+                    let bit = channel * LEVELS + level;
+                    if (cells[row - side + down] >> (PIXEL - 1 - bit)) & 1 == 1 {
+                        window.set(window.cell(&[down], channel, level));
+                    }
+                }
+            }
+        }
+        window
+    };
+    let in_window = WindowNet::places(&[side], 1);
+    let build = |rows: std::ops::Range<usize>, pairs: &mut Vec<(Window, Vec<[u8; PIXEL]>)>, where_: &mut Vec<Place>| {
+        for row in rows {
+            let mut targets = Vec::with_capacity(in_window);
+            for place in 0..in_window {
+                let coord = WindowNet::at(&[side], 1, place);
+                // **The cell past the patch and not one inside it**: the place reads `PATCH` cells from its own corner, so
+                // the cell it answers is the one after them.
+                let answer = row - side + coord[0] + PATCH;
+                if answer < cells.len() {
+                    targets.push(bits_of(answer));
+                } else {
+                    targets.push([0u8; PIXEL]);
+                }
+            }
+            pairs.push((window_of(row), targets));
+            where_.push(Place { shape: [cells.len(), 1, 1], axes: 1, here: [row, 0, 0] });
+        }
+    };
+    let mut taught: Vec<(Window, Vec<[u8; PIXEL]>)> = Vec::new();
+    let mut taught_at: Vec<Place> = Vec::new();
+    build(side..split, &mut taught, &mut taught_at);
+    let mut held: Vec<(Window, Vec<[u8; PIXEL]>)> = Vec::new();
+    let mut held_at: Vec<Place> = Vec::new();
+    build(split..cells.len(), &mut held, &mut held_at);
+    if taught.is_empty() || held.is_empty() {
+        println!("LINE|nothing to teach or nothing to hold out|taught {}|held {}|sha {sha}|measured", taught.len(), held.len());
+        return ExitCode::FAILURE;
+    }
+    // **The blind arm**: the rates of the taught cells, priced on the held ones. Never the held cells' own rates, which no
+    // model can know and which would make the opponent unbeatable.
+    let rates = |rows: std::ops::Range<usize>| -> ([f64; PIXEL], usize) {
+        let mut ones = [0usize; PIXEL];
+        for at in rows.clone() {
+            for (bit, value) in bits_of(at).iter().enumerate() {
+                ones[bit] += *value as usize;
+            }
+        }
+        let count = rows.len().max(1) as f64;
+        let mut out = [0.0f64; PIXEL];
+        for (bit, one) in ones.iter().enumerate() {
+            out[bit] = *one as f64 / count;
+        }
+        (out, rows.len())
+    };
+    let (taught_rates, taught_cells) = rates(side..split);
+    let (held_rates, held_cells) = rates(split..cells.len());
+    let cost = |rate: f64, want: u8| -> f64 {
+        let p = rate.clamp(1e-6, 1.0 - 1e-6);
+        if want == 1 { -p.log2() } else { -(1.0 - p).log2() }
+    };
+    let price_with = |rates: &[f64; PIXEL], rows: std::ops::Range<usize>| -> (f64, f64) {
+        let (mut price, mut hit, mut total, mut count) = (0.0, 0usize, 0usize, 0usize);
+        for at in rows {
+            for (bit, want) in bits_of(at).iter().enumerate() {
+                price += cost(rates[bit], *want);
+                if u8::from(rates[bit] > 0.5) == *want {
+                    hit += 1;
+                }
+                total += 1;
+            }
+            count += 1;
+        }
+        (price / count.max(1) as f64, hit as f64 / total.max(1) as f64)
+    };
+    let (blind, blind_right) = price_with(&taught_rates, split..cells.len());
+    let (oracle, _) = price_with(&held_rates, split..cells.len());
+    // **A first-order Markov over the same cells**, which is the baseline a text task has to be compared against: the
+    // counts of what follows what on the taught part, priced on the held part, smoothed so a pair never seen is expensive
+    // and not free.
+    let symbols = 1usize << PIXEL;
+    let mut bigram = vec![vec![0usize; symbols]; symbols];
+    for at in (side + 1)..split {
+        bigram[cells[at - 1] as usize][cells[at] as usize] += 1;
+    }
+    let (mut gram_price, mut gram_count) = (0.0, 0usize);
+    for at in split..cells.len() {
+        let row = &bigram[cells[at - 1] as usize];
+        let total: usize = row.iter().sum();
+        let p = (row[cells[at] as usize] + 1) as f64 / (total + symbols) as f64;
+        gram_price += -p.log2();
+        gram_count += 1;
+    }
+    let gram = gram_price / gram_count.max(1) as f64;
+    let mut net = Painter::new(units, seed, 1);
+    let mut order: Vec<usize> = (0..taught.len()).collect();
+    let mut work = 0usize;
+    let started = std::time::Instant::now();
+    for epoch in 0..epochs {
+        shuffle(&mut order, seed ^ ((epoch as u64) << 32));
+        for &at in &order {
+            let (window, targets) = &taught[at];
+            net.learn_map(window, targets, &taught_at[at], rate);
+            work += 1;
+        }
+    }
+    let mut carried = net.clone();
+    carried.quantise();
+    let read = |net: &Painter, set: &[(Window, Vec<[u8; PIXEL]>)], where_: &[Place]| -> (f64, f64) {
+        let (mut price, mut hit, mut total) = (0.0, 0usize, 0usize);
+        for (at, (window, targets)) in set.iter().enumerate() {
+            let here = &where_[at];
+            let map = net.maps(window, here);
+            let scores = net.scores_at(&map[map.len() - 1], here);
+            let p = Painter::chances(&scores);
+            let target = &targets[targets.len() - 1];
+            for (bit, want) in target.iter().enumerate() {
+                let share = if *want == 1 { p[bit] } else { 1.0 - p[bit] };
+                price += price_of(share);
+                if u8::from(scores[bit] > 0.0) == *want {
+                    hit += 1;
+                }
+                total += 1;
+            }
+        }
+        (price / set.len().max(1) as f64, hit as f64 / total.max(1) as f64)
+    };
+    let (taught_price, taught_right) = read(&carried, &taught, &taught_at);
+    let (held_price, held_right) = read(&carried, &held, &held_at);
+    // **The mix**: one weight between the model and the taught rates, tuned on the first half of the held cells and read
+    // once on the second half.
+    let mixed = |net: &Painter, set: &[(Window, Vec<[u8; PIXEL]>)], where_: &[Place], weight: f64| -> (f64, f64) {
+        let (mut price, mut hit, mut total) = (0.0, 0usize, 0usize);
+        for (at, (window, targets)) in set.iter().enumerate() {
+            let here = &where_[at];
+            let map = net.maps(window, here);
+            let scores = net.scores_at(&map[map.len() - 1], here);
+            let p = Painter::chances(&scores);
+            let target = &targets[targets.len() - 1];
+            for (bit, want) in target.iter().enumerate() {
+                let said = (1.0 - weight) * taught_rates[bit] + weight * p[bit];
+                let share = if *want == 1 { said } else { 1.0 - said };
+                price += price_of(share);
+                if u8::from(said > 0.5) == *want {
+                    hit += 1;
+                }
+                total += 1;
+            }
+        }
+        (price / set.len().max(1) as f64, hit as f64 / total.max(1) as f64)
+    };
+    let half = held.len() / 2;
+    let (tune, tune_at) = (&held[..half], &held_at[..half]);
+    let (test, test_at) = (&held[half..], &held_at[half..]);
+    let test_start = split + (cells.len() - split) / 2;
+    let weights = [0.0, 0.2, 0.4, 0.6, 0.8, 1.0];
+    let mut best = (f64::INFINITY, 0.0f64, 0.0f64);
+    for weight in weights {
+        let (price, right) = mixed(&carried, tune, tune_at, weight);
+        println!("LINE-TUNE|set {}|weight {weight:.1}|price {price:.4} bits a cell|bits right {right:.4}|sha {sha}|measured", path.display());
+        if price < best.0 {
+            best = (price, weight, right);
+        }
+    }
+    let (blind_test, _) = price_with(&taught_rates, test_start..cells.len());
+    let (test_price, test_right) = mixed(&carried, test, test_at, best.1);
+    let taken = started.elapsed().as_secs_f64();
+    let bytes_of_model = carried.bytes();
+    println!(
+        "LINE-SET|set {}|cells {}|a window is {side} cells on one axis|taught cells {side}..{split} ({} windows)|held cells {split}..{} ({} windows)|a cell is {PIXEL} bits, a byte's top six|sha {sha}|set",
+        path.display(),
+        cells.len(),
+        taught.len(),
+        cells.len(),
+        held.len()
+    );
+    println!("LINE-BLIND|set {}|the rates of the taught cells ({taught_cells} of them), priced on the held {held_cells}|price {blind:.4} bits a cell|bits right {blind_right:.4}|sha {sha}|measured", path.display());
+    println!("LINE-ORACLE|set {}|the held cells' own rates, which no model can know|price {oracle:.4} bits a cell|sha {sha}|measured", path.display());
+    println!("LINE-BIGRAM|set {}|a first-order Markov over the same cells, counted on the taught and priced on the held|price {gram:.4} bits a cell|sha {sha}|measured", path.display());
+    println!(
+        "LINE|set {}|units {units}|taught price {taught_price:.4} bits a cell (in-sample, not a result)|taught bits right {taught_right:.4} (in-sample)|held price {held_price:.4} bits a cell|held bits right {held_right:.4}|blind {blind:.4}|bigram {gram:.4}|better than blind on the held {:.4}|better than the bigram {:.4}|V {bytes_of_model} bytes|work {work}|seconds {taken:.1}|sha {sha}|measured",
+        path.display(),
+        blind - held_price,
+        gram - held_price
+    );
+    println!(
+        "LINE-TEST|set {}|the weight the tuning half chose {:.1}|its price on the tuning half {:.4} bits a cell|test cells {test_start}..{}|price {test_price:.4} bits a cell|bits right {test_right:.4}|blind on the test cells {blind_test:.4}|better than the blind arm on the test cells {:.4}|read once, the weight not moved after|sha {sha}|measured",
+        path.display(),
+        best.1,
+        best.0,
+        cells.len(),
+        blind_test - test_price
+    );
+    ExitCode::SUCCESS
+}
+
 fn tree(sha: &str) -> ExitCode {
     let path = std::path::PathBuf::from(std::env::var("TREE").unwrap_or_else(|_| String::from("tree/oak.ppm")));
     let Some(image) = pnm(&path) else {

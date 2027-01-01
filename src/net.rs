@@ -1736,17 +1736,22 @@ impl Painter {
     /// picture. Two numbers a point and not a learned code: the place is a coordinate the decoder already holds, so it is
     /// carried by the order and not by a table, and what the weights do with it is the model's business.
     fn place(window: &Window, coord: &[usize], at: &Place) -> Vec<f64> {
-        let mut out = Vec::with_capacity(pfilter(window.shape.len()));
-        for down in 0..PATCH {
-            for across in 0..PATCH {
-                let (row, col) = (coord[0] + down, coord[1] + across);
-                let point = (row * window.side() + col) * PIXEL;
-                for channel in 0..PIXEL {
-                    out.push(window.at(point + channel));
-                }
-                out.push(at.pos(0, row));
-                out.push(at.pos(1, col));
+        let axes = window.shape.len();
+        let mut out = Vec::with_capacity(pfilter(axes));
+        let mut cell = [0usize; 3];
+        for _ in 0..PATCH.pow(axes as u32) {
+            let mut point = [0usize; 3];
+            for (axis, value) in point.iter_mut().enumerate().take(axes) {
+                *value = coord[axis] + cell[axis];
             }
+            let start = window.cell(&point[..axes], 0, 0);
+            for channel in 0..PIXEL {
+                out.push(window.at(start + channel));
+            }
+            for (axis, value) in point.iter().enumerate().take(axes) {
+                out.push(at.pos(axis, *value));
+            }
+            WindowNet::next_cell(&mut cell, axes);
         }
         out
     }
