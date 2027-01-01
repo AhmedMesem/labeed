@@ -197,6 +197,52 @@ jobs:
             exit 1
           fi
 
+      # **Every mode, run once.** The suite was green while `MODE=tree` and a beam of no bits both fell over, because
+      # nothing ran the binary's own paths. The fixtures are built here and not committed, so the repository carries no
+      # image and no corpus, and a mode that exits non-zero fails this step.
+      - name: every mode, run once on a fixture it can read
+        run: |
+          set -euo pipefail
+          cargo build --release --locked --bin net
+          d=$(mktemp -d)
+          python3 - "$d" <<'PY'
+          import os, sys
+          d = sys.argv[1]
+          def write(path, side, channels):
+              head = ('P6\n%d %d\n255\n' % (side, side)) if channels == 3 else ('P5\n%d %d\n255\n' % (side, side))
+              body = bytearray()
+              for row in range(side):
+                  for col in range(side):
+                      if channels == 3:
+                          body += bytes(((row * 3) % 256, (col * 5) % 256, (row + col) % 256))
+                      else:
+                          body.append(1 if (row + col) % 4 else 2)
+              open(path, 'wb').write(head.encode() + bytes(body))
+          open(os.path.join(d, 't.txt'), 'wb').write(bytes(97 + (i * 7) % 26 for i in range(8000)))
+          write(os.path.join(d, 'oak.ppm'), 200, 3)
+          for part in ('rgb', 'masks', 'annotations'):
+              os.makedirs(os.path.join(d, 'pet', part), exist_ok=True)
+          for name in ('cat1', 'cat2', 'dog1', 'dog2'):
+              write(os.path.join(d, 'pet', 'rgb', name + '.ppm'), 200, 3)
+              write(os.path.join(d, 'pet', 'masks', name + '.pgm'), 200, 1)
+          rows = [('cat1', 1, 1), ('cat2', 2, 1), ('dog1', 3, 2), ('dog2', 4, 2)]
+          with open(os.path.join(d, 'pet', 'annotations', 'list.txt'), 'w') as out:
+              for name, number, species in rows:
+                  out.write('%s %d %d\n' % (name, number, species))
+          open(os.path.join(d, 'pet', 'annotations', 'trainval.txt'), 'w').write('cat1\ndog1\n')
+          open(os.path.join(d, 'pet', 'annotations', 'test.txt'), 'w').write('cat2\ndog2\n')
+          PY
+          run() {
+            echo "::group::$1"
+            shift
+            "$@" || { echo "::error::a mode exited non-zero"; exit 1; }
+            echo "::endgroup::"
+          }
+          run "MODE=line" env TEXT=$d/t.txt LINE=15 MODE=line ./target/release/net
+          run "MODE=line BITSEARCH=4 BEAM_BITS=0" env TEXT=$d/t.txt LINE=15 MODE=line BITSEARCH=4 BEAM_BITS=0 ./target/release/net
+          run "MODE=tree" env TREE=$d/oak.ppm PAINT=$d/made.ppm EPOCHS=1 MODE=tree ./target/release/net
+          run "MODE=cats" env PET=$d/pet IMAGES=1 WINDOWS=2 EPOCHS=1 MODE=cats ./target/release/net
+
       - name: clippy, every warning an error
         run: cargo clippy --all-targets --locked -- -D warnings
 
