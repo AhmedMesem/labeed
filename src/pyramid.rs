@@ -85,17 +85,21 @@ pub struct Config {
     pub shrink: usize,
     pub levels: usize,
     pub pool: Pool,
+    /// Whether the level-zero embedding is added to the decoder's output. It makes the copy one hop long,
+    /// and it also hands the decoder the whole window, so a reconstruction measured with it on is not a
+    /// measurement of what the latents carry.
+    pub skip: bool,
 }
 
 impl Config {
     /// A shape, refused where it cannot be built: a head must divide the width, and a shrink of zero has no
     /// level above it. A shrink of one is the flat model: one level, the same number of positions.
-    pub fn new(d: usize, heads: usize, ff: usize, ctx: usize, shrink: usize, levels: usize, pool: Pool) -> Config {
+    pub fn new(d: usize, heads: usize, ff: usize, ctx: usize, shrink: usize, levels: usize, pool: Pool, skip: bool) -> Config {
         assert!(d > 0 && heads > 0 && ff > 0 && ctx > 1, "a shape with a zero is not a shape");
         assert!(d.is_multiple_of(heads), "d {d} is not divisible by {heads} heads");
         assert!(shrink > 0, "a shrink of zero is not a pyramid");
         assert!(levels > 0, "a pyramid of no levels is the flat model");
-        Config { vocab: VOCAB, d, heads, ff, ctx, shrink, levels, pool }
+        Config { vocab: VOCAB, d, heads, ff, ctx, shrink, levels, pool, skip }
     }
 
     /// The width one head reads: `d/heads`.
@@ -150,13 +154,13 @@ impl Config {
         for l in 0..sizes.len() - 1 {
             weights += sizes[l] * self.d + self.block_weights();
         }
-        weights + 2 * self.d
+        weights + 2 * self.d + self.vocab * self.d
     }
 
     /// The tensors the shape carries: the two tables, a query table and a block a step in each direction,
     /// and the last norm's two.
     pub fn tensors(&self) -> usize {
-        4 + 2 * self.steps() * BLOCK_TENSORS + self.query_tables() + self.steps()
+        4 + 2 * self.steps() * BLOCK_TENSORS + self.query_tables() + self.steps() + 1
     }
 
     /// The store in bytes: every weight, and eight bytes of scale for every tensor.
@@ -277,6 +281,10 @@ pub struct Pyramid {
     pub r: Vec<Vec<f64>>,
     /// `dec[l]` for `l = 0..steps`.
     pub dec: Vec<Block>,
+    /// The readout's own rows. A reconstruction wants an output projection of its own: a table tied to the
+    /// input has to be a good embedding and a good readout at once, and the copy is the first thing that
+    /// loses.
+    pub out: Vec<f64>,
     pub lnf_g: Vec<f64>,
     pub lnf_b: Vec<f64>,
 }
@@ -305,9 +313,10 @@ impl Pyramid {
             r.push(tensor(sizes[l] * d, seed, &mut id, INIT_STD));
             dec.push(Block::new(&cfg, seed, &mut id));
         }
+        let out = tensor(cfg.vocab * d, seed, &mut id, INIT_STD);
         let lnf_g = ones(d, seed, &mut id);
         let lnf_b = tensor(d, seed, &mut id, 0.0);
-        Pyramid { cfg, tok, pos0, q, enc, r, dec, lnf_g, lnf_b }
+        Pyramid { cfg, tok, pos0, q, enc, r, dec, out, lnf_g, lnf_b }
     }
 
     /// The store in bytes.
@@ -339,6 +348,7 @@ impl Pyramid {
             out.push(queries);
             out.extend(block.tensors());
         }
+        out.push(&self.out);
         out.push(&self.lnf_g);
         out.push(&self.lnf_b);
         out
@@ -363,6 +373,7 @@ impl Pyramid {
             out.push(queries);
             out.extend(block.tensors_mut());
         }
+        out.push(&mut self.out);
         out.push(&mut self.lnf_g);
         out.push(&mut self.lnf_b);
         out
@@ -375,9 +386,9 @@ impl Pyramid {
         let mut out = String::new();
         out.push_str("labeed-pyramid 1\n");
         out.push_str(&format!(
-            "d {}\nheads {}\nff {}\nctx {}\nshrink {}\nlevels {}\npool {}\nvocab {}\nstep {}\n",
+            "d {}\nheads {}\nff {}\nctx {}\nshrink {}\nlevels {}\npool {}\nskip {}\nvocab {}\nstep {}\n",
             cfg.d, cfg.heads, cfg.ff, cfg.ctx, cfg.shrink, cfg.levels,
-            match cfg.pool { Pool::Mean => "mean", Pool::Attention => "attention" }, cfg.vocab, step
+            match cfg.pool { Pool::Mean => "mean", Pool::Attention => "attention" }, if cfg.skip { "yes" } else { "no" }, cfg.vocab, step
         ));
         let names = tensor_names(&cfg);
         for (name, tensor) in names.iter().zip(self.tensors().iter()) {
@@ -410,6 +421,7 @@ impl Pyramid {
         }
         let mut header = [0usize; 8];
         let mut pool = Pool::Mean;
+        let mut skip = true;
         let mut names: Vec<String> = Vec::new();
         let mut tensors: Vec<Vec<f64>> = Vec::new();
         let mut moments_m: Vec<Vec<f64>> = Vec::new();
@@ -436,6 +448,7 @@ impl Pyramid {
                         _ => Pool::Mean,
                     }
                 }
+                "skip" => skip = fields.next().unwrap_or("yes") == "yes",
                 "vocab" => header[6] = fields.next().unwrap_or("0").parse().unwrap_or(0),
                 "step" => header[7] = fields.next().unwrap_or("0").parse().unwrap_or(0),
                 "tensor" => {
@@ -461,7 +474,7 @@ impl Pyramid {
                 _ => {}
             }
         }
-        let cfg = Config::new(header[0], header[1], header[2], header[3], header[4], header[5], pool);
+        let cfg = Config::new(header[0], header[1], header[2], header[3], header[4], header[5], pool, skip);
         if cfg.vocab != header[6] {
             return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "the vocabulary moved"));
         }
@@ -530,6 +543,7 @@ pub fn tensor_names(cfg: &Config) -> Vec<String> {
             names.push(format!("d{l}.{part}"));
         }
     }
+    names.push("out".to_string());
     names.push("lnf_g".to_string());
     names.push("lnf_b".to_string());
     names
@@ -984,7 +998,7 @@ pub fn forward_with(pyr: &Pyramid, bytes: &[u8], ablate: Ablate) -> Trace {
             x0[t][i] += pyr.pos0[t * d + i];
         }
     }
-    let mut features: Vec<Vec<Vec<f64>>> = vec![x0];
+    let mut features: Vec<Vec<Vec<f64>>> = vec![x0.clone()];
     let mut blocks = Vec::with_capacity(steps);
     for l in 1..=steps {
         let queries = match cfg.pool {
@@ -1011,6 +1025,16 @@ pub fn forward_with(pyr: &Pyramid, bytes: &[u8], ablate: Ablate) -> Trace {
     }
     dec_blocks.reverse();
 
+    // **The skip.** The level-zero embedding goes into the decoder's output before the last norm, so the
+    // copy has a path one hop long: a reconstruction that has to travel through every level to reach a byte
+    // is a reconstruction that starts at the unigram.
+    if cfg.skip {
+        for t in 0..t_len {
+            for i in 0..d {
+                rec[0][t][i] += x0[t][i];
+            }
+        }
+    }
     let mut xf = vec![vec![0.0; d]; t_len];
     let mut hatf = vec![vec![0.0; d]; t_len];
     let mut invf = vec![0.0; t_len];
@@ -1031,7 +1055,7 @@ pub fn forward_with(pyr: &Pyramid, bytes: &[u8], ablate: Ablate) -> Trace {
         for v in 0..cfg.vocab {
             let mut acc = 0.0;
             for i in 0..d {
-                acc += xf[t][i] * pyr.tok[v * d + i];
+                acc += xf[t][i] * pyr.out[v * d + i];
             }
             logits[t][v] = acc;
         }
@@ -1072,6 +1096,7 @@ pub struct Grad {
     pub enc: Vec<BlockGrad>,
     pub r: Vec<Vec<f64>>,
     pub dec: Vec<BlockGrad>,
+    pub out: Vec<f64>,
     pub lnf_g: Vec<f64>,
     pub lnf_b: Vec<f64>,
     /// `-log2 p`, averaged over the bytes the pass read.
@@ -1100,6 +1125,7 @@ impl Grad {
             enc: (0..steps).map(|_| BlockGrad::zeroed(&cfg)).collect(),
             r,
             dec: (0..steps).map(|_| BlockGrad::zeroed(&cfg)).collect(),
+            out: vec![0.0; cfg.vocab * cfg.d],
             lnf_g: vec![0.0; cfg.d],
             lnf_b: vec![0.0; cfg.d],
             loss: 0.0,
@@ -1124,6 +1150,7 @@ impl Grad {
             out.push(queries);
             out.extend(block.tensors());
         }
+        out.push(&self.out);
         out.push(&self.lnf_g);
         out.push(&self.lnf_b);
         out
@@ -1147,6 +1174,7 @@ impl Grad {
             out.push(queries);
             out.extend(block.tensors_mut());
         }
+        out.push(&mut self.out);
         out.push(&mut self.lnf_g);
         out.push(&mut self.lnf_b);
         out
@@ -1202,8 +1230,8 @@ pub fn backward(pyr: &Pyramid, bytes: &[u8]) -> Grad {
                 continue;
             }
             for i in 0..d {
-                dxf[t][i] += g * pyr.tok[v * d + i];
-                grad.tok[v * d + i] += g * trace.xf[t][i];
+                dxf[t][i] += g * pyr.out[v * d + i];
+                grad.out[v * d + i] += g * trace.xf[t][i];
             }
         }
     }
@@ -1245,8 +1273,10 @@ pub fn backward(pyr: &Pyramid, bytes: &[u8]) -> Grad {
     for t in 0..t_len {
         let at = bytes[t] as usize * d;
         for i in 0..d {
-            grad.tok[at + i] += dfeature[t][i];
-            grad.pos0[t * d + i] += dfeature[t][i];
+            // The skip's gradient joins the two tables': the level-zero embedding is read twice.
+            let g = if cfg.skip { dfeature[t][i] + drec[0][t][i] } else { dfeature[t][i] };
+            grad.tok[at + i] += g;
+            grad.pos0[t * d + i] += g;
         }
     }
     grad
@@ -1351,7 +1381,7 @@ pub fn pays_norm(pyr: &Pyramid, _steps: usize) -> f64 {
 /// What the readout pays: the table is tied, so it adds no row, and the choice among the vocabulary is
 /// `log2(256)` bits.
 pub fn pays_readout(pyr: &Pyramid, _steps: usize) -> f64 {
-    (pyr.cfg.vocab.max(1) as f64).log2()
+    8.0 * (pyr.out.len() + SCALE) as f64 + (pyr.cfg.vocab.max(1) as f64).log2()
 }
 
 /// What the embedding earns: the bits the text costs with the token table removed, less the bits it costs.
