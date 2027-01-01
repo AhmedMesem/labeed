@@ -54,12 +54,6 @@ store is a file, a file is counted in bytes, and a byte is 8 bits.
 `H·N + (k/2)·log2(N)` is the other estimate of the same model term, and the run prints it beside `J` as
 `J bic`. It is a different number: on the reference, `J bic` is 3,353,815.9 bits and `J` is 3,719,375.0.
 
-**`L_xz` is a third quantity with its own name, and it is not on the `J` formula.** It is the checkpoint file on disk
-compressed with `xz -9`, times eight: `ckpt/C20.bin` is 54,904 bytes, it compresses to 52,208 bytes, so `L_xz = 417,664`
-bits. **No binary in this tree prints it**, `xz` is not in the tree, and no check guards it: it is a hand-run measurement
-of a file, and it is quoted only where the file itself is the subject. It is never a column beside `J`, because the two
-are on different quantities - `J` prices the store the run counts, and `L_xz` prices a file on disk.
-
 **The reference is one model: the run line above.** Its numbers are `k = 6,780`, `V = 54,240` bytes, `H = 2.7938`,
 `J = 3,719,375.0` bits, and every one of them is printed by the run that line names. The table below is **not** the
 reference: its rows are three arms, each its own model, and the store column is derived from each row's own `J` and `H` at
