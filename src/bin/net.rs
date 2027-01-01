@@ -3907,6 +3907,8 @@ fn cats(sha: &str) -> ExitCode {
     // **How many images of each side to read**, for a run that is a smoke test and not the measurement: `IMAGES=0` is
     // every one of them, and a capped run says the cap on its set line.
     let limit: usize = std::env::var("IMAGES").ok().and_then(|value| value.parse().ok()).unwrap_or(0);
+    // **How deep the stack is.** The window's side is free after the sharing; the depth is what the model pays for.
+    let depth: usize = std::env::var("DEPTH").ok().and_then(|value| value.parse().ok()).unwrap_or(1);
     let widths: Vec<usize> = std::env::var("UNITS")
         .unwrap_or_else(|_| String::from("2,8,32"))
         .split(',')
@@ -4041,7 +4043,7 @@ fn cats(sha: &str) -> ExitCode {
     let mut best: Option<(usize, f64, f64, bool)> = None;
     let mut best_price = 0.0f64;
     for width in &widths {
-        let mut net = WindowNet::new(*width, seed);
+        let mut net = WindowNet::new(*width, depth, seed);
         let mut order: Vec<usize> = (0..train.len()).collect();
         let mut work = 0usize;
         for epoch in 0..epochs {
@@ -4075,7 +4077,8 @@ fn cats(sha: &str) -> ExitCode {
         let j_bal = bal.price * balanced.len() as f64 + weights + selection;
         let blind_j_bal = balanced.len() as f64;
         println!(
-            "CATS|set oxford-iiit-pet cats|units {width}|natural accuracy {:.4}|natural blind {:.4}|natural price {:.4} bits a window|natural blind price {blind:.4}|natural J {j_nat:.4}|natural blind J {blind_j_nat:.4}|better natural {}|balanced accuracy {:.4}|balanced blind 0.5000|balanced price {:.4}|balanced J {j_bal:.4}|balanced blind J {blind_j_bal:.0}|better balanced {}|cat recall {:.4}|cat precision {:.4}|mask IoU {:.4}|all-pixels IoU {:.4}|middle-square IoU {:.4}|blind IoU 0.0000|beats all pixels by {:.4}|V {bytes} bytes|8V {weights:.0}|raw natural accuracy {:.4}|raw natural price {:.4}|the bytes are paid at {pays_at:.0} windows|numbers moved by the byte {quantised}|norm {:.4}|work {work}|sha {sha}|measured",
+            "CATS|set oxford-iiit-pet cats|units {width}|depth {depth}|reach {} pixels|natural accuracy {:.4}|natural blind {:.4}|natural price {:.4} bits a window|natural blind price {blind:.4}|natural J {j_nat:.4}|natural blind J {blind_j_nat:.4}|better natural {}|balanced accuracy {:.4}|balanced blind 0.5000|balanced price {:.4}|balanced J {j_bal:.4}|balanced blind J {blind_j_bal:.0}|better balanced {}|cat recall {:.4}|cat precision {:.4}|mask IoU {:.4}|all-pixels IoU {:.4}|middle-square IoU {:.4}|blind IoU 0.0000|beats all pixels by {:.4}|V {bytes} bytes|8V {weights:.0}|raw natural accuracy {:.4}|raw natural price {:.4}|the bytes are paid at {pays_at:.0} windows|numbers moved by the byte {quantised}|norm {:.4}|work {work}|sha {sha}|measured",
+            WindowNet::reach(depth),
             nat.accuracy,
             1.0 - cat_share,
             nat.price,
@@ -4409,8 +4412,8 @@ mod tests {
     #[test]
     fn the_same_filter_costs_the_same_on_a_wider_window() {
         // **The sharing, as a number**: the model's price is the filter's and not the window's.
-        let small = WindowNet::new(2, 0x5eed);
-        let wide = WindowNet::new(2, 0x5eed);
+        let small = WindowNet::new(2, 1, 0x5eed);
+        let wide = WindowNet::new(2, 1, 0x5eed);
         assert_eq!(small.bytes(), wide.bytes(), "two units are two units whatever they read");
         assert_eq!(small.params(), 2 * FILTER + 2 + 2 * ANSWERS + ANSWERS, "the filter, the biases and the head");
         assert!(WindowNet::places(15) > WindowNet::places(7), "a wider window is more readings of the same filter");
@@ -4442,7 +4445,7 @@ mod tests {
             window.set((side + 1) * PIXEL + bit);
         }
         let answer = 1;
-        let mut net = WindowNet::new(2, 0x5eed);
+        let mut net = WindowNet::new(2, 1, 0x5eed);
         let before = net.share_of(&window)[answer];
         for _ in 0..200 {
             net.learn(&window, answer, 0.5);
