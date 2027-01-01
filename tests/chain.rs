@@ -46,8 +46,9 @@ fn the_eighth_operation_value_is_an_empty_slot_and_not_a_panic() {
 
 #[test]
 fn cost_counts_steps_and_the_variables_they_name() {
-    // `x[0] *= 3` names two variables, the one it multiplies and the one it takes the three from.
-    assert_eq!(cost(times_three()), (2, 4), "two steps, two variables each");
+    // **A constant is not a variable**: `x[0] *= 3` names the variable it multiplies and the number three, and the number
+    // is not counted.
+    assert_eq!(cost(times_three()), (2, 2), "two steps, one variable each");
     let input: [i64; VARS] = [2, 3, 0, 0];
     let mut doubled: State = 0;
     doubled = with_step(doubled, 0, labeed::chain::Step { op: Op::Add, a: 0, b: 0, c: 0 });
@@ -56,6 +57,10 @@ fn cost_counts_steps_and_the_variables_they_name() {
     // The distortion: two steps are not one, and a chain that names two variables does not cost one.
     assert_ne!(cost(times_three()), (1, 1));
     assert_ne!(cost(doubled), (1, 2));
+    // And the step that names two variables costs two, so the count is not one for everything.
+    let mut pair: State = 0;
+    pair = with_step(pair, 0, labeed::chain::Step { op: Op::Add, a: 0, b: 1, c: 1 });
+    assert_eq!(cost(pair), (1, 2), "a step that adds one variable to another names two");
 }
 
 #[test]
@@ -68,4 +73,26 @@ fn a_longer_chain_that_reaches_is_not_better_than_a_shorter_one() {
     long = with_step(long, 2, labeed::chain::Step { op: Op::Add, a: 1, b: 0, c: 0 });
     assert!(reaches(long, &input, &output), "three steps also reach the output");
     assert!(cost(times_three()) < cost(long), "two steps beat three, so the measure is not the number of bits");
+}
+
+#[test]
+fn a_constant_costs_nothing_and_the_step_that_reads_one_names_one_variable() {
+    let mut state: State = 0;
+    let input: [i64; VARS] = [2, 3, 0, 0];
+    // `x[0] *= 3`: one variable, one constant, one step.
+    state = with_step(state, 0, labeed::chain::Step { op: Op::Mul, a: 0, b: 3, c: 3 });
+    assert_eq!(run(state, &input)[0], 6);
+    assert_eq!(cost(state), (1, 1), "multiplying a variable by a constant names one variable");
+    // `x[2] = 0`: setting a variable to a constant is the same shape.
+    let mut set: State = 0;
+    set = with_step(set, 0, labeed::chain::Step { op: Op::Set, a: 2, b: 0, c: 0 });
+    assert_eq!(cost(set), (1, 1));
+    // `x[0] += 1` and `x[0] += x[1]` differ by one variable, and that is the whole difference.
+    let mut inc: State = 0;
+    inc = with_step(inc, 0, labeed::chain::Step { op: Op::Inc, a: 0, b: 1, c: 1 });
+    let mut add: State = 0;
+    add = with_step(add, 0, labeed::chain::Step { op: Op::Add, a: 0, b: 1, c: 1 });
+    assert_eq!(cost(inc), (1, 1));
+    assert_eq!(cost(add), (1, 2));
+    assert_ne!(cost(inc), cost(add), "the two are not the same price");
 }
