@@ -747,8 +747,20 @@ impl Net {
     /// and one byte for every number that is. The shape is in the code and not in the file, because a file that carries
     /// its own shape pays for it on every problem it answers.
     pub fn save(&self, path: &std::path::Path) -> std::io::Result<usize> {
+        self.save_with(path, None)
+    }
+
+    /// **One file written whole or not at all.** The bytes go to `memory.bin.tmp`, are flushed to the disk, and only
+    /// then replace `memory.bin` by a rename - which is one operation to the kernel, so a run that stops in the middle
+    /// leaves the file it started with and never half of the one it was writing. The directory is flushed after the
+    /// rename so the name itself is on the disk and not only the bytes under it. A section written by the same run - the
+    /// scorer's - goes into the same file before the rename, so the two are never one without the other.
+    pub fn save_with(&self, path: &std::path::Path, tail: Option<&[u8]>) -> std::io::Result<usize> {
         use std::io::Write;
-        let mut file = std::fs::File::create(path)?;
+        let mut temporary = path.as_os_str().to_owned();
+        temporary.push(".tmp");
+        let temporary = std::path::PathBuf::from(temporary);
+        let mut file = std::fs::File::create(&temporary)?;
         file.write_all(MAGIC)?;
         file.write_all(&[self.units() as u8])?;
         let mut mask = vec![0u8; self.total().div_ceil(8)];
@@ -765,8 +777,23 @@ impl Net {
             .filter(|(_, dead)| !**dead)
             .map(|(value, _)| as_byte(*value))
             .collect();
-        file.write_all(&packed)?;
-        Ok(self.bytes())
+        if let Some(tail) = tail {
+            file.write_all(&packed)?;
+            file.write_all(tail)?;
+        } else {
+            file.write_all(&packed)?;
+        }
+        // **The bytes are on the disk before the name is**, and the name is on the disk before the run ends.
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&temporary, path)?;
+        if let Some(directory) = path.parent() {
+            let directory = if directory.as_os_str().is_empty() { std::path::Path::new(".") } else { directory };
+            if let Ok(handle) = std::fs::File::open(directory) {
+                handle.sync_all()?;
+            }
+        }
+        Ok(self.bytes() + tail.map_or(0, |bytes| bytes.len()))
     }
 
     /// **Reading the weights back**, or `None` when there is nothing to read: a file that is missing, short, or not a

@@ -3740,18 +3740,11 @@ fn main() -> ExitCode {
     if let Some(model) = scorer.as_ref() {
         println!("SCORER-END|set {set_name}|norm {:.6}|{} bytes|{} bits|sha {sha}|measured", model.norm(), model.section_bytes(), model.bits());
     }
-    match net.save(&path) {
-        Ok(bytes) => {
-            // **One file is the whole memory**: the model's own numbers, and the scorer's section after them.
-            let mut total = bytes;
-            if let Some(model) = scorer.as_ref() {
-                match model.append_to(&path) {
-                    Ok(more) => total += more,
-                    Err(reason) => println!("SCORER|set {set_name}|not saved|{reason}|sha {sha}|measured"),
-                }
-            }
-            println!("WEIGHTS|set {set_name}|saved|{total} bytes|{} bits|{path:?}|sha {sha}|measured", net.bits());
-        }
+    // **One file is the whole memory, and it is written whole or not at all**: the model's own numbers and the scorer's
+    // section go to one temporary file, which replaces the old one only once both are on the disk.
+    let section = scorer.as_ref().map(|model| model.section());
+    match net.save_with(&path, section.as_deref()) {
+        Ok(bytes) => println!("WEIGHTS|set {set_name}|saved|{bytes} bytes|{} bits|{path:?}|sha {sha}|measured", net.bits()),
         Err(reason) => println!("WEIGHTS|set {set_name}|not saved|{reason}|sha {sha}|measured"),
     }
     ExitCode::SUCCESS
