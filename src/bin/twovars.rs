@@ -36,7 +36,7 @@
 //! ## The runs
 //!
 //! `cargo run --release --bin twovars` at its defaults (`N 16`, `STEPS 3000`, `NEWTON 12`, `SEEDS 8`), and the same run at
-//! `N=12`, `N=20` and `N=24`. World `two`, seed 1 at `n = 16`, and the counts over the eight seeds at all four widths:
+//! `N=12`, `N=20`, `N=24` and `N=32`. World `two`, seed 1 at `n = 16`, and the counts over the eight seeds at all five widths:
 //!
 //! ```text
 //! WORLD|two|seed 1|n 16|h 8|window 4|steps 3000|start 6360|floor 5405.35 bits|the entropy of the planted law on the states it visits|measured
@@ -53,11 +53,12 @@
 //! | 16 | 8 | 5 of 8 | -10.89 bits | 5 of 8 | -9.69 bits |
 //! | 20 | 10 | 0 of 8 | +1244.75 bits | 7 of 8 | +1.38 bits |
 //! | 24 | 12 | 0 of 8 | +77.60 bits | 6 of 8 | +2.32 bits |
+//! | 32 | 16 | 7 of 8 | -0.96 bits | 7 of 8 | +1.34 bits |
 //!
-//! **The family's boundary is a power of two and nothing else.** `n = 16` is the only width here whose `h` is a power of
-//! two, and the only one where the index-bit key finds the planted assignment. At 12, 20 and 24 it never does, and the
-//! price is not a refusal: it splits anyway, at boundaries the world does not have, and lands 65.20, 1244.75 and 77.60
-//! bits above the planted arm on the mean. The prefix arm is at the planted assignment on 6 or 7 of 8 at every width and
+//! **The family's boundary is a power of two and nothing else.** The widths here whose `h` is a power of two are 16 and 32,
+//! and they are the two where the index-bit key finds the planted assignment: 5 of 8 and 7 of 8. At 12, 20 and 24 it
+//! finds 0 of 8, and the price is not a refusal: it splits anyway, at boundaries the world does not have, and lands
+//! 65.20, 1244.75 and 77.60 bits above the planted arm on the mean. The prefix arm is at the planted assignment on 6 or 7 of 8 at every width and
 //! within 2.32 bits of it on the mean, so the model learns the world and the miss is the family's. **A refusal is a third
 //! thing and it is a surplus**: on the seeds where the two planted laws agree on every window the trajectory visits the
 //! second class does not pay, the key stays at `C = 1`, and it is cheaper than the planted arm. `BREAKEVEN` prints the N
