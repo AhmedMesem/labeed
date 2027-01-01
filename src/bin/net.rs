@@ -602,6 +602,45 @@ fn reach_of(
 
 /// **How many different first eights a set of states got**, out of how many states. One means the policy is the same
 /// everywhere; one per state means it is reading something.
+/// **One state, named by what the model reads there**: the state itself, the difference to the target it is worked
+/// toward, and the step. Two problems that arrive at the same reading are one state to the model, and a map keyed by
+/// anything else counts them twice.
+fn key_of(state: &[i64; VARS], output: &[i64; VARS], step: usize) -> Vec<i64> {
+    let mut key = state.to_vec();
+    for index in 0..VARS {
+        key.push(output[index] - state[index]);
+    }
+    key.push(step as i64);
+    key
+}
+
+/// **The gap at every state the set walks through**: the score of the move that was taken less the best score among the
+/// moves that were not, read at the state and the step it was taken in. A positive gap is a state the model already
+/// prefers the taken move in; a negative one is a state where it would take something else. The walk is the floor's own
+/// chain for each problem, so the same states are read before and after the set and the two readings are comparable.
+fn margins_map(net: &Net, train: &[Problem], depth: usize) -> Vec<(Vec<i64>, f64)> {
+    let mut out: Vec<(Vec<i64>, f64)> = Vec::new();
+    for problem in train {
+        let Some(chain) = floor_chain(&problem.input, &problem.output, depth) else {
+            continue;
+        };
+        let mut state = problem.input;
+        for (step, action) in chain.iter().enumerate() {
+            let taken = net.score(&state, &problem.output, step, action);
+            let mut best = f64::NEG_INFINITY;
+            for one in net.ranked(&state, &problem.output, step) {
+                if one == *action {
+                    continue;
+                }
+                best = best.max(net.score(&state, &problem.output, step, &one));
+            }
+            out.push((key_of(&state, &problem.output, step), taken - best));
+            state = run(&[*action], &state);
+        }
+    }
+    out
+}
+
 fn distinct_tops(tops: &[Vec<usize>]) -> (usize, usize) {
     let mut seen: Vec<&Vec<usize>> = Vec::new();
     for top in tops {
@@ -1046,6 +1085,11 @@ fn main() -> ExitCode {
     // has been applied. Adding them gives a number that is not a number of problems - it was 305 on a set of 300 - so
     // they are kept apart and printed apart, and neither can pass the set's length.
     let mut model_after = 0usize;
+    // **What every state's gap was before the set, and how many lessons landed on it**, so the states the lesson improved
+    // can be told from the states it broke. The rule is not changed by this: the same set, the same lessons, the same
+    // numbers, and one line that splits them.
+    let gap_start = margins_map(&net, &train, depth);
+    let mut taught_states: Vec<(Vec<i64>, usize)> = Vec::new();
     for (index, problem) in train.iter().enumerate() {
         let mut lap = std::time::Instant::now();
         // **The planner first**: it finds a chain that reaches without asking the model anything, and that chain is what
@@ -1205,6 +1249,11 @@ fn main() -> ExitCode {
                         for (step, action) in chain.iter().enumerate() {
                             let share = if total > 0.0 { weights[step] / total } else { 1.0 / chain.len() as f64 };
                             sum += net.learn(&walk, &problem.output, step, action, rate * share);
+                            let key = key_of(&walk, &problem.output, step);
+                            match taught_states.iter_mut().find(|(other, _)| *other == key) {
+                                Some((_, count)) => *count += 1,
+                                None => taught_states.push((key, 1)),
+                            }
                             credited.push(move_id(action));
                             applied += 1;
                             walk = run(&[*action], &walk);
@@ -1441,6 +1490,63 @@ fn main() -> ExitCode {
         println!(
             "CREDIT-END|set {set_name}|credited {} moves|distinct credited {credited_union} of {space}|largest move share {largest_move_share:.4}|prior share mean {prior_share_mean:.4}|prior share min {prior_share_min:.4}|prior share max {prior_share_max:.4}|moves above 1% {above_mean:.1} of {space}|sha {sha}|measured",
             credited_all.len()
+        );
+    }
+    // **Which states the lesson improved and which it broke, and what tells them apart.** A rule that is right on some
+    // states and catastrophic on others is not a rule that is uniformly wrong, and a mean over the set cannot say which
+    // it is. The split says whether the broken states were already ahead, whether their gap changed sign, and whether
+    // they were taught more often than the ones that improved.
+    {
+        let gap_end = margins_map(&net, &train, depth);
+        let (mut improved, mut collapsed, mut flat) = (0usize, 0usize, 0usize);
+        let (mut ahead_i, mut ahead_c) = (0usize, 0usize);
+        let (mut flipped_i, mut flipped_c) = (0usize, 0usize);
+        let (mut taught_i, mut taught_c) = (0usize, 0usize);
+        let (mut before_i, mut after_i, mut before_c, mut after_c) = (0.0, 0.0, 0.0, 0.0);
+        for (key, start) in gap_start.iter() {
+            let Some((_, end)) = gap_end.iter().find(|(other, _)| other == key) else {
+                continue;
+            };
+            let times = taught_states.iter().find(|(other, _)| other == key).map(|(_, count)| *count).unwrap_or(0);
+            let ahead_before = *start > 0.0;
+            let ahead_after = *end > 0.0;
+            if *end > *start {
+                improved += 1;
+                before_i += *start;
+                after_i += *end;
+                if ahead_before {
+                    ahead_i += 1;
+                }
+                if ahead_before != ahead_after {
+                    flipped_i += 1;
+                }
+                taught_i += times;
+            } else if *end < *start {
+                collapsed += 1;
+                before_c += *start;
+                after_c += *end;
+                if ahead_before {
+                    ahead_c += 1;
+                }
+                if ahead_before != ahead_after {
+                    flipped_c += 1;
+                }
+                taught_c += times;
+            } else {
+                flat += 1;
+            }
+        }
+        let mean = |total: usize, sum: f64| if total == 0 { 0.0 } else { sum / total as f64 };
+        let per = |total: usize, sum: usize| if total == 0 { 0.0 } else { sum as f64 / total as f64 };
+        println!(
+            "GAP-SPLIT|set {set_name}|states {}|improved {improved} before {:.4} after {:.4} ahead before {ahead_i} sign flipped {flipped_i} taught {:.2}|collapsed {collapsed} before {:.4} after {:.4} ahead before {ahead_c} sign flipped {flipped_c} taught {:.2}|unchanged {flat}|sha {sha}|measured",
+            gap_start.len(),
+            mean(improved, before_i),
+            mean(improved, after_i),
+            per(improved, taught_i),
+            mean(collapsed, before_c),
+            mean(collapsed, after_c),
+            per(collapsed, taught_c)
         );
     }
     // **The training loop's own numbers, on their own line**: a counter that crosses from the set into a line about the
