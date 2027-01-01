@@ -50,6 +50,10 @@ under it; the default build is the six-bit cell.
 `stream(seed)` to `draw(seed, address)`. The three seeds are `24301`, `1` and `2`, and a row's three values are in that
 order.
 
+**The corpora are not in this tree**, and `.gitignore` says why: the book and the checkpoints are the owner's files.
+The book is pinned by `sha256` and the repository's own text by the `sha` it was read at, so a reader who has the
+files can reproduce a row and a reader who does not cannot. That is a property of the tree and not a fault of the row.
+
 The numbers reproduce exactly on `6b7862a`, the tree they were measured on: the book's `8`-unit row at `24301` / `1` /
 `2` is `3.2578` / `3.2959` / `3.2655`, mean `3.2731`, range `0.0381`, and the `u16` Markov prints `2.8736` at all three.
 `#566` is what moved them on `main`, not the measurement: at `24301` on `5f31150` the same row reads `3.2977` on the
@@ -84,12 +88,12 @@ runs of the same thing are the same run, but this is not where the model's price
 Both tasks are run before and after any change to the model:
 
 ```
-tree   held out 3.0842 bits a pixel over three seeds at the default rate (3.0782 / 3.1417 / 3.0328, range 0.1089), V 512,
-       against the blind arm's 4.7456
-cats   the pyramid path, mask IoU 0.4627 over three seeds at `RATE=0.02` (0.5418 / 0.4573 / 0.3891, range 0.1527)
-       against the fixed middle square's 0.5960, V 496
-line   level with a first-order Markov, not ahead of it: 224 bytes level with 8 kilobytes, see "The opponent's bytes"
+line   level with a first-order Markov, not ahead of it: 224 bytes against 8 kilobytes, see "The opponent's bytes"
 ```
+
+`224` is arithmetic and not a run: `8 * 18 + 8 + 8 * 6 + 6 + 6 * 2 + 6` at eight units, the filter and the head,
+against the `u16` Markov's `8192`. The tree and cat figures this block carried are measurements and not arithmetic, so
+they are not deleted: they sit in "Numbers" as the record they are, under a sentence that says what they are.
 
 ## What a run can see
 
@@ -136,6 +140,16 @@ of what it measures now, and none of them has been re-measured on the new draw.
 **Every number in this file that was measured on a single seed is a mean waiting to be written.** The tree's held-out
 price was `5.2724` on seed 24301, `4.5530` and `4.6703` on two others, and `3.3469` at a learning rate of `0.01` instead
 of `0.05`: one seed at one rate was never a reading of the model. That was a method fault and not a wrong digit.
+
+**The tree and the cat task as this file last measured them, before the initialisation moved:** measured before
+`a912059`, on a corpus that is not in the tree - this is a record and not a number that can be reproduced.
+
+```
+tree   held out 3.0842 bits a pixel over three seeds at the default rate (3.0782 / 3.1417 / 3.0328, range 0.1089), V 512,
+       against the blind arm's 4.7456
+cats   the pyramid path, mask IoU 0.4627 over three seeds at `RATE=0.02` (0.5418 / 0.4573 / 0.3891, range 0.1527)
+       against the fixed middle square's 0.5960, V 496
+```
 
 **A number with no mean over three seeds and no range beside it is history, not a result.** It stays in this file only
 where it is marked as the record of what was measured then, and it never decides anything: the cat task's closing
