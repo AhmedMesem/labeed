@@ -94,6 +94,36 @@ jobs:
           rustc --version
           cargo --version
 
+      # **The three lines a content commit carries**, checked as code and not remembered: `ORIGIN:` where the pattern
+      # came from, `REASON:` why it worked and whether the same reason holds here, `DROPPED:` what of the old example did
+      # not come with it. It ran as a Rust binary until 1 January and left with `src/`; it is a shell step now, because
+      # the rule is about the commit message and a commit message needs no compiler. `ORIGIN: standard - <reference>` is
+      # the form for a pattern documented outside this tree, and it carries the label like any other.
+      - name: the protocol a content commit carries
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          TIP: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          if [ -z "${BASE:-}" ] || [ "$BASE" = "0000000000000000000000000000000000000000" ]; then
+            echo "no base commit to compare against, so there is no range to check"
+            exit 0
+          fi
+          bad=0
+          commits=0
+          for sha in $(git rev-list --no-merges "$BASE..$TIP"); do
+            commits=$((commits + 1))
+            body=$(git log -1 --format=%B "$sha")
+            for label in ORIGIN: REASON: DROPPED:; do
+              if ! printf '%s\n' "$body" | grep -q "^$label"; then
+                echo "::error::$sha carries no $label line"
+                bad=1
+              fi
+            done
+          done
+          echo "protocol|range $BASE..$TIP|$commits commits|$bad missing a line"
+          exit $bad
+
       # **The three lines a content commit carries**, checked as code and not remembered. It runs before anything is
       # compiled, so a commit message is the first thing a red run is about rather than a discussion after it.
 
@@ -106,46 +136,6 @@ jobs:
       - name: clippy, every warning an error
         run: cargo clippy --all-targets --locked -- -D warnings
 
-      # **The five binaries the new base is made of, one line each.** Every one of them prints a line tagged `measured`,
-      # and until this step nothing compared a single cell of any of them: a number a program prints and nobody reads is
-      # the same as a number in a comment. **The expected value is written here and never read out of the program** - a
-      # step that compares a program against its own output proves that it printed something, not that the number is
-      # right. `mixed`'s `bits 59` is the price of the order at `log2(m!)` (`m = 2` is one bit, and `m·log2 m` charged
-      # two), and `dimension`'s `cycle rank 9` is `dim_F(C)` and not the twelve states on the cycles.
-      - name: the numbers the five binaries print are the numbers written here
-        run: |
-          set -euo pipefail
-          cargo build --release --locked --bins
-          check() {
-            bin="$1"
-            want="$2"
-            out=$(./target/release/"$bin")
-            if ! printf '%s\n' "$out" | grep -qF "$want"; then
-              echo "::error::$bin: missing or changed: $want"
-              printf '%s\n' "$out" | head -20
-              exit 1
-            fi
-            echo "line|$bin|checked"
-          }
-          check mixed     'LAW|n 12|rules 2|scopes 3/3,f/c|bits 59|set'
-          check mixed     'VERDICT|search 1564|truth 1549|memorize 12012|below memorize true|same rules false|above truth 14|measured'
-          check learn     'WORLD|A fixed window planted|n 8|steps 1000|noise rate 0.125|noise events 110|truth bits 27|measured'
-          check lattice   'LATTICE|cycle span|dim d 9|points 512|lambda1 1|rho 2|k 0.250000|2 + 2/d 2.222222|slack 1.972222|holds true|measured'
-          check dimension 'DIMENSION|d = mu + dim_F(C) = 34|mu 25|cycle states 12|cycle rank 9|bound 2 + 2/d 2.058824|holds true|measured'
-          check codes     'CODES|n 8|subspaces 417198|enumerated exactly once|measured'
-
-  # **The identity a commit carries, as its own job so its name is a name.** This ran inside the build job until
-  # 1 January: GitHub reports a check under its job's name, so a required check called "the identity the commits carry"
-  # was a check no job would ever send, and every pull request would have waited for it forever. The split is not
-  # cosmetic - a required status check has to have a job that reports it under exactly that name, and that name was
-  # read off a real run's `check-runs` before it was added to the branch protection.
-  identity:
-    name: the identity the commits carry
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      # The range is a range of commits, so the history it names has to be here: the default checkout is one commit
-      # deep and has no base to compare against.
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
