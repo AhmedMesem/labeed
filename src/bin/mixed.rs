@@ -61,8 +61,14 @@ impl Mixed {
                 + combinations(self.n, reads).log2()
                 + combinations(reads, writes).log2();
         }
+        // **The order is `log2(m!)`, not `log2(m)·m`.** `m` rules applied in an order are one of `m!` sequences,
+        // and `m·log2(m)` is the count for `m` independent choices - at `m = 2` it charges `2` bits where the two
+        // orders are `1`. The equal rules are not folded together here: two rules that rewrite the same bits are two
+        // rules the growth added, and a dedup would make the price depend on a comparison the growth never makes.
         if self.rules.len() > 1 {
-            total += (self.rules.len() as f64).log2() * self.rules.len() as f64;
+            for count in 1..=self.rules.len() {
+                total += (count as f64).log2();
+            }
         }
         total
     }

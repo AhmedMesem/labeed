@@ -33,7 +33,7 @@ fn step(n: usize, w: usize, tables: &[Vec<u8>], state: u16) -> u16 {
 }
 
 /// The functional graph's transient and cycle span, so `d` has a second reading that comes from the law.
-fn shape(n: usize, w: usize, tables: &[Vec<u8>]) -> (usize, usize) {
+fn shape(n: usize, w: usize, tables: &[Vec<u8>]) -> (usize, usize, usize) {
     let mut mu = 0usize;
     let mut on_cycle: Vec<u16> = Vec::new();
     for start in 0..(1u32 << n) {
@@ -53,7 +53,29 @@ fn shape(n: usize, w: usize, tables: &[Vec<u8>]) -> (usize, usize) {
     }
     on_cycle.sort_unstable();
     on_cycle.dedup();
-    (mu, on_cycle.len())
+    let rank = rank(&on_cycle);
+    (mu, on_cycle.len(), rank)
+}
+
+/// **The rank of the cycle's states over GF(2)**, which is the `dim_F(C)` the bound is written in. The number of states on
+/// the cycles is not that rank: the cycle of this law carries `4096`-scale sets of states that span a much smaller space,
+/// and a bound computed on the count reads a larger `d` than the law has. The elimination is the same one `lattice` does
+/// on the same set, so the two measurements of one law agree.
+fn rank(vectors: &[u16]) -> usize {
+    let mut basis: Vec<u16> = Vec::new();
+    for vector in vectors {
+        let mut held = *vector;
+        for other in &basis {
+            let lead = 15 - other.leading_zeros();
+            if (held >> lead) & 1 == 1 {
+                held ^= other;
+            }
+        }
+        if held != 0 {
+            basis.push(held);
+        }
+    }
+    basis.len()
 }
 
 fn main() -> ExitCode {
@@ -108,8 +130,8 @@ fn main() -> ExitCode {
         }
     }
 
-    let (mu, cycle_states) = shape(n, w, &tables);
-    let dim_shape = mu + cycle_states;
+    let (mu, cycle_states, cycle_rank) = shape(n, w, &tables);
+    let dim_shape = mu + cycle_rank;
     let k = lambda * lambda / (rho * rho);
     println!("WORLD|n {n}|states {states}|law window {w}|noise rate {noise}|measured");
     println!("SPECTRUM|rho {rho:.6}|lambda1 {lambda:.6}|k = lambda1^2/rho^2 {k:.6}|measured");
@@ -120,7 +142,7 @@ fn main() -> ExitCode {
         k <= 2.0 + 2.0 / n as f64
     );
     println!(
-        "DIMENSION|d = mu + cycle states = {dim_shape}|mu {mu}|cycle states {cycle_states}|bound 2 + 2/d {:.6}|holds {}|measured",
+        "DIMENSION|d = mu + dim_F(C) = {dim_shape}|mu {mu}|cycle states {cycle_states}|cycle rank {cycle_rank}|bound 2 + 2/d {:.6}|holds {}|measured",
         2.0 + 2.0 / dim_shape as f64,
         k <= 2.0 + 2.0 / dim_shape as f64
     );

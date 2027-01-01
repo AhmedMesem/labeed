@@ -32,6 +32,13 @@ A change earns its place only if J falls. A model that lowers H by growing k mor
 
 Every model is a bet on N. A store of 8·V bits has to save 8·V/N bits a position to pay for itself, so an idea that loses on a 24 KB document can win on a gigabyte one. Quote the break-even N with the number, not the number alone.
 
+## The one rule a merge keeps
+
+**Nothing merges before `build, suite, clippy` and `the identity the commits carry` are `success` on the same sha that
+is being merged.** Not `in_progress`, not "it will probably pass", not "I built it locally": `success` on that sha. The
+branch protection on `main` requires both checks and refuses a merge while either is running, and the rule is written
+here because a rule that is not written is a rule that gets remembered differently every time.
+
 ## Build and test
 
 ```
