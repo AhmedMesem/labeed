@@ -148,3 +148,50 @@ fn the_same_set_twice_with_memory_carried_and_without() {
         carried.taught, carried.model_solved, carried.j, trained.taught, trained.model_solved, trained.j, carried.charge
     );
 }
+
+/// **A lesson reaches the weights the file carries.** Every problem the run teaches prints `weights moved`, and the sum
+/// over a set is the lesson that landed. A set whose lessons all moved nothing is a file that carries a model nobody
+/// taught, which is what the run did while the lesson was skipped whenever a scorer was ranked above the model. The
+/// second arm runs the same set with the learning rate at zero, so the two files differ in the lesson and in nothing else.
+#[test]
+fn a_lesson_reaches_the_file() {
+    let dir = dir("labeed-memory-lesson");
+    let taught_path = dir.join("taught.bin");
+    let frozen_path = dir.join("frozen.bin");
+    let _ = std::fs::remove_file(&taught_path);
+    let _ = std::fs::remove_file(&frozen_path);
+    let moved = moved_weights(&taught_path, "1", "40", Some("1"));
+    assert!(moved > 0.0, "no lesson moved a weight: the run taught the model nothing ({moved:.6} moved)");
+    let frozen = moved_weights(&frozen_path, "1", "40", Some("0"));
+    assert_eq!(frozen, 0.0, "a run with the rate at zero moved {frozen:.6} of weights");
+    let taught = std::fs::read(&taught_path).expect("the taught run wrote no file");
+    let still = std::fs::read(&frozen_path).expect("the frozen run wrote no file");
+    assert!(taught != still, "the lesson moved a weight and the file it wrote did not change");
+}
+
+/// **The weights a run moved**, summed over the `UPDATE|` lines it printed: the cell after `delta`.
+fn moved_weights(weights: &Path, seed: &str, set: &str, rate: Option<&str>) -> f64 {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_net"));
+    command
+        .env("SET", set)
+        .env("SEED", seed)
+        .env("WEIGHTS", weights)
+        .env_remove("HARD")
+        .env_remove("SCORER");
+    if let Some(rate) = rate {
+        command.env("RATE", rate);
+    }
+    let out = command.output().expect("the binary runs");
+    assert!(out.status.success(), "the run failed: {}", String::from_utf8_lossy(&out.stderr));
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    let mut total = 0.0f64;
+    let mut read = 0usize;
+    for line in text.lines() {
+        let Some(rest) = line.strip_prefix("UPDATE|") else { continue };
+        let Some(cell) = rest.split('|').find_map(|cell| cell.strip_prefix("weights moved ")) else { continue };
+        total += cell.parse::<f64>().unwrap_or_else(|_| panic!("the moved cell is not a number: {line}"));
+        read += 1;
+    }
+    assert!(read > 0, "the run printed no UPDATE line to read");
+    total
+}
