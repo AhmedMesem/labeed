@@ -188,6 +188,18 @@ different `sha`, and a run in a directory that already holds `memory.bin` is not
 beside it, or it is marked beside itself as the record of what the tree measured then. A number with neither is not
 carried, however right it looks.
 
+## A citation is a sha and a name; a line number is optional
+
+**A commit message cites a `sha` and a symbol's name** - `Net::features`, `alone`, `mcts` - and a line number only when
+the number carries the `sha` it was read at. `#611` cited `src/bin/net.rs:1473` for `alone`'s call site and the same file
+read `1570` less than half an hour later: the content was right and the number was already old, and the next commit made
+it false without touching the sentence. A number with its sha stays right - `src/bin/net.rs:1473@40b0c3b` names one
+place for good - and a number without one is a claim about a file that moves.
+
+**This is the numbers' rule, applied to places.** A figure without the condition it was measured under is not a figure,
+and a line without the sha it was read at is not a place. The name is the thing that does not move: `alone` is a
+function in this tree until someone renames it, and a reader who has the sha and the name finds it at any line.
+
 ## The geometry is a shape, not a side
 
 A window carries the extent of each axis - `[samples]` for a sound, `[side, side]` for an image, `[rows, cols, frames]`
