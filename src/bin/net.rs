@@ -879,7 +879,6 @@ fn main() -> ExitCode {
     // state leaves the others where they were, which is the whole reason a per-state bound reads open and ends closed.
     let probes: Vec<([i64; VARS], [i64; VARS])> = train
         .iter()
-        .step_by((train.len() / 8).max(1))
         .map(|problem| (problem.input, problem.output))
         .collect();
     let mut fresh = Net::new(seed);
