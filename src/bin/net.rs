@@ -294,6 +294,7 @@ fn main() -> ExitCode {
     let mut per_problem: Vec<f64> = Vec::new();
     let start_params = net.params();
     let start_bytes = net.bytes();
+    let (mut max_params, mut min_params) = (start_params, start_params);
     let mut missed: Vec<usize> = Vec::new();
     let mut unexpressible = 0usize;
     let mut prices: Vec<f64> = Vec::new();
@@ -340,6 +341,19 @@ fn main() -> ExitCode {
                     Some(chain) => missed.push(chain.len()),
                     None => unexpressible += 1,
                 }
+                // **A problem the model cannot answer adds a unit.** A model that only ever shrinks stops at the first
+                // thing it does not know; the unit costs eight bits a number and the price it saves is the price of the
+                // problem it now answers, and `J` is what says whether the trade was worth it.
+                let before_params = net.params();
+                let before_bytes = net.bytes();
+                net.grow(seed.wrapping_add(index as u64));
+                println!(
+                    "GROW|after problem {}|reason failed|params {before_params} -> {}|V {before_bytes} bytes -> {} bytes|units {}|sha {sha}|measured",
+                    index + 1,
+                    net.params(),
+                    net.bytes(),
+                    net.units()
+                );
             }
         }
         // **The model is pruned after every problem**: a number that is nothing is not carried, and the model that
@@ -348,6 +362,8 @@ fn main() -> ExitCode {
             let before_params = net.params();
             let before_bytes = net.bytes();
             let dropped = net.prune();
+            max_params = max_params.max(net.params());
+            min_params = min_params.min(net.params());
             if dropped > 0 {
                 println!(
                     "PRUNE|{}|params {before_params} -> {}|V {before_bytes} bytes -> {} bytes|dropped {dropped}|8V {} -> {}|sha {sha}|measured",
@@ -365,6 +381,12 @@ fn main() -> ExitCode {
     }
     println!("CURVE-END|first {first_steps} steps|last {last_steps} steps|lower {}|sha {sha}|measured", last_steps < first_steps);
     // **Does the model get smaller as the set goes on.** If it does not, there is no pruning and that is printed.
+    println!(
+        "SIZE-END|max params {max_params}|min params {min_params}|final {}|V {start_bytes} bytes -> {} bytes|units {}|sha {sha}|measured",
+        net.params(),
+        net.bytes(),
+        net.units()
+    );
     println!(
         "PRUNE-END|params {start_params} -> {}|V {start_bytes} bytes -> {} bytes|smaller {}|sha {sha}|measured",
         net.params(),

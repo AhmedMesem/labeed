@@ -92,13 +92,13 @@ fn the_weights_have_a_size_and_it_is_not_free() {
     assert_eq!(net.bits(), params * labeed::net::BITS, "each one costs its bits and no more");
     assert_eq!(
         net.bytes(),
-        4 + params.div_ceil(8) + params * labeed::net::BITS / 8,
+        5 + params.div_ceil(8) + params * labeed::net::BITS / 8,
         "the file is the magic, the mask and one byte for every number: the header is paid for, not hidden"
     );
     assert_eq!(net.bits(), params * 8, "a weight costs a byte and not the eight a float would");
-    assert_eq!(net.bytes(), 4 + params.div_ceil(8) + params, "so the file is the magic, the mask, and one byte a number");
+    assert_eq!(net.bytes(), 5 + params.div_ceil(8) + params, "so the file is the magic, the unit count, the mask, and one byte a number");
     // The distortion: the size follows the parameters, so a net that holds one more number is dearer by one byte.
-    assert_eq!(net.bytes() + 1, 4 + (params + 1).div_ceil(8) + (params + 1) * labeed::net::BITS / 8);
+    assert_eq!(net.bytes() + 1, 5 + (params + 1).div_ceil(8) + (params + 1) * labeed::net::BITS / 8);
 }
 
 #[test]
@@ -148,6 +148,30 @@ fn pruning_drops_a_number_that_is_nothing_and_keeps_one_that_is_used() {
     net.dead[1] = false;
     assert_eq!(net.prune(), 0, "a number that is used is not pruned");
     assert!(!net.dead[1]);
+}
+
+#[test]
+fn a_failed_problem_grows_the_model_and_a_used_number_stays() {
+    let mut net = Net::new(0x5eed);
+    let before = net.params();
+    let units = net.units();
+    // A problem the model cannot answer adds one hidden unit, wired to every input and to every action.
+    net.grow(7);
+    assert_eq!(net.units(), units + 1, "one more unit");
+    assert_eq!(net.params(), before + IN + 1 + OUT, "and the numbers it needs to be one");
+    assert_eq!(net.dead.len(), net.total(), "the mask covers every number");
+    assert!(net.dead.iter().all(|dead| !*dead), "and the new unit starts carried");
+    // The answer still runs: a grown model scores an action.
+    let score = net.score(&input(), 0, &Action::new(0, true, 3));
+    assert!(score.is_finite(), "a grown model still answers");
+    // The distortion: a prune after a grow takes only numbers that quantise to nothing, so the mask stayed aligned with
+    // the numbers and no used number was dropped with the new unit.
+    net.prune();
+    for (at, dead) in net.dead.iter().enumerate() {
+        let value = net.w1.iter().flatten().chain(net.b1.iter()).chain(net.w2.iter().flatten()).chain(net.b2.iter()).nth(at).copied().unwrap_or(0.0);
+        assert!(!*dead || value == 0.0, "a number that is not carried is at nothing");
+        assert!(*dead || (value * GRAIN).round().abs() >= 1.0, "and a number that is carried can be used");
+    }
 }
 
 #[test]
