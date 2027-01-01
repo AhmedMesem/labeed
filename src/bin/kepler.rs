@@ -16,6 +16,14 @@ use std::process::ExitCode;
 #[allow(dead_code)]
 const CLAIMS: [&str; 6] = ["A", "T", "MA", "MT", "ROUTINE_BITS", "PROGRAM_BITS"];
 
+/// **The exponent's grid, and it is a choice, not a measurement.** `K_RANGE` and `K_STEP` are the interval and the
+/// resolution the exponent is charged on - `log2(4/1e-6) = 21.93` bits - and no run picked either: the audit chose a grid
+/// fine enough that the law is predicted on the grid it is charged for, instead of `8` bits with no grid at all.
+// The list is read by `tests/assumed.rs`, which parses the source; nothing in this binary reads it, which is why the
+// compiler has to be told.
+#[allow(dead_code)]
+const ASSUMED: [&str; 2] = ["K_RANGE", "K_STEP"];
+
 
 const A: [f64; 8] = [57.9, 108.2, 149.6, 228.0, 778.5, 1432.0, 2867.0, 4515.0];
 /// Orbital period, days, same source.
@@ -65,11 +73,20 @@ fn main() -> ExitCode {
         numerator += (xs[at] - mean_x) * (ys[at] - mean_y);
         denominator += (xs[at] - mean_x) * (xs[at] - mean_x);
     }
-    let k = numerator / denominator;
+    let k = ((numerator / denominator) / K_STEP).round() * K_STEP;
     let c = (mean_y - k * mean_x).exp();
 
     // What the law costs: the two numbers, and the residuals at the data's own precision.
-    let k_bits = 8.0;
+    // **The exponent is written on a declared grid.** Eight bits named no grid at all, and the law was then predicted
+    // with the full-precision `f64`: the price and the object were two different things. The grid is `[0, 4]` at a part
+    // in a million - the precision the law is printed and predicted at - and it costs `log2(4e6) = 21.93` bits.
+    const K_RANGE: f64 = 4.0;
+    const K_STEP: f64 = 1e-6;
+    let k_bits = (K_RANGE / K_STEP).log2();
+    println!(
+        "EXPONENT|range 0..{K_RANGE}|step {K_STEP}|grid {}|bits {k_bits:.2}|the law is predicted on this grid|measured",
+        (K_RANGE / K_STEP) as u64
+    );
     let c_bits = ((t_high - t_low) / t_step).log2();
     let mut residual_bits = 0.0;
     let mut worst = 0.0f64;
@@ -151,7 +168,7 @@ fn main() -> ExitCode {
         rows.push_str(&format!("{}({:.2}%) ", MNAMES[at], error * 100.0));
     }
     let table_bits = 4.0 * ((t_high - t_low) / t_step).log2();
-    let law_bits = 8.0 + ((t_high - t_low) / t_step).log2() + residual_bits;
+    let law_bits = k_bits + ((t_high - t_low) / t_step).log2() + residual_bits;
     println!("MOONS|{rows}|slope {slope:.4}|worst {:.2}%|measured", worst * 100.0);
     println!(
         "MOONS VERDICT|law {law_bits:.0} bits|table {table_bits:.0} bits|cheaper by {:.0}|L(rule) is the law and its residuals, not the method's own program: {ROUTINE_BITS} bits for the fitting routine and {PROGRAM_BITS} for the whole binary|measured",

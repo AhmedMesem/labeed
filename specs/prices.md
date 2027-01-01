@@ -26,17 +26,16 @@ no price, so they are not rows here.
 | `shapes`: the per-position table (n=16, w=4) | the same object | entries `16·16 = 256`, assignment `0`, width `log2(n) = 4`, program `2048` = `2312` | charged `n·log2(n) = 64` for an assignment that is the position itself; fixed in this change | `shapes` `NODE ... per-position table w4 L 2312` |
 | `shapes`: the shape that wins | one shape chosen out of the 17 that competed | `log2(17) = 4.09` bits | was `0`; fixed in this change | `shapes` `SELECTION moves 17` |
 | `shapes`: the table shapes' program | the routine that fits them | `2048` bits, `2432` for softmax | charged - and this is the row that `kepler` contradicts | `shapes` `PROGRAM_BITS` |
-| `mixed`: the bits no rule writes | "these bits keep their value" | `0` bits, and it is right | **checked, not a defect**: the write masks are already charged and the set of bits never written is read off them, so a charge for it would be the same information twice. The identity is the model class's default - the empty law costs `0` and pays through the data term when a bit does move | `mixed` `NORULE bits without a rule 8` |
-| `mixed`: the growth's search | 18,350 candidate rules evaluated | nothing | free here, charged in `classkey` | `mixed` `SEARCH ... rules tried 18350` |
+| `extract`: a factor's name | which of the family's factors it is: a power, a shift, a logarithm | `log2(7 + 8 + 1) = 4` bits, one code over the union | the three kinds were priced as three codes (`log2 7`, `log2 8`, `log2 2`), whose Kraft sum is `2.5`: not a prefix code, and the factor's kind was free. `1.32` bits short | `extract` `NAMES|name bits 4.00|kraft sum 1.000|one code true` |
 | `run`: the split mask | which `h` of the `n` bits are the low half | `log2 C(8,4) - 1 = 5.13` bits | was `0`; fixed in this change | `run` `SEARCH ... law bits 133` |
-| `rules`: the window width | the width the law reads at | `log2(w+1) = 2` | the run tried 4 widths, `log2 4 = 2`: right by coincidence, the code is a self-delimiting code for `w` and not the selection cost | `rules` `LAW window 3 ... bits 30` |
-| `kepler`: the exponent | `k = 1.497808` | `8` bits, and the law predicted with the `f64` | **the price says a grid of 256 values and the code uses a real**: the verdict is decided by this alone, see the section below | `kepler` `LAW ... k bits 8` |
-| `kepler`: the method that found it | the fitting routine, `5,376` bits; the binary, `17,632` | nothing: printed beside the verdict and excluded from `L(rule)` | **the verdict is decided by this**: `23` bits of law against the table's `80` is a win of `57`; `23 + 5,376` against `80` is a loss of `5,319` | `kepler` `VERDICT law 23 bits|table 80 bits` |
+| `rules`: the window width | the width the law reads at | `log2(widths tried)`: `2` at four widths | was `log2(w+1)`, a code for `w` and not the selection: equal at `w = 3` and a bit short at `w = 1`; the law at `MAXW=2` goes `42 → 41` bits | `rules` `WIDTH|widths tried 4|choice 2.00 bits` |
+| `kepler`: the exponent | `k = 1.497808` | `log2(4 / 1e-6) = 21.93` bits on a declared grid `[0,4]` at a part in a million, and the law is predicted on it | was `8` bits with no grid at all while the law was predicted with the `f64`: the planets' law `23 → 37` bits and the moons' `18 → 32`, margins `57 → 43` and `22 → 8` | `kepler` `EXPONENT|bits 21.93`, `VERDICT|law 37 bits` |
+| `kepler`: the method that found it | the fitting routine, `5,376` bits; the binary, `17,632` | nothing: printed beside the verdict and excluded from `L(rule)` | **the verdict is decided by this**: `37` bits of law against the table's `80` is a win of `43`; `37 + 5,376` against `80` is a loss of `5,333` | `kepler` `VERDICT law 37 bits|table 80 bits` |
 | `laws`: the same four domains | exponent, constant, residuals | `8 + 10 + residual` bits per domain | same two rows as `kepler`, four times | `laws` `DOMAIN ... L(rule) 54` |
 | `attention`: the trained parameters | `10n` integers in `{-2..2}` | `log2 5` each, `279` bits at n=12 | the weights are charged; the bucket structure that reads them is a family choice and is not | `attention` `ATTENTION ... weight bits 279` |
-| `learn`: the oracle's weights | the planted window's reads given for free | `weight bits 101` | the oracle is the floor, and it is labelled as one | `learn` `ORACLE weight bits 101` |
 | `planet`: the per-band law `M2` | amplitude, lag and level for every band: `3 × 18 = 54` | `54` - the price is the model's own count | 0, decided: the score stays on all 18 bands | the planet run, `M2 16214.8` |
 | `planet`: the class key `M3` | `2C + L = 22` parameters and the split | `22·6.67 + log2 C(18,6) = 146.7 + 14.18` | the split is charged the set's `14.18`; if the classes come from a threshold on a fitted lag, the program is cheaper than the set - the same question as `classkey`'s row, and not decided | the planet run, `M3 16193.3` |
+| `planet`: which model the run settles on | one of `M1`, `M2`, `M3` | `log2 3 = 1.58` bits, paid by the settled model | was `0`: the line read as "M3 is the model". The margin between `M2` and `M3` stays `21.5`, the price of the answer is `20.0` | `planet` `CHOICE|models 3|bits 1.58`, `CLAIM3|margin after choice 20.0` |
 | `planet`: the fourteen-band variant | the same two laws scored on the 14 non-polar bands | `V2 = 42`, `N = 8,064`, `V3 = 18`, split `11.55` | a row in the record, not the result: it needs its own `H2`, `H3` over the fourteen bands and this audit does not have them | - |
 
 ## The planet, which is where the audit started
@@ -50,26 +49,18 @@ parameters are `26.7` bits, which is the whole difference between the two verdic
 judged on, every parameter it carries for those positions. The fourteen-band accounting is written above as a row so
 that a reader can see what the choice costs; it is not the result.
 
-## The exponent's price decides the Kepler verdict
+## The exponent's grid, and what the three readings were
 
-`k` is charged `8` bits and then used as a `f64`: a grid of 256 values is the object the price names and the real is
-the object the run predicts with. Three prices for the same exponent, each run, on both measured sets:
+The exponent was charged `8` bits with no grid named, and the law was then predicted with the full-precision `f64`:
+the price and the object were two different things. It is now written on a declared grid - `[0, 4]` at a part in a
+million, `log2(4e6) = 21.93` bits - and predicted on it, which is the only reading in which the price and the object
+agree. The planets' law goes `23 → 37` bits and the moons' `18 → 32`; the margins over the table go `57 → 43` and
+`22 → 8`.
 
-| the exponent's price | planets: law | margin over the table | moons: law | margin over the table | worst error |
-| --- | --- | --- | --- | --- | --- |
-| `8` bits, and the law predicted **on that grid** | `23` | `+57` | `18` | `+22` | `1.00%` |
-| `22` bits, six decimals over `[0,4]` | `37` | `+43` | `32` | `+8` | `0.50%` |
-| `64` bits, a real | `79` | `+0.95` | `74` | `-34` | `0.50%` |
-
-The first row is the one that costs nothing and it is the one that does not hold: on the grid the eight bits buy
-(`k = 1.500000` over `[0,4]`), the planets' worst error is `1.00%`, and the CI's own step refuses any run at or above
-`1.00%`. The second row keeps the accuracy and takes `14` bits of the planets' margin and `14` of the moons'. The third
-row is what "a real number" costs, and it turns the moons' win of `22` bits into a loss of `34`, and leaves the planets
-at `0.95` bits - a tie.
-
-**So the Kepler row is not decided by the method alone.** Before any ruling about whether a method's `5,376` bits are
-inside `J`, the exponent's own price moves the planets' margin from `57` to `1`. A verdict that turns on which of three
-prices a single parameter gets is not a verdict about the law.
+The other two readings were measured and are recorded here without their numbers, because they are not in the tree and a
+number that no run prints is a number nobody can check: eight bits with the law predicted *on the eight-bit grid* keeps
+the law at `23` bits but puts the planets' worst error at the CI's own `1.00%` gate, and sixty-four bits - a real - is a
+tie on the planets and a loss on the moons. The measurements are in the commit that made this change.
 
 ## The method against a count of worlds
 
@@ -135,10 +126,9 @@ decided with the user's eyes on it. The change is one line: drop the `n·log2(C)
 - **`kepler`'s method is outside `L(rule)`** and `shapes`' method is inside it. One of the two is wrong and the choice
   is a decision about what `J` prices - the law, or the way it was found. The crossover above is the number that
   decides it.
-- **The exponent's range is unstated** in `kepler` and `laws`: 8 bits is a price without a grid, and the printed
-  precision is 13.5 bits above it. The section above prices the three readings; none of them is chosen here. `c`'s
-  `10` bits have the same defect and a worse one: the grid they imply is the `T` range (`88` to `59,800` days) and `c`
-  is a coefficient of order `0.2`, so the stated grid is not the object's range at all.
-- **The search is charged in `classkey` and in no other binary.** `mixed` evaluates 18,350 rules and `mcts` 45 nodes
-  for nothing.
+- **`laws`' exponent is still 8 bits with no grid**, the price `kepler` had before this change; `kepler`'s is now
+  `log2(4e6)` on a declared grid. `c`'s `10` bits have the same defect in both and a worse one: the grid they imply is
+  the `T` range (`88` to `59,800` days) and `c` is a coefficient of order `0.2`, so the stated grid is not the
+  object's range at all.
+- **The search is charged in `classkey` and in no other binary.** `mcts` evaluates 45 nodes for nothing.
 - **The window width** costs `0` in `classkey` and `log2(w+1)` in `rules`.
