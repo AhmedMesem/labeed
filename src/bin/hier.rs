@@ -69,7 +69,7 @@ knobs! {
     "KEYS_FILE" => "keys.bin", "KEYS_SAVE" => "0", "KEYS_MAX" => "0", "KEYS_SPAN" => "3", "KEYS_M" => "2", "KEYS_APPLY" => "0", "KEYS_SPLIT" => "0", "EVAL_CHUNK" => "0", "EVAL_WARM" => "8", "KEYS_DUMP" => "", "CAL_DUMP" => "", "LOAD" => "",
     "MAXLEN" => "36", "UNKNOWN" => "1", "JEPA" => "0", "JEPA_DIST" => "", "JEPA_SHUFFLE" => "0", "LYAP" => "", "RESUME" => "", "VOLUME" => "", "JEPA_RATIO" => "0.10", "WR" => "0", "DESTINY_T" => "0.01", "PAIRS" => "", "PERTURB" => "", "PERTURB_IN" => "", "ROWPROBE" => "", "GIT_COMMIT" => "", "ALPHA" => "0.15", "QUANT" => "8", "QUANT_GRAN" => "",
     "ALPHABET" => "28", "ALPHABET_FILE" => "", "QUANT_SCOPE" => "", "RATE" => "3e-4", "SAVE" => "", "SAY" => "", "SEED" => "11", "SOLVE" => "",
-    "LOWRANK" => "", "PRUNE" => "", "BLOCK" => "16", "ALLOCS" => "", "HALLUC" => "", "CONF" => "", "ZEROS" => "", "BOOTS" => "0", "CALIB_CHARS" => "4000", "SOLVE_TARGET" => "", "SOLVE_WORDS" => "20000", "SCHED" => "", "SCHED_END" => "0.1", "TOTAL" => "0", "SPACEWORD" => "1", "SPAN" => "12", "PRICE_WORDS" => "0", "WEIGHTPRICE" => "", "WEIGHTWINDOW" => "0", "LAMBDAWORD" => "0", "LAMBDANORM" => "0", "FROZENCOUNTER" => "0", "COUNTCUT" => "0", "LAYERS" => "1", "GRADS" => "0", "MIXSTEP" => "0.02", "ORDONLINE" => "0", "HALF" => "0", "ESCAPE" => "0", "EXCLMODE" => "0", "STEPS" => "0", "TIE" => "0", "TIEAVG" => "",
+    "LOWRANK" => "", "PRUNE" => "", "BLOCK" => "16", "ALLOCS" => "", "HALLUC" => "", "CONF" => "", "ZEROS" => "", "BOOTS" => "0", "CALIB_CHARS" => "4000", "SOLVE_TARGET" => "", "SOLVE_WORDS" => "20000", "SCHED" => "", "SCHED_END" => "0.1", "TOTAL" => "0", "SPACEWORD" => "1", "SPAN" => "12", "PRICE_WORDS" => "0", "WEIGHTPRICE" => "", "WEIGHTWINDOW" => "0", "LAMBDAWORD" => "0", "LAMBDANORM" => "0", "FROZENCOUNTER" => "0", "COUNTCUT" => "0", "LAYERS" => "1", "GRADS" => "0", "BUCKETS" => "", "MIXSTEP" => "0.02", "ORDONLINE" => "0", "HALF" => "0", "ESCAPE" => "0", "EXCLMODE" => "0", "STEPS" => "0", "TIE" => "0", "TIEAVG" => "",
     "HEADOUT" => "", "TOPN" => "0", "TRAIN_CHARS" => "4000000", "TRAIN_OUT" => "", "WINDOW" => "8", "TEMPERATURE" => "1.2", "BLOCKS" => "0",
     "SHARE" => "0", "CONV" => "0", "GATE" => "0", "LEAK" => "0", "CALLS" => "0", "SENS" => "0", "HISTO" => "0", "SHAPE" => "0", "BATCH" => "1", "AGREE" => "0",
     "LAMORDERS" => "", "PRECISE" => "0", "MATP" => "61", "MATSPEC" => "2,4,1,0,3,2,1,-1,-1,1,-1,13,54,18,15", "MIX" => "0.8", "ORDERS" => "4", "SLOTSLOG" => "20", "CURVE" => "0", "MIXGATE" => "0", "MIXGATEWIN" => "1024", "MIXTABLE" => "", "MIXFORGET" => "0", "MIXRHO" => "0.999", "MIXU" => "0.2", "MIXONLINE" => "0", "MIXETA" => "0.2", "MIXALPHA" => "0.001",
@@ -3832,6 +3832,35 @@ fn price_weighted(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_le
     (bits, n)
 }
 
+/// **The slice's loss by where a word sits in it.** A window that holds `48` words gives the words at its start fewer
+/// words of context than the ones at its end, and one number for the slice cannot say whether the far words are used or
+/// only carried. The cut is a word index: bucket `b` holds the words between cut `b-1` and cut `b`, and every position is
+/// priced once, in the pass that gives it exactly the context the training step gave it.
+fn price_by_bucket(
+    w: &Weights,
+    words: &[Word],
+    d: usize,
+    alphabet: usize,
+    max_len: usize,
+    cuts: &[usize],
+) -> Vec<(f64, usize)> {
+    let (logits, _) = forward(w, words, d, alphabet, max_len);
+    let flat: Vec<usize> = words.iter().flat_map(|word| word.symbols.iter().cloned()).collect();
+    let mut word_of: Vec<usize> = Vec::with_capacity(flat.len());
+    for (wi, word) in words.iter().enumerate() {
+        for _ in 0..word.symbols.len() {
+            word_of.push(wi);
+        }
+    }
+    let mut out = vec![(0.0f64, 0usize); cuts.len() + 1];
+    for i in 0..logits.len().saturating_sub(1) {
+        let bucket = cuts.iter().filter(|cut| word_of[i] >= **cut).count();
+        out[bucket].0 += position_cost(&logits[i], flat[i + 1]);
+        out[bucket].1 += 1;
+    }
+    out
+}
+
 fn price(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len: usize) -> (f64, usize) {
     if on("WEIGHTPRICE") {
         return price_weighted(w, words, d, alphabet, max_len);
@@ -7065,6 +7094,27 @@ fn main() {
             // this line was the only reader of `SPAN` in a training run. It now prices the slice the step itself trained
             // on, so the printed number and the gradient come from the same function, and the slice's width travels with it.
             let (bits, counted) = price(&w, slice, d, alphabet, max_len);
+            // **Where in the slice the loss sits.** The words at a window's start have fewer words of context than the ones
+            // at its end; `BUCKETS=8,24` prints the slice's loss cut at those word indices, so "the wider window helped"
+            // becomes a statement about which words it helped. A window narrower than the first cut prints one bucket.
+            let cuts: Vec<usize> = labeed::knobs::path_of("BUCKETS", "")
+                .split(',')
+                .filter_map(|part| part.trim().parse::<usize>().ok())
+                .collect();
+            if !cuts.is_empty() {
+                let parts = price_by_bucket(&w, slice, d, alphabet, max_len, &cuts);
+                for (index, (bits, counted)) in parts.iter().enumerate() {
+                    let low = if index == 0 { 0 } else { cuts[index - 1] };
+                    let high = cuts
+                        .get(index)
+                        .map(|value| value.to_string())
+                        .unwrap_or_else(|| "end".to_string());
+                    println!(
+                        "ATBUCKET|step {step}|bucket {index}|words {low}..{high}|bits {bits:.6}|positions {counted}|H {:.6}|measured",
+                        bits / (*counted).max(1) as f64
+                    );
+                }
+            }
             println!(
                 "AT|step {step}|bits per symbol {:.6}|positions {counted}|slice {} words|span {}|window {window}|seconds {:.3}|the step's own slice|measured",
                 bits / counted.max(1) as f64,

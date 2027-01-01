@@ -82,6 +82,8 @@ fn value_of(key: &str) -> Option<&'static str> {
         "ALPHABET_FILE" => DECLARED,
         "KEYS_FILE" => DECLARED,
         "ATTN" | "CHARMASK" | "GRADCHECK" | "PERTURB" | "TIE" | "TIEAVG" | "TOPN" | "GRADS" => "1",
+        // The cut indices the bucket line reads: two cuts, so the print has three buckets to fill.
+        "BUCKETS" => "8,24",
         "PERTURB_IN" => "0.001",
         "BLOCKS" => "4",
         "ALLOCS" => "1",
