@@ -73,10 +73,10 @@ fn the_line_task_prints_the_prices_it_printed_when_this_test_was_written() {
         ("the blind arm", number(line(&out, "LINE-BLIND"), "price"), 3.5648),
         ("the held-out's own rates", number(line(&out, "LINE-ORACLE"), "price"), 3.5467),
         ("the Markov", number(line(&out, "LINE-BIGRAM"), "price"), 3.2340),
-        ("the taught price", number(row, "taught price"), 3.0984),
-        ("the held price", number(row, "held price"), 3.3106),
-        ("the mix on the whole held-out", number(line(&out, "LINE-MIX-ALL"), "price"), 3.2235),
-        ("the mix on the test cells", number(line(&out, "LINE-TEST"), "price"), 3.3048),
+        ("the taught price", number(row, "taught price"), 3.1274),
+        ("the held price", number(row, "held price"), 3.2551),
+        ("the mix on the whole held-out", number(line(&out, "LINE-MIX-ALL"), "price"), 3.2068),
+        ("the mix on the test cells", number(line(&out, "LINE-TEST"), "price"), 3.1830),
     ];
     for (name, got, want) in pinned {
         assert!((got - want).abs() < TOLERANCE, "{name} is {got:.4} and this test was written on {want:.4}");

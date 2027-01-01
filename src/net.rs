@@ -98,17 +98,6 @@ pub struct Net {
     pub dead: Vec<bool>,
 }
 
-/// A small deterministic stream, so a run with a seed can be run again and land on the same weights.
-fn stream(seed: u64) -> impl FnMut() -> f64 {
-    let mut state = seed | 1;
-    move || {
-        state ^= state << 13;
-        state ^= state >> 7;
-        state ^= state << 17;
-        (state % 2_000_001) as f64 / 1_000_000.0 - 1.0
-    }
-}
-
 /// **A number by its own address and not by its turn.** The draw is a hash of the seed and the parameter's position, so a
 /// parameter gets the same number however many parameters come before it. A change of shape no longer shifts the weights
 /// a comparison is standing on: two builds of the same seed agree wherever they carry the same number.
@@ -140,6 +129,24 @@ pub const V_W1_AT: u64 = 0x0a00_0000_0000_0000;
 pub const V_B1_AT: u64 = 0x0b00_0000_0000_0000;
 pub const V_W2_AT: u64 = 0x0c00_0000_0000_0000;
 pub const V_B2_AT: u64 = 0x0d00_0000_0000_0000;
+/// **The three models that read a picture**: one space each, and the layer or the axis in the bits above the unit, so a
+/// filter is at the same address in a narrow stack and a wide one and the numbers that survive a change of shape are the
+/// numbers that were there before it.
+pub const WIN_AT: u64 = 0x0e00_0000_0000_0000;
+pub const WIN_B_AT: u64 = 0x0f00_0000_0000_0000;
+pub const WIN_W2_AT: u64 = 0x1000_0000_0000_0000;
+pub const WIN_B2_AT: u64 = 0x1100_0000_0000_0000;
+pub const PYR_AT: u64 = 0x1200_0000_0000_0000;
+pub const PYR_B_AT: u64 = 0x1300_0000_0000_0000;
+pub const PYR_W2_AT: u64 = 0x1400_0000_0000_0000;
+pub const PYR_B2_AT: u64 = 0x1500_0000_0000_0000;
+pub const PAINT_AT: u64 = 0x1600_0000_0000_0000;
+pub const PAINT_B_AT: u64 = 0x1700_0000_0000_0000;
+pub const PAINT_W2_AT: u64 = 0x1800_0000_0000_0000;
+pub const PAINT_B2_AT: u64 = 0x1900_0000_0000_0000;
+pub const PAINT_WPOS_AT: u64 = 0x1a00_0000_0000_0000;
+/// The bits a layer sits in: above the unit's index and below the space.
+pub const LAYER_STRIDE: u64 = 1 << 40;
 /// A stride wide enough that two outputs never meet on one address for any hidden count a run would carry.
 pub const OUT_STRIDE: u64 = 1_000_003;
 
@@ -991,38 +998,25 @@ impl WindowNet {
     /// `1/sqrt(its filter)` a number and not at a half: a row of half-sized weights against a map of `+1`s is a reading of
     /// about three, and a `tanh` at three is flat - the unit is at the end of its range before the first lesson.
     pub fn new(units: usize, depth: usize, seed: u64) -> WindowNet {
-        let mut next = stream(seed);
         let mut layers = Vec::with_capacity(depth.max(1));
         let mut reads = PIXEL;
-        for _ in 0..depth.max(1) {
-            let spread = 1.0 / ((PATCH * PATCH * reads) as f64).sqrt();
-            let mut w = Vec::with_capacity(units);
-            for _ in 0..units {
-                let mut row = vec![0.0; PATCH * PATCH * reads];
-                for value in row.iter_mut() {
-                    *value = next() * spread;
-                }
-                w.push(row);
-            }
-            let mut b = vec![0.0; units];
-            for value in b.iter_mut() {
-                *value = next() * 0.1;
-            }
+        for layer in 0..depth.max(1) {
+            let width = PATCH * PATCH * reads;
+            let spread = 1.0 / (width as f64).sqrt();
+            let at = WIN_AT + layer as u64 * LAYER_STRIDE;
+            let w: Vec<Vec<f64>> = (0..units)
+                .map(|unit| (0..width).map(|index| draw(seed, at + (unit * width + index) as u64) * spread).collect())
+                .collect();
+            let b: Vec<f64> = (0..units)
+                .map(|unit| draw(seed, WIN_B_AT + layer as u64 * LAYER_STRIDE + unit as u64) * 0.1)
+                .collect();
             layers.push(Layer { w, b });
             reads = units;
         }
-        let mut w2 = Vec::with_capacity(units);
-        for _ in 0..units {
-            let mut row = [0.0; ANSWERS];
-            for value in row.iter_mut() {
-                *value = next() * 0.5;
-            }
-            w2.push(row);
-        }
-        let mut b2 = [0.0; ANSWERS];
-        for value in b2.iter_mut() {
-            *value = next() * 0.1;
-        }
+        let w2: Vec<[f64; ANSWERS]> = (0..units)
+            .map(|unit| std::array::from_fn(|answer| draw(seed, WIN_W2_AT + (unit * ANSWERS + answer) as u64) * 0.5))
+            .collect();
+        let b2: [f64; ANSWERS] = std::array::from_fn(|answer| draw(seed, WIN_B2_AT + answer as u64) * 0.1);
         WindowNet { layers, w2, b2 }
     }
 
@@ -1433,32 +1427,15 @@ pub struct PyramidNet {
 impl PyramidNet {
     /// **The weights a run starts from**, drawn at `1/sqrt(filter)` so a unit starts on the slope of its `tanh`.
     pub fn new(units: usize, levels: usize, seed: u64) -> PyramidNet {
-        let mut next = stream(seed);
         let spread = 1.0 / (FILTER as f64).sqrt();
-        let mut w = Vec::with_capacity(units);
-        for _ in 0..units {
-            let mut row = vec![0.0; FILTER];
-            for value in row.iter_mut() {
-                *value = next() * spread;
-            }
-            w.push(row);
-        }
-        let mut b = vec![0.0; units];
-        for value in b.iter_mut() {
-            *value = next() * 0.1;
-        }
-        let mut w2 = Vec::with_capacity(levels * units);
-        for _ in 0..levels * units {
-            let mut row = [0.0; ANSWERS];
-            for value in row.iter_mut() {
-                *value = next() * 0.5;
-            }
-            w2.push(row);
-        }
-        let mut b2 = [0.0; ANSWERS];
-        for value in b2.iter_mut() {
-            *value = next() * 0.1;
-        }
+        let w: Vec<Vec<f64>> = (0..units)
+            .map(|unit| (0..FILTER).map(|index| draw(seed, PYR_AT + (unit * FILTER + index) as u64) * spread).collect())
+            .collect();
+        let b: Vec<f64> = (0..units).map(|unit| draw(seed, PYR_B_AT + unit as u64) * 0.1).collect();
+        let w2: Vec<[f64; ANSWERS]> = (0..levels * units)
+            .map(|row| std::array::from_fn(|answer| draw(seed, PYR_W2_AT + (row * ANSWERS + answer) as u64) * 0.5))
+            .collect();
+        let b2: [f64; ANSWERS] = std::array::from_fn(|answer| draw(seed, PYR_B2_AT + answer as u64) * 0.1);
         PyramidNet { layer: Layer { w, b }, w2, b2, levels }
     }
 
@@ -1685,38 +1662,19 @@ pub struct Painter {
 
 impl Painter {
     pub fn new(units: usize, seed: u64, axes: usize) -> Painter {
-        let mut next = stream(seed);
-        let spread = 1.0 / (pfilter(axes) as f64).sqrt();
-        let mut w1 = Vec::with_capacity(units);
-        for _ in 0..units {
-            let mut row = vec![0.0; pfilter(axes)];
-            for value in row.iter_mut() {
-                *value = next() * spread;
-            }
-            w1.push(row);
-        }
-        let mut b1 = vec![0.0; units];
-        for value in b1.iter_mut() {
-            *value = next() * 0.1;
-        }
-        let mut w2 = Vec::with_capacity(units);
-        for _ in 0..units {
-            let mut row = [0.0; PIXEL];
-            for value in row.iter_mut() {
-                *value = next() * 0.5;
-            }
-            w2.push(row);
-        }
-        let mut b2 = [0.0; PIXEL];
-        for value in b2.iter_mut() {
-            *value = next() * 0.1;
-        }
-        let mut wpos = [[0.0; POSITION]; PIXEL];
-        for row in wpos.iter_mut() {
-            for value in row.iter_mut() {
-                *value = next() * 0.1;
-            }
-        }
+        let width = pfilter(axes);
+        let spread = 1.0 / (width as f64).sqrt();
+        let w1: Vec<Vec<f64>> = (0..units)
+            .map(|unit| (0..width).map(|index| draw(seed, PAINT_AT + (unit * width + index) as u64) * spread).collect())
+            .collect();
+        let b1: Vec<f64> = (0..units).map(|unit| draw(seed, PAINT_B_AT + unit as u64) * 0.1).collect();
+        let w2: Vec<[f64; PIXEL]> = (0..units)
+            .map(|unit| std::array::from_fn(|bit| draw(seed, PAINT_W2_AT + (unit * PIXEL + bit) as u64) * 0.5))
+            .collect();
+        let b2: [f64; PIXEL] = std::array::from_fn(|bit| draw(seed, PAINT_B2_AT + bit as u64) * 0.1);
+        let wpos: [[f64; POSITION]; PIXEL] = std::array::from_fn(|bit| {
+            std::array::from_fn(|place| draw(seed, PAINT_WPOS_AT + (bit * POSITION + place) as u64) * 0.1)
+        });
         Painter { axes, w1, b1, w2, b2, wpos }
     }
 
@@ -2002,5 +1960,47 @@ impl Painter {
             }
         }
         moved
+    }
+}
+
+#[cfg(test)]
+mod keyed {
+    use super::{Painter, PyramidNet, WindowNet};
+
+    /// **A shape change keeps the numbers that are still there.** The draw is at the parameter's address, so a filter is
+    /// the same filter in a narrow stack and a wide one, and a head row is the same row when the layer under it grew. On a
+    /// stream it is not: the row before it changed length, and every draw after that moves - which is why two runs on one
+    /// seed were not comparable once a shape changed.
+    #[test]
+    fn a_shape_change_keeps_the_numbers_it_kept() {
+        let seed = 0x5eedu64;
+        let shared = |one: &[f64], two: &[f64]| -> (usize, usize) {
+            let n = one.len().min(two.len());
+            ((0..n).filter(|index| one[*index] == two[*index]).count(), n)
+        };
+        let (mut same, mut all) = (0usize, 0usize);
+        let mut add = |(agreed, n): (usize, usize)| {
+            same += agreed;
+            all += n;
+        };
+
+        // The window's head is drawn after every layer, so a wider stack used to move every number in it. Its scale is a
+        // half and not the filter's, so the number that is at the same address is the same number and not only the same
+        // draw: a filter's own numbers are the same draw at a scale its width sets, and the scale is what moves with it.
+        let (narrow, wide) = (WindowNet::new(2, 2, seed), WindowNet::new(4, 2, seed));
+        add(shared(&narrow.w2[0], &wide.w2[0]));
+        add(shared(&narrow.b2, &wide.b2));
+        add((usize::from(narrow.layers[1].b[0] == wide.layers[1].b[0]), 1));
+
+        // The pyramid's head is drawn after the filter, so a wider filter used to move every head row with it.
+        let (few, many) = (PyramidNet::new(2, 2, seed), PyramidNet::new(4, 2, seed));
+        add(shared(&few.w2[0], &many.w2[0]));
+
+        // The painter's head is drawn after a filter whose width is the axis count.
+        let (flat, deep) = (Painter::new(2, seed, 2), Painter::new(2, seed, 3));
+        add(shared(&flat.w2[0], &deep.w2[0]));
+
+        assert!(all > 0, "there is a number to compare");
+        assert_eq!(same, all, "{} of {all} numbers moved with the shape", all - same);
     }
 }
