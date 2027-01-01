@@ -951,17 +951,32 @@ fn main() -> ExitCode {
     // **The states the ceiling is held against**: a fixed sample of the set's own starting states, so the bound is a
     // property of the model on the set and not of the one problem that happened to be in hand. A bound taken at one
     // state leaves the others where they were, which is the whole reason a per-state bound reads open and ends closed.
-    // **Every state the run reads**: the set it learns on and the problems it is judged on. The bound is a projection
-    // on the weights and not a lesson, and a held-out input is a state the model will be asked about; a probe that left it
-    // out would report the property on the states it fitted and lose it on the states it is measured against, which is
-    // what the first full-set version did - `0` of `300` over half on the set and `20` of `22` on the held-out.
-    let probes: Vec<([i64; VARS], [i64; VARS])> = train
-        .iter()
-        .chain(held.iter())
-        .map(|problem| (problem.input, problem.output))
-        .collect();
+    // **The states the bound is held against**, and which of them is a question with a cost on both sides. `set` is the
+    // problems it learns on; `reach` - the default - adds the states one move away from a sample of them, which is what
+    // the search reads first; `all` adds the held-out starting states as well, and a bound that needs the states it is
+    // judged on is a bound fitted to the judge. The held-out states are judged in every mode and are in the probe only in
+    // `all`, and on the easy set the property does not hold on them without that: `set` leaves 20 of 22 over half at
+    // `0.7741`, `reach` leaves 13 at `0.6250`, `all` leaves none at `0.5000`.
+    let probe_mode = std::env::var("PROBE").unwrap_or_else(|_| String::from("reach"));
+    let mut probes: Vec<([i64; VARS], [i64; VARS])> = train.iter().map(|problem| (problem.input, problem.output)).collect();
+    if probe_mode == "reach" || probe_mode == "all" {
+        let step = (train.len() / 30).max(1);
+        for problem in train.iter().step_by(step) {
+            for var in 0..VARS {
+                for up in [true, false] {
+                    for times in 1..=REPEATS as i64 {
+                        let one = run(&[Action::new(var, up, times)], &problem.input);
+                        probes.push((one, problem.output));
+                    }
+                }
+            }
+        }
+    }
+    if probe_mode == "all" {
+        probes.extend(held.iter().map(|problem| (problem.input, problem.output)));
+    }
     println!(
-        "PROBE|set {set_name}|states {}|the set {} and the held out {}|share held against all of them|sha {sha}|set",
+        "PROBE|set {set_name}|mode {probe_mode}|states {}|the set {}|the held out {}|sha {sha}|set",
         probes.len(),
         train.len(),
         held.len()
