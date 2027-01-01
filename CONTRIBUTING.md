@@ -3,6 +3,72 @@
 The commits are the record. Each one says what it changed, what it measured and what it dropped, and a number is only a
 result when the line says what it was measured on.
 
+## Every number here is a cell, and a cell is six bits
+
+`src/bin/net.rs` reads the text as `cells = byte >> 2`, and `PIXEL = CHANNELS * LEVELS = 6` (`src/net.rs`) is the cell
+the window holds and the price is divided by. **So every price in this file is bits a cell, and a cell is a byte's top
+six bits: the two low bits are modelled by nothing and are paid a bit each.** A figure for the whole byte is the figure
+here plus `2`, and this table is that arithmetic for the numbers this file quotes:
+
+| figure here | what it measures | per byte |
+| --- | --- | --- |
+| `3.2731` | the book at the default `0.00125`, `8` units | `5.2731` |
+| `3.1804` | the book at `16` units | `5.1804` |
+| `3.0971` | the book at `32` units | `5.0971` |
+| `3.4560` | the book at `0.01` | `5.4560` |
+| `4.1545` | the book at `0.05` | `6.1545` |
+| `3.2776` / `3.2873` | the book at `0.005` / `0.0025` | `5.2776` / `5.2873` |
+| `3.3048` | the source | `5.3048` |
+| `3.0842` | the tree | `5.0842` |
+| `4.7456` | the blind arm | `6.7456` |
+| `3.5185` | the `64 x 64` Markov over the same cells | `5.5185` |
+
+**The comparisons in this file do not move with the `+2`.** The Markov is a first-order model over the same six-bit
+cells (`symbols = 1 << PIXEL`, `src/bin/net.rs`), so its price and the model's are both bits a cell and both are `+2` on
+a byte. What would move is a sentence comparing this model to something measured on eight bits, and there is none here:
+the `u8` and `u16` in the Markov rows are the width of a count and not the width of a cell.
+
+**`3.6458` is not a separate measurement.** It is the Markov's `J`: its price `3.5185` plus its table's `8V/N`, which is
+`32768 / 257493 = 0.1273`, and the `paid for saturating` column beside it prints that term. The `64 x 64` table is the
+`4096` bytes the paragraph below names.
+
+## Every number here is a cell, and a cell is six bits
+
+`src/bin/net.rs` reads the text as `cells = byte >> 2`, and `PIXEL = CHANNELS * LEVELS = 6` (`src/net.rs`) is the cell
+the window holds and the price is divided by. **So every price in this file is bits a cell, and a cell is a byte's top
+six bits: the two low bits are modelled by nothing and are paid a bit each.** A figure for the whole byte is the figure
+here plus `2`, and this table is that arithmetic for the numbers this file quotes:
+
+| figure here | what it measures | per byte |
+| --- | --- | --- |
+| `3.2731` | the book at the default `0.00125`, `8` units | `5.2731` |
+| `3.1804` | the book at `16` units | `5.1804` |
+| `3.0971` | the book at `32` units | `5.0971` |
+| `3.4560` | the book at `0.01` | `5.4560` |
+| `4.1545` | the book at `0.05` | `6.1545` |
+| `3.2776` / `3.2873` | the book at `0.005` / `0.0025` | `5.2776` / `5.2873` |
+| `3.3048` | the source | `5.3048` |
+| `3.0842` | the tree | `5.0842` |
+| `4.7456` | the blind arm | `6.7456` |
+| `3.5185` | the `64 x 64` Markov over the same cells | `5.5185` |
+
+**The `+2` is on the price and on nothing else.** `8V` is the model's store in bytes and a byte is eight bits
+whatever the cell is, so it does not move. A difference between two arms measured on the same cell does not move either,
+because both sides carry the same `+2`. What moves is one number: the price of one arm, when it is quoted per byte.
+
+**The comparisons in this file do not move with the `+2`.** The Markov is a first-order model over the same six-bit
+cells (`symbols = 1 << PIXEL`, `src/bin/net.rs`), so its price and the model's are both bits a cell and both are `+2` on
+a byte. What would move is a sentence comparing this model to something measured on eight bits, and there is none here:
+the `u8` and `u16` in the Markov rows are the width of a count and not the width of a cell.
+
+**`0.2546` in the Markov row is `8V/N` and `V` is `8192` bytes**: the `64 x 64` table at two bytes a count,
+`65536 / 257493 = 0.2546`, and the `u8` row's `0.1273` is the same table at one byte, `32768 / 257493 = 0.1273`. Both are
+the column's own arithmetic and not a printed line; `LINE-BIGRAM` prints the price and nothing about its table's size.
+
+**`3.6458` is not a separate measurement.** It is the Markov's `J`: its price `3.5185` plus its table's `8V/N`, which is
+`32768 / 257493 = 0.1273`, and the `paid for saturating` column beside it prints that term. The `64 x 64` table is the
+`4096` bytes the paragraph below names.
+
 ## The order of the arithmetic, measured
 
 The head adds a term for the place a cell sits at, and it used to be written as one expression. This file claimed the
@@ -36,6 +102,14 @@ line   level with a first-order Markov, not ahead of it: 224 bytes level with 8 
 **Every number in this file that was measured on a single seed is a mean waiting to be written.** The tree's held-out
 price was `5.2724` on seed 24301, `4.5530` and `4.6703` on two others, and `3.3469` at a learning rate of `0.01` instead
 of `0.05`: one seed at one rate was never a reading of the model. That was a method fault and not a wrong digit.
+
+**The three seeds are not named anywhere in this file, and a mean over unnamed seeds is a mean nobody can re-run.** The
+tables below give three values and a range and never the seeds they came from. Every figure in them is marked here as
+unreproducible until the seeds are written beside it: the book's `8`-unit row is `3.2800` with the mean `3.2731` and the
+range `3.2578 / 3.2959 / 3.2655`, and a run at the code's own default seed `24301` with the conditions this file states
+gives `3.2977` on the whole held-out and `3.3432` on the test third, both above the top of that range. What does
+reproduce is the harness: the `u16` Markov prints `2.8736` at that seed, which is the figure in the table, so the corpus
+and the run are right and what is missing is the seed list.
 
 **A number with no mean over three seeds and no range beside it is history, not a result.** It stays in this file only
 where it is marked as the record of what was measured then, and it never decides anything: the cat task's closing
