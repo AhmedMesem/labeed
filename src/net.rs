@@ -871,25 +871,43 @@ pub fn cost(chain: &[Action]) -> (usize, usize) {
 /// **The side of a window, in pixels, unless the run is told another.** A window has to have a middle and the answer it
 /// carries is the answer of that pixel, so the side is odd. The side is not what the model costs: what the model costs is
 /// the filter below, and a window twice as wide is the same model reading more of the picture.
+#[cfg(not(feature = "bits"))]
 pub const SIDE: usize = 15;
+/// **Under `bits` a window is the same fifteen bytes, in bits.**
+#[cfg(feature = "bits")]
+pub const SIDE: usize = 120;
 
 /// **The channels a pixel enters as**: three. One bit a pixel was measured first and it is not enough - a grey window is
 /// a window with the colour thrown away, and on this task the colour is most of what separates a cat from what it is
 /// lying on.
+#[cfg(not(feature = "bits"))]
 pub const CHANNELS: usize = 3;
+/// **Under `bits` a cell is one bit**, so there is one channel and one level.
+#[cfg(feature = "bits")]
+pub const CHANNELS: usize = 1;
 
 /// **The levels a channel is read against**: two, at the thirds of the range, so a channel is two bits - is it above
 /// `85`, is it above `170`. Two readings of one channel and not a code: the pair is `00`, `01` or `11` and never `10`.
+#[cfg(not(feature = "bits"))]
 pub const LEVELS: usize = 2;
+#[cfg(feature = "bits")]
+pub const LEVELS: usize = 1;
 
 /// **Where the levels sit**, in the order they are read.
+#[cfg(not(feature = "bits"))]
 pub const LEVELS_AT: [u8; LEVELS] = [85, 170];
+#[cfg(feature = "bits")]
+pub const LEVELS_AT: [u8; LEVELS] = [1];
 
 /// **The bits a pixel enters as**: a level for every channel, so six.
 pub const PIXEL: usize = CHANNELS * LEVELS;
 
 /// **The side of a filter, in pixels**: three, so a unit reads a three-by-three patch of the window and nothing else.
+#[cfg(not(feature = "bits"))]
 pub const PATCH: usize = 3;
+/// **Under `bits` a filter reads the same three bytes**, which is twenty-four bits.
+#[cfg(feature = "bits")]
+pub const PATCH: usize = 24;
 
 /// **The numbers a filter holds**: a patch of the window's own bits, so `PATCH * PATCH * PIXEL`.
 pub const FILTER: usize = PATCH * PATCH * PIXEL;
