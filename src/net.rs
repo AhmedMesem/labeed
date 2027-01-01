@@ -424,6 +424,17 @@ pub fn cumulative(prices: &[f64], selections: &[f64], bits: usize) -> f64 {
     prices.iter().sum::<f64>() + bits as f64 + selections.iter().sum::<f64>()
 }
 
+/// **The two ends of a curve**: the mean of the first `window` numbers and the mean of the last `window`, so a curve is
+/// read at its two ends and not by whichever problem moved the total. `None` when there are not two windows to compare.
+pub fn ends(values: &[f64], window: usize) -> Option<(f64, f64)> {
+    if window == 0 || values.len() < window * 2 {
+        return None;
+    }
+    let first: f64 = values[..window].iter().sum::<f64>() / window as f64;
+    let last: f64 = values[values.len() - window..].iter().sum::<f64>() / window as f64;
+    Some((first, last))
+}
+
 /// **Running a chain**: each action adds to a variable or takes away from it, in order.
 pub fn run(chain: &[Action], input: &[i64; VARS]) -> [i64; VARS] {
     let mut state = *input;

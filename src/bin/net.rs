@@ -4,7 +4,7 @@
 //! chain is built from what it says, and the chain is run. What is printed is the chain, its steps and variables, and how
 //! many actions were actually tried - before learning and after it, on the same model.
 
-use labeed::net::{Action, Net, REPEATS, STEPS, VARS, cost, cumulative, judge, run};
+use labeed::net::{Action, Net, REPEATS, STEPS, VARS, cost, cumulative, ends, judge, run};
 
 /// How many actions the search follows at each step, and how many chains it keeps open.
 const BEAM: usize = 8;
@@ -298,6 +298,7 @@ fn main() -> ExitCode {
     let mut unexpressible = 0usize;
     let mut prices: Vec<f64> = Vec::new();
     let mut selections: Vec<f64> = Vec::new();
+    let mut sizes: Vec<f64> = Vec::new();
     for (index, problem) in train.iter().enumerate() {
         let (found, work, moved, raised) = solve(&mut net, &problem.input, &problem.output, tries, seed, rate);
         match &found {
@@ -310,6 +311,7 @@ fn main() -> ExitCode {
                 sum_selection += selection;
                 prices.push(price);
                 selections.push(selection);
+                sizes.push((net.bytes() * 8) as f64);
                 solved += 1;
                 if index == 0 {
                     first_steps = steps;
@@ -392,6 +394,47 @@ fn main() -> ExitCode {
     println!("J-CUMULATIVE|per problem the model is counted {solved} times|J {per:.4}|counting it once is lower {}|sha {sha}|measured", total < per);
     // **The window the curve is read in**: the first fifty problems against the last fifty, so a flat line is a line and
     // not a claim.
+    // **The three curves, apart.** A fall in `J-PROBLEM` can be the model getting smaller and not the model getting
+    // better, so the answer's price, the model's size and the search's bill are printed as three curves and the verdict is
+    // read on the price: that is the one the model's answers move.
+    let window = 50usize;
+    let price_ends = ends(&prices, window);
+    let size_ends = ends(&sizes, window);
+    let work_ends = ends(&selections, window);
+    if let (Some(price_ends), Some(size_ends), Some(work_ends)) = (price_ends, size_ends, work_ends) {
+        println!(
+            "CURVE-PRICE|set {} problems|counted {}|first {window} mean price {:.4}|last {window} mean price {:.4}|lower {}|sha {sha}|measured",
+            train.len(),
+            prices.len(),
+            price_ends.0,
+            price_ends.1,
+            price_ends.1 < price_ends.0
+        );
+        println!(
+            "CURVE-SIZE|set {} problems|counted {}|first {window} mean 8V {:.4}|last {window} mean 8V {:.4}|lower {}|sha {sha}|measured",
+            train.len(),
+            sizes.len(),
+            size_ends.0,
+            size_ends.1,
+            size_ends.1 < size_ends.0
+        );
+        println!(
+            "CURVE-WORK|set {} problems|counted {}|first {window} mean log2M {:.4}|last {window} mean log2M {:.4}|lower {}|sha {sha}|measured",
+            train.len(),
+            selections.len(),
+            work_ends.0,
+            work_ends.1,
+            work_ends.1 < work_ends.0
+        );
+        // **The verdict is on the price and on nothing else**: a model that got smaller while its answers cost the same
+        // has not learned, and that sentence is printed instead of a curve that looks like it fell.
+        let learning = price_ends.1 < price_ends.0;
+        println!(
+            "LEARN|price lower {learning}|size lower {}|work lower {}|the drop is learning {learning}|sha {sha}|measured",
+            size_ends.1 < size_ends.0,
+            work_ends.1 < work_ends.0
+        );
+    }
     if per_problem.len() >= 100 {
         let first: f64 = per_problem[..50].iter().sum::<f64>() / 50.0;
         let last: f64 = per_problem[per_problem.len() - 50..].iter().sum::<f64>() / 50.0;
