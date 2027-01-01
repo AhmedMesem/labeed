@@ -4022,7 +4022,7 @@ fn tree(sha: &str) -> ExitCode {
         apart += (taught_rates[bit] - held_rates[bit]).abs();
     }
     let apart = apart / PIXEL as f64;
-    let mut net = Painter::new(units, seed);
+    let mut net = Painter::new(units, seed, 2);
     let mut order: Vec<usize> = (0..pairs.len()).collect();
     let mut work = 0usize;
     let started = std::time::Instant::now();

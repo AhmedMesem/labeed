@@ -1639,7 +1639,11 @@ impl PyramidNet {
 pub const POSITION: usize = 2;
 
 /// **The numbers a painter's filter holds**: a cube of a point's bits and where the point is.
-pub const PFILTER: usize = PATCH * PATCH * (PIXEL + POSITION);
+/// **What a filter holds when it reads this many axes**: `PATCH` cells an axis, each cell its own bits and one place
+/// number an axis. Two axes is the seventy-two numbers an image filter has always had; one axis is twenty-one.
+pub fn pfilter(axes: usize) -> usize {
+    PATCH.pow(axes as u32) * (PIXEL + axes)
+}
 
 /// **Where a window sits in the picture**: the picture's extent, so a point's place can be read as a number between `-1`
 /// and `1`. A place and not a learned code: the decoder knows it from the order it is painting in, so nothing has to be
@@ -1672,7 +1676,9 @@ impl Place {
 /// same model's; what changed is that the head says six things that are each true or false rather than one of two.
 #[derive(Clone, Debug)]
 pub struct Painter {
-    pub w1: Vec<[f64; PFILTER]>,
+    /// How many axes this painter reads: one for a sound, two for an image, three for a film.
+    pub axes: usize,
+    pub w1: Vec<Vec<f64>>,
     pub b1: Vec<f64>,
     /// One row a unit, a score for each of the pixel's bits.
     pub w2: Vec<[f64; PIXEL]>,
@@ -1683,12 +1689,12 @@ pub struct Painter {
 }
 
 impl Painter {
-    pub fn new(units: usize, seed: u64) -> Painter {
+    pub fn new(units: usize, seed: u64, axes: usize) -> Painter {
         let mut next = stream(seed);
-        let spread = 1.0 / (PFILTER as f64).sqrt();
+        let spread = 1.0 / (pfilter(axes) as f64).sqrt();
         let mut w1 = Vec::with_capacity(units);
         for _ in 0..units {
-            let mut row = [0.0; PFILTER];
+            let mut row = vec![0.0; pfilter(axes)];
             for value in row.iter_mut() {
                 *value = next() * spread;
             }
@@ -1716,7 +1722,7 @@ impl Painter {
                 *value = next() * 0.1;
             }
         }
-        Painter { w1, b1, w2, b2, wpos }
+        Painter { axes, w1, b1, w2, b2, wpos }
     }
 
     pub fn units(&self) -> usize {
@@ -1724,7 +1730,7 @@ impl Painter {
     }
 
     pub fn params(&self) -> usize {
-        self.units() * PFILTER + self.units() + self.units() * PIXEL + PIXEL + PIXEL * POSITION
+        self.units() * pfilter(self.axes) + self.units() + self.units() * PIXEL + PIXEL + PIXEL * POSITION
     }
 
     pub fn bytes(&self) -> usize {
@@ -1735,7 +1741,7 @@ impl Painter {
     /// picture. Two numbers a point and not a learned code: the place is a coordinate the decoder already holds, so it is
     /// carried by the order and not by a table, and what the weights do with it is the model's business.
     fn place(window: &Window, coord: &[usize], at: &Place) -> Vec<f64> {
-        let mut out = Vec::with_capacity(PFILTER);
+        let mut out = Vec::with_capacity(pfilter(window.shape.len()));
         for down in 0..PATCH {
             for across in 0..PATCH {
                 let (row, col) = (coord[0] + down, coord[1] + across);
