@@ -46,6 +46,12 @@ fn main() -> ExitCode {
     let memorize = n as f64 * (steps + 1) as f64;
     let pairs = trajectory.pairs();
     let position = (steps as f64).log2() + (n as f64).log2();
+    // **The split is a shape the law carries, and it was free.** `Law::bits()` prices the two tables and nothing for
+    // which `h` of the `n` bits are the low half; a law that does not say which half it reads is not a law. The mask is
+    // one of `C(n, h)` sets, less the one bit that says which half is called low - a mask and its complement with the
+    // two tables swapped are the same law, which is why the search keeps `mask & 1` and why `recovered` accepts the
+    // complement. At `n = 8` that is `log2 C(8,4) - 1 = log2 35 = 5.13` bits, charged to the search's law and to the
+    // planted one alike, so the verdict moves by the same amount on both sides.
     let whole = Law::whole_bits(n) + position * count_wrong_whole(&pairs) as f64;
     println!("MEMORIZE|bits {memorize:.0}|{} states at {n} bits|measured", steps + 1);
     println!("WHOLE|bits {whole:.0}|{} for the table plus the noise it leaves|measured", Law::whole_bits(n));
@@ -74,16 +80,16 @@ fn main() -> ExitCode {
     println!(
         "SEARCH|low {:x}|splits {evaluated}|law bits {:.0}|noise bits {:.0}|wrong {}|J {:.0}|measured",
         best.low,
-        truth.bits(),
-        best.j - truth.bits(),
+        truth.bits() + mask_bits(n),
+        best.j - (truth.bits() + mask_bits(n)),
         best.wrong,
         best.j
     );
     println!(
         "TRUTH|low {:x}|law bits {:.0}|noise bits {:.0}|wrong {}|J {:.0}|the planted split|set",
         truth.low,
-        truth.bits(),
-        truth_candidate.j - truth.bits(),
+        truth.bits() + mask_bits(n),
+        truth_candidate.j - (truth.bits() + mask_bits(n)),
         truth_candidate.wrong,
         truth_candidate.j
     );
@@ -133,7 +139,21 @@ fn fit(n: usize, low: u16, pairs: &[(u16, u16)], position: f64) -> Candidate {
     let high_table: Vec<u8> = (0..entries).map(|entry| majority(&high_votes[entry])).collect();
     let law = Law { n, low, low_table, high_table };
     let wrong = pairs.iter().filter(|(state, next)| law.step(*state) != *next).count();
-    Candidate { low, wrong, j: law.bits() + position * wrong as f64 }
+    Candidate { low, wrong, j: law.bits() + mask_bits(n) + position * wrong as f64 }
+}
+
+/// **What the split itself costs**: `log2 C(n, n/2)` masks, less the one bit the low/high naming absorbs.
+fn mask_bits(n: usize) -> f64 {
+    (combinations(n, n / 2).log2() - 1.0).max(0.0)
+}
+
+/// `C(n, k)` as a real, so a log of it is the bits a set costs.
+fn combinations(n: usize, k: usize) -> f64 {
+    let mut out = 1.0f64;
+    for i in 0..k {
+        out = out * (n - i) as f64 / (i + 1) as f64;
+    }
+    out
 }
 
 fn majority(votes: &[usize]) -> u8 {

@@ -91,7 +91,12 @@ fn shared(n: usize, w: usize, pairs: &[(u16, u16)], per_position: bool) -> Worth
         }
     }
     let entries = (tables * (1usize << w)) as f64;
-    let assignment = if per_position { (n as f64) * (tables as f64).log2() } else { (n as f64).log2() };
+    // **The assignment of a per-position table is free, and `classkey` already says so**: position `i` reads table `i`,
+    // so which table it reads is the position itself and costs nothing. This line charged `n·log2(n)` for it - `64` bits
+    // at `n = 16` - and that is the one object in the tree with two prices: `classkey`'s `POSITION` line charges the
+    // table and nothing for the assignment, and this one charged the table and the assignment. A shared table is the
+    // other case: it is one table every position reads, so the only thing left to say is its width, `log2(n)`.
+    let assignment = if per_position { 0.0 } else { (n as f64).log2() };
     let bits = entries + assignment + (n as f64).log2() + PROGRAM_BITS;
     Worth {
         name: if per_position { format!("per-position table w{w}") } else { format!("shared table w{w}") },
@@ -411,6 +416,20 @@ fn main() -> ExitCode {
             }
             moves.push(relational(n, &pairs));
             moves.push(softmax_shape(n, &pairs, &mut rng));
+            // **The shape that wins was chosen out of the ones that competed, and that choice is part of describing it.**
+            // A winner's `J` that does not say which of the moves it is is a shape picked for free: `log2` of the number
+            // tried, `log2(19) = 4.25` bits at the default grid, charged to every move alike so the order does not move
+            // and the number a shape is judged on does. This is the same rule `classkey` charges its splits by, and the
+            // table shape was the one place in the tree where a search cost nothing.
+            let selection = (moves.len() as f64).log2();
+            for shape in moves.iter_mut() {
+                shape.bits += selection;
+            }
+            println!(
+                "SELECTION|moves {}|each shape pays log2({}) = {selection:.2} bits for being the one chosen|measured",
+                moves.len(),
+                moves.len()
+            );
             let mut best: Option<(usize, f64)> = None;
             let mut nodes_before_best = 0;
             for (at, shape) in moves.iter().enumerate() {
