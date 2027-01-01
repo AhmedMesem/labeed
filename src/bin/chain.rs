@@ -16,7 +16,7 @@
 //! next problem cheaper is a printed result and not a hope.
 
 use labeed::chain::{
-    Op, RULES, SLOTS, SLOT_BITS, State, VARS, cost, cost_with, reaches, rule_index, rule_step, run, step, with_step,
+    Op, RULES, SLOTS, SLOT_BITS, State, VARS, cost, reaches, rule_index, rule_step, run, step, with_step,
 };
 use labeed::policy::Policy;
 use std::process::ExitCode;
@@ -151,34 +151,50 @@ fn descend(chain: State, input: &[i64; VARS], output: &[i64; VARS], allowed: &[b
     (steps, vars, held)
 }
 
-/// **What learning is here**: every rule the chain used is raised in the state it was used in, walked from the first slot
-/// to the last with the chain run up to that point.
-fn teach(policy: &mut Policy, chain: State, input: &[i64; VARS], output: &[i64; VARS], rate: f64) -> (usize, f64) {
-    let mut prefix: State = 0;
-    let mut rules = 0;
-    let mut moved = 0.0;
-    for slot in 0..SLOTS {
-        let held = step(chain, slot);
-        if held.op == Op::Nop {
-            continue;
-        }
-        let here = run(prefix, input);
-        if let Some(rule) = rule_index(&held) {
-            moved += policy.learn(&here, output, slot, rule, rate);
-            rules += 1;
-        }
-        prefix = with_step(prefix, slot, held);
-    }
-    (rules, moved)
+/// **One problem of the curriculum**: its name, what goes in and what must come out.
+struct Problem {
+    name: &'static str,
+    input: [i64; VARS],
+    output: [i64; VARS],
 }
 
-fn describe_rule(rule: usize) -> String {
-    let held = rule_step(rule);
-    match held.op {
-        Op::Inc | Op::Mul | Op::Set => format!("{:?}(a={},c={})", held.op, held.a, held.c),
-        Op::Add | Op::Sub | Op::Swap => format!("{:?}(a={},b={})", held.op, held.a, held.b),
-        Op::Nop => String::from("Nop"),
+/// **What learning is here, and what it refuses to learn.** Every teaching problem is solved first, and a rule is raised
+/// only when it is one that **two different problems** both used. One problem's shape is not a lesson: a rule that solved
+/// one problem and nothing else is that problem's accident, and raising it is how a weight ends up pointing the next
+/// search at the wrong rule.
+fn teach(policy: &mut Policy, problems: &[Problem], allowed: &[bool; RULES], rollouts: usize, rate: f64) -> (usize, f64) {
+    let mut solved: Vec<(usize, State)> = Vec::new();
+    for (index, problem) in problems.iter().enumerate() {
+        let (search, down, _) = solve(&format!("TEACH|{}", problem.name), &problem.input, &problem.output, policy, allowed, rollouts, 0x5eed);
+        if let Some((_, _, chain)) = down.or(search) {
+            solved.push((index, chain));
+        }
     }
+    let mut recurring = 0usize;
+    let mut moved = 0.0;
+    for rule in 0..RULES {
+        let used_by = solved.iter().filter(|(_, chain)| rules(*chain).contains(&rule)).count();
+        if used_by < 2 {
+            continue;
+        }
+        recurring += 1;
+        for (index, chain) in &solved {
+            let problem = &problems[*index];
+            let mut prefix: State = 0;
+            for slot in 0..SLOTS {
+                let held = step(*chain, slot);
+                if held.op == Op::Nop {
+                    continue;
+                }
+                let here = run(prefix, &problem.input);
+                if rule_index(&held) == Some(rule) {
+                    moved += policy.learn(&here, &problem.output, slot, rule, rate);
+                }
+                prefix = with_step(prefix, slot, held);
+            }
+        }
+    }
+    (recurring, moved)
 }
 
 /// The rules a chain holds, in the order it runs them: what composition reads, because a pair is a pair only in order.
@@ -219,6 +235,39 @@ type Solved = (Option<Found>, Option<Found>, usize);
 /// **One problem, solved and brought down.** The rollouts build chains and the first chain that lands is brought down to
 /// the cheapest chain near it; the answer is that cheaper chain, and the number of rollouts it took to find something is
 /// printed beside it.
+/// One draw of the search: `rollouts` attempts, each built from the policy it was given.
+fn draw(
+    input: &[i64; VARS],
+    output: &[i64; VARS],
+    policy: &Policy,
+    allowed: &[bool; RULES],
+    rollouts: usize,
+    seed: u64,
+) -> (Option<Found>, usize) {
+    let mut rng = Rng::new(seed);
+    for attempt in 1..=rollouts {
+        if let Some(candidate) = rollout(input, output, policy, allowed, &mut rng) {
+            return (Some(candidate), attempt);
+        }
+    }
+    (None, rollouts)
+}
+
+/// The cheaper of two chains, and the steps and variables are what "cheaper" means.
+fn cheaper(left: Option<Found>, right: Option<Found>) -> Option<Found> {
+    match (left, right) {
+        (Some(one), Some(two)) => {
+            let (a, b) = ((one.0, one.1), (two.0, two.1));
+            Some(if a <= b { one } else { two })
+        }
+        (one, two) => one.or(two),
+    }
+}
+
+/// **One problem, solved twice and priced once.** The policy the tree has learned gets the whole budget, and a flat draw
+/// that has learned nothing gets the same budget again; the answer is the cheaper chain of the two. A weight that points
+/// at a rule this problem does not want can then cost work and cannot cost steps: the flat draw is still there, and what
+/// the learning adds is a second chance and not a replacement.
 #[allow(clippy::too_many_arguments)]
 fn solve(
     label: &str,
@@ -230,36 +279,25 @@ fn solve(
     seed: u64,
 ) -> Solved {
     let sha = env!("LABEED_HEAD");
-    let mut rng = Rng::new(seed);
-    let mut found: Option<Found> = None;
-    let mut used = 0;
-    for attempt in 1..=rollouts {
-        if let Some(candidate) = rollout(input, output, policy, allowed, &mut rng) {
-            found = Some(candidate);
-            used = attempt;
-            break;
-        }
-    }
+    let (learned, learned_rollouts) = draw(input, output, policy, allowed, rollouts, seed);
+    let (flat, flat_rollouts) = draw(input, output, &Policy::new(), allowed, rollouts, seed);
+    let found = cheaper(learned, flat);
     let Some((steps, vars, chain)) = found else {
-        println!("{label}|NOTFOUND|no chain reaches the output in {rollouts} rollouts|sha {sha}|measured");
+        println!("{label}|NOTFOUND|no chain reaches the output in {rollouts} rollouts, learned or flat|sha {sha}|measured");
         return (None, None, rollouts);
     };
-    // **The number this run reports is the search's own.** What the search built and ran is the answer; the descent below
-    // is a second look that is printed beside it and never in place of it.
+    // **The number this run reports is the search's own.** The descent below is a second look, printed under its own
+    // name and never in place of the search's number.
     println!(
-        "{label}|SEARCH|{steps} steps|{vars} vars|{}|result {:?}|the output {:?}|rollouts {used}|sha {sha}|measured",
+        "{label}|SEARCH|{steps} steps|{vars} vars|{}|result {:?}|the output {:?}|from the {} draw|rollouts learned {learned_rollouts}|rollouts flat {flat_rollouts}|sha {sha}|measured",
         describe(chain),
         run(chain, input),
-        output
+        output,
+        if found == learned { "learned" } else { "flat" }
     );
     let down = descend(chain, input, output, allowed);
-    println!(
-        "{label}|DESCENT|{} steps|{} vars|{}|sha {sha}|measured",
-        down.0,
-        down.1,
-        describe(down.2)
-    );
-    (Some((steps, vars, chain)), Some(down), used)
+    println!("{label}|DESCENT|{} steps|{} vars|{}|sha {sha}|measured", down.0, down.1, describe(down.2));
+    (Some((steps, vars, chain)), Some(down), if found == learned { learned_rollouts } else { flat_rollouts })
 }
 
 fn main() -> ExitCode {
@@ -270,85 +308,129 @@ fn main() -> ExitCode {
     let integers = allowed(Field::Z);
     println!("FIELD|N|addition, a constant added, multiply by a constant|naturals|sha {sha}|set");
     println!("FIELD|Z|and subtraction, and negative numbers with it|integers|sha {sha}|set");
-    println!("BUDGET|rollouts {rollouts}|rate {rate}|sha {sha}|set");
+    println!("BUDGET|rollouts {rollouts}|rate {rate}|each problem gets the learned draw and a flat draw|sha {sha}|set");
 
-    // **The naturals first**: two numbers in and two out, and every number in both vectors is a natural.
-    let n_teach = ([2, 3, 0, 0], [6, 9, 0, 0]);
-    let n_test = ([4, 5, 0, 0], [12, 15, 0, 0]);
-    let (n_before, _, n_before_rollouts) = solve("N|BEFORE", &n_test.0, &n_test.1, &Policy::new(), &naturals, rollouts, 0x5eed);
+    // **The teaching set**: three problems, and the test set below shares no problem with it.
+    let n_teach = [
+        Problem { name: "times-three", input: [2, 3, 0, 0], output: [6, 9, 0, 0] },
+        Problem { name: "times-three-again", input: [4, 5, 0, 0], output: [12, 15, 0, 0] },
+        Problem { name: "double", input: [3, 4, 0, 0], output: [6, 8, 0, 0] },
+    ];
+    let n_test = [
+        Problem { name: "sum", input: [2, 3, 0, 0], output: [5, 3, 0, 0] },
+        Problem { name: "double-again", input: [2, 5, 0, 0], output: [4, 10, 0, 0] },
+        Problem { name: "times-three-new", input: [3, 7, 0, 0], output: [9, 21, 0, 0] },
+    ];
+    let z_teach = [
+        Problem { name: "sub-then-add", input: [7, 4, 0, 0], output: [3, 7, 0, 0] },
+        Problem { name: "sub-then-add-again", input: [9, 5, 0, 0], output: [4, 9, 0, 0] },
+        Problem { name: "difference", input: [8, 3, 0, 0], output: [5, 3, 0, 0] },
+    ];
+    let z_test = [
+        Problem { name: "difference-new", input: [6, 1, 0, 0], output: [5, 1, 0, 0] },
+        Problem { name: "difference-negative", input: [2, 5, 0, 0], output: [-3, 5, 0, 0] },
+        Problem { name: "sum-and-difference", input: [5, 2, 0, 0], output: [3, 5, 0, 0] },
+    ];
+
+    // **The naturals.**
     let mut n_policy = Policy::new();
-    let (n_first, n_first_down, n_first_rollouts) = solve("N|TEACH", &n_teach.0, &n_teach.1, &n_policy, &naturals, rollouts, 0x5eed);
-    if let Some((_, _, chain)) = n_first_down {
-        teach(&mut n_policy, chain, &n_teach.0, &n_teach.1, rate);
-    }
-    let (n_after, _, n_after_rollouts) = solve("N|AFTER", &n_test.0, &n_test.1, &n_policy, &naturals, rollouts, 0x5eed);
-
-    // **Then the integers**, with subtraction allowed and a negative number in the answers.
-    let z_teach = ([7, 4, 0, 0], [3, 7, 0, 0]);
-    let z_test = ([9, 5, 0, 0], [4, 9, 0, 0]);
-    let (z_before, _, z_before_rollouts) = solve("Z|BEFORE", &z_test.0, &z_test.1, &Policy::new(), &integers, rollouts, 0x5eed);
-    let mut z_policy = Policy::new();
-    let (z_first, z_first_down, z_first_rollouts) = solve("Z|TEACH", &z_teach.0, &z_teach.1, &z_policy, &integers, rollouts, 0x5eed);
-    if let Some((_, _, chain)) = z_first_down {
-        teach(&mut z_policy, chain, &z_teach.0, &z_teach.1, rate);
-    }
-    let (z_after, _, z_after_rollouts) = solve("Z|AFTER", &z_test.0, &z_test.1, &z_policy, &integers, rollouts, 0x5eed);
-
-    // **The question that decides whether any of this transfers**: the policy the naturals taught, on the integers' test.
-    let (carried, _, carried_rollouts) = solve("Z|FROM-N", &z_test.0, &z_test.1, &n_policy, &integers, rollouts, 0x5eed);
-
-    // **The step counts the search found**, which is what these lines measure. The descent's numbers are printed beside
-    // them by `solve` under their own name and are not compared here.
-    let steps = |found: Option<Found>| found.map(|(steps, _, _)| steps);
-    let vars = |found: Option<Found>| found.map(|(_, vars, _)| vars);
-    let say = |value: Option<usize>| value.map(|value| value.to_string()).unwrap_or_else(|| String::from("none"));
-    match (steps(n_before), steps(n_after)) {
-        (Some(b), Some(a)) => println!("STEPS-N|search before {b}|search after {a}|lower {}|vars before {}|vars after {}|rollouts before {n_before_rollouts}|rollouts after {n_after_rollouts}|sha {sha}|measured", a < b, say(vars(n_before)), say(vars(n_after))),
-        (b, a) => println!("STEPS-N|search before {}|search after {}|no chain one side|sha {sha}|measured", say(b), say(a)),
-    }
-    match (steps(z_before), steps(z_after)) {
-        (Some(b), Some(a)) => println!("STEPS-Z|search before {b}|search after {a}|lower {}|vars before {}|vars after {}|rollouts before {z_before_rollouts}|rollouts after {z_after_rollouts}|sha {sha}|measured", a < b, say(vars(z_before)), say(vars(z_after))),
-        (b, a) => println!("STEPS-Z|search before {}|search after {}|no chain one side|sha {sha}|measured", say(b), say(a)),
-    }
-    println!(
-        "TRANSFER|the naturals' policy on the integers|fresh search {} steps|naturals' search {} steps|lower {}|rollouts fresh {z_before_rollouts}|rollouts carried {carried_rollouts}|sha {sha}|measured",
-        say(steps(z_before)),
-        say(steps(carried)),
-        match (steps(z_before), steps(carried)) {
-            (Some(b), Some(a)) => a < b,
-            (None, Some(_)) => true,
-            _ => false,
-        }
-    );
-    if let Some((steps, vars, chain)) = n_first {
-        println!("LEARNED-N|{steps} steps|{vars} vars|{}|rollouts {n_first_rollouts}|sha {sha}|measured", describe(chain));
-    }
-    if let Some((steps, vars, chain)) = z_first {
-        println!("LEARNED-Z|{steps} steps|{vars} vars|{}|rollouts {z_first_rollouts}|sha {sha}|measured", describe(chain));
-    }
-
-    // **Composition, from the search's own chains of two real problems**: the teach problem's chain and the after
-    // problem's chain. The before chain is not observed: it belongs to no problem the run taught on.
-    let mut pairs: Vec<(usize, usize)> = Vec::new();
-    if let Some((_, _, chain)) = z_first {
-        pairs.extend(z_policy.observe(1, &rules(chain)));
-    }
-    if let Some((_, _, chain)) = z_after {
-        pairs.extend(z_policy.observe(2, &rules(chain)));
-    }
-    for pair in &pairs {
-        println!("COMPOSED|{} -> {}|came back from two problems|sha {sha}|measured", describe_rule(pair.0), describe_rule(pair.1));
-    }
-    if let Some((_, _, chain)) = z_after {
-        let (plain_steps, plain_vars) = cost(chain);
-        let (composed_steps, composed_vars) = cost_with(chain, &z_policy.composed);
+    let (n_rules, n_moved) = teach(&mut n_policy, &n_teach, &naturals, rollouts, rate);
+    println!("WEIGHTS-N|rules that two problems used {n_rules}|moved {n_moved:.4}|size {:.4}|sha {sha}|measured", n_policy.size());
+    let mut n_before = Vec::new();
+    let mut n_after = Vec::new();
+    for problem in &n_test {
+        let (before, _, _) = solve(&format!("N|BEFORE|{}", problem.name), &problem.input, &problem.output, &Policy::new(), &naturals, rollouts, 0x5eed);
+        let (after, _, _) = solve(&format!("N|AFTER|{}", problem.name), &problem.input, &problem.output, &n_policy, &naturals, rollouts, 0x5eed);
+        let steps = |found: Option<Found>| found.map(|(steps, _, _)| steps);
         println!(
-            "AFTER-COMPOSE|Z|the search's chain priced with the composed rule|{plain_steps} steps|{plain_vars} vars before|{composed_steps} steps|{composed_vars} vars after|lower {}|composed {}|sha {sha}|measured",
-            composed_steps < plain_steps,
-            z_policy.composed.len()
+            "TEST-N|{}|before {} steps|after {} steps|lower {}|sha {sha}|measured",
+            problem.name,
+            say(steps(before)),
+            say(steps(after)),
+            match (steps(before), steps(after)) {
+                (Some(b), Some(a)) => a < b,
+                (None, Some(_)) => true,
+                _ => false,
+            }
+        );
+        n_before.push(steps(before));
+        n_after.push(steps(after));
+    }
+
+    // **The integers**, with the naturals' weights carried over as well as their own.
+    let mut z_policy = Policy::new();
+    let (z_rules, z_moved) = teach(&mut z_policy, &z_teach, &integers, rollouts, rate);
+    println!("WEIGHTS-Z|rules that two problems used {z_rules}|moved {z_moved:.4}|size {:.4}|sha {sha}|measured", z_policy.size());
+    for problem in &z_test {
+        let (before, _, _) = solve(&format!("Z|BEFORE|{}", problem.name), &problem.input, &problem.output, &Policy::new(), &integers, rollouts, 0x5eed);
+        let (after, _, _) = solve(&format!("Z|AFTER|{}", problem.name), &problem.input, &problem.output, &z_policy, &integers, rollouts, 0x5eed);
+        let carried = solve(&format!("Z|FROM-N|{}", problem.name), &problem.input, &problem.output, &n_policy, &integers, rollouts, 0x5eed).0;
+        let steps = |found: Option<Found>| found.map(|(steps, _, _)| steps);
+        println!(
+            "TEST-Z|{}|before {} steps|after {} steps|lower {}|the naturals' weights {} steps|lower {}|sha {sha}|measured",
+            problem.name,
+            say(steps(before)),
+            say(steps(after)),
+            match (steps(before), steps(after)) {
+                (Some(b), Some(a)) => a < b,
+                (None, Some(_)) => true,
+                _ => false,
+            },
+            say(steps(carried)),
+            match (steps(before), steps(carried)) {
+                (Some(b), Some(a)) => a < b,
+                (None, Some(_)) => true,
+                _ => false,
+            }
         );
     }
     ExitCode::SUCCESS
 }
 
+/// A step count, or the word for not having one.
+fn say(value: Option<usize>) -> String {
+    value.map(|value| value.to_string()).unwrap_or_else(|| String::from("none"))
+}
+#[cfg(test)]
+mod teaching_tests {
+    use super::*;
 
+    fn problem(name: &'static str, input: [i64; VARS], output: [i64; VARS]) -> Problem {
+        Problem { name, input, output }
+    }
+
+    #[test]
+    fn the_cheaper_chain_is_the_one_with_fewer_steps_and_a_miss_is_not_a_chain() {
+        let short = (1, 1, 7u64);
+        let long = (3, 2, 9u64);
+        assert_eq!(cheaper(Some(short), Some(long)), Some(short));
+        assert_eq!(cheaper(Some(long), Some(short)), Some(short), "the order they arrive in does not matter");
+        assert_eq!(cheaper(None, Some(long)), Some(long), "a miss loses to a chain");
+        assert_eq!(cheaper(Some(short), None), Some(short));
+        assert_eq!(cheaper(None, None), None);
+        // The distortion: equal steps are not a reason to take the longer chain's variables.
+        let fatter = (1, 4, 11u64);
+        assert_eq!(cheaper(Some(fatter), Some(short)), Some(short));
+    }
+
+    #[test]
+    fn a_rule_one_problem_used_is_not_a_lesson() {
+        let n = allowed(Field::N);
+        let mut policy = Policy::new();
+        // One problem: nothing recurs across problems, so nothing is raised.
+        let alone = [problem("times-three", [2, 3, 0, 0], [6, 9, 0, 0])];
+        let (recurring, moved) = teach(&mut policy, &alone, &n, 20000, 1.0);
+        assert_eq!(recurring, 0, "a rule that solved one problem is that problem's accident");
+        assert_eq!(moved, 0.0);
+        assert_eq!(policy.size(), 0.0);
+        // Two problems that need the same rule: that rule, and only that rule, is raised.
+        let twice = [
+            problem("times-three", [2, 3, 0, 0], [6, 9, 0, 0]),
+            problem("times-three-again", [4, 5, 0, 0], [12, 15, 0, 0]),
+        ];
+        let (recurring, moved) = teach(&mut policy, &twice, &n, 20000, 1.0);
+        assert!(recurring >= 1, "a rule two problems used is a lesson");
+        assert!(moved > 0.0);
+        assert!(policy.size() > 0.0);
+    }
+}
