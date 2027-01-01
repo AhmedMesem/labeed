@@ -49,6 +49,12 @@ pub struct Scorer {
     pub b1: Vec<f64>,
     pub w2: Vec<f64>,
     pub b2: f64,
+    /// **The gate**: one mask of state bits per hidden cell, and one threshold for all of them. A cell works in a state
+    /// when enough of the bits its mask names are set there. The gate is a judgement and not a weight: it is read off the
+    /// state before anything is computed, it never sees the move, and training does not move it. An empty gate is a model
+    /// with no gate, where every cell works in every state.
+    pub gate: Vec<u16>,
+    pub threshold: u32,
 }
 
 impl Scorer {
@@ -65,7 +71,47 @@ impl Scorer {
         // **The output starts small and not at nothing**: a readout of zeros gives every move the same number, so the
         // search would open every node on the same move and the first lesson would be the only thing deciding anything.
         let w2 = (0..HIDDEN).map(|_| next() * 0.5).collect();
-        Scorer { w1, b1: vec![0.0; HIDDEN], w2, b2: 0.0 }
+        Scorer { w1, b1: vec![0.0; HIDDEN], w2, b2: 0.0, gate: Vec::new(), threshold: 0 }
+    }
+
+    /// **The state as the gate reads it**: the low four bits of each number, and nothing else. The gate sees the state
+    /// before the move is written beside it, which is the whole point of a gate: it decides what works before the move
+    /// can reach anything.
+    pub fn state_bits(state: &[i64; VARS]) -> u16 {
+        let mut bits = 0u16;
+        for (index, value) in state.iter().enumerate() {
+            bits |= ((*value as u16) & 0xF) << (index * 4);
+        }
+        bits
+    }
+
+    /// **Which cells work in this state**: the masks are fixed when the model is made, the threshold is one number, and
+    /// the move is not an input to this.
+    pub fn open(&self, state: &[i64; VARS]) -> Vec<bool> {
+        if self.gate.is_empty() {
+            return vec![true; self.w1.len()];
+        }
+        let bits = Scorer::state_bits(state);
+        self.gate.iter().map(|mask| (bits & mask).count_ones() >= self.threshold).collect()
+    }
+
+    /// **The model with one gate and one threshold**: a mask per hidden cell drawn from the seed, and the threshold given.
+    pub fn gated(seed: u64, threshold: u32) -> Scorer {
+        let mut model = Scorer::new(seed);
+        let mut next = stream(seed ^ 0x9e37_79b9_7f4a_7c15);
+        let mut gate = Vec::with_capacity(HIDDEN);
+        for _ in 0..HIDDEN {
+            let mut mask = 0u16;
+            for bit in 0..16 {
+                if next() > 0.0 {
+                    mask |= 1 << bit;
+                }
+            }
+            gate.push(mask);
+        }
+        model.gate = gate;
+        model.threshold = threshold;
+        model
     }
 
     /// **What the model reads**: the state's numbers as the table's model read them, and the move's bits beside them.
@@ -85,8 +131,12 @@ impl Scorer {
 
     pub fn hidden(&self, state: &[i64; VARS], output: &[i64; VARS], step: usize, action: &Action) -> Vec<f64> {
         let f = Scorer::features(state, output, step, action);
+        let open = self.open(state);
         (0..self.w1.len())
             .map(|unit| {
+                if !open[unit] {
+                    return 0.0;
+                }
                 let mut sum = self.b1[unit];
                 for (index, value) in f.iter().enumerate() {
                     sum += self.w1[unit][index] * value;
@@ -133,7 +183,13 @@ impl Scorer {
             .enumerate()
             .map(|(at, one)| shares[at] - if one == action { 1.0 } else { 0.0 })
             .collect();
+        let open = self.open(state);
         for unit in 0..self.w2.len() {
+            // **A cell the gate did not open did not run**, so there is nothing to correct in it and its weights are left
+            // where they are; a lesson that moved a closed cell would be teaching a number the state never reads.
+            if !open[unit] {
+                continue;
+            }
             let mut down = 0.0;
             for at in 0..all.len() {
                 down += gradient[at] * hidden[at][unit];
@@ -162,9 +218,14 @@ impl Scorer {
         self.w1.len() * IN + self.b1.len() + self.w2.len() + 1
     }
 
+    /// **What the gate costs**: sixteen bits a mask, and it is paid for like everything else.
+    pub fn gate_bytes(&self) -> usize {
+        self.gate.len() * 2
+    }
+
     /// **What the model costs**: every number it carries at eight bits, which is the price `J` charges it.
     pub fn bytes(&self) -> usize {
-        (self.params() * BITS).div_ceil(8)
+        (self.params() * BITS).div_ceil(8) + self.gate_bytes()
     }
 
     /// Every number the model carries, in one order.

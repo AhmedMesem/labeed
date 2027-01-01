@@ -1903,7 +1903,11 @@ fn main() -> ExitCode {
             // comes out, so the four numbers that decide it are read here: the states' first eights, the split, whether
             // two moves and two states are told apart, and the bytes.
             if std::env::var("SCORE").map(|value| value != "0").unwrap_or(false) {
-                let mut model = Scorer::new(seed);
+                let gate: Option<u32> = std::env::var("GATE").ok().and_then(|value| value.parse().ok());
+                let mut model = match gate {
+                    Some(threshold) => Scorer::gated(seed, threshold),
+                    None => Scorer::new(seed),
+                };
                 let gaps = |model: &Scorer| -> Vec<(Vec<i64>, f64)> {
                     let mut out: Vec<(Vec<i64>, f64)> = Vec::new();
                     for problem in &train {
@@ -1974,7 +1978,10 @@ fn main() -> ExitCode {
                     }
                     distinct_tops(&tops)
                 };
-                let bare = Scorer::new(seed);
+                let bare = match gate {
+                    Some(threshold) => Scorer::gated(seed, threshold),
+                    None => Scorer::new(seed),
+                };
                 let (eights_train, states_train) = eights(&model, &train);
                 let (eights_bare, _) = eights(&bare, &train);
                 let (eights_held, states_held) = eights(&model, &held);
@@ -2002,6 +2009,26 @@ fn main() -> ExitCode {
                         state = run(&[*action], &state);
                     }
                 }
+                // **How many cells the gate opens**, which is the saving the gate claims: a gate that opens every cell
+                // costs its own bits and saves nothing.
+                let (mut opened, mut walked) = (0usize, 0usize);
+                for problem in &train {
+                    let Some(chain) = floor_chain(&problem.input, &problem.output, depth) else {
+                        continue;
+                    };
+                    let mut state = problem.input;
+                    for action in chain.iter() {
+                        opened += model.open(&state).iter().filter(|open| **open).count();
+                        walked += 1;
+                        state = run(&[*action], &state);
+                    }
+                }
+                println!(
+                    "GAP-GATE|set {set_name}|threshold {gate:?}|cells open {:.2} of {}|gate bytes {}|states {walked}|sha {sha}|measured",
+                    if walked > 0 { opened as f64 / walked as f64 } else { 0.0 },
+                    model.open(&train[0].input).len(),
+                    model.gate_bytes()
+                );
                 println!(
                     "GAP-SCORE|set {set_name}|states {states_train}|improved {improved} after {:.4} taught {:.2}|collapsed {collapsed} after {:.4} taught {:.2}|first eights {eights_train} of {states_train} trained, {eights_bare} untrained|held out {eights_held} of {states_held} trained, {eights_held_bare} untrained|two moves apart {apart_moves} of {pairs}|one move in two states apart {apart_states} of {pairs}|params {}|bytes {}|sha {sha}|measured",
                     if improved > 0 { after_i / improved as f64 } else { 0.0 },
