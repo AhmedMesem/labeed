@@ -2409,14 +2409,6 @@ Some(Scorer::new(seed))
                     first_steps = after.as_ref().map(|chain| cost(chain).0).unwrap_or(depth + 1);
                 }
                 last_steps = after.as_ref().map(|chain| cost(chain).0).unwrap_or(depth + 1);
-                let (_, weights, _, _) = judge(0, 0, net.bytes() * 8, 1);
-                let together = cumulative(&prices, &selections, net.bytes() * 8);
-                let charged_mean = charged / train.len().max(1) as f64;
-                let together_charged = cumulative(&prices, &selections, 0) + charged_mean;
-                println!(
-                    "J-CUMULATIVE|set {set_name}|problems {}|taught {taught}|model solved {model_solved}|price sum {sum_price:.4}|8V once {weights:.4}|8V mean over the set {charged_mean:.4}|log2M sum {sum_selection:.4}|J-CUMULATIVE {together_charged:.4}|J-CUMULATIVE at the final size throughout {together:.4}|sha {sha}|measured",
-                    train.len()
-                );
             }
             None => {
                 say!("PLANNER|set {set_name}|{}|NOTFOUND|actions {plan_work}|sha {sha}|measured", problem.name);
