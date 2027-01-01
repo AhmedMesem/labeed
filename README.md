@@ -37,12 +37,15 @@ bigram's `J` says so on its last line and keeps searching.
 
 `src/net.rs` is the model that chooses. Input `[x0, x1, x2, x3, o0-x0, o1-x1, o2-x2, o3-x3, k]`: the four
 numbers, the difference of each to the target, and the step, all divided by eight so a run on bigger numbers
-cannot swamp the weights. One hidden layer of `HIDDEN`
-units with `tanh`, and two heads: `DIRS` scores for the variable and the direction, `REPEATS` scores for
-how many times. A weight is one byte - `BITS` bits at `GRAIN` steps - and the run reads exactly what it
-wrote: the file carries the magic `LBDW`, and after the model's own numbers it may carry the scorer's
-section - the magic `LBDS`, the three bytes of its shape, and one byte a weight - so one file holds both
-what the search learned and the order it learned it in. A tail that is not `LBDS` is refused.
+cannot swamp the weights. One hidden layer of `HIDDEN` units with `tanh`, and two heads: `DIRS` scores for
+the variable and the direction, `REPEATS` scores for how many times. A weight is one byte of value - `BITS`
+bits at `GRAIN` steps - and the file does not write the same byte twice: it carries the magic `LBDW`, the
+mask of what is still carried, one table of the distinct values in the file, and a place in that table for
+every number, at the bits a place takes. After the model's own numbers it may carry the scorer's section -
+the magic `LBDS`, the three bytes of its shape, and that section's places in the same table - so one file
+holds both what the search learned and the order it learned it in. The table comes last and one byte after
+it is the xor of everything before, so a file that arrived with a byte out of place is refused instead of
+read.
 
 A chain is a sequence of actions and it is a chain because running it lands on the output: `run` applies
 it, `reaches` says whether it lands, and `cost` prices it. `NORM_CEILING` and `SHARE_CEILING` are the
