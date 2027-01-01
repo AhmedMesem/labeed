@@ -89,17 +89,19 @@ pub struct Config {
     /// and it also hands the decoder the whole window, so a reconstruction measured with it on is not a
     /// measurement of what the latents carry.
     pub skip: bool,
+    /// Whether a decoder row reads only the rows of the level above that it came from.
+    pub route: bool,
 }
 
 impl Config {
     /// A shape, refused where it cannot be built: a head must divide the width, and a shrink of zero has no
     /// level above it. A shrink of one is the flat model: one level, the same number of positions.
-    pub fn new(d: usize, heads: usize, ff: usize, ctx: usize, shrink: usize, levels: usize, pool: Pool, skip: bool) -> Config {
+    pub fn new(d: usize, heads: usize, ff: usize, ctx: usize, shrink: usize, levels: usize, pool: Pool, skip: bool, route: bool) -> Config {
         assert!(d > 0 && heads > 0 && ff > 0 && ctx > 1, "a shape with a zero is not a shape");
         assert!(d.is_multiple_of(heads), "d {d} is not divisible by {heads} heads");
         assert!(shrink > 0, "a shrink of zero is not a pyramid");
         assert!(levels > 0, "a pyramid of no levels is the flat model");
-        Config { vocab: VOCAB, d, heads, ff, ctx, shrink, levels, pool, skip }
+        Config { vocab: VOCAB, d, heads, ff, ctx, shrink, levels, pool, skip, route }
     }
 
     /// The width one head reads: `d/heads`.
@@ -386,9 +388,9 @@ impl Pyramid {
         let mut out = String::new();
         out.push_str("labeed-pyramid 1\n");
         out.push_str(&format!(
-            "d {}\nheads {}\nff {}\nctx {}\nshrink {}\nlevels {}\npool {}\nskip {}\nvocab {}\nstep {}\n",
+            "d {}\nheads {}\nff {}\nctx {}\nshrink {}\nlevels {}\npool {}\nskip {}\nroute {}\nvocab {}\nstep {}\n",
             cfg.d, cfg.heads, cfg.ff, cfg.ctx, cfg.shrink, cfg.levels,
-            match cfg.pool { Pool::Mean => "mean", Pool::Attention => "attention" }, if cfg.skip { "yes" } else { "no" }, cfg.vocab, step
+            match cfg.pool { Pool::Mean => "mean", Pool::Attention => "attention" }, if cfg.skip { "yes" } else { "no" }, if cfg.route { "yes" } else { "no" }, cfg.vocab, step
         ));
         let names = tensor_names(&cfg);
         for (name, tensor) in names.iter().zip(self.tensors().iter()) {
@@ -422,6 +424,7 @@ impl Pyramid {
         let mut header = [0usize; 8];
         let mut pool = Pool::Mean;
         let mut skip = true;
+        let mut route = false;
         let mut names: Vec<String> = Vec::new();
         let mut tensors: Vec<Vec<f64>> = Vec::new();
         let mut moments_m: Vec<Vec<f64>> = Vec::new();
@@ -449,6 +452,7 @@ impl Pyramid {
                     }
                 }
                 "skip" => skip = fields.next().unwrap_or("yes") == "yes",
+                "route" => route = fields.next().unwrap_or("no") == "yes",
                 "vocab" => header[6] = fields.next().unwrap_or("0").parse().unwrap_or(0),
                 "step" => header[7] = fields.next().unwrap_or("0").parse().unwrap_or(0),
                 "tensor" => {
@@ -474,7 +478,7 @@ impl Pyramid {
                 _ => {}
             }
         }
-        let cfg = Config::new(header[0], header[1], header[2], header[3], header[4], header[5], pool, skip);
+        let cfg = Config::new(header[0], header[1], header[2], header[3], header[4], header[5], pool, skip, route);
         if cfg.vocab != header[6] {
             return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "the vocabulary moved"));
         }
@@ -624,7 +628,7 @@ pub struct BlockTrace {
 /// **One cross-attention block forward.** `queries` is `Tq × d`, `source` is `Tk × d`; `read` false removes
 /// the attention's write and leaves the block a feed-forward on the queries, which is the ablation the
 /// decode declaration is measured against.
-fn block_forward(blk: &Block, cfg: &Config, queries: &[Vec<f64>], source: &[Vec<f64>], read: bool, residual: bool) -> (Vec<Vec<f64>>, BlockTrace) {
+fn block_forward(blk: &Block, cfg: &Config, queries: &[Vec<f64>], source: &[Vec<f64>], read: bool, residual: bool, route: usize) -> (Vec<Vec<f64>>, BlockTrace) {
     let d = cfg.d;
     let tq = queries.len();
     let tk = source.len();
@@ -664,11 +668,18 @@ fn block_forward(blk: &Block, cfg: &Config, queries: &[Vec<f64>], source: &[Vec<
     let mut o = vec![vec![0.0; d]; tq];
     if read {
         for t in 0..tq {
+            // **The route.** A decoder row may read only the rows of the level above that it came from:
+            // `route` of them, starting at `t*route`. A row that may read everything can answer from the
+            // marginal, and the marginal is what the reconstruction kept settling on.
+            // A routed row reads the one row of the level above that covers it: `span` queries share a
+            // source row, and `span = ceil(tq/tk)`, so a byte reads the group it is in and nothing else.
+            let span = tq.div_ceil(tk).max(1);
+            let (first, last) = if route == 0 { (0, tk) } else { ((t / span).min(tk - 1), (t / span).min(tk - 1) + 1) };
             for h in 0..heads {
                 let off = h * dk;
                 let mut scores = vec![0.0; tk];
                 let mut high = f64::NEG_INFINITY;
-                for s in 0..tk {
+                for s in first..last {
                     let mut acc = 0.0;
                     for i in 0..dk {
                         acc += q[t][off + i] * k[s][off + i];
@@ -680,14 +691,14 @@ fn block_forward(blk: &Block, cfg: &Config, queries: &[Vec<f64>], source: &[Vec<
                     }
                 }
                 let mut total = 0.0;
-                for s in 0..tk {
+                for s in first..last {
                     scores[s] = (scores[s] - high).exp();
                     total += scores[s];
                 }
-                for s in 0..tk {
+                for s in first..last {
                     attn[t][h][s] = scores[s] / total;
                 }
-                for s in 0..tk {
+                for s in first..last {
                     let share = attn[t][h][s];
                     for i in 0..dk {
                         o[t][off + i] += share * v[s][off + i];
@@ -813,7 +824,7 @@ impl BlockGrad {
 /// **One block backward**: the gradient of the block's output, and what it hands back to the queries and to
 /// the source. The source's gradient is what makes the pyramid a stack rather than a single block: a level's
 /// error walks down to the level below it.
-fn block_backward(blk: &Block, cfg: &Config, queries: &[Vec<f64>], trace: &BlockTrace, dout: &[Vec<f64>], read: bool, residual: bool, grad: &mut BlockGrad) -> (Vec<Vec<f64>>, Vec<Vec<f64>>) {
+fn block_backward(blk: &Block, cfg: &Config, queries: &[Vec<f64>], trace: &BlockTrace, dout: &[Vec<f64>], read: bool, residual: bool, route: usize, grad: &mut BlockGrad) -> (Vec<Vec<f64>>, Vec<Vec<f64>>) {
     let d = cfg.d;
     let ff = cfg.ff;
     let heads = cfg.heads;
@@ -889,10 +900,14 @@ fn block_backward(blk: &Block, cfg: &Config, queries: &[Vec<f64>], trace: &Block
     let mut dv = vec![vec![0.0; d]; tk];
     if read {
         for t in 0..tq {
+            // A routed row reads the one row of the level above that covers it: `span` queries share a
+            // source row, and `span = ceil(tq/tk)`, so a byte reads the group it is in and nothing else.
+            let span = tq.div_ceil(tk).max(1);
+            let (first, last) = if route == 0 { (0, tk) } else { ((t / span).min(tk - 1), (t / span).min(tk - 1) + 1) };
             for h in 0..heads {
                 let off = h * dk;
                 let mut dattn = vec![0.0; tk];
-                for s in 0..tk {
+                for s in first..last {
                     let mut acc = 0.0;
                     for i in 0..dk {
                         acc += do_[t][off + i] * trace.v[s][off + i];
@@ -904,10 +919,10 @@ fn block_backward(blk: &Block, cfg: &Config, queries: &[Vec<f64>], trace: &Block
                     }
                 }
                 let mut mean = 0.0;
-                for s in 0..tk {
+                for s in first..last {
                     mean += trace.attn[t][h][s] * dattn[s];
                 }
-                for s in 0..tk {
+                for s in first..last {
                     let ds = trace.attn[t][h][s] * (dattn[s] - mean) * scale;
                     for i in 0..dk {
                         dq[t][off + i] += ds * trace.k[s][off + i];
@@ -1005,7 +1020,7 @@ pub fn forward_with(pyr: &Pyramid, bytes: &[u8], ablate: Ablate) -> Trace {
             Pool::Attention => rows(&pyr.q[l], d),
             Pool::Mean => mean_pool(&features[l - 1], cfg.shrink, d),
         };
-        let (mut out, trace) = block_forward(&pyr.enc[l - 1], &cfg, &queries, &features[l - 1], true, true);
+        let (mut out, trace) = block_forward(&pyr.enc[l - 1], &cfg, &queries, &features[l - 1], true, true, 0);
         if ablate == Ablate::Encode {
             for row in out.iter_mut() {
                 row.fill(0.0);
@@ -1019,7 +1034,7 @@ pub fn forward_with(pyr: &Pyramid, bytes: &[u8], ablate: Ablate) -> Trace {
     let mut dec_blocks = Vec::with_capacity(steps);
     for l in (0..steps).rev() {
         let read = ablate != Ablate::Decode;
-        let (out, trace) = block_forward(&pyr.dec[l], &cfg, &rows(&pyr.r[l], d), &rec[l + 1], read, true);
+        let (out, trace) = block_forward(&pyr.dec[l], &cfg, &rows(&pyr.r[l], d), &rec[l + 1], read, true, if cfg.route { 1 } else { 0 });
         rec[l] = out;
         dec_blocks.push(trace);
     }
@@ -1243,7 +1258,7 @@ pub fn backward(pyr: &Pyramid, bytes: &[u8]) -> Grad {
 
     // Down the decoder: level l reads level l+1, so the source's gradient becomes the next level's.
     for l in 0..steps {
-        let (dquery, dsource) = block_backward(&pyr.dec[l], &cfg, &rows(&pyr.r[l], d), &trace.dec_blocks[l], &drec[l], true, true, &mut grad.dec[l]);
+        let (dquery, dsource) = block_backward(&pyr.dec[l], &cfg, &rows(&pyr.r[l], d), &trace.dec_blocks[l], &drec[l], true, true, if cfg.route { 1 } else { 0 }, &mut grad.dec[l]);
         for i in 0..grad.r[l].len() {
             grad.r[l][i] += dquery[i / d][i % d];
         }
@@ -1257,7 +1272,7 @@ pub fn backward(pyr: &Pyramid, bytes: &[u8]) -> Grad {
             Pool::Attention => rows(&pyr.q[l], d),
             Pool::Mean => mean_pool(&trace.features[l - 1], cfg.shrink, d),
         };
-        let (dquery, dsource) = block_backward(&pyr.enc[l - 1], &cfg, &queries, &trace.blocks[l - 1], &dfeature, true, true, &mut grad.enc[l - 1]);
+        let (dquery, dsource) = block_backward(&pyr.enc[l - 1], &cfg, &queries, &trace.blocks[l - 1], &dfeature, true, true, 0, &mut grad.enc[l - 1]);
         let mut below = dsource;
         match cfg.pool {
             Pool::Attention => {

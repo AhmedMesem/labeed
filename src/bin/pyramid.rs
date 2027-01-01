@@ -49,12 +49,13 @@ fn main() -> ExitCode {
     let weight_decay: f64 = env_number("WD", 0.01);
     let eval_cap: usize = env_number("EVAL_CAP", 2048);
     let skip = std::env::var("SKIP").map(|v| v != "0").unwrap_or(true);
+    let route = std::env::var("ROUTE").map(|v| v != "0").unwrap_or(false);
     let pool = match std::env::var("POOL").unwrap_or_else(|_| "mean".to_string()).as_str() {
         "attention" => Pool::Attention,
         _ => Pool::Mean,
     };
 
-    let mut pyr = Pyramid::new(Config::new(d, heads, ff, ctx, shrink, levels, pool, skip), seed);
+    let mut pyr = Pyramid::new(Config::new(d, heads, ff, ctx, shrink, levels, pool, skip, route), seed);
     let mut adam = Adam::new(&pyr.tensors());
     let mut step = 0usize;
     if let Ok(path) = std::env::var("LOAD") {
@@ -73,7 +74,7 @@ fn main() -> ExitCode {
     let cfg = pyr.cfg;
     let sizes = cfg.sizes();
     println!(
-        "CONFIG|head {}|dirty {}|d {}|heads {}|ff {}|ctx {}|shrink {}|levels {}|pool {:?}|skip {}|sizes {:?}|steps {}|vocab {}|V {} bytes|step {step}|seed {seed}|batch {batch}|rate {rate}|warmup {warmup}|clip {clip}|wd {weight_decay}|text {text_path}|bytes {}|measured",
+        "CONFIG|head {}|dirty {}|d {}|heads {}|ff {}|ctx {}|shrink {}|levels {}|pool {:?}|skip {}|route {}|sizes {:?}|steps {}|vocab {}|V {} bytes|step {step}|seed {seed}|batch {batch}|rate {rate}|warmup {warmup}|clip {clip}|wd {weight_decay}|text {text_path}|bytes {}|measured",
         env!("LABEED_HEAD"),
         env!("LABEED_DIRTY"),
         cfg.d,
@@ -84,6 +85,7 @@ fn main() -> ExitCode {
         cfg.levels,
         cfg.pool,
         cfg.skip,
+        cfg.route,
         sizes,
         cfg.steps(),
         cfg.vocab,
