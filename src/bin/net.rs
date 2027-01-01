@@ -3643,13 +3643,16 @@ pub const PYRAMID: [(usize, usize); 3] = [(64, 1), (64, 2), (64, 4)];
 fn window_scaled(image: &Pixels, row: usize, col: usize, side: usize, step: usize) -> Option<Window> {
     let half = side / 2;
     let (top, left) = (row as isize - (half * step) as isize, col as isize - (half * step) as isize);
-    if top < 0 || left < 0 {
+    // **Held inside the image rather than dropped.** A coarse level needs a margin as wide as its reach, and dropping
+    // every centre that has not got one leaves the middle of the picture - a draw of the middle band and not of the
+    // image, where most pixels are cat. So the block slides to the edge and the centre keeps its window: the same
+    // centres, the same windows and the same draw as the single-window path, which is what makes the two comparable.
+    let last = (side - 1) * step;
+    if image.height <= last || image.width <= last {
         return None;
     }
-    let (top, left) = (top as usize, left as usize);
-    if top + (side - 1) * step >= image.height || left + (side - 1) * step >= image.width {
-        return None;
-    }
+    let top = top.clamp(0, image.height as isize - last as isize - 1) as usize;
+    let left = left.clamp(0, image.width as isize - last as isize - 1) as usize;
     let mut window = Window::new(side);
     for down in 0..side {
         for across in 0..side {
