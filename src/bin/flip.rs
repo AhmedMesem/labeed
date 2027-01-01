@@ -25,7 +25,11 @@ const C: f64 = 1.2;
 
 struct Node {
     state: State,
+    /// **`J` of this state, with the `M` it was measured at folded in.** The node carries its own `M` as well as its `J`
+    /// so that the number the round prints for a flip is the number the search compared on, and not a second arithmetic
+    /// that happens to look like it.
     j: f64,
+    m: usize,
     visits: usize,
     reward: f64,
     children: Vec<usize>,
@@ -47,7 +51,7 @@ impl Tree {
 
         let mut seen = HashSet::new();
         seen.insert(state);
-        Tree { nodes: vec![Node { state, j, visits: 0, reward: 0.0, children: Vec::new(), tried: Vec::new() }], seen }
+        Tree { nodes: vec![Node { state, j, m: 1, visits: 0, reward: 0.0, children: Vec::new(), tried: Vec::new() }], seen }
     }
 
     /// The state a flip leads to, measured with the same code the baseline is measured with.
@@ -70,9 +74,9 @@ impl Tree {
                 // measurement, and a node whose flips are all tried is a node to choose inside.
                 if let Some(bit) = free.first() {
                     let next = node.state ^ (1u128 << bit);
-                    let (j, _, _, _, _) = self.measure(next, text);
+                    let (j, _, _, _, m) = self.measure(next, text);
                     let parent = at;
-                    self.nodes.push(Node { state: next, j, visits: 0, reward: 0.0, children: Vec::new(), tried: Vec::new() });
+                    self.nodes.push(Node { state: next, j, m, visits: 0, reward: 0.0, children: Vec::new(), tried: Vec::new() });
                     let child = self.nodes.len() - 1;
                     self.nodes[parent].children.push(child);
                     self.nodes[parent].tried.push(*bit);
@@ -155,6 +159,8 @@ fn main() -> ExitCode {
     let (mut h, mut count) = price_rule(state, text);
     let mut v = rule_bytes();
     let mut j = objective(h, count, v, 1);
+    // **The `M` the current state was measured at**, carried beside its `J` so the two never disagree.
+    let mut m: usize = 1;
     println!("START|state {state:032x}|H {h:.6}|V {v} bytes|N {count}|M 1|predict {j:.4}|select 0.0000|J {j:.4}|sha {sha}|measured");
 
     let mut rounds = 0usize;
@@ -170,25 +176,26 @@ fn main() -> ExitCode {
             tree.iterate(text);
         }
         // **The flip the round takes**: the child with the lowest `J`, and only if it is lower than where the round began.
-        let mut best: Option<(f64, State, u8)> = None;
+        let mut best: Option<(f64, State, u8, usize)> = None;
         for child in &tree.nodes[0].children {
             let node = &tree.nodes[*child];
             let bit = (node.state ^ state).trailing_zeros() as u8;
-            if node.j < j && best.map(|(held, _, _)| node.j < held).unwrap_or(true) {
-                best = Some((node.j, node.state, bit));
+            if node.j < j && best.map(|(held, _, _, _)| node.j < held).unwrap_or(true) {
+                best = Some((node.j, node.state, bit, node.m));
             }
         }
-        let Some((_next_j, next_state, bit)) = best else {
+        let Some((next_j, next_state, bit, next_m)) = best else {
             println!("STOP|no legal flip lowers J {j:.4}|rounds {rounds}|sha {sha}|measured");
             break;
         };
         let (next_h, next_count) = price_rule(next_state, text);
         let next_v = rule_bytes();
         all = tree.seen.clone();
-        let next_m = all.len();
+        // **The number printed for a flip is the number the search compared on.** `next_m` is the `M` that state was
+        // measured at, not the size the set has grown to since: the node's `J` and this line are one arithmetic.
         let prediction = objective(next_h, next_count, next_v, 1);
         let selection = (next_m as f64).log2();
-        let next_j = prediction + selection;
+        debug_assert!((prediction + selection - next_j).abs() < 1e-9, "the printed J is the node's J");
         rounds += 1;
         println!(
             "ROUND|{rounds}|flip {bit}|state {next_state:016x}|H {next_h:.6}V {next_v} bytes|N {next_count}|M {next_m}|predict {prediction:.4}|select {selection:.4}|J {next_j:.4}|sha {sha}|measured"
@@ -198,19 +205,80 @@ fn main() -> ExitCode {
         count = next_count;
         v = next_v;
         j = next_j;
+        m = next_m;
         if rounds >= 64 {
             println!("STOP|round budget spent|rounds {rounds}|sha {sha}|measured");
             break;
         }
     }
     let prediction = objective(h, count, v, 1);
-    let selection = (all.len().max(1) as f64).log2();
+    let selection = (m.max(1) as f64).log2();
+    debug_assert!((prediction + selection - j).abs() < 1e-9, "the printed J is the state's J");
     println!(
-        "BEST|state {state:016x}|H {h:.6}|V {v} bytes|N {count}|M {}|predict {prediction:.4}|select {selection:.4}|J {:.4}|baseline H {base_h:.6}|baseline J {base_j:.4}|lower H {}|lower J {}|sha {sha}|measured",
-        all.len(),
-        prediction + selection,
+        "BEST|state {state:016x}|H {h:.6}|V {v} bytes|N {count}|M {m}|predict {prediction:.4}|select {selection:.4}|J {j:.4}|baseline H {base_h:.6}|baseline J {base_j:.4}|lower H {}|lower J {}|sha {sha}|measured",
         h < base_h,
-        prediction + selection < base_j
+        j < base_j
     );
     ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use labeed::{BITS, Gate, with_gate};
+
+    /// The wiring the run starts from: every output reads the bit in its own place.
+    fn start() -> State {
+        let mut state: State = 0;
+        for output in 0..BITS {
+            state = with_gate(state, output, Gate { op: 0, a: output, b: (output + 1) % BITS, sharp: false });
+        }
+        state
+    }
+
+    fn text() -> Vec<u8> {
+        b"abracadabra abracadabra abracadabra".to_vec()
+    }
+
+    #[test]
+    fn a_node_is_charged_the_m_it_was_measured_at() {
+        let text = text();
+        let state = start();
+        let mut tree = Tree::new(state, &text);
+        assert_eq!(tree.nodes[0].m, 1, "the first state is measured when the search has measured one");
+        let (h, n) = price_rule(state, &text);
+        assert!((tree.nodes[0].j - objective(h, n, rule_bytes(), 1)).abs() < 1e-9);
+
+        let mut measured = 0;
+        for bit in labeed::legal(state) {
+            if measured == 3 {
+                break;
+            }
+            let next = state ^ (1u128 << bit);
+            let (j, h, v, n, m) = tree.measure(next, &text);
+            assert_eq!(m, tree.seen.len(), "the M a state is measured at is the size of the set it joins");
+            assert!((j - objective(h, n, v, m)).abs() < 1e-9, "the node's J is the objective at its own M");
+            // The distortion: a node measured at M > 1 whose J were the objective at M = 1 would be a model nobody had
+            // to find, and this assertion is what goes red when `measure` stops taking `m`.
+            assert!(m > 1);
+            assert!((j - objective(h, n, v, 1)).abs() > 1e-9, "the choice is paid for, so J is not the objective at M = 1");
+            measured += 1;
+        }
+        assert!(measured > 0, "the start state has legal flips to measure");
+    }
+
+    #[test]
+    fn the_number_printed_for_a_state_is_the_number_the_search_compared_on() {
+        let text = text();
+        let state = start();
+        let mut tree = Tree::new(state, &text);
+        for bit in labeed::legal(state) {
+            let next = state ^ (1u128 << bit);
+            let (j, h, v, n, m) = tree.measure(next, &text);
+            // The ROUND line prints `predict` and `select` and their sum, and this is that sum for this state.
+            let prediction = objective(h, n, v, 1);
+            let selection = (m as f64).log2();
+            assert!((prediction + selection - j).abs() < 1e-9, "printed J is the node's J, not a second arithmetic");
+        }
+    }
 }
