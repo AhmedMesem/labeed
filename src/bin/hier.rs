@@ -1967,14 +1967,6 @@ where
     // against nothing. The state below is the one the single call would have had at that point in the stream, and the
     // reporting stays on the single call: a window's COUNT line is a slice of a table, not the table.
     let orders = number("ORDERS").max(1);
-    let mix = mix_from_env();
-    let mixing = real("MIX") != 0.0 || number("CURVE") > 0;
-    let mut state = MixState {
-        counts: (0..=orders).map(|_| CountTable::new(1usize << mix.slots_log, number("ESCAPE") > 0)).collect(),
-        weights: vec![1.0f64; orders + 1],
-        hist: Vec::with_capacity(orders),
-        context: vec![0u64; orders + 1],
-    };
     let mut at = 0usize;
     let mut base = 0usize;
     let mut mix_bits = 0.0f64;
@@ -1988,24 +1980,12 @@ where
         if !labeed::knobs::path_of("PRICE_DUMP", "").is_empty() {
             println!("WINDOW|at {at}|from {from}|skip {skip}|base {base}|symbols {}", flat.len());
         }
-        if mixing {
-            // The mixture walks the symbols this window owns, from the one the overlap ends on: that position is priced
-            // here and not counted again, and every symbol after it is new.
-            let start = skip.saturating_sub(1);
-            let mut rows: Vec<Vec<f64>> = logits.drain(start..).collect();
-            mix_bits += count_logprobs(&flat[start..], alphabet, &mix, &mut rows, &mut state, false, false);
-            logits.extend(rows);
-        }
         f(&logits, &flat, skip, base);
         base += flat.len();
         at = end;
     }
     // **The counter's line once, from the state the walk filled.** The tables are the whole stream's; the positions and
     // the bits are the walk's own, added up, so the line is the one the single call printed.
-    if mixing {
-        let held: Vec<usize> = state.counts.iter().map(|table| table.occupied()).collect();
-        print_count(&held, orders, &mix, alphabet, base, mix_bits);
-    }
 }
 
 /// **The bits one position costs**, the same arithmetic every reader below used: the row's softmax at the target symbol.
@@ -2908,14 +2888,6 @@ fn price_stats(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len: 
         // one the single call would have had at that point, and the last symbol of a slice is left to the next one, so
         // the chunked price is the whole-text price.
         let orders = number("ORDERS").max(1);
-        let mix = mix_from_env();
-        let mixing = real("MIX") != 0.0 || number("CURVE") > 0;
-        let mut state = MixState {
-            counts: (0..=orders).map(|_| CountTable::new(1usize << mix.slots_log, number("ESCAPE") > 0)).collect(),
-            weights: vec![1.0f64; orders + 1],
-            hist: Vec::with_capacity(orders),
-            context: vec![0u64; orders + 1],
-        };
         let mut mix_bits = 0.0f64;
         let mut tail = 0.0f64;
         let mut start = 0usize;
@@ -2925,21 +2897,6 @@ fn price_stats(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len: 
             let (mut logits, _) = forward_mixed(w, &words[first..end], d, alphabet, max_len, false);
             let flat: Vec<usize> = words[first..end].iter().flat_map(|word| word.symbols.iter().cloned()).collect();
             let skip: usize = words[first..start].iter().map(|word| word.symbols.len()).sum();
-            if mixing {
-                let from = skip.saturating_sub(1);
-                let mut rows: Vec<Vec<f64>> = logits.drain(from..).collect();
-                // **The boundary symbol is counted once and priced twice by the counter.** The slice starts one symbol
-                // back so that the position it prices has a mixed row, and that symbol's own cost is the one the slice
-                // before it ended on: the line is the counter's bits, so the repeat comes back out and the chunked line
-                // reads what the whole-text line reads.
-                let got = count_logprobs(&flat[from..], alphabet, &mix, &mut rows, &mut state, false, false);
-                mix_bits += got - if start > 0 { tail } else { 0.0 };
-                tail = match (rows.len(), flat.last()) {
-                    (len, Some(last)) if len >= 2 => position_cost(&rows[len - 2], *last),
-                    _ => 0.0,
-                };
-                logits.extend(rows);
-            }
             for i in skip.saturating_sub(1)..logits.len().saturating_sub(1) {
                 let at = position_cost(&logits[i], flat[i + 1]);
                 bits += at;
@@ -2950,10 +2907,6 @@ fn price_stats(w: &Weights, words: &[Word], d: usize, alphabet: usize, max_len: 
         }
         // **The counter's line, from the state the slices filled.** A chunked price that printed no `COUNT` line was a
         // price whose table nobody could read; the line is the whole stream's table and the slices' own bits.
-        if mixing {
-            let held: Vec<usize> = state.counts.iter().map(|table| table.occupied()).collect();
-            print_count(&held, orders, &mix, alphabet, counted, mix_bits);
-        }
     }
     if !cal_path.is_empty() && !cal.is_empty() {
         let text: String = cal.iter().map(|(at, top, hit)| format!("{at} {top:.9} {hit}\n")).collect();
