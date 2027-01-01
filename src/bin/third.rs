@@ -118,6 +118,10 @@ fn main() -> ExitCode {
     }
     let fitted = (0..256).max_by_key(|at| votes[*at]).expect("the votes have a maximum") as u64;
 
+    // **Choosing the arm is priced.** The experiment compares two arms, so the choice among them is `log2(2) = 1` bit
+    // and every arm pays it: a price that leaves the choice out is a price for a model nobody had to pick. It is the
+    // `log2(M)` of `price(model) = 8V + L(law) + log2(M)`, and it does not change which arm wins because both pay it.
+    let choice = (2.0f64).log2();
     let linear = Arm { name: "linear, x -> A·x", offset: None, weights: (n * n) as f64 };
     let affine = Arm { name: "affine, x -> A·x + b", offset: Some(fitted), weights: (n * n + n) as f64 };
     let arms = [&linear, &affine];
@@ -139,19 +143,23 @@ fn main() -> ExitCode {
     for arm in arms {
         let on_data = arm.price_on(&law, fit);
         let mut row = format!(
-            "ARM|{}|weights {:.0} bits|H on G_data {on_data:.6} bit a step|J on G_data {:.6} bits",
+            "ARM|{}|weights {:.0} bits|H on G_data {on_data:.6} bit a step|positions on G_data {}|J on G_data {:.6} bits",
             arm.name,
             arm.weights,
-            (fit.len() - 1) as f64 * on_data + arm.weights
+            fit.len() - 1,
+            (fit.len() - 1) as f64 * on_data + arm.weights + choice
         );
         h.insert((arm.name, "G_data"), on_data);
-        j.insert((arm.name, "G_data"), (fit.len() - 1) as f64 * on_data + arm.weights);
+        j.insert((arm.name, "G_data"), (fit.len() - 1) as f64 * on_data + arm.weights + choice);
         for (name, ground) in grounds {
             let price = arm.price_on(&law, ground);
-            let value = (ground.len() - 1) as f64 * price + arm.weights;
+            let value = (ground.len() - 1) as f64 * price + arm.weights + choice;
             h.insert((arm.name, name), price);
             j.insert((arm.name, name), value);
-            row.push_str(&format!("|H on {name} {price:.6} bit a step|J on {name} {value:.6} bits"));
+            row.push_str(&format!(
+                "|H on {name} {price:.6} bit a step|positions on {name} {}|J on {name} {value:.6} bits",
+                ground.len() - 1
+            ));
         }
         println!("{row}|measured");
     }

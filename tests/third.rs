@@ -113,6 +113,12 @@ fn every_price_is_its_own_arithmetic() {
         }
         let j_data = number(arm, "J on G_data");
         let h_data = number(arm, "H on G_data");
-        assert!((j_data - (64.0 * h_data + weights)).abs() < 1e-6, "{arm} does not price G_data by steps and H");
+        // **The choice is one of the terms.** Two arms compete, so each pays `log2(2) = 1` bit for being the one
+        // chosen; the price is `positions * H + weights + choice`, and a run that leaves the choice out is a model
+        // nobody had to pick.
+        assert!(
+            (j_data - (64.0 * h_data + weights + 1.0)).abs() < 1e-6,
+            "{arm} does not price G_data by steps, H and the choice"
+        );
     }
 }

@@ -148,16 +148,20 @@ to the price.
 `b = 00000111`, which is source 1's offset.
 
 - the linear arm: `H` = `3.000000` bits a step on `G_data`, `3.000000` on `G_ask`, `1.000000` on `G_third`, `3.000000` on
-  the control; `J` = `256.000000`, `253.000000`, `192.000000`, `448.000000` bits.
-- the affine arm: `H` = `0.000000`, `0.000000`, `2.000000`, `0.000000`; `J` = `72.000000`, `72.000000`, `328.000000`,
-  `72.000000` bits.
+  the control; `J` = `257.000000`, `254.000000`, `193.000000`, `449.000000` bits.
+- the affine arm: `H` = `0.000000`, `0.000000`, `2.000000`, `0.000000`; `J` = `73.000000`, `73.000000`, `329.000000`,
+  `73.000000` bits.
+- **the counts, and why the numbers are not `64 * H + weights`.** The grounds are not the same length: `G_data` is `64`
+  positions, `G_ask` `63`, `G_third` `128`, the control `128`. `J = positions * H + weights + log2(M)`, with `M = 2` arms
+  so the choice costs `1` bit: `63 * 3 + 64 + 1 = 254` on `G_ask`, and a reader who multiplies by `64` gets `257` and
+  concludes the number is wrong.
 - **the verdict**: `J` picks the affine arm on `G_data` and on `G_ask`, and **the linear arm on `G_third`**. The choice
   does not carry.
 - **the control**: on a third ground from the same source `J` still picks the affine arm, so the shift and not the price
   is what moved the choice.
 
 **What it means.** The offset belongs to the source and not to the law, and it is exactly what `J` bought on the two
-grounds it was priced on: 72 bits against 256, because it explains three bits a step on the source it was fitted to. On the
+grounds it was priced on: 73 bits against 257, because it explains three bits a step on the source it was fitted to. On the
 ground where those three bits are not there, the same parameter costs two bits a step and the arm loses. **So the state
 law's generalization claim is not established**: it failed on the first ground that shifted a parameter the law does not
 own.
