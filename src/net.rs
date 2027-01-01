@@ -899,13 +899,13 @@ pub const FILTER: usize = PATCH * PATCH * PIXEL;
 pub const ANSWERS: usize = 2;
 
 /// **The bits a window of a given side is**: one a level a channel a pixel.
-pub fn bits(side: usize) -> usize {
-    side * side * PIXEL
+pub fn bits(shape: &[usize]) -> usize {
+    shape.iter().product::<usize>() * PIXEL
 }
 
 /// **The words a window of a given side is held in**: sixty-four bits each, and the last one is not full.
-pub fn words(side: usize) -> usize {
-    bits(side).div_ceil(64)
+pub fn words(shape: &[usize]) -> usize {
+    bits(shape).div_ceil(64)
 }
 
 /// **A window as the model holds it**: the bits, in as few words as they fit, and the side they were read on. Bit `at` is
@@ -913,14 +913,38 @@ pub fn words(side: usize) -> usize {
 /// side and then down it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Window {
-    pub side: usize,
+    /// **The extent of each axis, in the order the axes are read**: `[side, side]` for an image, `[samples]` for a sound,
+    /// `[rows, cols, frames]` for a film. The last axis moves fastest, which is the order a square window always had.
+    pub shape: Vec<usize>,
     pub words: Vec<u64>,
 }
 
 impl Window {
     /// An empty window of a side, ready to have its bits set.
+    pub fn of(shape: &[usize]) -> Window {
+        Window { shape: shape.to_vec(), words: vec![0; words(shape)] }
+    }
+
+    /// **A square window**, which is what an image is read on: the same shape on both of its axes.
     pub fn new(side: usize) -> Window {
-        Window { side, words: vec![0; words(side)] }
+        Window::of(&[side, side])
+    }
+
+    /// The first axis, which for an image is its side.
+    pub fn side(&self) -> usize {
+        self.shape[0]
+    }
+
+    /// **The bit a cell sits at**: the axes in order with the last one fastest, and then the cell's own bits. A window of
+    /// one axis has one axis of strides and the same bits a pixel always had, so nothing about an image moves.
+    pub fn cell(&self, coord: &[usize], channel: usize, level: usize) -> usize {
+        let mut flat = 0usize;
+        let mut stride = 1usize;
+        for axis in (0..self.shape.len()).rev() {
+            flat += coord[axis] * stride;
+            stride *= self.shape[axis];
+        }
+        flat * PIXEL + channel * LEVELS + level
     }
 
     /// **One bit of the window**: `+1` when it is set and `-1` when it is not. Not `1` and `0`: a zero input contributes
@@ -936,7 +960,7 @@ impl Window {
 
     /// The window as the numbers the first layer reads, in the order they sit.
     pub fn read(&self) -> Vec<f64> {
-        (0..bits(self.side)).map(|bit| self.at(bit)).collect()
+        (0..bits(&self.shape)).map(|bit| self.at(bit)).collect()
     }
 }
 
@@ -1021,29 +1045,32 @@ impl WindowNet {
     /// **How many positions a filter is read at on a map of this side**, on a stride of `step`: every place a patch fits,
     /// or every `step`-th of them. A three-hundred-wide window has ninety-four thousand places, and reading every one of
     /// them costs sixteen times what reading every fourth does - so the stride is a knob and it is printed with the run.
-    pub fn places(side: usize, step: usize) -> usize {
-        let across = (side.saturating_sub(PATCH)) / step.max(1) + 1;
-        across * across
+    pub fn places(shape: &[usize], step: usize) -> usize {
+        shape.iter().map(|extent| (extent.saturating_sub(PATCH)) / step.max(1) + 1).product()
     }
 
     /// **Where a place is**, on the same stride.
-    pub fn at(side: usize, step: usize, index: usize) -> (usize, usize) {
-        let across = (side.saturating_sub(PATCH)) / step.max(1) + 1;
-        ((index / across) * step, (index % across) * step)
+    pub fn at(shape: &[usize], step: usize, index: usize) -> Vec<usize> {
+        let mut coord = vec![0usize; shape.len()];
+        let mut rest = index;
+        for axis in (0..shape.len()).rev() {
+            let span = (shape[axis].saturating_sub(PATCH)) / step.max(1) + 1;
+            coord[axis] = (rest % span) * step;
+            rest /= span;
+        }
+        coord
     }
 
     /// **One filter read at one place, without building the patch**: the same number `patch` then a dot product gives, and
     /// the allocation is what a window of ninety-four thousand places cannot afford.
-    fn dot(map: &[f64], side: usize, channels: usize, row: usize, col: usize, filter: &[f64]) -> f64 {
+    fn dot(map: &[f64], shape: &[usize], channels: usize, coord: &[usize], filter: &[f64]) -> f64 {
         let mut sum = 0.0;
         let mut at = 0;
-        for down in 0..PATCH {
-            for right in 0..PATCH {
-                let start = ((row + down) * side + col + right) * channels;
-                for channel in 0..channels {
-                    sum += filter[at] * map[start + channel];
-                    at += 1;
-                }
+        for cell in WindowNet::cells(shape.len()) {
+            let start = WindowNet::offset(shape, coord, &cell[..shape.len()]) * channels;
+            for channel in 0..channels {
+                sum += filter[at] * map[start + channel];
+                at += 1;
             }
         }
         sum
@@ -1069,37 +1096,71 @@ impl WindowNet {
 
     /// **One map read out of another**: every place a patch fits, one reading a unit. The map is `side * side * channels`
     /// numbers, in the same order a window is: a channel a pixel, across the side and then down it.
-    fn patch(map: &[f64], side: usize, channels: usize, at: usize, step: usize) -> Vec<f64> {
-        let (row, col) = WindowNet::at(side, step, at);
-        let mut out = Vec::with_capacity(PATCH * PATCH * channels);
-        for down in 0..PATCH {
-            for right in 0..PATCH {
-                let start = ((row + down) * side + col + right) * channels;
-                out.extend_from_slice(&map[start..start + channels]);
-            }
+    fn patch(map: &[f64], shape: &[usize], channels: usize, at: usize, step: usize) -> Vec<f64> {
+        let coord = WindowNet::at(shape, step, at);
+        let mut out = Vec::with_capacity(PATCH.pow(shape.len() as u32) * channels);
+        for cell in WindowNet::cells(shape.len()) {
+            let start = WindowNet::offset(shape, &coord, &cell[..shape.len()]) * channels;
+            out.extend_from_slice(&map[start..start + channels]);
         }
         out
+    }
+
+    /// **The cells of the patch a place reads**, in the order a filter holds them: `PATCH` cells an axis, the last axis
+    /// fastest. Two axes is the nine cells an image filter has always had, in the order it had them.
+    fn cells(axes: usize) -> impl Iterator<Item = [usize; 3]> {
+        let total = PATCH.pow(axes as u32);
+        (0..total).map(move |index| {
+            let mut cell = [0usize; 3];
+            let mut rest = index;
+            for axis in (0..axes).rev() {
+                cell[axis] = rest % PATCH;
+                rest /= PATCH;
+            }
+            cell
+        })
+    }
+
+    /// **Where a cell of the patch sits in the map**: the same mixed radix a window uses, the last axis fastest.
+    fn offset(shape: &[usize], coord: &[usize], cell: &[usize]) -> usize {
+        // **One axis and two axes are the cases every run in this tree uses**, and they are written out because the inner
+        // loop of a lesson calls this millions of times: the general form below is the same arithmetic, a loop deep.
+        match shape.len() {
+            1 => coord[0] + cell[0],
+            2 => (coord[0] + cell[0]) * shape[1] + coord[1] + cell[1],
+            axes => {
+                let mut flat = 0usize;
+                let mut stride = 1usize;
+                for axis in (0..axes).rev() {
+                    flat += (coord[axis] + cell[axis]) * stride;
+                    stride *= shape[axis];
+                }
+                flat
+            }
+        }
     }
 
     /// **Every map the stack makes, and the places it kept**: the window as the first map, then a map a layer, and for the
     /// last layer the position each unit read its largest reading at, which is the reading the answer came from.
     pub fn maps(&self, window: &Window, step: usize) -> (Vec<Vec<f64>>, Vec<usize>) {
         let mut map: Vec<f64> = window.read();
-        let mut side = window.side;
+        let mut shape = window.shape.clone();
         let mut channels = PIXEL;
         let mut stack = vec![map.clone()];
         for layer in &self.layers {
-            let places = WindowNet::places(side, step);
+            let places = WindowNet::places(&shape, step);
+            let coords: Vec<Vec<usize>> = (0..places).map(|at| WindowNet::at(&shape, step, at)).collect();
             let mut next = vec![0.0; places * layer.b.len()];
             for (unit, row) in layer.w.iter().enumerate() {
-                for at in 0..places {
-                    let (down, right) = WindowNet::at(side, step, at);
-                    let sum = layer.b[unit] + WindowNet::dot(&map, side, channels, down, right, row);
+                for (at, coord) in coords.iter().enumerate() {
+                    let sum = layer.b[unit] + WindowNet::dot(&map, &shape, channels, coord, row);
                     next[at * layer.b.len() + unit] = sum.tanh();
                 }
             }
             map = next;
-            side = (side.saturating_sub(PATCH)) / step.max(1) + 1;
+            for extent in shape.iter_mut() {
+                *extent = (extent.saturating_sub(PATCH)) / step.max(1) + 1;
+            }
             channels = layer.b.len();
             stack.push(map.clone());
         }
@@ -1242,19 +1303,19 @@ impl WindowNet {
         };
         for depth in (0..self.layers.len()).rev() {
             let below = &stack[depth];
-            let below_side = if depth == 0 {
-                window.side
-            } else {
-                let mut side = window.side;
+            let below_shape = {
+                let mut shape = window.shape.clone();
                 for _ in 0..depth {
-                    side = (side.saturating_sub(PATCH)) / stride.max(1) + 1;
+                    for extent in shape.iter_mut() {
+                        *extent = (extent.saturating_sub(PATCH)) / stride.max(1) + 1;
+                    }
                 }
-                side
+                shape
             };
             let below_channels = if depth == 0 { PIXEL } else { self.layers[depth - 1].b.len() };
             let layer = &mut self.layers[depth];
             let mut pass = vec![0.0; below.len()];
-            let places = WindowNet::places(below_side, stride);
+            let places = WindowNet::places(&below_shape, stride);
             for unit in 0..layer.b.len() {
                 let mut at_best: Option<usize> = None;
                 for at in 0..places {
@@ -1265,7 +1326,7 @@ impl WindowNet {
                     }
                 }
                 let Some(at) = at_best else { continue };
-                let patch = WindowNet::patch(below, below_side, below_channels, at, stride);
+                let patch = WindowNet::patch(below, &below_shape, below_channels, at, stride);
                 let delta = blame[at * layer.b.len() + unit];
                 for (index, value) in layer.w[unit].iter_mut().enumerate() {
                     let step = rate * delta * patch[index];
@@ -1276,14 +1337,12 @@ impl WindowNet {
                 layer.b[unit] -= step;
                 moved += step.abs();
                 // What the layer below is blamed for, at the places this patch read it.
-                let (row, col) = WindowNet::at(below_side, stride, at);
-                for down in 0..PATCH {
-                    for right in 0..PATCH {
-                        for channel in 0..below_channels {
-                            let index = ((row + down) * below_side + col + right) * below_channels + channel;
-                            let slope = 1.0 - below[index] * below[index];
-                            pass[index] += delta * layer.w[unit][(down * PATCH + right) * below_channels + channel] * slope;
-                        }
+                let coord = WindowNet::at(&below_shape, stride, at);
+                for (cell_at, cell) in WindowNet::cells(below_shape.len()).enumerate() {
+                    let index = WindowNet::offset(&below_shape, &coord, &cell[..below_shape.len()]) * below_channels;
+                    for channel in 0..below_channels {
+                        let slope = 1.0 - below[index + channel] * below[index + channel];
+                        pass[index + channel] += delta * layer.w[unit][cell_at * below_channels + channel] * slope;
                     }
                 }
             }
@@ -1411,7 +1470,7 @@ impl PyramidNet {
     /// **One level's readings, and the place each unit read largest at**: the same rule as one window's, applied to a
     /// window of another size, which is all a level is.
     fn level(&self, window: &Window) -> (Vec<f64>, Vec<usize>) {
-        let places = WindowNet::places(window.side, 1);
+        let places = WindowNet::places(&window.shape, 1);
         let map = window.read();
         let mut out = vec![0.0; self.units()];
         let mut where_ = vec![0usize; self.units()];
@@ -1419,8 +1478,8 @@ impl PyramidNet {
             let mut best = f64::NEG_INFINITY;
             let mut at_best = 0usize;
             for at in 0..places {
-                let (down, right) = WindowNet::at(window.side, 1, at);
-                let sum = self.layer.b[unit] + WindowNet::dot(&map, window.side, PIXEL, down, right, row);
+                let coord = WindowNet::at(&window.shape, 1, at);
+                let sum = self.layer.b[unit] + WindowNet::dot(&map, &window.shape, PIXEL, &coord, row);
                 if sum > best {
                     best = sum;
                     at_best = at;
@@ -1504,9 +1563,8 @@ impl PyramidNet {
                 let slope = 1.0 - h[level * self.units() + unit] * h[level * self.units() + unit];
                 let delta = back * slope;
                 let at = places[level][unit];
-                let (down, right) = WindowNet::at(window.side, 1, at);
-                let patch = WindowNet::patch(&map, window.side, PIXEL, at, 1);
-                let _ = (down, right);
+                let coord = WindowNet::at(&window.shape, 1, at);
+                let patch = WindowNet::patch(&map, &window.shape, PIXEL, at, 1);
                 for (index, value) in self.layer.w[unit].iter_mut().enumerate() {
                     let step = rate * delta * patch[index];
                     *value -= step;
@@ -1674,7 +1732,7 @@ impl Painter {
         for down in 0..PATCH {
             for across in 0..PATCH {
                 let (row, col) = (coord[0] + down, coord[1] + across);
-                let point = (row * window.side + col) * PIXEL;
+                let point = (row * window.side() + col) * PIXEL;
                 for channel in 0..PIXEL {
                     out.push(window.at(point + channel));
                 }
@@ -1687,15 +1745,15 @@ impl Painter {
 
     /// **The largest reading of each unit** over the window, which is the same pooling the cat model uses.
     fn hidden(&self, window: &Window, at: &Place) -> (Vec<f64>, Vec<usize>) {
-        let places = WindowNet::places(window.side, 1);
+        let places = WindowNet::places(&window.shape, 1);
         let mut out = vec![0.0; self.units()];
         let mut where_ = vec![0usize; self.units()];
         for (unit, row) in self.w1.iter().enumerate() {
             let mut best = f64::NEG_INFINITY;
             let mut at_best = 0usize;
             for place in 0..places {
-                let coord = WindowNet::at(window.side, 1, place);
-                let values = Painter::place(window, &[coord.0, coord.1], at);
+                let coord = WindowNet::at(&window.shape, 1, place);
+                let values = Painter::place(window, &coord, at);
                 let mut sum = self.b1[unit];
                 for (index, value) in values.iter().enumerate() {
                     sum += row[index] * value;
@@ -1782,8 +1840,8 @@ impl Painter {
                 back += blame * self.w2[unit][bit];
             }
             let delta = back * (1.0 - h[unit] * h[unit]);
-            let coord = WindowNet::at(window.side, 1, where_[unit]);
-            let patch = Painter::place(window, &[coord.0, coord.1], at);
+            let coord = WindowNet::at(&window.shape, 1, where_[unit]);
+            let patch = Painter::place(window, &coord, at);
             for (index, value) in row.iter_mut().enumerate() {
                 let step = rate * delta * patch[index];
                 *value -= step;
@@ -1835,11 +1893,11 @@ impl Painter {
     /// the model pays for the channels and not for the window's area, and the place a reading came from is not thrown
     /// away before the answer is taken - which is what the pooling did.
     pub fn maps(&self, window: &Window, at: &Place) -> Vec<Vec<f64>> {
-        let places = WindowNet::places(window.side, 1);
+        let places = WindowNet::places(&window.shape, 1);
         let mut out = Vec::with_capacity(places);
         for place in 0..places {
-            let coord = WindowNet::at(window.side, 1, place);
-            let values = Painter::place(window, &[coord.0, coord.1], at);
+            let coord = WindowNet::at(&window.shape, 1, place);
+            let values = Painter::place(window, &coord, at);
             let mut row = vec![0.0; self.units()];
             for (unit, filter) in self.w1.iter().enumerate() {
                 let mut sum = self.b1[unit];
@@ -1876,8 +1934,8 @@ impl Painter {
         let mut moved = 0.0;
         let mut blame = vec![vec![0.0f64; self.units()]; places];
         for place in 0..places {
-            let coord = WindowNet::at(window.side, 1, place);
-            let (row, col) = (coord.0 + window.side / 2 + 1, coord.1 + window.side / 2 + 1);
+            let coord = WindowNet::at(&window.shape, 1, place);
+            let (row, col) = (coord[0] + window.side() / 2 + 1, coord[1] + window.side() / 2 + 1);
             let _ = (row, col);
             let h = &map[place];
             let scores = self.scores_at(h, at.here_row, at.here_col, at);
@@ -1907,8 +1965,8 @@ impl Painter {
             }
         }
         // The filter, moved by the blame every place carried back.
-        for (place, coord) in (0..places).map(|place| (place, WindowNet::at(window.side, 1, place))) {
-            let values = Painter::place(window, &[coord.0, coord.1], at);
+        for (place, coord) in (0..places).map(|place| (place, WindowNet::at(&window.shape, 1, place))) {
+            let values = Painter::place(window, &coord, at);
             for (unit, filter) in self.w1.iter_mut().enumerate() {
                 let delta = blame[place][unit];
                 if delta == 0.0 {

@@ -3934,7 +3934,7 @@ fn tree(sha: &str) -> ExitCode {
     };
     // **The windows and what every place answers**: a window from the taught rows, and a target a place - the pixel after
     // that place - so one window is as many answers as it has places.
-    let places_in_map = WindowNet::places(side, 1);
+    let places_in_map = WindowNet::places(&[side, side], 1);
     let mut pairs: Vec<(Window, Vec<[u8; PIXEL]>)> = Vec::new();
     let mut places: Vec<Place> = Vec::new();
     let build = |rows: std::ops::Range<usize>, pairs: &mut Vec<(Window, Vec<[u8; PIXEL]>)>, places: &mut Vec<Place>| {
@@ -3942,11 +3942,11 @@ fn tree(sha: &str) -> ExitCode {
             for col in side..image.width {
                 let mut targets = Vec::with_capacity(places_in_map);
                 for place in 0..places_in_map {
-                    let coord = WindowNet::at(side, 1, place);
+                    let coord = WindowNet::at(&[side, side], 1, place);
                     // **The pixel just past this place's patch and not one inside it**: a place at (i, j) reads rows i..i+2
                     // of the window, so the pixel it answers is the one after the patch, `PATCH` past its corner. Answering
                     // the pixel at `+1` would be answering a pixel the filter has just read - a leak that scores 1.0000.
-                    let (target_row, target_col) = (row - side + coord.0 + PATCH, col - side + coord.1 + PATCH);
+                    let (target_row, target_col) = (row - side + coord[0] + PATCH, col - side + coord[1] + PATCH);
                     if target_row < image.height && target_col < image.width {
                         targets.push(bits_of(target_row, target_col));
                     } else {
@@ -4581,8 +4581,8 @@ fn cats(sha: &str) -> ExitCode {
     );
     println!(
         "CATS-TASK|set oxford-iiit-pet cats|window {side}x{side} pixels|bits {}|a {PATCH}x{PATCH} filter read at {} places|label the middle pixel|cat 1|background 2|border 3 dropped|stride {stride}|up to {per} windows an image an answer|the set drawn as the pixels are|the held-out windows drawn both ways|cat share of the labelled pixels {cat_share:.4}|sha {sha}|set",
-        labeed::net::bits(side),
-        WindowNet::places(side, 1)
+        labeed::net::bits(&[side, side]),
+        WindowNet::places(&[side, side], 1)
     );
     println!(
         "CATS-CODE|set oxford-iiit-pet cats|two levels a channel, at 85 and 170 of 255, so six bits a pixel|the first layer reads +1 and -1|no table|answers {ANSWERS}|sha {sha}|set"
@@ -4681,10 +4681,10 @@ fn cats(sha: &str) -> ExitCode {
     for at_side in [7usize, 9, 11, 15, 21] {
         println!(
             "CATS-WORK|set oxford-iiit-pet cats|window {at_side}x{at_side}|bits {}|a {PATCH}x{PATCH} filter read at {} places|the work of one window at 2 units {} multiply-adds|at 8 units {}|sha {sha}|measured",
-            labeed::net::bits(at_side),
-            WindowNet::places(at_side, 1),
-            WindowNet::places(at_side, 1) * FILTER * 2,
-            WindowNet::places(at_side, 1) * FILTER * 8,
+            labeed::net::bits(&[at_side, at_side]),
+            WindowNet::places(&[at_side, at_side], 1),
+            WindowNet::places(&[at_side, at_side], 1) * FILTER * 2,
+            WindowNet::places(&[at_side, at_side], 1) * FILTER * 8,
         );
     }
     match cheapest {
@@ -4942,7 +4942,7 @@ mod tests {
         let image = Pixels { width: side, height: side, channels: CHANNELS, pixels };
         let window = window_at(&image, middle, middle, side);
         let bit = (middle * side + middle) * PIXEL;
-        for at in 0..labeed::net::bits(side) {
+        for at in 0..labeed::net::bits(&[side, side]) {
             let set = (window.words[at / 64] >> (at % 64)) & 1 == 1;
             assert_eq!(set, (bit..bit + PIXEL).contains(&at), "bit {at} is the pixel it says it is");
         }
@@ -4951,7 +4951,7 @@ mod tests {
         let grey = vec![100u8; side * side * CHANNELS];
         let image = Pixels { width: side, height: side, channels: CHANNELS, pixels: grey };
         let window = window_at(&image, middle, middle, side);
-        let mut set: Vec<usize> = (0..labeed::net::bits(side))
+        let mut set: Vec<usize> = (0..labeed::net::bits(&[side, side]))
             .filter(|at| (window.words[at / 64] >> (at % 64)) & 1 == 1)
             .collect();
         set.sort_unstable();
@@ -4968,8 +4968,8 @@ mod tests {
         let wide = WindowNet::new(2, 1, 0x5eed);
         assert_eq!(small.bytes(), wide.bytes(), "two units are two units whatever they read");
         assert_eq!(small.params(), 2 * FILTER + 2 + 2 * ANSWERS + ANSWERS, "the filter, the biases and the head");
-        assert!(WindowNet::places(15, 1) > WindowNet::places(7, 1), "a wider window is more readings of the same filter");
-        assert_eq!(WindowNet::places(7, 1), (7 - PATCH + 1) * (7 - PATCH + 1));
+        assert!(WindowNet::places(&[15, 15], 1) > WindowNet::places(&[7, 7], 1), "a wider window is more readings of the same filter");
+        assert_eq!(WindowNet::places(&[7, 7], 1), (7 - PATCH + 1) * (7 - PATCH + 1));
         // The distortion: a model that read the window whole would cost its area, which is the thing this replaces.
         let whole = 2 * labeed::net::bits(15) + 2 + 2 * ANSWERS + ANSWERS;
         assert!(whole > 10 * small.params(), "the window read whole is more than ten times the filter's price");
