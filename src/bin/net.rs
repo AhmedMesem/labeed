@@ -471,6 +471,9 @@ fn main() -> ExitCode {
     // **The held-out problems**, by the weights the set left and by a model that has learned nothing. A problem the arm
     // cannot solve is a loss and not an exclusion: the arm that fails is worse, and a count that drops it is a count that
     // flatters whichever arm failed.
+    // **The two arms carry the same bytes.** The arm that has learned nothing is given the learned model's shape and its
+    // mask, so what is compared is the weights and not the size.
+    fresh = fresh.same_shape_as(&net);
     let mut learned_j: Vec<f64> = Vec::new();
     let mut plain_j: Vec<f64> = Vec::new();
     let (mut wins, mut ties, mut losses) = (0usize, 0usize, 0usize);
@@ -513,7 +516,7 @@ fn main() -> ExitCode {
         learned_j.push(one);
         plain_j.push(two);
         println!(
-            "HELD|{}|learned {}|plain {}|{verdict}|actions learned {learned_work}|actions plain {plain_work}|sha {sha}|measured",
+            "HELD|{}|learned {}|plain {}|{verdict}|V learned {} bytes|V plain {} bytes|same V {}|actions learned {learned_work}|actions plain {plain_work}|sha {sha}|measured",
             problem.name,
             match &learned {
                 Some(chain) => format!("{} steps, {} vars, J-PROBLEM {one:.4}", cost(chain).0, cost(chain).1),
@@ -522,7 +525,10 @@ fn main() -> ExitCode {
             match &plain {
                 Some(chain) => format!("{} steps, {} vars, J-PROBLEM {two:.4}", cost(chain).0, cost(chain).1),
                 None => String::from("NOTFOUND"),
-            }
+            },
+            net.bytes(),
+            fresh.bytes(),
+            net.bytes() == fresh.bytes()
         );
     }
     let sort = |values: &mut Vec<f64>| {
@@ -543,13 +549,17 @@ fn main() -> ExitCode {
     let mean = |values: &Vec<f64>| values.iter().filter(|value| value.is_finite()).sum::<f64>() / values.iter().filter(|value| value.is_finite()).count().max(1) as f64;
     // **`lower` is only true when it is true on the count and on the middle**: more wins than losses, and a better median.
     // A mean is moved by one problem and a count of wins is not, so both are printed and the count decides.
-    let lower = wins > losses && median(&learned_sorted) < median(&plain_sorted);
+    // A comparison whose two arms carry different bytes is rejected: the size is not the thing being measured.
+    let same = net.bytes() == fresh.bytes();
+    let lower = same && wins > losses && median(&learned_sorted) < median(&plain_sorted);
     println!(
-        "HELD-END|{} held out|counted {}|learned solved {}|learned failed {learned_failed}|plain solved {}|plain failed {plain_failed}|wins {wins}|ties {ties}|losses {losses}|mean learned {:.4}|mean plain {:.4}|median learned {:.4}|median plain {:.4}|lower {lower}|sha {sha}|measured",
+        "HELD-END|{} held out|counted {}|learned solved {}|learned failed {learned_failed}|plain solved {}|plain failed {plain_failed}|V learned {} bytes|V plain {} bytes|same V {same}|wins {wins}|ties {ties}|losses {losses}|mean learned {:.4}|mean plain {:.4}|median learned {:.4}|median plain {:.4}|lower {lower}|sha {sha}|measured",
         held.len(),
         learned_j.len(),
         held.len() - learned_failed,
         held.len() - plain_failed,
+        net.bytes(),
+        fresh.bytes(),
         mean(&learned_j),
         mean(&plain_j),
         median(&learned_sorted),
