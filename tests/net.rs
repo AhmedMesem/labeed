@@ -9,6 +9,12 @@ fn input() -> [i64; VARS] {
     [2, 3, 0, 0]
 }
 
+/// **The target the model is asked towards.** It is an input now: the difference between the numbers and this is what a
+/// rule can be read from, and the surface is kept beside it.
+fn target() -> [i64; VARS] {
+    [5, 3, 0, 0]
+}
+
 #[test]
 fn an_action_moves_its_variable_and_a_chain_runs_in_order() {
     let chain = [Action::new(0, true, 3), Action::new(1, false, 2)];
@@ -28,48 +34,61 @@ fn a_chain_costs_its_steps_and_the_variables_it_touched() {
 }
 
 #[test]
-fn the_model_reads_the_numbers_and_the_step_and_never_the_output() {
-    let f = Net::features(&input(), 2);
+fn the_model_reads_the_numbers_the_difference_to_the_target_and_the_step() {
+    let f = Net::features(&input(), &target(), 2);
     assert_eq!(f.len(), IN);
-    assert!((f[0] - 2.0 / 8.0).abs() < 1e-12);
-    assert!((f[VARS] - 2.0 / 8.0).abs() < 1e-12, "the step is in the features");
-    assert_eq!(Net::features(&input(), 2), Net::features(&input(), 2));
-    // The distortion: the step is part of the state, so two steps do not read the same.
-    assert_ne!(Net::features(&input(), 2), Net::features(&input(), 3));
+    assert_eq!(IN, 2 * VARS + 1, "the numbers, the differences, and the step");
+    assert!((f[0] - 2.0 / 8.0).abs() < 1e-12, "the numbers are read as they are");
+    assert!((f[VARS] - 3.0 / 8.0).abs() < 1e-12, "and the difference to the target beside them");
+    assert!((f[2 * VARS] - 2.0 / 8.0).abs() < 1e-12, "the step is in the features");
+    assert_eq!(Net::features(&input(), &target(), 2), Net::features(&input(), &target(), 2));
+    // The distortion: the step is part of the state, so two steps do not read the same, and a different target does not
+    // read the same either - which is the whole point of putting it there.
+    assert_ne!(Net::features(&input(), &target(), 2), Net::features(&input(), &target(), 3));
+    assert_ne!(Net::features(&input(), &target(), 2), Net::features(&input(), &input(), 2));
+    // **A shift of the surface leaves the difference exactly where it was**: the numbers move and the rule does not, so a
+    // model that reads the difference is untouched by it.
+    let moved = [2 + 16, 3 + 16, 16, 16];
+    let moved_target = [5 + 16, 3 + 16, 16, 16];
+    let shifted = Net::features(&moved, &moved_target, 2);
+    for index in 0..VARS {
+        assert!((shifted[VARS + index] - f[VARS + index]).abs() < 1e-12, "the difference is unchanged by the shift");
+        assert!((shifted[index] - f[index] - 2.0).abs() < 1e-12, "and the surface is not");
+    }
 }
 
 #[test]
 fn every_action_is_ranked_and_the_top_one_has_the_highest_score() {
     let net = Net::new(0x5eed);
-    let ranked = net.ranked(&input(), 0);
+    let ranked = net.ranked(&input(), &target(), 0);
     assert_eq!(ranked.len(), VARS * 2 * REPEATS, "four variables, two directions, three counts");
     // **The number the ranking was made of travels with the move.** The order is that number's order, and the number is
     // the one `score` gives for the same state: a caller that reads the pair is reading what the sort read, and does not
     // ask the network for the same row again. `ranked` is the same order without the numbers.
-    let scored = Net::ranked_of(&net.forward(&input(), 0));
+    let scored = Net::ranked_of(&net.forward(&input(), &target(), 0));
     assert_eq!(scored.len(), ranked.len());
     for (at, (score, action)) in scored.iter().enumerate() {
         assert_eq!(*action, ranked[at], "the two readers give the same order");
-        assert!((*score - net.score(&input(), 0, action)).abs() < 1e-12, "the ranking carries the score it sorted by");
+        assert!((*score - net.score(&input(), &target(), 0, action)).abs() < 1e-12, "the ranking carries the score it sorted by");
         if at > 0 {
             assert!(scored[at - 1].0 >= *score - 1e-12, "nothing outranks the first action");
         }
     }
     // The distortion: a direction and its opposite do not score the same, or the ranking would be noise.
-    assert_ne!(net.score(&input(), 0, &Action::new(0, true, 1)), net.score(&input(), 0, &Action::new(0, false, 1)));
+    assert_ne!(net.score(&input(), &target(), 0, &Action::new(0, true, 1)), net.score(&input(), &target(), 0, &Action::new(0, false, 1)));
 }
 
 #[test]
 fn learning_raises_the_action_it_was_shown_and_the_flip_moves_the_weights() {
     let mut net = Net::new(0x5eed);
     let action = Action::new(0, true, 3);
-    let before = net.score(&input(), 0, &action);
+    let before = net.score(&input(), &target(), 0, &action);
     let other = Action::new(2, false, 1);
-    let other_before = net.score(&input(), 0, &other);
-    let moved = net.learn(&input(), 0, &action, 1.0);
+    let other_before = net.score(&input(), &target(), 0, &other);
+    let moved = net.learn(&input(), &target(), 0, &action, 1.0);
     assert!(moved > 0.0);
-    assert!(net.score(&input(), 0, &action) > before, "the action it was shown is likelier in that state");
-    assert!(net.score(&input(), 0, &other) < other_before, "and the share the others held went to it");
+    assert!(net.score(&input(), &target(), 0, &action) > before, "the action it was shown is likelier in that state");
+    assert!(net.score(&input(), &target(), 0, &other) < other_before, "and the share the others held went to it");
     // The distortion: a flip moves the weights, and the same seed moves them the same way.
     let mut one = Net::new(7);
     let mut two = Net::new(7);
@@ -170,7 +189,7 @@ fn a_failed_problem_grows_the_model_and_a_used_number_stays() {
     assert_eq!(net.dead.len(), net.total(), "the mask covers every number");
     assert!(net.dead.iter().all(|dead| !*dead), "and the new unit starts carried");
     // The answer still runs: a grown model scores an action.
-    let score = net.score(&input(), 0, &Action::new(0, true, 3));
+    let score = net.score(&input(), &target(), 0, &Action::new(0, true, 3));
     assert!(score.is_finite(), "a grown model still answers");
     // The distortion: a prune after a grow takes only numbers that quantise to nothing, so the mask stayed aligned with
     // the numbers and no used number was dropped with the new unit.
@@ -218,7 +237,7 @@ fn a_run_that_saved_its_weights_hands_them_to_the_next_run() {
     // The first run: a model that learns on one move and writes itself down.
     let mut first = Net::new(0x5eed);
     let action = Action::new(0, true, 3);
-    first.learn(&input(), 0, &action, 1.0);
+    first.learn(&input(), &target(), 0, &action, 1.0);
     let saved = first.save(&path).expect("the weights are written");
     assert_eq!(saved, first.bytes(), "the file is the bits the model costs");
     // The second run: it has to start from those weights and not from a fresh draw.
@@ -246,4 +265,40 @@ fn a_run_that_saved_its_weights_hands_them_to_the_next_run() {
     assert!(Net::load(&path).is_none(), "a file that is not weights is refused");
     let _ = std::fs::remove_file(&path);
     let _ = std::fs::remove_file(&again);
+}
+
+#[test]
+fn the_space_is_twenty_four_actions_and_every_one_of_them_is_different() {
+    // **The number the run prints as `actions per state` is this one**, and it is the size of what the model chooses
+    // between: four variables, two directions, three counts. A count of the moves a single chain credited is a different
+    // number and is bounded by the chain, so the two are never read as each other.
+    assert_eq!(VARS * 2 * REPEATS, 24, "four variables, two directions, three counts");
+    assert_eq!(OUT, DIRS + REPEATS, "the scores are the two heads together");
+    let net = Net::new(0x5eed);
+    for step in 0..4 {
+        let ranked = net.ranked(&input(), &target(), step);
+        assert_eq!(ranked.len(), VARS * 2 * REPEATS, "every state offers the whole space");
+        let mut seen: Vec<(usize, bool, i64)> = Vec::new();
+        for action in &ranked {
+            let key = (action.var, action.up, action.times);
+            assert!(!seen.contains(&key), "the same action twice is one action and not two");
+            seen.push(key);
+        }
+        assert_eq!(seen.len(), 24, "twenty-four different actions and not twenty-four entries");
+        // The distortion: the ranking is the score's order, so a ranking that is not sorted is a ranking of something else.
+        for pair in ranked.windows(2) {
+            assert!(
+                net.score(&input(), &target(), step, &pair[0]) >= net.score(&input(), &target(), step, &pair[1]),
+                "the ranked order is the score's order"
+            );
+        }
+    }
+    // The distortion: two different actions do not score the same by accident of the heads being added, and an action's
+    // score is its direction's score plus its count's score and nothing else.
+    let out = net.forward(&input(), &target(), 0);
+    for action in net.ranked(&input(), &target(), 0) {
+        let direction = action.var * 2 + usize::from(!action.up);
+        let count = (action.times.clamp(1, REPEATS as i64) - 1) as usize;
+        assert!((net.score(&input(), &target(), 0, &action) - (out[direction] + out[DIRS + count])).abs() < 1e-12);
+    }
 }

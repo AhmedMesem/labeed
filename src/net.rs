@@ -27,8 +27,8 @@ pub const BITS: usize = 8;
 /// limit is printed, so a clip is never silent.
 pub const GRAIN: f64 = 8.0;
 
-/// What the network reads: the four numbers and the step.
-pub const IN: usize = VARS + 1;
+/// What the network reads: the four numbers, the four differences between them and the target, and the step.
+pub const IN: usize = 2 * VARS + 1;
 
 /// The direction scores: two for each variable.
 pub const DIRS: usize = 2 * VARS;
@@ -116,19 +116,25 @@ impl Net {
         Net { w1, b1, w2, b2, dead }
     }
 
-    /// **What the network reads**: the numbers and the step, divided by eight so they sit beside the weights.
-    pub fn features(state: &[i64; VARS], step: usize) -> [f64; IN] {
+    /// **What the network reads**: the numbers, the difference between each of them and the target, and the step, all
+    /// divided by eight so they sit beside the weights. The surface is kept beside the difference and not replaced by it:
+    /// a difference alone says how far to go and not where the numbers are, and which of the two a lesson used is the
+    /// thing a run on a second surface measures.
+    pub fn features(state: &[i64; VARS], output: &[i64; VARS], step: usize) -> [f64; IN] {
         let mut out = [0.0; IN];
         for index in 0..VARS {
             out[index] = state[index] as f64 / 8.0;
         }
-        out[VARS] = step as f64 / 8.0;
+        for index in 0..VARS {
+            out[VARS + index] = (output[index] - state[index]) as f64 / 8.0;
+        }
+        out[2 * VARS] = step as f64 / 8.0;
         out
     }
 
     /// The hidden layer: `tanh` of the first layer read against the features.
-    pub fn hidden(&self, state: &[i64; VARS], step: usize) -> Vec<f64> {
-        let f = Net::features(state, step);
+    pub fn hidden(&self, state: &[i64; VARS], output: &[i64; VARS], step: usize) -> Vec<f64> {
+        let f = Net::features(state, output, step);
         let mut out = vec![0.0; self.b1.len()];
         for (unit, row) in self.w1.iter().enumerate() {
             let mut sum = self.b1[unit];
@@ -144,9 +150,9 @@ impl Net {
     ///
     /// **Every call is counted**, so a run can say what the search and the update asked the network for: a forward is the
     /// unit of work here and a count of them is the same number on two machines.
-    pub fn forward(&self, state: &[i64; VARS], step: usize) -> [f64; OUT] {
+    pub fn forward(&self, state: &[i64; VARS], output: &[i64; VARS], step: usize) -> [f64; OUT] {
         FORWARDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let h = self.hidden(state, step);
+        let h = self.hidden(state, output, step);
         let mut out = [0.0; OUT];
         for (unit, row) in self.w2.iter().enumerate() {
             let mut sum = self.b2[unit];
@@ -160,8 +166,8 @@ impl Net {
 
     /// **The score of an action**: the direction's score plus the count's score. The two heads are added and not
     /// multiplied, so a strong direction can carry a weak count and the action is still one thing the network said.
-    pub fn score(&self, state: &[i64; VARS], step: usize, action: &Action) -> f64 {
-        let out = self.forward(state, step);
+    pub fn score(&self, state: &[i64; VARS], output: &[i64; VARS], step: usize, action: &Action) -> f64 {
+        let out = self.forward(state, output, step);
         Net::score_of(&out, action)
     }
 
@@ -176,11 +182,11 @@ impl Net {
 
 
 /// **Every action, the likeliest first.** Twenty-four of them: four variables, two directions, three counts.
-    pub fn ranked(&self, state: &[i64; VARS], step: usize) -> Vec<Action> {
+    pub fn ranked(&self, state: &[i64; VARS], output: &[i64; VARS], step: usize) -> Vec<Action> {
         // **The shape a caller already has.** `ranked` keeps giving the moves and nothing else: the score travels with
         // them in `ranked_of`, which is what a caller that wants both asks for, and a caller that only wants the order is
         // not made to carry a number it will not read.
-        let out = self.forward(state, step);
+        let out = self.forward(state, output, step);
         Net::ranked_of(&out).iter().map(|(_, action)| *action).collect()
     }
 
@@ -234,9 +240,9 @@ impl Net {
 
     /// **What learning is here**: the direction and the count that were used are raised in the state they were used in,
     /// and the ones that were not are lowered by the share they held.
-    pub fn learn(&mut self, state: &[i64; VARS], step: usize, action: &Action, rate: f64) -> f64 {
-        let h = self.hidden(state, step);
-        let out = self.forward(state, step);
+    pub fn learn(&mut self, state: &[i64; VARS], output: &[i64; VARS], step: usize, action: &Action, rate: f64) -> f64 {
+        let h = self.hidden(state, output, step);
+        let out = self.forward(state, output, step);
         let direction = action.var * 2 + usize::from(!action.up);
         let count = (action.times.clamp(1, REPEATS as i64) - 1) as usize;
         let mut moved = 0.0;
