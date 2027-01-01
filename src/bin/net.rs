@@ -4110,6 +4110,16 @@ fn line(sha: &str) -> ExitCode {
         blind - held_price,
         gram - held_price
     );
+    // **The mix on the whole held-out, so there is one number to compare against the Markov every time**: the weight is
+    // the one the tuning half chose and it is not moved here.
+    let (all_price, all_right) = mixed(&carried, &held, &held_at, best.1);
+    println!(
+        "LINE-MIX-ALL|set {}|weight {:.1} chosen on the tuning half|price {all_price:.4} bits a cell on the whole held-out|bits right {all_right:.4}|blind {blind:.4}|Markov {gram:.4}|better than the blind {:.4}|better than the Markov {:.4}|sha {sha}|measured",
+        path.display(),
+        best.1,
+        blind - all_price,
+        gram - all_price
+    );
     println!(
         "LINE-TEST|set {}|the weight the tuning half chose {:.1}|its price on the tuning half {:.4} bits a cell|test cells {test_start}..{}|price {test_price:.4} bits a cell|bits right {test_right:.4}|blind on the test cells {blind_test:.4}|better than the blind arm on the test cells {:.4}|read once, the weight not moved after|sha {sha}|measured",
         path.display(),

@@ -1934,6 +1934,10 @@ impl Painter {
             }
         }
         for (bit, value) in out.iter_mut().enumerate() {
+            // **The place term is summed in a local and added once**, which is the rounding the single expression
+            // `wpos[0] * row + wpos[1] * col` had. Adding each axis straight onto the score rounds once an axis, and this
+            // model turns a difference of 1e-16 into a tenth of a bit over one lesson: the taught price moved from
+            // 3.7245 to 3.8671 when it was written the other way. The order of the additions is part of the model.
             let mut place = 0.0;
             for axis in 0..self.axes {
                 place += self.wpos[bit][axis] * at.pos(axis, at.here[axis]);
