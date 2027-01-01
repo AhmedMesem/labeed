@@ -97,11 +97,11 @@ cats   the pyramid path, mask IoU 0.4627 over three seeds at `RATE=0.02` (0.5418
 line   level with a first-order Markov, not ahead of it: 224 bytes level with 8 kilobytes, see "The opponent's bytes"
 ```
 
-**Every number below was measured on the sequential draw, before the initialisation moved.** Each model used to draw its
-weights from one `stream(seed)` in the order they sit, so a change of shape shifted every number after it. The weights are
-now drawn at their own addresses, the stream is gone, and the same seed draws a different model: re-running any line here
-gives a different number. These are the record of what the tree measured then and not of what it measures now, and none of
-them has been re-measured on the new draw.
+**Every number below that is not a run reported beside its own seed was measured on the sequential draw, before the
+initialisation moved.** Each model used to draw its weights from one `stream(seed)` in the order they sit, so a change of shape
+shifted every number after it. The weights are now drawn at their own addresses, the stream is gone, and the same seed draws a
+different model: re-running any line here gives a different number. These are the record of what the tree measured then and not
+of what it measures now, and none of them has been re-measured on the new draw.
 
 ## Numbers
 
