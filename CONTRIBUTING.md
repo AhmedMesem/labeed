@@ -70,19 +70,24 @@ line   level with a first-order Markov, not ahead of it: 224 bytes level with 8 
 
 ## What a run can see
 
-The node count is a measurement with a floor, and the floor is a number. On `SET=150 NODES=400`, over forty seeds with
+The node count is a measurement with a floor, and the floor is a number. On `SET=150 NODES=400`, over seeds `1..40` with
 fresh weights each, the learned arm costs `37.2` to `39.9` nodes a problem on the thirty-seven seeds whose `LESSON` line
-reads `top one 220 (0.9778)` - a spread of `1.5%`. That is the smallest difference one run of that setting can show; below
-it the line is reading the draw and not the change.
+reads `top one 220 (0.9778)` - a range of `7.3%`, and a standard deviation of `0.553` on a mean of `38.05`, which is
+`1.5%` of the mean. That standard deviation is the smallest difference one run of that setting can show; below it the
+line is reading the draw and not the change.
 
-The other three seeds read `218`, `213` and `213` and cost `42.8`, `40.7` and `42.3`, `10.2%` above the rest. A twentieth
-seed outside that sweep reads `172` and costs `51.4`, `35%` above. Across all forty-one the correlation between the
-`LESSON` top one and the node count is `-0.923`, so the number that says a seed is a bad draw is printed before the
-measurement and is not read off it.
+The other three seeds - `27`, `35` and `39` - read `218`, `213` and `213` and cost `42.8`, `40.7` and `42.3`, `10.2%`
+above the mean of the thirty-seven. A seed outside that sweep, `90`, reads `196` and costs `50.0`, `31%` above it. Across
+the forty-one - seeds `1..40` and `90` - the correlation between the `LESSON` top one and the node count is `-0.928`, so
+the number that says a seed is a bad draw is printed before the measurement and is not read off it. **The section first
+printed `-0.923`, on a point that read `172` and cost `51.4`; no seed at this setting does, so the figure moved with the
+point and not with the measurement.**
 
 **The rule, written before it was applied:** a seed whose `LESSON` top one is below `220` is dropped, and `220` of `225` is
-the ceiling - five states are never right. On the thirty-seven that pass, a `1%` difference in the learned arm needs `17`
-seeds; without the filter it needs `479`.
+the ceiling - five states are never right. A `1%` difference in the learned arm needs `15.7 × (σ / 1%)²` seeds at `80%`
+power and `5%`, which is `33` on the thirty-seven that pass (`σ` `1.45%` of the mean) and `151` on all forty (`σ`
+`3.10%`). The unfiltered spread is `3.10%` of the mean against `1.45%` filtered, `2.14×`, not the `5.3×` that `479 / 17`,
+which this paragraph printed first, implied.
 
 **The `220` ceiling is measured on `SET=150 NODES=400`; refit the filter on whatever setting you are publishing from.**
 
