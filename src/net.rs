@@ -136,7 +136,11 @@ impl Net {
     }
 
     /// Everything the network says in a state: eight direction scores and three counts.
+    ///
+    /// **Every call is counted**, so a run can say what the search and the update asked the network for: a forward is the
+    /// unit of work here and a count of them is the same number on two machines.
     pub fn forward(&self, state: &[i64; VARS], step: usize) -> [f64; OUT] {
+        FORWARDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let h = self.hidden(state, step);
         let mut out = [0.0; OUT];
         for (unit, row) in self.w2.iter().enumerate() {
@@ -153,6 +157,13 @@ impl Net {
     /// multiplied, so a strong direction can carry a weak count and the action is still one thing the network said.
     pub fn score(&self, state: &[i64; VARS], step: usize, action: &Action) -> f64 {
         let out = self.forward(state, step);
+        Net::score_of(&out, action)
+    }
+
+    /// **The score of an action read off a forward the caller already has.** `score` is this plus the forward: the
+    /// network's answer in a state is one row of `OUT` numbers, and every action's score is a sum of two of them, so a
+    /// caller that asks about twenty-four actions in one state asks the network once and reads the row twenty-four times.
+    pub fn score_of(out: &[f64; OUT], action: &Action) -> f64 {
         let direction = action.var * 2 + usize::from(!action.up);
         let count = (action.times.clamp(1, REPEATS as i64) - 1) as usize;
         out[direction] + out[DIRS + count]
@@ -160,6 +171,13 @@ impl Net {
 
     /// **Every action, the likeliest first.** Twenty-four of them: four variables, two directions, three counts.
     pub fn ranked(&self, state: &[i64; VARS], step: usize) -> Vec<Action> {
+        let out = self.forward(state, step);
+        Net::ranked_of(&out)
+    }
+
+    /// **Every action, the likeliest first, from a forward the caller already has.** The same order `ranked` gives, and
+    /// the same two numbers a score is, so a caller that needs both asks the network once.
+    pub fn ranked_of(out: &[f64; OUT]) -> Vec<Action> {
         let mut all = Vec::with_capacity(VARS * 2 * REPEATS);
         for var in 0..VARS {
             for up in [true, false] {
@@ -168,7 +186,6 @@ impl Net {
                 }
             }
         }
-        let out = self.forward(state, step);
         all.sort_by(|left, right| {
             let one = out[left.var * 2 + usize::from(!left.up)] + out[DIRS + (left.times - 1) as usize];
             let two = out[right.var * 2 + usize::from(!right.up)] + out[DIRS + (right.times - 1) as usize];
@@ -223,6 +240,15 @@ impl Net {
         }
         moved
     }
+}
+
+/// **How many times the network was asked for an answer.** The unit of work in this tree: one forward is the hidden layer
+/// and the output layer, and every score, rank and share is a reading of one of its rows.
+static FORWARDS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The count, and the way back to zero so a reading covers one run and not the load before it.
+pub fn forwards() -> usize {
+    FORWARDS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// The first four bytes of a weights file, so a file that is not one is refused instead of read as numbers.
