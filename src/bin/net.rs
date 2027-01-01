@@ -4,7 +4,7 @@
 //! chain is built from what it says, and the chain is run. What is printed is the chain, its steps and variables, and how
 //! many actions were actually tried - before learning and after it, on the same model.
 
-use labeed::net::{Action, Net, STEPS, VARS, cost, judge, reaches, run};
+use labeed::net::{Action, Net, STEPS, VARS, cost, judge, run};
 
 /// How many actions the search follows at each step, and how many chains it keeps open.
 const BEAM: usize = 3;
@@ -89,77 +89,100 @@ fn describe(chain: &[Action]) -> String {
         .join(" ; ")
 }
 
+/// One problem of the set: a name, what goes in and what must come out.
+struct Problem {
+    name: &'static str,
+    input: [i64; VARS],
+    output: [i64; VARS],
+}
+
+/// **The set, in the order it is worked through**: the naturals first and the integers after them, each problem a little
+/// further from the one before. The last two are held out: they are solved at the end by the weights the set left, and by
+/// a model that has not learned anything, on the same budget.
+fn set() -> (Vec<Problem>, Vec<Problem>) {
+    let train = vec![
+        Problem { name: "n1-add-three", input: [2, 3, 0, 0], output: [5, 3, 0, 0] },
+        Problem { name: "n2-add-five", input: [2, 5, 0, 0], output: [7, 5, 0, 0] },
+        Problem { name: "n3-add-four", input: [3, 4, 0, 0], output: [7, 4, 0, 0] },
+        Problem { name: "n4-both-up", input: [2, 3, 0, 0], output: [5, 4, 0, 0] },
+        Problem { name: "n5-take-three", input: [4, 2, 0, 0], output: [1, 2, 0, 0] },
+        Problem { name: "z1-take-three", input: [2, 3, 0, 0], output: [-1, 3, 0, 0] },
+        Problem { name: "z2-take-four", input: [5, 2, 0, 0], output: [1, 2, 0, 0] },
+    ];
+    let held = vec![
+        Problem { name: "h1-add-six", input: [2, 6, 0, 0], output: [8, 6, 0, 0] },
+        Problem { name: "h2-take-five", input: [7, 2, 0, 0], output: [2, 2, 0, 0] },
+    ];
+    (train, held)
+}
+
+/// The line a solved problem prints: its steps and variables, the three terms of J, and the weights' size at that moment.
+fn line(tag: &str, name: &str, chain: &[Action], work: usize, bytes: usize, sha: &str) {
+    let (steps, vars) = cost(chain);
+    let (price, weights, selection, j) = judge(steps, vars, bytes, work);
+    println!(
+        "{tag}|{name}|{steps} steps|{vars} vars|{}|actions {work}|price {price:.4}|8V {weights:.4}|log2M {selection:.4}|J {j:.4}|sha {sha}|measured",
+        describe(chain)
+    );
+}
+
 fn main() -> ExitCode {
     let sha = env!("LABEED_HEAD");
     let tries: usize = std::env::var("TRIES").ok().and_then(|value| value.parse().ok()).unwrap_or(200);
     let rate: f64 = std::env::var("RATE").ok().and_then(|value| value.parse().ok()).unwrap_or(1.0);
     let seed: u64 = std::env::var("SEED").ok().and_then(|value| value.parse().ok()).unwrap_or(0x5eed);
+    let (train, held) = set();
 
-    // **The one problem**: add one variable to another.
-    let input: [i64; VARS] = [2, 3, 0, 0];
-    let output: [i64; VARS] = [5, 3, 0, 0];
-    println!("PROBLEM|input {input:?}|output {output:?}|sha {sha}|set");
-    println!("BUDGET|tries {tries}|rate {rate}|seed {seed}|sha {sha}|set");
+    println!("SET|{} problems to work through|{} held out|sha {sha}|set", train.len(), held.len());
+    println!("BUDGET|tries {tries}|rate {rate}|seed {seed}|beam {BEAM}|sha {sha}|set");
+    // **What is expected, written before the run.** The steps are expected to start high and fall as the weights move, and
+    // the work is expected to fall with them; if the curve comes out flat, that is the result and it is printed as it is.
+    println!("EXPECT|the first problem dearer than the last|the curve of steps not flat|held out cheaper after the set than before it|sha {sha}|set");
 
-    // **The model learns on the first problem while it solves it**, and the second problem is solved by the weights that
-    // left and by a model that has not learned anything yet.
     let mut net = Net::new(seed);
-    let (first, first_work, moved) = solve(&mut net, &input, &output, tries, seed, rate);
-    match &first {
-        Some(chain) => println!("TEACH|{}|{}|actions tried {first_work}|weights moved {moved:.4}|sha {sha}|measured", describe(chain), {
-            let (steps, vars) = cost(chain);
-            format!("{steps} steps|{vars} vars")
-        }),
-        None => println!("TEACH|NOTFOUND|actions tried {first_work}|weights moved {moved:.4}|sha {sha}|measured"),
-    }
-    println!("WEIGHTS|after the first problem|size {} bytes|sha {sha}|measured", net.size());
-
-    let second_input: [i64; VARS] = [2, 5, 0, 0];
-    let second_output: [i64; VARS] = [7, 5, 0, 0];
-    println!("PROBLEM|second|input {second_input:?}|output {second_output:?}|sha {sha}|set");
     let mut fresh = Net::new(seed);
-    let (before, before_work, _) = solve(&mut fresh, &second_input, &second_output, tries, seed, 0.0);
-    match &before {
-        Some(chain) => {
-            let (steps, vars) = cost(chain);
-            let (price, weights, selection, j) = judge(steps, vars, net.size(), before_work);
-            println!(
-                "BEFORE|{steps} steps|{vars} vars|{}|actions tried {before_work}|price {price:.4}|8V {weights:.4}|log2M {selection:.4}|J {j:.4}|sha {sha}|measured",
-                describe(chain)
-            );
+    let mut first_steps = 0usize;
+    let mut last_steps = 0usize;
+    for (index, problem) in train.iter().enumerate() {
+        let (found, work, moved) = solve(&mut net, &problem.input, &problem.output, tries, seed, rate);
+        match &found {
+            Some(chain) => {
+                line("RUN", problem.name, chain, work, net.size(), sha);
+                let (steps, _) = cost(chain);
+                if index == 0 {
+                    first_steps = steps;
+                }
+                last_steps = steps;
+            }
+            None => println!("RUN|{}|NOTFOUND|actions {work}|weights moved {moved:.4}|sha {sha}|measured", problem.name),
         }
-        None => println!("BEFORE|NOTFOUND|no chain reaches the output|actions tried {before_work}|sha {sha}|measured"),
+        println!("CURVE|{}|steps {}|size {} bytes|weights moved {moved:.4}|sha {sha}|measured", problem.name, found.as_ref().map(|chain| cost(chain).0).map(|value| value.to_string()).unwrap_or_else(|| String::from("none")), net.size());
     }
+    println!("CURVE-END|first {first_steps} steps|last {last_steps} steps|lower {}|sha {sha}|measured", last_steps < first_steps);
 
-    let mut learned = net.clone();
-    let (after, after_work, _) = solve(&mut learned, &second_input, &second_output, tries, seed, 0.0);
-    match &after {
-        Some(chain) => {
-            let (steps, vars) = cost(chain);
-            let (price, weights, selection, j) = judge(steps, vars, net.size(), after_work);
-            println!(
-                "AFTER|{steps} steps|{vars} vars|{}|actions tried {after_work}|price {price:.4}|8V {weights:.4}|log2M {selection:.4}|J {j:.4}|sha {sha}|measured",
-                describe(chain)
-            );
-            let before_steps = before.as_ref().map(|held| cost(held).0).unwrap_or(steps);
-            let before_vars = before.as_ref().map(|held| cost(held).1).unwrap_or(vars);
-            let (_, _, _, before_j) = judge(before_steps, before_vars, net.size(), before_work);
-            let (_, _, _, after_j) = judge(steps, vars, net.size(), after_work);
-            println!(
-                "JUDGE|before J {before_j:.4}|after J {after_j:.4}|lower {}|before {before_steps} steps|{before_vars} vars|after {steps} steps|{vars} vars|actions before {before_work}|actions after {after_work}|sha {sha}|measured",
-                after_j < before_j
-            );
-            println!(
-                "STEPS|before {}|after {steps}|lower {}|vars before {}|vars after {vars}|actions before {before_work}|actions after {after_work}|sha {sha}|measured",
-                before.as_ref().map(|held| cost(held).0).map(|value| value.to_string()).unwrap_or_else(|| String::from("none")),
-                before.as_ref().map(|held| cost(held).0 > steps).unwrap_or(true),
-                before.as_ref().map(|held| cost(held).1).map(|value| value.to_string()).unwrap_or_else(|| String::from("none")),
-            );
+    // **The held-out problems**, by the weights the set left and by a model that has learned nothing.
+    for problem in &held {
+        let (learned, learned_work, _) = solve(&mut net.clone(), &problem.input, &problem.output, tries, seed, 0.0);
+        let (plain, plain_work, _) = solve(&mut fresh, &problem.input, &problem.output, tries, seed, 0.0);
+        match (&learned, &plain) {
+            (Some(one), Some(two)) => {
+                let (learned_steps, learned_vars) = cost(one);
+                let (plain_steps, plain_vars) = cost(two);
+                let (_, _, _, learned_j) = judge(learned_steps, learned_vars, net.size(), learned_work);
+                let (_, _, _, plain_j) = judge(plain_steps, plain_vars, fresh.size(), plain_work);
+                println!(
+                    "HELD|{}|learned {learned_steps} steps|{learned_vars} vars|J {learned_j:.4}|plain {plain_steps} steps|{plain_vars} vars|J {plain_j:.4}|lower {}|actions learned {learned_work}|actions plain {plain_work}|sha {sha}|measured",
+                    problem.name,
+                    learned_j < plain_j
+                );
+            }
+            (learned, plain) => println!(
+                "HELD|{}|learned {}|plain {}|sha {sha}|measured",
+                problem.name,
+                learned.is_some(),
+                plain.is_some()
+            ),
         }
-        None => println!("AFTER|NOTFOUND|no chain reaches the output|actions tried {after_work}|sha {sha}|measured"),
-    }
-    if let Some(chain) = &before {
-        debug_assert!(reaches(chain, &input, &output));
     }
     ExitCode::SUCCESS
 }
@@ -167,6 +190,26 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_held_out_problems_are_not_in_the_set() {
+        let (train, held) = set();
+        assert!(train.len() >= 5, "a set and not a problem");
+        assert!(held.len() >= 2);
+        for problem in &held {
+            for worked in &train {
+                assert_ne!(
+                    (problem.input, problem.output),
+                    (worked.input, worked.output),
+                    "{} is in the set as well as held out, so it measures nothing",
+                    problem.name
+                );
+            }
+        }
+        // The distortion: the set is ordered, the naturals first and the integers after them.
+        assert!(train[0].name.starts_with('n'));
+        assert!(train[train.len() - 1].name.starts_with('z'));
+    }
 
     #[test]
     fn the_distance_is_what_a_move_is_judged_by() {
