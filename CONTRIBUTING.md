@@ -134,7 +134,8 @@ of what it measures now, and none of them has been re-measured on the new draw.
 
 **A run that learns opens `memory.bin` if it is there and writes it when it ends** (`WEIGHTS`, `src/bin/net.rs`), so a
 second run starts from the lesson the first one left. The same twelve seeds give `hit@1` before the lesson `0.0383` from a
-file that is not there and `0.9939` from one that is: the lesson is then measured against its own result and reads as if it
+file that is not there and `0.9806` from one that is - `SET=300 RATE=1 LR=0.05 STEPS=4000` on the easy set, seeds
+`1..12`, `scorer loaded`, a mean over the twelve: the lesson is then measured against its own result and reads as if it
 did nothing. So a run whose numbers are quoted starts empty, and the lines that price the lesson say which it was:
 `LESSON` at `scorer {scorer_state}` and `LESSON-ORDER` carry `scorer fresh`, `scorer loaded` or `scorer none`, which is the
 state of the scorer's section of the file when the line printed - `none` when `ORDER=net` loads no scorer at all. The two
@@ -182,7 +183,8 @@ teaching rows and never off the rows being measured.
 **A number also carries the `sha` it was measured on and the command that reproduces it, or it says it cannot.** The set,
 the seed, the text, the window and the rate are not enough on their own: the same seed draws a different model on a
 different `sha`, and a run in a directory that already holds `memory.bin` is not the run in an empty one - `hit@1` reads
-`0.0383` from no file and `0.9939` from a file a run left. So every number here has a `sha`, the seeds, and the command
+`0.0383` from no file and `0.9806` from a file a run left (`SET=300 RATE=1 LR=0.05 STEPS=4000`, easy set, seeds `1..12`,
+`scorer loaded`, both means over twelve). So every number here has a `sha`, the seeds, and the command
 beside it, or it is marked beside itself as the record of what the tree measured then. A number with neither is not
 carried, however right it looks.
 
