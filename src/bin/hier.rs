@@ -1508,12 +1508,22 @@ impl Counts {
 /// **The mixture added to one row, the way `count_logprobs` adds it.** A negative `MIX` is the count alone, which replaces
 /// the row instead of adding to it; that is the same rule and the same line as the price's.
 fn apply_mix(row: &mut [f64], mixed: &[f64], lambda: f64, alone: bool) {
+    // **Linear in probability, and the reason is a bound.** The row arrives as logits and the price softmaxes it, so the
+    // mixture is taken on the distribution and put back as a log: `p = lambda*p_net + (1-lambda)*p_count`. With the old
+    // product form (`log p_net + lambda*log p_count`) there is no lower bound on the mixed distribution, so a better
+    // network could make the shipped price worse - measured, 2000 steps, `H_net 6.3496 -> 4.1428` and `H_ship
+    // 3.7317 -> 3.8344`. Linear in probability gives `p_ship >= (1-lambda)*p_count`, so
+    // `cost_ship <= cost_count + log2(1/(1-lambda))`: the shipped model cannot be worse than the counter alone by more
+    // than a constant, whatever the network does. `lambda` is the network's weight and `alone` is the counter on its own.
+    let high = row.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+    let total: f64 = row.iter().map(|value| (value - high).exp()).sum();
     for (slot, p) in row.iter_mut().zip(mixed.iter()) {
-        if alone {
-            *slot = p.ln();
+        let prob = if alone {
+            *p
         } else {
-            *slot += lambda * p.ln();
-        }
+            lambda * ((*slot - high).exp() / total) + (1.0 - lambda) * *p
+        };
+        *slot = prob.max(f64::MIN_POSITIVE).ln();
     }
 }
 
