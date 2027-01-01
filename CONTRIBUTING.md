@@ -13,17 +13,16 @@ cost of the six bits it reads from that byte and says nothing about the two it d
 **The two bits the cell drops are not a `+2` on the price.** The encoder throws them away and the decoder this tree uses
 puts `01` back (`src/bin/rep.rs`), so a byte comes back whole only where it ended in `01`: in the rep run `28` of `52`
 bytes came back, share `0.5385`, and the two texts are not hit equally: `ROUNDTRIP|en|bytes 20|survived 8` and
-`ROUNDTRIP|ar|bytes 32|survived 20`. Where a byte does not come back, the answer has to be written again whole, so the price
-of getting text out depends on the share of answers that do not return and on how long each answer is, not on a
-constant added per byte.
+`ROUNDTRIP|ar|bytes 32|survived 20`.
 
 **Both directions are in the tree's own lines.** A text whose every byte ends in `01` comes back from the cells alone, so
 the representation carries twelve bytes in `72` bits where the bytes are `96`, and the six-bit cell is cheaper there and
-lossless. A text that has to come back and does not is dearer: the rep run's `52` bytes cost `312` bits of cell, and
-writing its `24` lost bytes again at eight bits each adds `192` - `504` against the `416` the bytes themselves cost
-(`J|bytes 52|bits a byte 8|J 416 bits|J per byte 8.0000|the cell is 6 bits of a byte and the other 2 are paid again`).
-The four lines quoted above are one run of `cargo run --release --bin rep`, which reads no file and takes no seed;
-the sums beside them are arithmetic on those lines.
+lossless.
+
+**The run's own line for the representation**, one run of `cargo run --release --bin rep` on the tree that is here,
+which reads no file and takes no seed: `J|bytes 52|bits a byte 8|J 416 bits|J per byte 8.0000|the cell is 6 bits of a
+byte and the other 2 are paid again`. Eight bits a byte: six in the cell and two the decoder puts back. The four lines
+quoted above are from that same run.
 
 **So a price here is the price of the cells and nothing more.** It is the model's cost of predicting the next six bits;
 it is not a claim that a byte of text travels in `3.2731` bits. A sentence about what a byte costs has to name the
@@ -32,10 +31,6 @@ encoder and the decoder beside it, because the two bits are thrown away on the w
 **The comparisons in this file do not move.** The Markov is a first-order model over the same six-bit cells (`symbols =
 1 << PIXEL`, `src/bin/net.rs`), so its price and the model's are the same kind of number on the same cell, and the arms
 are compared on the same windows.
-
-**`0.2546` in the Markov row is `8V/N` and `V` is `8192` bytes**: the `64 x 64` table at two bytes a count,
-`65536 / 257493 = 0.2546`, and the `u8` row's `0.1273` is the same table at one byte, `32768 / 257493 = 0.1273`. Both are
-the column's own arithmetic and not a printed line; `LINE-BIGRAM` prints the price and nothing about its table's size.
 
 **`3.6458` is not a separate measurement.** It is the Markov's `J`: its price `3.5185` plus its table's `8V/N`, which is
 `32768 / 257493 = 0.1273`, the term the `paid for saturating` column beside it prints.
