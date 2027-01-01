@@ -485,6 +485,10 @@ fn main() -> ExitCode {
     let mut gaps: Vec<i64> = Vec::new();
     let mut bounded = 0usize;
     let mut credited_all: Vec<usize> = Vec::new();
+    // **Can the model's own choices walk the winning path**: for every move of a winning chain, is it in the model's top
+    // one, top three, top eight at the state it was taken in. A path the prior cannot even put in its top eight is a path
+    // the model alone can never walk, however good the search is.
+    let (mut in_one, mut in_three, mut in_eight, mut path_moves) = (0usize, 0usize, 0usize, 0usize);
     // **Whether the lesson is applied at all**: the updates that fired, and the model's size either side of them.
     let (mut updates, mut norm_start, mut norm_end) = (0usize, 0.0f64, 0.0f64);
     let mut prices: Vec<f64> = Vec::new();
@@ -544,6 +548,23 @@ fn main() -> ExitCode {
                 let won = run_j < fresh_j;
                 let before_norm = net.norm();
                 let mut credited: Vec<usize> = Vec::new();
+                if let Some(chain) = teacher.as_ref().filter(|_| won) {
+                        let mut walk = problem.input;
+                        for (step, action) in chain.iter().enumerate() {
+                            let ranked = net.ranked(&walk, step);
+                            if ranked.first() == Some(action) {
+                                in_one += 1;
+                            }
+                            if ranked.iter().take(3).any(|one| one == action) {
+                                in_three += 1;
+                            }
+                            if ranked.iter().take(8).any(|one| one == action) {
+                                in_eight += 1;
+                            }
+                            path_moves += 1;
+                            walk = run(&[*action], &walk);
+                        }
+                }
                 let (raised, moved) = if won {
                     if let Some(chain) = &teacher {
                         let mut walk = problem.input;
@@ -706,6 +727,18 @@ fn main() -> ExitCode {
             distinct.len(),
             if states > 0 { alive as f64 / states as f64 } else { 0.0 }
         );
+    }
+    // **Whether the model could have walked the winning paths at all**: the share of the winning moves its own ranking
+    // holds in its top one, top three and top eight.
+    if path_moves > 0 {
+        println!(
+            "REACH|set {set_name}|winning moves {path_moves}|in top one {in_one} ({:.4})|in top three {in_three} ({:.4})|in top eight {in_eight} ({:.4})|sha {sha}|measured",
+            in_one as f64 / path_moves as f64,
+            in_three as f64 / path_moves as f64,
+            in_eight as f64 / path_moves as f64
+        );
+    } else {
+        println!("REACH|set {set_name}|no winning path to walk|sha {sha}|measured");
     }
     // **Whether the lesson fires at all**: the updates that were applied and the model's size either side of them.
     println!(
