@@ -293,6 +293,7 @@ fn alone(
     depth: usize,
     blocks: Option<(&Blocks, &Scorer)>,
 ) -> (Option<Vec<Action>>, usize) {
+    let sure: f64 = std::env::var("SURE").ok().and_then(|value| value.parse().ok()).unwrap_or(1e9);
     let mut open: Vec<(Vec<Action>, [i64; VARS])> = vec![(Vec::new(), *input)];
     let mut work = 0usize;
     for step in 0..depth {
@@ -304,7 +305,11 @@ fn alone(
             // **The store speaks first when it has this address.** A block is a move that was checked on a state that
             // landed here, so it goes to the front of the list the model would have walked; with no block the list is the
             // model's own and nothing changes.
-            if let Some((blocks, model)) = blocks {
+            // **The store speaks only when the model is not sure.** The margin between its first and second move is the
+            // model's own confidence, and `SURE` is how wide it has to be before the block is ignored: a block that
+            // overrides a model that already knows is a block that costs answers.
+            let margin = ranked.first().map(|one| one.0).unwrap_or(0.0) - ranked.get(1).map(|one| one.0).unwrap_or(0.0);
+            if let Some((blocks, model)) = blocks.filter(|_| margin < sure) {
                 let key = model.hidden(state, output, step);
                 let held = blocks.values[blocks.address(&key)];
                 let moves = labeed::scorer::moves();
@@ -1308,7 +1313,7 @@ fn ranked_by_count(right: &std::collections::HashMap<usize, usize>) -> Vec<(usiz
 /// that was unset: `CONFIG` names every one of these and prints the default the run fell back to. A default that is not
 /// one value is `(per path)`: `RATE` has three of them, `1.0`, `0.02` and `0.00125`, across five read sites, and
 /// `DEPTH` is `STEPS` at one site and `1` at another.
-pub const READS: [(&str, &str); 65] = [
+pub const READS: [(&str, &str); 66] = [
     ("ADDRESS", "false"),
     ("AGE", "0"),
     ("BATCH24", "false"),
@@ -1365,6 +1370,7 @@ pub const READS: [(&str, &str); 65] = [
     ("STEPS", "4000"),
     ("STORE", "false"),
     ("STRIDE", "6"),
+    ("SURE", "1e9"),
     ("SWEEP", "false"),
     ("TELL", "30"),
     ("TEXT", "(computed)"),
