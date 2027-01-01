@@ -372,6 +372,33 @@ impl Net {
         4 + 1 + self.total().div_ceil(8) + self.bits() / 8
     }
 
+    /// **Keeping the model inside a size**: when the norm passes `max`, every number is scaled back to it. The direction
+    /// of the weights is kept and only their length is bounded, so a run cannot flatten its own prior by growing.
+    pub fn clamp_norm(&mut self, max: f64) -> bool {
+        let norm = self.norm();
+        if norm <= max || norm <= 0.0 {
+            return false;
+        }
+        let scale = max / norm;
+        for row in self.w1.iter_mut() {
+            for value in row.iter_mut() {
+                *value *= scale;
+            }
+        }
+        for value in self.b1.iter_mut() {
+            *value *= scale;
+        }
+        for row in self.w2.iter_mut() {
+            for value in row.iter_mut() {
+                *value *= scale;
+            }
+        }
+        for value in self.b2.iter_mut() {
+            *value *= scale;
+        }
+        true
+    }
+
     /// **How big the model is, as one number**: the root of the sum of the squares of every number it carries. Two of
     /// these either side of a lesson say whether the lesson moved anything at all.
     pub fn norm(&self) -> f64 {
