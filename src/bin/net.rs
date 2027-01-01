@@ -1200,7 +1200,7 @@ fn main() -> ExitCode {
         "neither the count nor the median"
     };
     println!(
-        "HELD-END|set {set_name}|held out {} problems|processed {}|learned solved {}|learned failed {learned_failed}|plain solved {}|plain failed {plain_failed}|V learned {} bytes|V plain {} bytes|same V {same}|wins {wins}|ties {ties}|losses {losses}|median learned {:.4}|median plain {:.4}|mean learned {:.4} informational|mean plain {:.4} informational|lower {lower} because {why}|sha {sha}|measured",
+        "HELD-END|set {set_name}|held out {} problems|processed {}|learned solved {}|learned failed {learned_failed}|plain solved {}|plain failed {plain_failed}|V learned {} bytes|V plain {} bytes|same V {same}|wins {wins}|ties {ties}|losses {losses}|mean learned {:.4} informational|mean plain {:.4} informational|median learned {:.4}|median plain {:.4}|lower {lower} because {why}|sha {sha}|measured",
         held.len(),
         learned_j.len(),
         held.len() - learned_failed,
