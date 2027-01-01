@@ -18,32 +18,70 @@ pub const BITS: usize = 8;
 
 /// **A wiring: which of the previous byte's bits each output reads.** Bit `o * BITS + k` is output `o` reading context
 /// bit `k`. Nothing else is in the word, so a state and a model are the same object and a flip is a change to the model.
-pub type State = u64;
+pub type State = u128;
 
-/// **One output's gate: an operation and the two context bits it reads.** Eight bits an output, sixty-four for the
-/// byte: `op` in the low two bits, the first source in the next three, the second in the last three. The four operations
-/// are the ones a bit can carry - `XOR`, `AND`, `OR` and `XNOR`, which is `XOR` inverted - so the state expresses every
-/// rule of two inputs and not only the linear ones.
+/// **One output's gate: an operation, the two context bits it reads, and how sure it is.** Eight bits an output for the
+/// gate - two for the operation, three for the first source, three for the second - and one bit an output above them for
+/// the confidence, so a state is seventy-two bits and its store is nine bytes.
+///
+/// The operations are `xor`, `and`, `or` and `coin`. `coin` is the one that is not a function of the context: it gives
+/// both bits a half, which is what a model that knows nothing says, and it is what makes a uniform model expressible and
+/// its price exactly eight bits a byte.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Gate {
     pub op: u8,
     pub a: usize,
     pub b: usize,
+    /// `false` for the sharpness the class starts at, `true` for the sharper one. A confident gate is not a certain one:
+    /// its chance is `0.99966` and not `1`, so a confident mistake costs `11.5` bits and not an infinity.
+    pub sharp: bool,
 }
 
-/// The four operations, by their two-bit code.
-pub const OPS: [&str; 4] = ["xor", "and", "or", "xnor"];
+/// The operations, by their two-bit code.
+pub const OPS: [&str; 4] = ["xor", "and", "or", "coin"];
+
+/// The two sharpnesses: `sigmoid(2) = 0.8808` and `sigmoid(8) = 0.99966`.
+pub const SHARP: [f64; 2] = [2.0, 8.0];
 
 /// The gate output `o` carries.
 pub fn gate(state: State, output: usize) -> Gate {
-    let field = (state >> (output * BITS)) & 0xff;
-    Gate { op: (field & 0b11) as u8, a: ((field >> 2) & 0b111) as usize, b: ((field >> 5) & 0b111) as usize }
+    let field = ((state >> (output * BITS)) & 0xff) as u8;
+    let sharp = (state >> (64 + output)) & 1 == 1;
+    Gate { op: field & 0b11, a: ((field >> 2) & 0b111) as usize, b: ((field >> 5) & 0b111) as usize, sharp }
 }
 
 /// The state with output `o`'s gate replaced.
 pub fn with_gate(state: State, output: usize, gate: Gate) -> State {
-    let field = (gate.op as u64) | ((gate.a as u64) << 2) | ((gate.b as u64) << 5);
-    (state & !(0xffu64 << (output * BITS))) | (field << (output * BITS))
+    let field = (gate.op as u128) | ((gate.a as u128) << 2) | ((gate.b as u128) << 5);
+    let sharp = u128::from(gate.sharp);
+    (state & !(0xffu128 << (output * BITS)) & !(1u128 << (64 + output))) | (field << (output * BITS)) | (sharp << (64 + output))
+}
+
+/// **The chance a gate gives the bit one.** `coin` is a half; the other three are `sigmoid(s * (2g - 1))` on the gate's
+/// answer, so a gate that names one gives it `0.88` or `0.99966` and the other bit the rest.
+pub fn chance(gate: Gate, context: u8) -> f64 {
+    if gate.op == 3 {
+        return 0.5;
+    }
+    let a = (context >> gate.a) & 1;
+    let b = (context >> gate.b) & 1;
+    let value = match gate.op {
+        0 => a ^ b,
+        1 => a & b,
+        _ => a | b,
+    };
+    let scale = SHARP[usize::from(gate.sharp)];
+    1.0 / (1.0 + (-scale * (2.0 * value as f64 - 1.0)).exp())
+}
+
+/// **What one bit costs**: `-log2` of the chance the gate gave the bit that came. The eight bits' costs add up to
+/// `-log2 P(the byte that came)` under the product distribution the gates describe, which is the number a softmax over
+/// the 256 scores gives, because the scores are the eight bits' own logits added.
+pub fn bit_cost(gate: Gate, context: u8, bit: usize, actual: u8) -> f64 {
+    let p = chance(gate, context);
+    let came = (actual >> bit) & 1;
+    let chance = if came == 1 { p } else { 1.0 - p };
+    -chance.log2()
 }
 
 /// **The bits a flip may move, and the rule that refuses the rest.** A context bit no output reads is a wire that goes
@@ -51,8 +89,8 @@ pub fn with_gate(state: State, output: usize, gate: Gate) -> State {
 /// the moves and is not a penalty inside the price.
 pub fn legal(state: State) -> Vec<u8> {
     let mut out = Vec::new();
-    for bit in 0..(BITS * BITS) as u8 {
-        let next = state ^ (1u64 << bit);
+    for bit in 0..(BITS * BITS + BITS) as u8 {
+        let next = state ^ (1u128 << bit);
         if wired(next) {
             out.push(bit);
         }
@@ -66,8 +104,10 @@ pub fn wired(state: State) -> bool {
     let mut read = [false; BITS];
     for output in 0..BITS {
         let gate = gate(state, output);
-        read[gate.a] = true;
-        read[gate.b] = true;
+        if gate.op != 3 {
+            read[gate.a] = true;
+            read[gate.b] = true;
+        }
     }
     read.iter().all(|held| *held)
 }
@@ -81,22 +121,12 @@ pub fn key(context: u8, reads: &[usize]) -> usize {
     key
 }
 
-/// **The rule a state is.** Each output bit is the gate its eight bits name, over the two context bits it reads: the
-/// value is **computed** from the state, never taken from the data. A table filled by majority would be a counted
-/// distribution wearing a wiring's name, and the tree is not a counter.
+/// **The byte the gates name**, for a run that wants the argmax and not the distribution: `coin` names zero and the
+/// other three name their gate's answer. The price does not go through this function - it goes through the chances.
 pub fn predict(state: State, context: u8) -> u8 {
     let mut out = 0u8;
     for output in 0..BITS {
-        let gate = gate(state, output);
-        let a = (context >> gate.a) & 1;
-        let b = (context >> gate.b) & 1;
-        let value = match gate.op {
-            0 => a ^ b,
-            1 => a & b,
-            2 => a | b,
-            _ => (a ^ b) ^ 1,
-        };
-        out |= value << output;
+        out |= u8::from(chance(gate(state, output), context) > 0.5) << output;
     }
     out
 }
@@ -104,77 +134,51 @@ pub fn predict(state: State, context: u8) -> u8 {
 /// **`V`, the store in bytes.** The model is the sixty-four wires and nothing else, so the store is eight bytes: a rule
 /// costs what its state costs, and there is no table to carry.
 pub fn rule_bytes() -> usize {
-    (BITS * BITS).div_ceil(8)
+    // Sixty-four bits of gates and eight of confidence.
+    (BITS * BITS + BITS).div_ceil(8)
 }
 
-/// **The code, with the model's own accuracy as its `q`.** A model that names a bit and is right `p` of the time is
-/// charged `-log2 p` for the bits it gets right and `-log2(1-p)` for the ones it gets wrong: the self-information of its
-/// own prediction, which is what a coder built on a model charges. `p` is read off the same text the price is taken over
-/// and is **the model's own**, because one shared `q` favours whichever model it happens to sit nearer to.
-pub fn code(q: f64, guessed: u8, actual: u8) -> f64 {
-    let wrong = (guessed ^ actual).count_ones() as usize;
-    let right = BITS - wrong;
-    (right as f64) * -(q.log2()) + (wrong as f64) * -((1.0 - q).log2())
-}
+/// **The sharpness of a bit's distribution.** A gate names one bit and the model pays for the bit that came by how much
+/// chance it gave it: `p = sigmoid(SHARPNESS * (2*gate - 1))`, so a gate that says one gives that bit `0.88` and the other
+/// `0.12`. It is a constant of the class and not a fitted parameter, and it is the same for every gate: what a model can
+/// express is which bit it names, and how sure it is, and nothing about the text enters the price except through them.
+pub const SHARPNESS: f64 = 2.0;
 
-/// **The accuracy a model's predictions have on this text**, as a chance a bit, smoothed so that a perfect model is not a
-/// division by zero: `(right + 0.5) / (bits + 1)`.
-pub fn accuracy(right: usize, bits: usize) -> f64 {
-    (right as f64 + 0.5) / (bits as f64 + 1.0)
-}
 
-/// **`H` for the wiring**, the bits a position, and the positions it was measured on. The accuracy is the model's own
-/// and the code is the same function the bigram is measured with: two models, one ruler, and each ruler set to the model
-/// it measures.
-pub fn price_rule(state: State, text: &[u8]) -> (f64, usize, f64) {
+/// **`H` for the wiring**, the bits a position, and the positions it was measured on: the eight bits' own costs under
+/// the chances the state's gates give, which is `-log2 P(the byte that came)` under the distribution they describe.
+pub fn price_rule(state: State, text: &[u8]) -> (f64, usize) {
     if text.len() < 2 {
-        return (0.0, 0, 0.0);
+        return (0.0, 0);
     }
-    let mut right = 0usize;
-    for at in 1..text.len() {
-        right += BITS - (predict(state, text[at - 1]) ^ text[at]).count_ones() as usize;
-    }
-    let positions = text.len() - 1;
-    let q = accuracy(right, positions * BITS);
     let mut bits = 0.0;
     for at in 1..text.len() {
-        bits += code(q, predict(state, text[at - 1]), text[at]);
+        let context = text[at - 1];
+        let actual = text[at];
+        for output in 0..BITS {
+            bits += bit_cost(gate(state, output), context, output, actual);
+        }
     }
-    (bits / positions as f64, positions, q)
+    let positions = text.len() - 1;
+    (bits / positions as f64, positions)
 }
 
-/// **The counted bigram, on the same ruler.** Its prediction for a byte is the byte that followed the same byte most often
-/// in this text, and its store is the table it needs: `256 * 256` entries of a byte each. This is the model the wiring has
-/// to beat, and it is measured by the same `code` so the comparison is a comparison of models.
-pub fn bigram(text: &[u8]) -> (f64, usize, usize, f64) {
-    if text.len() < 2 {
-        return (0.0, 0, 256 * 256, 0.0);
-    }
+/// **The counted bigram, on the same ruler.** Its prediction is a distribution: `(count + 1) / (total + 256)` for the
+/// byte that came, which is the code its own table pays. Its store is the table it needs, `256 * 256` entries of a byte.
+pub fn bigram(text: &[u8]) -> (f64, usize, usize) {
     let mut counts = vec![vec![0u32; 256]; 256];
     for at in 1..text.len() {
         counts[text[at - 1] as usize][text[at] as usize] += 1;
     }
-    let mut guess = vec![0u8; 256];
-    for (context, row) in counts.iter().enumerate() {
-        let mut best = 0usize;
-        for (byte, held) in row.iter().enumerate() {
-            if *held > row[best] {
-                best = byte;
-            }
-        }
-        guess[context] = best as u8;
-    }
-    let mut right = 0usize;
-    for at in 1..text.len() {
-        right += BITS - (guess[text[at - 1] as usize] ^ text[at]).count_ones() as usize;
-    }
-    let positions = text.len() - 1;
-    let q = accuracy(right, positions * BITS);
     let mut bits = 0.0;
     for at in 1..text.len() {
-        bits += code(q, guess[text[at - 1] as usize], text[at]);
+        let row = &counts[text[at - 1] as usize];
+        let total: u32 = row.iter().sum();
+        let chance = (row[text[at] as usize] as f64 + 1.0) / (total as f64 + 256.0);
+        bits += -chance.log2();
     }
-    (bits / positions as f64, positions, 256 * 256, q)
+    let positions = text.len().saturating_sub(1);
+    (bits / positions.max(1) as f64, positions, 256 * 256)
 }
 
 /// **`J`, the one number.** `H·N + 8·V + log2(M)`: what the model costs to predict the text, plus what it costs to
