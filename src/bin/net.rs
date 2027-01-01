@@ -10,6 +10,9 @@ use labeed::net::{
     splitmix64,
 };
 
+/// One state of an epoch: the state, the output, the step, the move the model would take, and the move that is right.
+type EpochState = ([i64; VARS], [i64; VARS], usize, Action, Action);
+
 /// How many actions the search follows at each step, and how many chains it keeps open.
 const BEAM: usize = 8;
 
@@ -1429,6 +1432,313 @@ Some(Scorer::new(seed))
             model.params(),
             model.bytes()
         );
+    }
+    // **The rule changes between epochs, and the same states come back.** Epoch one asks for the cheapest move, epoch two
+    // asks for the move that undoes it - the same state, the opposite answer - and epoch three asks for the cheapest again.
+    // Each epoch streams its states twice, so a state that came back has an answer the memory can have written and the
+    // model, taught on epoch one only, cannot know. This is the set the store is worth measuring on: the model is far from
+    // the ceiling, the states repeat exactly, and the answer changes with time.
+    if std::env::var("CHANGING").map(|value| value != "0").unwrap_or(false)
+        && let Some(model) = scorer.as_ref() {
+            let mut epoch_states: Vec<Vec<EpochState>> = Vec::new();
+            for epoch in 0..3 {
+                let mut states = Vec::new();
+                for problem in &train {
+                    let Some(chain) = floor_chain(&problem.input, &problem.output, depth) else {
+                        continue;
+                    };
+                    let mut state = problem.input;
+                    for (step, action) in chain.iter().enumerate() {
+                        // The answer this epoch wants: the cheapest move, or the move that undoes it.
+                        let wanted = if epoch == 1 {
+                            Action::new(action.var, !action.up, action.times)
+                        } else {
+                            *action
+                        };
+                        states.push((state, problem.output, step, *action, wanted));
+                        state = run(&[*action], &state);
+                    }
+                }
+                epoch_states.push(states);
+            }
+            // **The key is the address and is not stored.** Each of the hidden layer's four numbers is cut to four bits and
+            // the four of them are folded into one address; the block holds five bits of value and nothing else. Two states
+            // that land on the same address read the same value, and that is declared, not hidden: the model already puts
+            // four hundred and fifty states on sixty-nine keys, so a collision is the price of a cheaper store and not a
+            // bug in it.
+            if std::env::var("ADDRESS").map(|value| value != "0").unwrap_or(false)
+        && let Some(model) = scorer.as_ref() {
+                    let addresses: usize = std::env::var("SLOTS").ok().and_then(|value| value.parse().ok()).unwrap_or(128);
+                    let mut values: Vec<Option<usize>> = vec![None; addresses];
+                    let mut used = vec![0usize; addresses];
+                    let address_of = |key: &[f64]| -> usize {
+                        let mut hash = 0u64;
+                        for value in key.iter() {
+                            let step = ((value.clamp(-1.0, 1.0) + 1.0) * 8.0) as u64 & 0xF;
+                            hash = labeed::net::splitmix64(hash ^ 0x9e37_79b9_7f4a_7c15, step);
+                        }
+                        (hash % addresses as u64) as usize
+                    };
+                    // **Told once, then asked**: one pass writes every state's answer and says nothing else, and the next
+                    // pass asks the same states without telling them. A model that learns from one example answers; a
+                    // model that does not leaves the answer in the store. Both are counted, and so is the two together.
+                    let oneshot = std::env::var("ONESHOT").map(|value| value != "0").unwrap_or(false);
+                    let mut first = (0usize, 0usize, 0usize, 0usize);
+                    let mut second = (0usize, 0usize, 0usize, 0usize);
+                    let mut together = 0usize;
+                    let mut filled = 0usize;
+                    for (epoch, states) in epoch_states.iter().enumerate() {
+                        let write_round = if oneshot { 0 } else { 1 };
+                        for round in 0..(if oneshot { 2 } else { 3 }) {
+                            for (state, output, step, _action, wanted) in states.iter() {
+                                let key = model.hidden(state, output, *step);
+                                let at = address_of(&key);
+                                let wanted_id = labeed::scorer::move_index(wanted);
+                                if round == write_round {
+                                    if values[at].is_none() {
+                                        filled += 1;
+                                    }
+                                    values[at] = Some(wanted_id);
+                                    used[at] += 1;
+                                    continue;
+                                }
+                                let slot = if round == 0 { &mut first } else { &mut second };
+                                slot.0 += 1;
+                                let model_right = model.ranked(state, output, *step).first() == Some(wanted);
+                                if model_right {
+                                    slot.1 += 1;
+                                }
+                                if let Some(held) = values[at] {
+                                    slot.2 += 1;
+                                    if held == wanted_id {
+                                        slot.3 += 1;
+                                        together += 1;
+                                    }
+                                }
+                            }
+                        }
+                        let collisions: usize = used.iter().filter(|count| **count > 1).count();
+                        let busiest = used.iter().cloned().max().unwrap_or(0);
+                        println!(
+                            "ADDRESS|set {set_name}|epoch {}|oneshot {oneshot}|slots {addresses}|filled {filled}|addresses holding more than one state {collisions}|busiest address {busiest}|first visit: model {} of {} memory {} of {} ({:.4})|query pass: model {} of {}|memory {} of {}|together {together}|bits {}|sha {sha}|measured",
+                            epoch + 1,
+                            first.1,
+                            first.0,
+                            first.3,
+                            first.2,
+                            first.3 as f64 / first.2.max(1) as f64,
+                            second.1,
+                            second.0,
+                            second.3,
+                            second.2,
+                            addresses * 5
+                        );
+                        first = (0, 0, 0, 0);
+                        second = (0, 0, 0, 0);
+                        together = 0;
+                    }
+
+            }
+            let near: f64 = std::env::var("NEAR").ok().and_then(|value| value.parse().ok()).unwrap_or(0.05);
+            let age: usize = std::env::var("AGE").ok().and_then(|value| value.parse().ok()).unwrap_or(0);
+            // **The store outlives the epoch**: a block written under the old rule is still there when the rule changes,
+            // and that is the only way forgetting has anything to forget.
+            let mut keys: Vec<Vec<f64>> = Vec::new();
+            let mut values: Vec<usize> = Vec::new();
+            let mut born: Vec<usize> = Vec::new();
+            let mut tick = 0usize;
+            for (epoch, states) in epoch_states.iter().enumerate() {
+                // **Two visits, counted apart**: the first visit is a prediction (the store has only what the last
+                // epoch left), the second is a read of what this epoch just wrote. A count that adds them answers the
+                // wrong question: a store that only remembers the correction is a store that predicts nothing.
+                let mut first = (0usize, 0usize, 0usize, 0usize); // states, model right, memory asked, memory right
+                let mut second = (0usize, 0usize, 0usize, 0usize);
+                let (mut written, mut refreshed) = (0usize, 0usize);
+                for round in 0..3 {
+                    for (state, output, step, _action, wanted) in states.iter() {
+                        let key = model.hidden(state, output, *step);
+                        let mut best: Option<usize> = None;
+                        let mut best_d = f64::INFINITY;
+                        for (at, other) in keys.iter().enumerate() {
+                            let distance: f64 =
+                                other.iter().zip(key.iter()).map(|(one, two)| (one - two) * (one - two)).sum();
+                            if distance < best_d {
+                                best_d = distance;
+                                best = Some(at);
+                            }
+                        }
+                        let known = best.filter(|_| best_d.sqrt() < near);
+                        // **Nothing is written while the first visit is being measured**: a read that follows a write in
+                        // the same pass is reading the answer, not predicting it.
+                        if round == 1 {
+                            match known {
+                                Some(at) => {
+                                    if values[at] != labeed::scorer::move_index(wanted) {
+                                        refreshed += 1;
+                                    }
+                                    values[at] = labeed::scorer::move_index(wanted);
+                                    born[at] = tick;
+                                }
+                                None => {
+                                    written += 1;
+                                    keys.push(key);
+                                    values.push(labeed::scorer::move_index(wanted));
+                                    born.push(tick);
+                                }
+                            }
+                            tick += 1;
+                            continue;
+                        }
+                        let slot = if round == 0 { &mut first } else { &mut second };
+                        slot.0 += 1;
+                        if model.ranked(state, output, *step).first() == Some(wanted) {
+                            slot.1 += 1;
+                        }
+                        if let Some(at) = known {
+                            slot.2 += 1;
+                            if values[at] == labeed::scorer::move_index(wanted) {
+                                slot.3 += 1;
+                            }
+                        }
+                        match known {
+                            Some(at) => {
+                                if values[at] != labeed::scorer::move_index(wanted) {
+                                    refreshed += 1;
+                                }
+                                values[at] = labeed::scorer::move_index(wanted);
+                                born[at] = tick;
+                            }
+                            None => {
+                                written += 1;
+                                keys.push(key);
+                                values.push(labeed::scorer::move_index(wanted));
+                                born.push(tick);
+                            }
+                        }
+                        tick += 1;
+                    }
+                    // **Forgetting by age**, after the epoch's first round: a block older than `age` reads as absent.
+                    if age > 0 {
+                        let mut at = 0;
+                        while at < born.len() {
+                            if tick - born[at] > age {
+                                keys.remove(at);
+                                values.remove(at);
+                                born.remove(at);
+                            } else {
+                                at += 1;
+                            }
+                        }
+                    }
+                }
+                println!(
+                    "CHANGING|set {set_name}|epoch {}|first visit: states {} model right {} ({:.4}) memory right {} of {} ({:.4})|second visit: states {} model right {} ({:.4}) memory right {} of {} ({:.4})|blocks {} written {} refreshed {}|bits {}|age {age}|sha {sha}|measured",
+                    epoch + 1,
+                    first.0,
+                    first.1,
+                    first.1 as f64 / first.0.max(1) as f64,
+                    first.3,
+                    first.2,
+                    first.3 as f64 / first.2.max(1) as f64,
+                    second.0,
+                    second.1,
+                    second.1 as f64 / second.0.max(1) as f64,
+                    second.3,
+                    second.2,
+                    second.3 as f64 / second.2.max(1) as f64,
+                    keys.len(),
+                    written,
+                    refreshed,
+                    // **What the store costs**: four numbers of eight bits for the key and five bits for the value, which is
+                    // the whole of what a block holds.
+                    keys.len() * (labeed::scorer::HIDDEN * 8 + 5)
+                );
+            }
+
+    }
+    // **The memory: fixed-size blocks, a key and a value.** The key is the vector the model computes from the state, the
+    // value is the move that was right there, a read is the nearest block by distance, a write happens when a state comes
+    // back and its move is known, and a full store forgets its oldest block. Nothing here is trained: it is a store the
+    // model reads and writes, and the question is only whether a state it has seen before is answered better than the
+    // model answers it alone.
+    if std::env::var("MEMORY").map(|value| value != "0").unwrap_or(false)
+        && let Some(model) = scorer.as_ref() {
+            let capacity: usize = std::env::var("BLOCKS").ok().and_then(|value| value.parse().ok()).unwrap_or(64);
+            let near: f64 = std::env::var("NEAR").ok().and_then(|value| value.parse().ok()).unwrap_or(0.05);
+            let mut stream: Vec<([i64; VARS], [i64; VARS], usize, Action)> = Vec::new();
+            for problem in &train {
+                let Some(chain) = floor_chain(&problem.input, &problem.output, depth) else {
+                    continue;
+                };
+                let mut state = problem.input;
+                for (step, action) in chain.iter().enumerate() {
+                    stream.push((state, problem.output, step, *action));
+                    state = run(&[*action], &state);
+                }
+            }
+            let mut keys: Vec<Vec<f64>> = Vec::new();
+            let mut values: Vec<usize> = Vec::new();
+            let mut born: Vec<usize> = Vec::new();
+            let (mut repeats, mut hits, mut alone) = (0usize, 0usize, 0usize);
+            for (tick, (state, output, step, action)) in stream.iter().enumerate() {
+                let key = model.hidden(state, output, *step);
+                let mut best: Option<usize> = None;
+                let mut best_d = f64::INFINITY;
+                for (at, other) in keys.iter().enumerate() {
+                    let distance: f64 = other.iter().zip(key.iter()).map(|(one, two)| (one - two) * (one - two)).sum();
+                    if distance < best_d {
+                        best_d = distance;
+                        best = Some(at);
+                    }
+                }
+                let known = best.filter(|_| best_d.sqrt() < near);
+                if let Some(at) = known {
+                    repeats += 1;
+                    if values[at] == labeed::scorer::move_index(action) {
+                        hits += 1;
+                    }
+                }
+                if model.ranked(state, output, *step).first() == Some(action) {
+                    alone += 1;
+                }
+                match known {
+                    Some(at) => {
+                        values[at] = labeed::scorer::move_index(action);
+                        born[at] = tick;
+                    }
+                    None => {
+                        if keys.len() >= capacity {
+                            let oldest = born.iter().enumerate().min_by_key(|(_, age)| **age).map(|(at, _)| at).unwrap_or(0);
+                            keys[oldest] = key;
+                            values[oldest] = labeed::scorer::move_index(action);
+                            born[oldest] = tick;
+                        } else {
+                            keys.push(key);
+                            values.push(labeed::scorer::move_index(action));
+                            born.push(tick);
+                        }
+                    }
+                }
+            }
+            // **What stays distinct**: the blocks the store holds at the end, out of the states it was shown. `log2(N/R)`
+            // is the information the store lost on the way, and it is the number the forgetting law is written in.
+            let mut distinct: Vec<&Vec<f64>> = Vec::new();
+            for key in keys.iter() {
+                if !distinct.iter().any(|other| {
+                    other.iter().zip(key.iter()).map(|(one, two)| (one - two) * (one - two)).sum::<f64>().sqrt() < near
+                }) {
+                    distinct.push(key);
+                }
+            }
+            let lost = if distinct.is_empty() { 0.0 } else { (stream.len() as f64 / distinct.len() as f64).log2() };
+            println!(
+                "MEMORY|set {set_name}|states {}|blocks {capacity}|near {near}|repeats {repeats}|found right {hits} ({:.4})|model alone {alone} ({:.4})|R {}|lost {lost:.4} bits|sha {sha}|measured",
+                stream.len(),
+                if repeats > 0 { hits as f64 / repeats as f64 } else { 0.0 },
+                alone as f64 / stream.len().max(1) as f64,
+                distinct.len()
+            );
+
     }
     // **The weights a comparison stands on, and the settings it was run with.** A hash of every number the models hold
     // after they were drawn, and every variable the run was given. Two numbers from two different hashes are not two
