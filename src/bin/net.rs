@@ -1306,7 +1306,7 @@ fn ranked_by_count(right: &std::collections::HashMap<usize, usize>) -> Vec<(usiz
 /// that was unset: `CONFIG` names every one of these and prints the default the run fell back to. A default that is not
 /// one value is `(per path)`: `RATE` has three of them, `1.0`, `0.02` and `0.00125`, across five read sites, and
 /// `DEPTH` is `STEPS` at one site and `1` at another.
-pub const READS: [(&str, &str); 62] = [
+pub const READS: [(&str, &str); 65] = [
     ("ADDRESS", "false"),
     ("AGE", "0"),
     ("BATCH24", "false"),
@@ -1326,10 +1326,12 @@ pub const READS: [(&str, &str); 62] = [
     ("HARD", "false"),
     ("IMAGES", "(per path)"),
     ("LABEL", "(computed)"),
+    ("LESSON", "(unset)"),
     ("LINE", "SIDE"),
     ("LR", "0.05"),
     ("MASK", "(per path)"),
     ("MEMORY", "false"),
+    ("MIX", "0.5"),
     ("MODE", "(unset)"),
     ("NEAR", "0.05"),
     ("NHOLD", "10"),
@@ -1347,6 +1349,7 @@ pub const READS: [(&str, &str); 62] = [
     ("PYR", "(unset)"),
     ("QUIET", "false"),
     ("RATE", "(per path)"),
+    ("REPLAY", "4096"),
     ("SAY", "(unset)"),
     ("SCORE", "false"),
     ("SEED", "0x5eed"),
@@ -1370,6 +1373,81 @@ pub const READS: [(&str, &str); 62] = [
     ("WEIGHTS", "(computed)"),
     ("WINDOWS", "(per path)"),
 ];
+/// **One pass of the floor's lesson over a set**, one sample at a time, in the order the chains run. The label at every
+/// state is the move the cheapest chain takes there, and the lesson is the same `learn` the loop uses - given to the model
+/// the answers are measured on, so a stage that is measured has been taught.
+fn floor_lesson(net: &mut Net, problems: &[Problem], depth: usize, rate: f64) -> (usize, f64) {
+    let mut states = 0usize;
+    let mut moved = 0.0f64;
+    for problem in problems {
+        let Some(chain) = floor_chain(&problem.input, &problem.output, depth) else {
+            continue;
+        };
+        let mut state = problem.input;
+        for (step, action) in chain.iter().enumerate() {
+            moved += net.learn(&state, &problem.output, step, action, rate);
+            states += 1;
+            state = run(&[*action], &state);
+        }
+    }
+    (states, moved)
+}
+
+/// **The lesson from what the search did**, one pass, online. The search is run on the problem and the chain it reached is
+/// the trace: every move on that chain is a move the search tried and found its way to the answer with. The model is taught
+/// that path in the order it was walked, so a weight moves because the search reached something - not because a chain
+/// written before the run said what the answer was.
+type Trace = ([i64; VARS], [i64; VARS], usize, Action);
+
+/// **What the search reached, as the samples a lesson is made of**: the state, the answer being taught, the step and the
+/// move, taken off the chain the search found its way to the answer with. Collecting the trace is one pass and teaching it
+/// is another, because what a stage teaches is not only its own trace - it is that trace mixed with what earlier stages
+/// left in the buffer.
+fn search_trace(net: &Net, problems: &[Problem], depth: usize, nodes: usize) -> (Vec<Trace>, usize) {
+    let mut trace: Vec<Trace> = Vec::new();
+    let mut missed = 0usize;
+    let mut seen: Vec<([i64; VARS], [i64; VARS])> = Vec::new();
+    for problem in problems {
+        let (chain, _, _) = mcts((net, None, None), &problem.input, &problem.output, nodes, depth, EXPLORE, &mut seen);
+        let Some(chain) = chain else {
+            missed += 1;
+            continue;
+        };
+        let mut state = problem.input;
+        for (step, action) in chain.iter().enumerate() {
+            trace.push((state, problem.output, step, *action));
+            state = run(&[*action], &state);
+        }
+    }
+    (trace, missed)
+}
+
+/// **The mix a stage learns from**: `share` of the samples come from the buffer and the rest from the stage's own trace,
+/// **interleaved** rather than appended - a stage that learns the old and then the new has only moved the overwriting one
+/// step later, and the last thing taught would still be the newest thing only. The buffer's share is drawn evenly across
+/// its whole length, so the mix is a window over every stage before this one and not the tail of the last one.
+fn mix(buffer: &[Trace], own: &[Trace], share: f64) -> Vec<Trace> {
+    if buffer.is_empty() || share <= 0.0 || share >= 1.0 || own.is_empty() {
+        return own.to_vec();
+    }
+    let want = ((own.len() as f64) * share / (1.0 - share)).round() as usize;
+    let want = want.min(buffer.len());
+    let mut out: Vec<Trace> = Vec::with_capacity(own.len() + want);
+    let mut taken = 0usize;
+    let every = own.len() as f64 / want.max(1) as f64;
+    for (at, sample) in own.iter().enumerate() {
+        while taken < want && (taken as f64) * every <= at as f64 {
+            out.push(buffer[(taken * buffer.len()) / want.max(1)]);
+            taken += 1;
+        }
+        out.push(*sample);
+    }
+    while taken < want {
+        out.push(buffer[(taken * buffer.len()) / want.max(1)]);
+        taken += 1;
+    }
+    out
+}
 
 fn main() -> ExitCode {
     let sha = env!("LABEED_HEAD");
@@ -1421,6 +1499,8 @@ fn main() -> ExitCode {
     // and not a second loop: the loop below is the same one either way.
     let source = std::env::var("SET_SOURCE").unwrap_or_default();
     let hold: usize = std::env::var("NHOLD").ok().and_then(|value| value.parse().ok()).unwrap_or(10);
+    // **Where the second stage starts**, and the problems the first stage learned, when the source is the curriculum.
+    let mut boundary: Option<(usize, Vec<Problem>)> = None;
     let (mut train, mut held) = match source.as_str() {
         "naturals" => {
             let all = natural_set(count);
@@ -1433,6 +1513,21 @@ fn main() -> ExitCode {
             let cut = all.len().saturating_sub(hold);
             let (first, last) = all.split_at(cut);
             (first.to_vec(), last.to_vec())
+        }
+        // **The curriculum**: the naturals and then the integers, and the boundary is where the first stage ends. The
+        // stages are kept apart here and each one is given its own lesson below; the loop is not used at all, because the
+        // loop does not teach.
+        "curriculum" => {
+            let naturals = natural_set(count);
+            let cut = naturals.len().saturating_sub(hold);
+            let (n_train, n_held) = naturals.split_at(cut);
+            let integers = integer_set(count);
+            let icut = integers.len().saturating_sub(hold);
+            let (i_train, _) = integers.split_at(icut);
+            let mut all = n_train.to_vec();
+            all.extend_from_slice(i_train);
+            boundary = Some((n_train.len(), n_train.to_vec()));
+            (all, n_held.to_vec())
         }
         _ => if hard { hard_set(count, chain) } else { set(count) },
     };
@@ -1543,6 +1638,99 @@ fn main() -> ExitCode {
             Net::new(seed)
         }
     };
+    // **The curriculum, one floor lesson per stage.** The model's only lesson in a run is the floor's, given once before
+    // the loop, so a curriculum built on the loop has nothing to carry from one stage to the next: the second stage reads
+    // a model taught once, before the first stage's problems. Here the lesson is given once per stage, on that stage's own
+    // states, to the same model the answers are measured on - in memory, with no file between the stages.
+    if source == "curriculum"
+        && let Some((at, naturals)) = &boundary
+    {
+        let integers: Vec<Problem> = train[*at..].to_vec();
+        let rate: f64 = std::env::var("RATE").ok().and_then(|value| value.parse().ok()).unwrap_or(1.0);
+        // **Where the lesson comes from**: the search's own trace by default, and `LESSON=floor` puts the chain written
+        // before the run back, so the two arms are one flag apart and the comparison is a run and not a memory.
+        let from_floor = std::env::var("LESSON").map(|value| value == "floor").unwrap_or(false);
+        // **The sample the old stages keep**: `REPLAY` samples held first-in first-out, and `MIX` the share of every
+        // lesson that comes from them. A buffer of zero is the run this line measured before there was one.
+        let cap: usize = std::env::var("REPLAY").ok().and_then(|value| value.parse().ok()).unwrap_or(4096);
+        let share: f64 = std::env::var("MIX").ok().and_then(|value| value.parse().ok()).unwrap_or(0.5);
+        let mut buffer: Vec<Trace> = Vec::new();
+        let mut lesson = |net: &mut Net, problems: &[Problem], stage: &str| {
+            if from_floor {
+                let (states, moved) = floor_lesson(net, problems, depth, rate);
+                println!(
+                    "LESSON|set {set_name}|stage {stage}|from the floor|problems {}|moves {states}|rate {rate}|weights moved {moved:.6}|units {}|norm {:.6}|V {} bytes|sha {sha}|measured",
+                    problems.len(),
+                    net.units(),
+                    net.norm(),
+                    net.bytes()
+                );
+                return;
+            }
+            // **From the search and not from the floor**: the trace is the chain the search reached. The stage learns
+            // that trace mixed with what the buffer kept of the stages before it, and then adds its own trace to the
+            // buffer, so the next stage finds it there.
+            // **One problem at a time**: the search is run, the trace it reached is mixed with the buffer, the model is
+            // taught the mix, and the trace goes into the buffer for the stages after this one. The next problem's search
+            // therefore reads the model this one left, which is what "online" means here and what the earlier version of
+            // this line did before the buffer was added.
+            let (mut own_total, mut taught, mut from_buffer, mut missed) = (0usize, 0usize, 0usize, 0usize);
+            let mut moved = 0.0f64;
+            for problem in problems {
+                let (own, miss) = search_trace(net, std::slice::from_ref(problem), depth, nodes);
+                missed += miss;
+                own_total += own.len();
+                let mixed = mix(&buffer, &own, share);
+                from_buffer += mixed.len() - own.len();
+                taught += mixed.len();
+                for (state, output, step, action) in &mixed {
+                    moved += net.learn(state, output, *step, action, rate);
+                }
+                // **The oldest goes first when the buffer is full.** The stages are ordered in time and what a later stage
+                // has to keep is the earliest one, so the buffer is a window over the last `REPLAY` samples: evicting at
+                // random would make the share a draw and the proportion a number two runs could not be compared on.
+                buffer.extend(own.iter().copied());
+                while buffer.len() > cap {
+                    buffer.remove(0);
+                }
+            }
+            println!(
+                "LESSON|set {set_name}|stage {stage}|from the search|problems {}|missed {missed}|own {own_total} samples|taught {taught} samples ({from_buffer} from the buffer)|mix {share:.2}|buffer {}/{cap}|rate {rate}|weights moved {moved:.6}|units {}|norm {:.6}|V {} bytes|sha {sha}|measured",
+                problems.len(),
+                buffer.len(),
+                net.units(),
+                net.norm(),
+                net.bytes()
+            );
+        };
+        let measure = |net: &Net, problems: &[Problem], stage: &str, when: &str| -> (usize, usize) {
+            let solved = problems.iter().filter(|one| alone(net, &one.input, &one.output, depth, None).0.is_some()).count();
+            println!(
+                "STAGE|stage {stage}|{when}|problems {}|model alone solved {solved}|units {}|norm {:.6}|V {} bytes|sha {sha}|measured",
+                problems.len(),
+                net.units(),
+                net.norm(),
+                net.bytes()
+            );
+            (solved, net.units())
+        };
+        lesson(&mut net, naturals, "N");
+        let (before, units_before) = measure(&net, naturals, "N", "after the naturals");
+        lesson(&mut net, &integers, "Z");
+        let (after, units_after) = measure(&net, naturals, "N", "after the integers");
+        println!(
+            "RETENTION|set naturals|problems {}|after the naturals solved {before}|after the integers solved {after}|lost {}|held {}|units before {units_before}|units after {units_after}|sha {sha}|measured",
+            naturals.len(),
+            before as i64 - after as i64,
+            after >= before
+        );
+        let _ = measure(&net, &integers, "Z", "after the integers");
+        match net.save(&path) {
+            Ok(bytes) => println!("WEIGHTS|set {set_name}|saved|{bytes} bytes|{} bits|{path:?}|sha {sha}|measured", net.bits()),
+            Err(reason) => println!("WEIGHTS|set {set_name}|not saved|{reason}|sha {sha}|measured"),
+        }
+        return ExitCode::SUCCESS;
+    }
     // **The states the ceiling is held against**: a fixed sample of the set's own starting states, so the bound is a
     // property of the model on the set and not of the one problem that happened to be in hand. A bound taken at one
     // state leaves the others where they were, which is the whole reason a per-state bound reads open and ends closed.
