@@ -26,7 +26,7 @@ H is bits a position, N the positions the price was taken over, and V the store 
 
 The run also prints the other estimate of that same term, `(k/2)·log2(N)` with k the live cells, beside it as `J bic`. The two are estimates of one cost and are never added: adding them would charge the model twice.
 
-`specs/units.md` is the letter-by-letter table of what the binary prints, with one reference run quoted whole and its run line. The units there are the units of the printed line, not of this paragraph.
+The units above are the units of the printed line and not of this paragraph: `H` is bits a position, `N` positions, `V` bytes, and `J` bits. The pages that spelled that out line by line left the tree on 1 January, and the numbers they carried left with them - what a run prints is what the run says.
 
 A change earns its place only if J falls. A model that lowers H by growing k more than the bits it saves is a loss, and so is one that shrinks k and pays for it in H.
 
@@ -44,7 +44,6 @@ change has to keep true are `cargo build --all-targets --locked`, `cargo test --
 `cargo clippy --all-targets --locked -- -D warnings`, and `.github/workflows/verify.yml` runs them
 on every pull request and on main.
 
-Both paths require their texts and default none: the counts path reads `CORPUS` and `EVAL`, and the
-block's path reads those along with `PAIRS`, `TRAIN_OUT` and `EVAL_OUT`, printing one line and
-exiting 2 if one is missing. A path under `/tmp` is not a corpus the tree can reproduce, so there is
-no fallback to one. None of these files is in the repository, and no test reads one.
+The run requires its texts and defaults none: it reads `CORPUS` and `EVAL`, prints one line and exits
+2 if one is missing. A path under `/tmp` is not a corpus the tree can reproduce, so there is no
+fallback to one. Neither file is in the repository, and no test reads one.

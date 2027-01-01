@@ -6328,11 +6328,6 @@ const BUILT: &str = env!("LABEED_BUILT");
 /// **Whether the tree had changes when it was built** - `yes`, `no`, or `unknown` where there is no git to ask.
 const DIRTY: &str = env!("LABEED_DIRTY");
 
-// **The variable table, in its own file**: the module path is written because a binary at `src/bin/hier.rs`
-// looks for its modules in `src/bin/`, and this one sits beside its binary in `src/bin/hier/`.
-#[path = "hier/matrix.rs"]
-mod matrix;
-
 fn main() {
     let command = std::env::args().nth(1).unwrap_or_default();
     match command.as_str() {
@@ -6342,7 +6337,6 @@ fn main() {
         "streamcheck" => return stream_check(),
         "unk" => return unk(),
         "destiny" => return destiny(),
-        "matrix" => return matrix::run(number("ALPHABET")),
         _ => {}
     }
     // **One shape and nothing else.** `STORE_ONLY` answers with the cells and the bytes of the walk this binary would
