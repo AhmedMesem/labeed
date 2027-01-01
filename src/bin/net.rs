@@ -879,11 +879,14 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         };
         let (mut solved, mut finished) = (0usize, 0usize);
+        // **The states the search reads**, kept for the bound the same way the set's own loop keeps them. `EVAL` is a
+        // measurement of a model and not a lesson, so the window is thrown away with the run.
+        let mut seen: Vec<([i64; VARS], [i64; VARS])> = Vec::new();
         for problem in train.iter().chain(held.iter()) {
             if alone(&loaded, &problem.input, &problem.output, depth).0.is_some() {
                 solved += 1;
             }
-            if mcts(&loaded, &problem.input, &problem.output, nodes, depth, EXPLORE).0.is_some() {
+            if mcts(&loaded, &problem.input, &problem.output, nodes, depth, EXPLORE, &mut seen).0.is_some() {
                 finished += 1;
             }
         }
