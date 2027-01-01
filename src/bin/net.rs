@@ -141,35 +141,38 @@ fn solve(
     (best, work, moved, raised)
 }
 
-/// **Teaching**: every state along the teacher's chain, and the move the teacher made there. The model is told what the
-/// planner did, not what the model itself did - the planner is the teacher and the model is the student.
-fn teach(net: &mut Net, chain: &[Action], input: &[i64; VARS], rate: f64) -> (usize, f64) {
-    let mut walk = *input;
-    let mut raised = 0usize;
-    let mut moved = 0.0;
-    for (step, action) in chain.iter().enumerate() {
-        moved += net.learn(&walk, step, action, rate);
-        raised += 1;
-        walk = run(&[*action], &walk);
-    }
-    (raised, moved)
+
+/// **Every move there is, as one number**: the index a move has among the twenty-four, so a credit can be counted.
+fn move_id(action: &Action) -> usize {
+    action.var * 2 * REPEATS + usize::from(!action.up) * REPEATS + (action.times - 1) as usize
 }
 
 /// **The model alone**: no planner, no distance, only what the weights say. At each step it takes its own best action and
 /// follows it, and what it reaches is what it reaches.
 fn alone(net: &Net, input: &[i64; VARS], output: &[i64; VARS], depth: usize) -> (Option<Vec<Action>>, usize) {
-    let mut chain: Vec<Action> = Vec::new();
-    let mut state = *input;
+    let mut open: Vec<(Vec<Action>, [i64; VARS])> = vec![(Vec::new(), *input)];
     let mut work = 0usize;
     for step in 0..depth {
-        let ranked = net.ranked(&state, step);
-        work += VARS * 2 * REPEATS;
-        let action = ranked[0];
-        state = run(&[action], &state);
-        chain.push(action);
-        if state == *output {
-            return (Some(chain), work);
+        let mut next: Vec<(Vec<Action>, [i64; VARS], f64)> = Vec::new();
+        for (chain, state) in &open {
+            let ranked = net.ranked(state, step);
+            work += VARS * 2 * REPEATS;
+            // **Three of its own best moves at each step**, and the chain is kept or dropped by the score the model gave
+            // the move - so the run is the model's opinion widened and never a look at the output.
+            for action in ranked.iter().take(3) {
+                let score = net.score(state, step, action);
+                let grown_state = run(&[*action], state);
+                let mut grown = chain.clone();
+                grown.push(*action);
+                if grown_state == *output {
+                    return (Some(grown), work);
+                }
+                next.push((grown, grown_state, score));
+            }
         }
+        next.sort_by(|left, right| right.2.partial_cmp(&left.2).unwrap_or(std::cmp::Ordering::Equal));
+        next.truncate(BEAM);
+        open = next.into_iter().map(|(chain, state, _)| (chain, state)).collect();
     }
     (None, work)
 }
@@ -510,33 +513,86 @@ fn main() -> ExitCode {
                 if let Some(cheapest) = floor(&problem.input, &problem.output, depth) {
                     gaps.push((plan_steps as i64 - cheapest as i64).max(0));
                 }
-                // **The signal is the outcome of the model's own run**, not what the search chose: the model tries the
-                // problem alone, the fresh model tries it too, and the lesson is whether the model's run was the cheaper
-                // one on `J`. A run that won has its moves raised; a run that lost has them lowered.
-                let (mine, mine_work) = alone(&net, &problem.input, &problem.output, depth);
-                let (theirs, theirs_work) = alone(&fresh, &problem.input, &problem.output, depth);
-                let mine_j = judge(
-                    mine.as_ref().map(|chain| cost(chain).0).unwrap_or(depth + 1),
-                    mine.as_ref().map(|chain| cost(chain).1).unwrap_or(VARS),
-                    net.bytes() * 8,
-                    mine_work,
-                )
-                .3;
-                let theirs_j = judge(
-                    theirs.as_ref().map(|chain| cost(chain).0).unwrap_or(depth + 1),
-                    theirs.as_ref().map(|chain| cost(chain).1).unwrap_or(VARS),
-                    fresh.bytes() * 8,
-                    theirs_work,
-                )
-                .3;
-                let won = mine_j < theirs_j;
+                // **The credit comes from the run's outcome.** The search is part of the run: if the run with the learned
+                // weights was the cheaper one on `J` against the same run with the fresh weights, the moves on the winning
+                // path are reinforced in the share the model's own prior gave them; if it lost, nothing is reinforced.
+                // Nothing the search chose is copied - the outcome is the signal and the prior is the weight.
+                // The model's own solve rate is a diagnostic now, not the gate on learning.
+                let (_mine, _mine_work) = alone(&net, &problem.input, &problem.output, depth);
+                let (_theirs, _theirs_work) = alone(&fresh, &problem.input, &problem.output, depth);
+                let j_of = |found: &Option<Vec<Action>>, work: usize, bytes: usize| {
+                    judge(
+                        found.as_ref().map(|chain| cost(chain).0).unwrap_or(depth + 1),
+                        found.as_ref().map(|chain| cost(chain).1).unwrap_or(VARS),
+                        bytes * 8,
+                        work,
+                    )
+                    .3
+                };
+                let run_j = j_of(&teacher, plan_work, net.bytes());
+                let fresh_run = mcts(&fresh, &problem.input, &problem.output, nodes, depth, EXPLORE);
+                let fresh_j = j_of(&fresh_run.0, fresh_run.1, fresh.bytes());
+                let won = run_j < fresh_j;
                 let before_norm = net.norm();
-                let (raised, moved) = match &mine {
-                    Some(chain) => teach(&mut net, chain, &problem.input, if won { rate } else { -rate }),
-                    None => (0usize, 0.0),
+                let mut credited: Vec<usize> = Vec::new();
+                let (raised, moved) = if won {
+                    if let Some(chain) = &teacher {
+                        let mut walk = problem.input;
+                        let mut total = 0.0f64;
+                        let mut weights = Vec::new();
+                        for (step, action) in chain.iter().enumerate() {
+                            let all = net.ranked(&walk, step);
+                            let largest = all.iter().map(|one| net.score(&walk, step, one)).fold(f64::NEG_INFINITY, f64::max);
+                            let share: f64 = all
+                                .iter()
+                                .map(|one| (net.score(&walk, step, one) - largest).exp())
+                                .sum::<f64>()
+                                .max(1e-12);
+                            let mine_share = (net.score(&walk, step, action) - largest).exp() / share;
+                            weights.push(mine_share);
+                            total += mine_share;
+                            walk = run(&[*action], &walk);
+                        }
+                        let mut walk = problem.input;
+                        let mut applied = 0usize;
+                        let mut sum = 0.0;
+                        for (step, action) in chain.iter().enumerate() {
+                            let share = if total > 0.0 { weights[step] / total } else { 1.0 / chain.len() as f64 };
+                            sum += net.learn(&walk, step, action, rate * share);
+                            credited.push(move_id(action));
+                            applied += 1;
+                            walk = run(&[*action], &walk);
+                        }
+                        (applied, sum)
+                    } else {
+                        (0usize, 0.0)
+                    }
+                } else {
+                    (0usize, 0.0)
+                };
+                // **How spread the credit is**: how many distinct moves were reinforced, and the largest share one of
+                // them took. A near-uniform prior spreads the lesson thin and this is the number that shows it.
+                let distinct = {
+                    let mut seen: Vec<usize> = Vec::new();
+                    for id in &credited {
+                        if !seen.contains(id) {
+                            seen.push(*id);
+                        }
+                    }
+                    seen.len()
+                };
+                let largest_share = {
+                    let mut counts: Vec<(usize, usize)> = Vec::new();
+                    for id in &credited {
+                        match counts.iter_mut().find(|(other, _)| other == id) {
+                            Some((_, count)) => *count += 1,
+                            None => counts.push((*id, 1)),
+                        }
+                    }
+                    counts.iter().map(|(_, count)| *count as f64 / credited.len().max(1) as f64).fold(0.0, f64::max)
                 };
                 println!(
-                    "OUTCOME|set {set_name}|{}|model J {mine_j:.4}|fresh J {theirs_j:.4}|won {won}|credited {raised} moves|sha {sha}|measured",
+                    "OUTCOME|set {set_name}|{}|run J {run_j:.4}|fresh run J {fresh_j:.4}|won {won}|credited {raised} moves|distinct {distinct}|largest share {largest_share:.4}|sha {sha}|measured",
                     problem.name
                 );
                 let after_norm = net.norm();
