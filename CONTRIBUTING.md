@@ -87,6 +87,12 @@ noise and not a rule. The commit said to have fixed the order, `f98a8be`, gives 
 seed, which is what a change that does nothing looks like. A refactor should still keep the order it had, so that two
 runs of the same thing are the same run, but this is not where the model's price is decided.
 
+**Every number below was measured on the sequential draw, before the initialisation moved.** Each model used to draw its
+weights from one `stream(seed)` in the order they sit, so a change of shape shifted every number after it. The weights are
+now drawn at their own addresses, the stream is gone, and the same seed draws a different model: re-running any line here
+gives a different number. These are the record of what the tree measured then and not of what it measures now, and none of
+them has been re-measured on the new draw.
+
 Both tasks are run before and after any change to the model:
 
 ```
