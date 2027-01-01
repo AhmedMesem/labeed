@@ -5380,7 +5380,11 @@ fn talk() {
     // default hidden in a parse. The read goes through `knobs::number`, so a guard that scans the reads can see it.
     let say: usize = labeed::knobs::number("SAY", TALK_SAY);
     let seed = number("SEED") as u64;
-    let d = number("D");
+    // **The width is the walk's, and the walk is read at `GROUND_D`.** This line read `D`, so a `talk` that named
+    // `GROUND_D=8` and left `D` at its default asked a 64-cell matrix for a 16-wide row: `range end index 80 out of
+    // range for slice of length 64`, on the first symbol. The four other commands that speak already read `GROUND_D`,
+    // and two keys for one width is the defect - the walk carries the width it was written at.
+    let d = number("GROUND_D");
     let max_len = number("MAXLEN");
     let (w, symbols, space) = ground();
     let mut prompt = String::new();
@@ -5453,7 +5457,11 @@ const KEPT_CONTEXT: usize = 400;
 fn agent() {
     let say: usize = labeed::knobs::number("SAY", SAY_DEFAULT);
     let seed = number("SEED") as u64;
-    let d = number("D");
+    // **The width is the walk's, and the walk is read at `GROUND_D`.** This line read `D`, so a `talk` that named
+    // `GROUND_D=8` and left `D` at its default asked a 64-cell matrix for a 16-wide row: `range end index 80 out of
+    // range for slice of length 64`, on the first symbol. The four other commands that speak already read `GROUND_D`,
+    // and two keys for one width is the defect - the walk carries the width it was written at.
+    let d = number("GROUND_D");
     let max_len = number("MAXLEN");
     let mut request = String::new();
     if std::io::Read::read_to_string(&mut std::io::stdin(), &mut request).is_err() {
