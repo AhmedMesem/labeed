@@ -17,8 +17,9 @@ const EPOCHS: &str = "6";
 const RATE: &str = "0.05";
 
 /// **The resolution of the print and nothing finer.** Every price is printed to four decimals, so `1e-4` is the smallest
-/// difference a line can show. The arithmetic is not that fine: the tree's own note is that summing the place term one
-/// axis at a time moved the taught price by `0.14`, fourteen hundred times this.
+/// difference a line can show, and a tolerance under it would be comparing digits the line never prints. It is also far
+/// below anything that moves the price: the order the place term was summed in, which this tree once said moved the
+/// taught price by `0.14`, was measured at zero on `4193d3e`, so what fails here is a change and not the noise.
 const TOLERANCE: f64 = 1e-4;
 
 fn text() -> String {
