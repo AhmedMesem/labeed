@@ -76,9 +76,9 @@ is `0.00125` now, by the plateau above, in both the one-axis and the tree paths.
 blind arm of `4.7456`. The rates left where they were: the pyramid and cats paths at `0.02`, which is the rate those
 were measured at, and the arithmetic path at `1.0`, which is a different scale altogether.
 
-So the rate the code shipped with is ten to forty times the plateau on the book, and on the tree the difference between `0.05` and
-`0.01` was `1.66` bits a pixel (`4.8319` against `3.1665`). Every number in this file measured at `0.05` is a number
-measured at a rate that was too big, and is worth re-measuring.
+So the rate the code shipped with until now was ten to forty times the plateau on the book, and on the tree the
+difference between `0.05` and `0.01` was `1.66` bits a pixel (`4.8319` against `3.1665`). Every number in this file
+measured at `0.05` is a number measured at a rate that was too big, and is worth re-measuring.
 
 ## The opponent's bytes
 
