@@ -290,6 +290,9 @@ fn mcts(
     budget: usize,
     depth: usize,
     c: f64,
+    // **The states the search reads**, captured as it opens them: the ceiling has to hold on the states the run actually
+    // visits, and a neighbourhood built for the purpose is a sample standing in for that distribution.
+    seen: &mut Vec<([i64; VARS], [i64; VARS])>,
 ) -> (Option<Vec<Action>>, usize, usize) {
     struct Node {
         state: [i64; VARS],
@@ -386,6 +389,7 @@ fn mcts(
             for (at_move, (_, action)) in ranked.iter().enumerate() {
                 ops += 1;
                 let next = run(&[*action], &state);
+                seen.push((next, *output));
                 nodes.push(Node {
                     state: next,
                     step: step + 1,
@@ -957,7 +961,12 @@ fn main() -> ExitCode {
     // judged on is a bound fitted to the judge. The held-out states are judged in every mode and are in the probe only in
     // `all`, and on the easy set the property does not hold on them without that: `set` leaves 20 of 22 over half at
     // `0.7741`, `reach` leaves 13 at `0.6250`, `all` leaves none at `0.5000`.
-    let probe_mode = std::env::var("PROBE").unwrap_or_else(|_| String::from("reach"));
+    let probe_mode = std::env::var("PROBE").unwrap_or_else(|_| String::from("search"));
+    // **The states the search has read, most recent first kept**, and the ceiling is held against them when the mode is
+    // `search`: the true distribution and not a stand-in for it, at a copy a state and no forward of its own.
+    let seen_cap: usize = std::env::var("SEEN").ok().and_then(|value| value.parse().ok()).unwrap_or(1024);
+    let mut seen: Vec<([i64; VARS], [i64; VARS])> = Vec::with_capacity(seen_cap + nodes * 24 + 1);
+    let mut fresh_seen: Vec<([i64; VARS], [i64; VARS])> = Vec::new();
     let mut probes: Vec<([i64; VARS], [i64; VARS])> = train.iter().map(|problem| (problem.input, problem.output)).collect();
     if probe_mode == "reach" || probe_mode == "all" {
         let step = (train.len() / 30).max(1);
@@ -976,8 +985,8 @@ fn main() -> ExitCode {
         probes.extend(held.iter().map(|problem| (problem.input, problem.output)));
     }
     println!(
-        "PROBE|set {set_name}|mode {probe_mode}|states {}|the set {}|the held out {}|sha {sha}|set",
-        probes.len(),
+        "PROBE|set {set_name}|mode {probe_mode}|states {}|the set {}|the held out {}|window {seen_cap}|sha {sha}|set",
+        if probe_mode == "search" { seen_cap } else { probes.len() },
         train.len(),
         held.len()
     );
@@ -1039,7 +1048,12 @@ fn main() -> ExitCode {
         // **The planner first**: it finds a chain that reaches without asking the model anything, and that chain is what
         // the model is taught. Then the model runs alone, with no planner and no distance, before and after the lesson.
         let mut clock = std::time::Instant::now();
-        let (teacher, plan_work, plan_ops) = mcts(&net, &problem.input, &problem.output, nodes, depth, EXPLORE);
+        let (teacher, plan_work, plan_ops) = mcts(&net, &problem.input, &problem.output, nodes, depth, EXPLORE, &mut seen);
+        // **The window the ceiling is held over**: the most recent states the search read, so the bound follows the run
+        // rather than a set fixed before it started.
+        if seen.len() > seen_cap {
+            seen.drain(..seen.len() - seen_cap);
+        }
         mark(0, &mut clock);
         search_ops += plan_ops;
         search_nodes += plan_work;
@@ -1113,7 +1127,7 @@ fn main() -> ExitCode {
                 // problem, and that run is what `learned` against `fresh` is measured by: it is the cost of the comparison
                 // and not the cost of the model, so it is timed apart from the planner and printed apart from it.
                 let mut fresh_clock = std::time::Instant::now();
-                let fresh_run = mcts(&fresh, &problem.input, &problem.output, nodes, depth, EXPLORE);
+                let fresh_run = mcts(&fresh, &problem.input, &problem.output, nodes, depth, EXPLORE, &mut fresh_seen);
                 mark(5, &mut fresh_clock);
                 let (fresh_chain, fresh_nodes, _fresh_ops) = fresh_run;
                 let fresh_run = (fresh_chain, fresh_nodes);
@@ -1232,8 +1246,9 @@ fn main() -> ExitCode {
                 // moves and not on the whole vector, because scaling the first layer too takes the hidden layer down with
                 // nothing to raise it back.
                 let before_bound = net.norm();
+                let probe: &[([i64; VARS], [i64; VARS])] = if probe_mode == "search" && !seen.is_empty() { &seen } else { &probes };
                 let (scale, ceiling_at) = if share > 0.0 {
-                    net.bound_share(&probes, share)
+                    net.bound_share(probe, share)
                 } else {
                     (net.bound(cap), net.learned_norm())
                 };
@@ -1310,7 +1325,8 @@ fn main() -> ExitCode {
             // a bound taken before it is a bound on a model that is not the one being carried. This second call is the
             // one that makes the printed property true of the model the run ends with.
             if dropped > 0 && share > 0.0 {
-                let (after_prune, _) = net.bound_share(&probes, share);
+                let probe: &[([i64; VARS], [i64; VARS])] = if probe_mode == "search" && !seen.is_empty() { &seen } else { &probes };
+                let (after_prune, _) = net.bound_share(probe, share);
                 if after_prune < 1.0 {
                     bound_hits += 1;
                     smallest_scale = smallest_scale.min(after_prune);
