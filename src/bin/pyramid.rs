@@ -11,7 +11,7 @@
 use std::process::ExitCode;
 use std::str::FromStr;
 
-use labeed::pyramid::{self, Ablate, Config, Pyramid};
+use labeed::pyramid::{self, Ablate, Config, Pool, Pyramid};
 use labeed::transformer::{Adam, Schedule};
 use labeed::{byte_per_position, objective};
 
@@ -48,8 +48,12 @@ fn main() -> ExitCode {
     let clip: f64 = env_number("CLIP", 1.0);
     let weight_decay: f64 = env_number("WD", 0.01);
     let eval_cap: usize = env_number("EVAL_CAP", 2048);
+    let pool = match std::env::var("POOL").unwrap_or_else(|_| "mean".to_string()).as_str() {
+        "attention" => Pool::Attention,
+        _ => Pool::Mean,
+    };
 
-    let mut pyr = Pyramid::new(Config::new(d, heads, ff, ctx, shrink, levels), seed);
+    let mut pyr = Pyramid::new(Config::new(d, heads, ff, ctx, shrink, levels, pool), seed);
     let mut adam = Adam::new(&pyr.tensors());
     let mut step = 0usize;
     if let Ok(path) = std::env::var("LOAD") {
@@ -68,7 +72,7 @@ fn main() -> ExitCode {
     let cfg = pyr.cfg;
     let sizes = cfg.sizes();
     println!(
-        "CONFIG|head {}|dirty {}|d {}|heads {}|ff {}|ctx {}|shrink {}|levels {}|sizes {:?}|steps {}|vocab {}|V {} bytes|step {step}|seed {seed}|batch {batch}|rate {rate}|warmup {warmup}|clip {clip}|wd {weight_decay}|text {text_path}|bytes {}|measured",
+        "CONFIG|head {}|dirty {}|d {}|heads {}|ff {}|ctx {}|shrink {}|levels {}|pool {:?}|sizes {:?}|steps {}|vocab {}|V {} bytes|step {step}|seed {seed}|batch {batch}|rate {rate}|warmup {warmup}|clip {clip}|wd {weight_decay}|text {text_path}|bytes {}|measured",
         env!("LABEED_HEAD"),
         env!("LABEED_DIRTY"),
         cfg.d,
@@ -77,6 +81,7 @@ fn main() -> ExitCode {
         cfg.ctx,
         cfg.shrink,
         cfg.levels,
+        cfg.pool,
         sizes,
         cfg.steps(),
         cfg.vocab,

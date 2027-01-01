@@ -49,12 +49,28 @@ pub const SCALE: usize = 8;
 /// The width of the draw a fresh weight is initialised from.
 pub const INIT_STD: f64 = 0.02;
 
+/// **The variance a fresh attention score is given.** A query and a key drawn at `INIT_STD` give a score of
+/// `0.1` at `d = 64`, so the softmax is uniform and every latent is the mean of the whole level: a pool with
+/// no position in it, which the decoder then answers from the position query alone. The projections that make
+/// the scores are drawn at `SCORE_INIT/√d` instead, so the scores start with unit variance and the attention
+/// is selective from the first step.
+pub const SCORE_INIT: f64 = 1.0;
+
 /// The address space one tensor owns.
 const TENSOR_STRIDE: u64 = 1 << 32;
 
 /// The tensors one `Cross` block carries: four norms' worth of gain and bias, four projections with their
 /// biases, and the feed-forward's four rows.
 pub const BLOCK_TENSORS: usize = 18;
+
+/// **What pools between two levels.** `Mean` is the average of the `shrink` rows below a level's row, which is
+/// content from the first step and has no store; `Attention` is a learned query table reading the level below,
+/// which is a table the price counts and a symmetry the walk has to break.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pool {
+    Mean,
+    Attention,
+}
 
 /// **The shape of the pyramid.** `ctx` is the window at level zero, `shrink` is how much shorter each level
 /// is than the one below it, and `levels` is the most steps the pyramid may take; `sizes()` stops early if a
@@ -68,17 +84,18 @@ pub struct Config {
     pub ctx: usize,
     pub shrink: usize,
     pub levels: usize,
+    pub pool: Pool,
 }
 
 impl Config {
     /// A shape, refused where it cannot be built: a head must divide the width, and a shrink of zero has no
     /// level above it. A shrink of one is the flat model: one level, the same number of positions.
-    pub fn new(d: usize, heads: usize, ff: usize, ctx: usize, shrink: usize, levels: usize) -> Config {
+    pub fn new(d: usize, heads: usize, ff: usize, ctx: usize, shrink: usize, levels: usize, pool: Pool) -> Config {
         assert!(d > 0 && heads > 0 && ff > 0 && ctx > 1, "a shape with a zero is not a shape");
         assert!(d.is_multiple_of(heads), "d {d} is not divisible by {heads} heads");
         assert!(shrink > 0, "a shrink of zero is not a pyramid");
         assert!(levels > 0, "a pyramid of no levels is the flat model");
-        Config { vocab: VOCAB, d, heads, ff, ctx, shrink, levels }
+        Config { vocab: VOCAB, d, heads, ff, ctx, shrink, levels, pool }
     }
 
     /// The width one head reads: `d/heads`.
@@ -107,6 +124,14 @@ impl Config {
         self.sizes().len() - 1
     }
 
+    /// The query tables the encoder carries: one a step under `Pool::Attention`, none under `Pool::Mean`.
+    pub fn query_tables(&self) -> usize {
+        match self.pool {
+            Pool::Mean => 0,
+            Pool::Attention => self.steps(),
+        }
+    }
+
     /// The weights of one `Cross` block, without its scales.
     pub fn block_weights(&self) -> usize {
         13 * self.d + 4 * self.d * self.d + self.ff + 2 * self.ff * self.d
@@ -117,7 +142,10 @@ impl Config {
         let mut weights = self.vocab * self.d + self.ctx * self.d;
         let sizes = self.sizes();
         for l in 1..sizes.len() {
-            weights += sizes[l] * self.d + self.block_weights();
+            weights += self.block_weights();
+            if self.pool == Pool::Attention {
+                weights += sizes[l] * self.d;
+            }
         }
         for l in 0..sizes.len() - 1 {
             weights += sizes[l] * self.d + self.block_weights();
@@ -128,7 +156,7 @@ impl Config {
     /// The tensors the shape carries: the two tables, a query table and a block a step in each direction,
     /// and the last norm's two.
     pub fn tensors(&self) -> usize {
-        4 + 2 * self.steps() * (1 + BLOCK_TENSORS)
+        4 + 2 * self.steps() * BLOCK_TENSORS + self.query_tables() + self.steps()
     }
 
     /// The store in bytes: every weight, and eight bytes of scale for every tensor.
@@ -199,9 +227,9 @@ impl Block {
             ln_q_b: tensor(d, seed, id, 0.0),
             ln_kv_g: ones(d, seed, id),
             ln_kv_b: tensor(d, seed, id, 0.0),
-            wq: tensor(d * d, seed, id, INIT_STD),
+            wq: tensor(d * d, seed, id, SCORE_INIT / (d as f64).sqrt()),
             bq: tensor(d, seed, id, 0.0),
-            wk: tensor(d * d, seed, id, INIT_STD),
+            wk: tensor(d * d, seed, id, SCORE_INIT / (d as f64).sqrt()),
             bk: tensor(d, seed, id, 0.0),
             wv: tensor(d * d, seed, id, INIT_STD),
             bv: tensor(d, seed, id, 0.0),
@@ -266,7 +294,9 @@ impl Pyramid {
         let mut q = vec![Vec::new()];
         let mut enc: Vec<Block> = Vec::new();
         for l in 1..=steps {
-            q.push(tensor(sizes[l] * d, seed, &mut id, INIT_STD));
+            if cfg.pool == Pool::Attention {
+                q.push(tensor(sizes[l] * d, seed, &mut id, INIT_STD));
+            }
             enc.push(Block::new(&cfg, seed, &mut id));
         }
         let mut r = Vec::with_capacity(steps);
@@ -295,9 +325,15 @@ impl Pyramid {
         let mut out: Vec<&Vec<f64>> = Vec::with_capacity(self.cfg.tensors());
         out.push(&self.tok);
         out.push(&self.pos0);
-        for (queries, block) in self.q.iter().skip(1).zip(self.enc.iter()) {
-            out.push(queries);
-            out.extend(block.tensors());
+        if self.q.len() > 1 {
+            for (queries, block) in self.q.iter().skip(1).zip(self.enc.iter()) {
+                out.push(queries);
+                out.extend(block.tensors());
+            }
+        } else {
+            for block in self.enc.iter() {
+                out.extend(block.tensors());
+            }
         }
         for (queries, block) in self.r.iter().zip(self.dec.iter()) {
             out.push(queries);
@@ -313,9 +349,15 @@ impl Pyramid {
         let mut out: Vec<&mut Vec<f64>> = Vec::with_capacity(self.cfg.tensors());
         out.push(&mut self.tok);
         out.push(&mut self.pos0);
-        for (queries, block) in self.q.iter_mut().skip(1).zip(self.enc.iter_mut()) {
-            out.push(queries);
-            out.extend(block.tensors_mut());
+        if self.q.len() > 1 {
+            for (queries, block) in self.q.iter_mut().skip(1).zip(self.enc.iter_mut()) {
+                out.push(queries);
+                out.extend(block.tensors_mut());
+            }
+        } else {
+            for block in self.enc.iter_mut() {
+                out.extend(block.tensors_mut());
+            }
         }
         for (queries, block) in self.r.iter_mut().zip(self.dec.iter_mut()) {
             out.push(queries);
@@ -333,8 +375,9 @@ impl Pyramid {
         let mut out = String::new();
         out.push_str("labeed-pyramid 1\n");
         out.push_str(&format!(
-            "d {}\nheads {}\nff {}\nctx {}\nshrink {}\nlevels {}\nvocab {}\nstep {}\n",
-            cfg.d, cfg.heads, cfg.ff, cfg.ctx, cfg.shrink, cfg.levels, cfg.vocab, step
+            "d {}\nheads {}\nff {}\nctx {}\nshrink {}\nlevels {}\npool {}\nvocab {}\nstep {}\n",
+            cfg.d, cfg.heads, cfg.ff, cfg.ctx, cfg.shrink, cfg.levels,
+            match cfg.pool { Pool::Mean => "mean", Pool::Attention => "attention" }, cfg.vocab, step
         ));
         let names = tensor_names(&cfg);
         for (name, tensor) in names.iter().zip(self.tensors().iter()) {
@@ -366,6 +409,7 @@ impl Pyramid {
             return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "not a labeed pyramid file"));
         }
         let mut header = [0usize; 8];
+        let mut pool = Pool::Mean;
         let mut names: Vec<String> = Vec::new();
         let mut tensors: Vec<Vec<f64>> = Vec::new();
         let mut moments_m: Vec<Vec<f64>> = Vec::new();
@@ -386,6 +430,12 @@ impl Pyramid {
                 "ctx" => header[3] = fields.next().unwrap_or("0").parse().unwrap_or(0),
                 "shrink" => header[4] = fields.next().unwrap_or("0").parse().unwrap_or(0),
                 "levels" => header[5] = fields.next().unwrap_or("0").parse().unwrap_or(0),
+                "pool" => {
+                    pool = match fields.next().unwrap_or("mean") {
+                        "attention" => Pool::Attention,
+                        _ => Pool::Mean,
+                    }
+                }
                 "vocab" => header[6] = fields.next().unwrap_or("0").parse().unwrap_or(0),
                 "step" => header[7] = fields.next().unwrap_or("0").parse().unwrap_or(0),
                 "tensor" => {
@@ -411,7 +461,7 @@ impl Pyramid {
                 _ => {}
             }
         }
-        let cfg = Config::new(header[0], header[1], header[2], header[3], header[4], header[5]);
+        let cfg = Config::new(header[0], header[1], header[2], header[3], header[4], header[5], pool);
         if cfg.vocab != header[6] {
             return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "the vocabulary moved"));
         }
@@ -467,7 +517,9 @@ pub fn tensor_names(cfg: &Config) -> Vec<String> {
     ];
     let mut names = vec!["tok".to_string(), "pos0".to_string()];
     for l in 1..=cfg.steps() {
-        names.push(format!("q{l}"));
+        if cfg.pool == Pool::Attention {
+            names.push(format!("q{l}"));
+        }
         for part in parts {
             names.push(format!("e{}.{part}", l - 1));
         }
@@ -481,6 +533,39 @@ pub fn tensor_names(cfg: &Config) -> Vec<String> {
     names.push("lnf_g".to_string());
     names.push("lnf_b".to_string());
     names
+}
+
+/// **The mean of the `shrink` rows below a level's row**, which is the pool that carries content from the
+/// first step: a row of the level above is the average of the rows under it, and the block that follows
+/// refines it by reading the level below.
+fn mean_pool(rows: &[Vec<f64>], shrink: usize, d: usize) -> Vec<Vec<f64>> {
+    let mut out = Vec::with_capacity(rows.len().div_ceil(shrink));
+    for group in rows.chunks(shrink) {
+        let mut row = vec![0.0; d];
+        for source in group {
+            for i in 0..d {
+                row[i] += source[i];
+            }
+        }
+        let n = group.len() as f64;
+        for value in row.iter_mut() {
+            *value /= n;
+        }
+        out.push(row);
+    }
+    out
+}
+
+/// The backward pass of the mean pool: a pooled row's gradient is shared by the rows it averaged.
+fn mean_pool_back(dpooled: &[Vec<f64>], shrink: usize, d: usize, dsource: &mut [Vec<f64>]) {
+    for (j, group) in dsource.chunks_mut(shrink).enumerate() {
+        let n = group.len() as f64;
+        for row in group.iter_mut() {
+            for i in 0..d {
+                row[i] += dpooled[j][i] / n;
+            }
+        }
+    }
 }
 
 /// A flat table read as rows of `d`: the query tables are store as one vector a level, and a block reads
@@ -902,7 +987,11 @@ pub fn forward_with(pyr: &Pyramid, bytes: &[u8], ablate: Ablate) -> Trace {
     let mut features: Vec<Vec<Vec<f64>>> = vec![x0];
     let mut blocks = Vec::with_capacity(steps);
     for l in 1..=steps {
-        let (mut out, trace) = block_forward(&pyr.enc[l - 1], &cfg, &rows(&pyr.q[l], d), &features[l - 1], true, false);
+        let queries = match cfg.pool {
+            Pool::Attention => rows(&pyr.q[l], d),
+            Pool::Mean => mean_pool(&features[l - 1], cfg.shrink, d),
+        };
+        let (mut out, trace) = block_forward(&pyr.enc[l - 1], &cfg, &queries, &features[l - 1], true, true);
         if ablate == Ablate::Encode {
             for row in out.iter_mut() {
                 row.fill(0.0);
@@ -916,7 +1005,7 @@ pub fn forward_with(pyr: &Pyramid, bytes: &[u8], ablate: Ablate) -> Trace {
     let mut dec_blocks = Vec::with_capacity(steps);
     for l in (0..steps).rev() {
         let read = ablate != Ablate::Decode;
-        let (out, trace) = block_forward(&pyr.dec[l], &cfg, &rows(&pyr.r[l], d), &rec[l + 1], read, false);
+        let (out, trace) = block_forward(&pyr.dec[l], &cfg, &rows(&pyr.r[l], d), &rec[l + 1], read, true);
         rec[l] = out;
         dec_blocks.push(trace);
     }
@@ -996,7 +1085,9 @@ impl Grad {
         let steps = cfg.steps();
         let mut q = vec![Vec::new()];
         for l in 1..=steps {
-            q.push(vec![0.0; sizes[l] * cfg.d]);
+            if cfg.pool == Pool::Attention {
+                q.push(vec![0.0; sizes[l] * cfg.d]);
+            }
         }
         let mut r = Vec::with_capacity(steps);
         for l in 0..steps {
@@ -1006,7 +1097,7 @@ impl Grad {
             tok: vec![0.0; cfg.vocab * cfg.d],
             pos0: vec![0.0; cfg.ctx * cfg.d],
             q,
-            enc: (0..=steps).map(|_| BlockGrad::zeroed(&cfg)).collect(),
+            enc: (0..steps).map(|_| BlockGrad::zeroed(&cfg)).collect(),
             r,
             dec: (0..steps).map(|_| BlockGrad::zeroed(&cfg)).collect(),
             lnf_g: vec![0.0; cfg.d],
@@ -1019,9 +1110,15 @@ impl Grad {
         let mut out: Vec<&Vec<f64>> = Vec::with_capacity(4 + 2 * self.r.len() * (1 + BLOCK_TENSORS));
         out.push(&self.tok);
         out.push(&self.pos0);
-        for (queries, block) in self.q.iter().skip(1).zip(self.enc.iter()) {
-            out.push(queries);
-            out.extend(block.tensors());
+        if self.q.len() > 1 {
+            for (queries, block) in self.q.iter().skip(1).zip(self.enc.iter()) {
+                out.push(queries);
+                out.extend(block.tensors());
+            }
+        } else {
+            for block in self.enc.iter() {
+                out.extend(block.tensors());
+            }
         }
         for (queries, block) in self.r.iter().zip(self.dec.iter()) {
             out.push(queries);
@@ -1036,9 +1133,15 @@ impl Grad {
         let mut out: Vec<&mut Vec<f64>> = Vec::with_capacity(4 + 2 * self.r.len() * (1 + BLOCK_TENSORS));
         out.push(&mut self.tok);
         out.push(&mut self.pos0);
-        for (queries, block) in self.q.iter_mut().skip(1).zip(self.enc.iter_mut()) {
-            out.push(queries);
-            out.extend(block.tensors_mut());
+        if self.q.len() > 1 {
+            for (queries, block) in self.q.iter_mut().skip(1).zip(self.enc.iter_mut()) {
+                out.push(queries);
+                out.extend(block.tensors_mut());
+            }
+        } else {
+            for block in self.enc.iter_mut() {
+                out.extend(block.tensors_mut());
+            }
         }
         for (queries, block) in self.r.iter_mut().zip(self.dec.iter_mut()) {
             out.push(queries);
@@ -1112,7 +1215,7 @@ pub fn backward(pyr: &Pyramid, bytes: &[u8]) -> Grad {
 
     // Down the decoder: level l reads level l+1, so the source's gradient becomes the next level's.
     for l in 0..steps {
-        let (dquery, dsource) = block_backward(&pyr.dec[l], &cfg, &rows(&pyr.r[l], d), &trace.dec_blocks[l], &drec[l], true, false, &mut grad.dec[l]);
+        let (dquery, dsource) = block_backward(&pyr.dec[l], &cfg, &rows(&pyr.r[l], d), &trace.dec_blocks[l], &drec[l], true, true, &mut grad.dec[l]);
         for i in 0..grad.r[l].len() {
             grad.r[l][i] += dquery[i / d][i % d];
         }
@@ -1122,11 +1225,21 @@ pub fn backward(pyr: &Pyramid, bytes: &[u8]) -> Grad {
     // Down the encoder: level l's features are the source of the block that produced level l+1.
     let mut dfeature = drec[steps].clone();
     for l in (1..=steps).rev() {
-        let (dquery, dsource) = block_backward(&pyr.enc[l - 1], &cfg, &rows(&pyr.q[l], d), &trace.blocks[l - 1], &dfeature, true, false, &mut grad.enc[l - 1]);
-        for i in 0..grad.q[l].len() {
-            grad.q[l][i] += dquery[i / d][i % d];
+        let queries = match cfg.pool {
+            Pool::Attention => rows(&pyr.q[l], d),
+            Pool::Mean => mean_pool(&trace.features[l - 1], cfg.shrink, d),
+        };
+        let (dquery, dsource) = block_backward(&pyr.enc[l - 1], &cfg, &queries, &trace.blocks[l - 1], &dfeature, true, true, &mut grad.enc[l - 1]);
+        let mut below = dsource;
+        match cfg.pool {
+            Pool::Attention => {
+                for i in 0..grad.q[l].len() {
+                    grad.q[l][i] += dquery[i / d][i % d];
+                }
+            }
+            Pool::Mean => mean_pool_back(&dquery, cfg.shrink, d, &mut below),
         }
-        dfeature = dsource;
+        dfeature = below;
     }
 
     for t in 0..t_len {
@@ -1208,7 +1321,9 @@ pub fn pays_embed(pyr: &Pyramid, _steps: usize) -> f64 {
 pub fn pays_encode(pyr: &Pyramid, _steps: usize) -> f64 {
     let mut bytes = 0usize;
     for l in 1..=pyr.cfg.steps() {
-        bytes += pyr.q[l].len() + SCALE;
+        if pyr.cfg.pool == Pool::Attention {
+            bytes += pyr.q[l].len() + SCALE;
+        }
         for tensor in pyr.enc[l - 1].tensors() {
             bytes += tensor.len() + SCALE;
         }
