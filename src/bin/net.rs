@@ -4057,6 +4057,48 @@ fn tree(sha: &str) -> ExitCode {
     let (taught_price, taught_right) = read(&carried, &pairs, &places);
     let (held_price, held_right) = read(&carried, &held, &held_places);
     let taken = started.elapsed().as_secs_f64();
+    // **The mix**: one weight between what the model says and the rates of the taught rows - `0` is the blind arm exactly
+    // and `1` is the model exactly, so the whole range is open and every point of it is measured. A model that picks the
+    // winning side about as well as the blind arm and still costs more is a model that is wrong about how sure it is, and
+    // the mix is the honest way to let it say "not sure" instead of guessing with confidence.
+    let mixed = |net: &Painter, set: &[(Window, Vec<[u8; PIXEL]>)], where_: &[Place], weight: f64| -> (f64, f64) {
+        let (mut price, mut hit, mut total) = (0.0, 0usize, 0usize);
+        for (at, (window, targets)) in set.iter().enumerate() {
+            let here = &where_[at];
+            let map = net.maps(window, here);
+            let scores = net.scores_at(&map[map.len() - 1], here.here_row, here.here_col, here);
+            let p = Painter::chances(&scores);
+            let target = &targets[targets.len() - 1];
+            for (bit, want) in target.iter().enumerate() {
+                let said = (1.0 - weight) * taught_rates[bit] + weight * p[bit];
+                let share = if *want == 1 { said } else { 1.0 - said };
+                price += price_of(share);
+                if u8::from(said > 0.5) == *want {
+                    hit += 1;
+                }
+                total += 1;
+            }
+        }
+        (price / set.len().max(1) as f64, hit as f64 / total.max(1) as f64)
+    };
+    let weights = [0.0, 0.2, 0.4, 0.6, 0.8, 1.0];
+    let mut best = (f64::INFINITY, 0.0f64, 0.0f64);
+    for weight in weights {
+        let (price, right) = mixed(&carried, &held, &held_places, weight);
+        println!(
+            "TREE-MIX|set oak|weight {weight:.1}|held-out price {price:.4} bits a pixel|bits right {right:.4}|the blind arm is 0 and the model is 1|sha {sha}|measured"
+        );
+        if price < best.0 {
+            best = (price, weight, right);
+        }
+    }
+    println!(
+        "TREE-MIX-BEST|set oak|weight {:.1}|held-out price {:.4} bits a pixel|bits right {:.4}|better than the blind arm {:.4}|the weight costs nothing to carry: it is one number outside the model|sha {sha}|measured",
+        best.1,
+        best.0,
+        best.2,
+        blind - best.0
+    );
     let bytes = carried.bytes();
     println!(
         "TREE-SET|set oak|image {}x{} pixels|the block is {side}x{side} up and to the left|taught rows {side}..{split} ({} windows)|held-out rows {split}..{} ({} windows)|a pixel is {PIXEL} bits|sha {sha}|set",
