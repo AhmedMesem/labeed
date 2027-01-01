@@ -1246,6 +1246,16 @@ fn print_prior(net: &Net, problems: &[Problem], where_: &str, set_name: &str, ca
     );
 }
 
+/// **The counts in one fixed order.** A `HashMap` hands its entries back in an order it draws per process, so a sort on
+/// the count alone leaves every tie to that draw: two runs of the same binary can print two different eights and two
+/// different top moves, and a number that moves with a hash seed is a number the run before it cannot be compared with.
+/// The id breaks the tie, so the order is a function of the counts and nothing else.
+fn ranked_by_count(right: &std::collections::HashMap<usize, usize>) -> Vec<(usize, usize)> {
+    let mut by_count: Vec<(usize, usize)> = right.iter().map(|(id, count)| (*id, *count)).collect();
+    by_count.sort_by_key(|(id, count)| (std::cmp::Reverse(*count), *id));
+    by_count
+}
+
 fn main() -> ExitCode {
     let sha = env!("LABEED_HEAD");
     // **Which thing the binary was asked about.** The arithmetic set is what this binary has always been, so the mode is
@@ -2998,8 +3008,7 @@ Some(Scorer::new(seed))
                             state = run(&[*action], &state);
                         }
                     }
-                    let mut by_count: Vec<(usize, usize)> = right.iter().map(|(id, count)| (*id, *count)).collect();
-                    by_count.sort_by_key(|one| std::cmp::Reverse(one.1));
+                    let by_count = ranked_by_count(&right);
                     let best: Vec<usize> = by_count.iter().take(8).map(|(id, _)| *id).collect();
                     let covered = pairs.iter().filter(|(_, correct)| best.contains(correct)).count();
                     let first_right = pairs.iter().filter(|(first, correct)| first == correct).count();
@@ -3013,8 +3022,7 @@ Some(Scorer::new(seed))
                         by_count.first().map(|(_, count)| *count).unwrap_or(0),
                         first_right as f64 / pairs.len().max(1) as f64
                     );
-                    let (top_move, top_count) =
-                        tops.iter().max_by_key(|(_, count)| **count).map(|(id, count)| (*id, *count)).unwrap_or((0, 0));
+                    let (top_move, top_count) = ranked_by_count(&tops).first().copied().unwrap_or((0, 0));
                     let share = |count: usize| if states > 0 { count as f64 / states as f64 } else { 0.0 };
                     println!(
                         "PRIOR|set {set_name}|states {states}|p1 {:.4} p2 {:.4} p3 {:.4} p4 {:.4} p8 {:.4} p12 {:.4}|chance p1 {:.4} p8 {:.4}|orders {}|top move {top_move} {top_count} times|first over second median {:.4} smallest {:.4} largest {:.4}|sha {sha}|measured",
@@ -5295,5 +5303,31 @@ mod tests {
         // The distortion: the byte is the model that is carried, so the answer has to survive being written down.
         net.quantise();
         assert_eq!(net.guess(&window), answer, "and the byte-quantised model still says it");
+    }
+}
+
+#[cfg(test)]
+mod order {
+    use super::ranked_by_count;
+    use std::collections::HashMap;
+
+    /// **A tie is not a draw.** The same counts, built a hundred times over, have to come back in the same order: the
+    /// map's order is drawn per process, and a top move that follows that draw is a number two runs cannot be compared
+    /// on. The id breaks the tie, so the line is a function of the counts and of nothing else.
+    #[test]
+    fn a_tie_is_broken_by_the_id_and_not_by_the_hash_draw() {
+        let mut seen = Vec::new();
+        for _ in 0..100 {
+            let mut right: HashMap<usize, usize> = HashMap::new();
+            right.insert(9, 3);
+            right.insert(5, 3);
+            right.insert(2, 1);
+            seen.push(ranked_by_count(&right));
+        }
+        assert!(
+            seen.windows(2).all(|pair| pair[0] == pair[1]),
+            "the order moved with the hash draw: {seen:?}"
+        );
+        assert_eq!(seen[0], vec![(5, 3), (9, 3), (2, 1)], "the tie is broken by the id and not by the draw");
     }
 }
