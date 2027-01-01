@@ -602,6 +602,82 @@ fn reach_of(
 
 /// **How many different first eights a set of states got**, out of how many states. One means the policy is the same
 /// everywhere; one per state means it is reading something.
+/// **The rows a state's lesson lands on, and whether another state pushes them the other way.** `Net::learn` moves the
+/// move that was taken up and the move the model would have taken instead down, so every state names two rows to raise and
+/// two to lower. A row that the set raises from one state and lowers from another is a row serving two states that want
+/// opposite things, and a state whose lesson lands on a contested row has part of its lesson undone by the next state
+/// that shares it. The pushes are read before the set runs, in the same walk and against the same model as the gaps, so
+/// this is a fact about the states and not about the order they are met in.
+fn pushes_of(net: &Net, train: &[Problem], depth: usize) -> Vec<(Vec<i64>, [usize; 2], [usize; 2])> {
+    let mut out: Vec<(Vec<i64>, [usize; 2], [usize; 2])> = Vec::new();
+    for problem in train {
+        let Some(chain) = floor_chain(&problem.input, &problem.output, depth) else {
+            continue;
+        };
+        let mut state = problem.input;
+        for (step, action) in chain.iter().enumerate() {
+            let mut other: Option<Action> = None;
+            let mut best = f64::NEG_INFINITY;
+            for one in net.ranked(&state, &problem.output, step) {
+                if one == *action {
+                    continue;
+                }
+                let score = net.score(&state, &problem.output, step, &one);
+                if score > best {
+                    best = score;
+                    other = Some(one);
+                }
+            }
+            let Some(other) = other else {
+                continue;
+            };
+            let up = [
+                action.var * 2 + usize::from(!action.up),
+                DIRS + (action.times.clamp(1, REPEATS as i64) - 1) as usize,
+            ];
+            let down = [
+                other.var * 2 + usize::from(!other.up),
+                DIRS + (other.times.clamp(1, REPEATS as i64) - 1) as usize,
+            ];
+            out.push((key_of(&state, &problem.output, step), up, down));
+            state = run(&[*action], &state);
+        }
+    }
+    out
+}
+
+/// **How contested each state's rows are**: the number of the four rows it moves that the set also moves the other way.
+/// Four is a state whose lesson nobody else argues with, and zero is a state whose lesson is being undone as it is given.
+fn contested(pushes: &[(Vec<i64>, [usize; 2], [usize; 2])]) -> Vec<(Vec<i64>, usize)> {
+    let mut up = [0usize; OUT];
+    let mut down = [0usize; OUT];
+    for (_, raised, lowered) in pushes {
+        for row in raised {
+            up[*row] += 1;
+        }
+        for row in lowered {
+            down[*row] += 1;
+        }
+    }
+    pushes
+        .iter()
+        .map(|(key, raised, lowered)| {
+            let mut count = 0usize;
+            for row in raised {
+                if down[*row] > 0 {
+                    count += 1;
+                }
+            }
+            for row in lowered {
+                if up[*row] > 0 {
+                    count += 1;
+                }
+            }
+            (key.clone(), count)
+        })
+        .collect()
+}
+
 /// **One state, named by what the model reads there**: the state itself, the difference to the target it is worked
 /// toward, and the step. Two problems that arrive at the same reading are one state to the model, and a map keyed by
 /// anything else counts them twice.
@@ -1089,6 +1165,7 @@ fn main() -> ExitCode {
     // can be told from the states it broke. The rule is not changed by this: the same set, the same lessons, the same
     // numbers, and one line that splits them.
     let gap_start = margins_map(&net, &train, depth);
+    let contested_states = contested(&pushes_of(&net, &train, depth));
     let mut taught_states: Vec<(Vec<i64>, usize)> = Vec::new();
     for (index, problem) in train.iter().enumerate() {
         let mut lap = std::time::Instant::now();
@@ -1538,6 +1615,57 @@ fn main() -> ExitCode {
         }
         let mean = |total: usize, sum: f64| if total == 0 { 0.0 } else { sum / total as f64 };
         let per = |total: usize, sum: usize| if total == 0 { 0.0 } else { sum as f64 / total as f64 };
+        let mut contested_rows = 0usize;
+        let mut per_row = String::new();
+        // **Whether the states that broke are the ones whose rows are argued with**: the mean number of contested rows per
+        // state in each group, the states whose four rows nobody argues with, and how many of the eleven rows are contested
+        // at all. A group that sits on contested rows while the other sits on quiet ones is a fact about the model's size
+        // and not about the rule.
+        {
+            let mut up = [0usize; OUT];
+            let mut down = [0usize; OUT];
+            for (_, raised, lowered) in pushes_of(&net, &train, depth) {
+                for row in raised {
+                    up[row] += 1;
+                }
+                for row in lowered {
+                    down[row] += 1;
+                }
+            }
+            for row in 0..OUT {
+                if up[row] > 0 && down[row] > 0 {
+                    contested_rows += 1;
+                }
+                per_row.push_str(&format!("{row} {}/{} ", up[row], down[row]));
+            }
+        }
+        // **How many of its four rows each state has argued with**, and what the set did to the states at each count. If
+        // the collapse lives at one count and not another, that is the corner the rule has to answer.
+        let mut at_count = [(0usize, 0usize, 0usize, 0usize); 5];
+        for (key, count) in contested_states.iter() {
+            let Some((_, start)) = gap_start.iter().find(|(other, _)| other == key) else {
+                continue;
+            };
+            let Some((_, end)) = gap_end.iter().find(|(other, _)| other == key) else {
+                continue;
+            };
+            let times = taught_states.iter().find(|(other, _)| other == key).map(|(_, times)| *times).unwrap_or(0);
+            let bucket = &mut at_count[(*count).min(4)];
+            bucket.0 += 1;
+            bucket.1 += times;
+            bucket.2 += usize::from(*end > *start);
+            bucket.3 += usize::from(*end < *start);
+        }
+        let counts = at_count
+            .iter()
+            .enumerate()
+            .map(|(at, (states, times, rose, fell))| {
+                format!("{at} rows: {states} states taught {:.2} improved {rose} collapsed {fell}", mean(*states, *times as f64))
+            })
+            .collect::<Vec<String>>()
+            .join("|");
+        println!("GAP-CONTEST|set {set_name}|{counts}|sha {sha}|measured");
+        println!("GAP-ROW|set {set_name}|{OUT} rows|up/down {per_row}|contested {contested_rows}|sha {sha}|measured");
         println!(
             "GAP-SPLIT|set {set_name}|states {}|improved {improved} before {:.4} after {:.4} ahead before {ahead_i} sign flipped {flipped_i} taught {:.2}|collapsed {collapsed} before {:.4} after {:.4} ahead before {ahead_c} sign flipped {flipped_c} taught {:.2}|unchanged {flat}|sha {sha}|measured",
             gap_start.len(),
