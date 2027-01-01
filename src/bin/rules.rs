@@ -71,21 +71,24 @@ impl Local {
             .collect()
     }
 
-    /// **What the law costs**: the distinct rules' tables, which rule each bit uses, and the width itself.
-    pub fn bits(&self) -> f64 {
+    /// **What the law costs**: the distinct rules' tables, which rule each bit uses, and the width it reads at.
+    /// The width is not a number the law carries on its own: it is a choice out of the `widths` the run tries, so it
+    /// costs `log2(widths)` and not `log2(w+1)` - which was a self-delimiting code for `w` that happened to give the same
+    /// number at `w = 3` and was a bit short at `w = 1`.
+    pub fn bits(&self, widths: usize) -> f64 {
         let rules = self.distinct().len() as f64;
         let width = (1usize << self.w) as f64;
-        rules * width + (self.n as f64) * rules.log2() + ((self.w + 1) as f64).log2()
+        rules * width + (self.n as f64) * rules.log2() + (widths as f64).log2()
     }
 
-    pub fn line(&self) -> String {
+    pub fn line(&self, widths: usize) -> String {
         format!(
             "LAW|n {}|window {}|rules {}|use {:?}|bits {:.0}|set",
             self.n,
             self.w,
             self.distinct().len(),
             self.use_of(),
-            self.bits()
+            self.bits(widths)
         )
     }
 }
@@ -122,12 +125,15 @@ fn main() -> ExitCode {
         1u64 << n,
         trajectory.noise.len()
     );
-    println!("{}", truth.line());
+    println!("{}", truth.line(max_w));
 
     let pairs = trajectory.pairs();
     let position = (steps as f64).log2() + (n as f64).log2();
     let memorize = n as f64 * (steps + 1) as f64;
     println!("MEMORIZE|bits {memorize:.0}|{} states at {n} bits|measured", steps + 1);
+    // **The width is a choice, and it is charged as one**: `max_w` widths are tried, so the law that keeps one of them
+    // carries `log2(max_w)` bits for saying which.
+    println!("WIDTH|widths tried {max_w}|choice {:.2} bits|charged to the law and to the planted one alike|measured", (max_w as f64).log2());
 
     // **The growth**: one width at a time, kept only while `J` falls.
     let mut best: Option<(f64, Local, usize)> = None;
@@ -135,7 +141,7 @@ fn main() -> ExitCode {
     for w in 1..=max_w {
         let candidate = fit(n, w, &pairs, position);
         let wrong = pairs.iter().filter(|(state, next)| candidate.step(*state) != *next).count();
-        let j = candidate.bits() + position * wrong as f64;
+        let j = candidate.bits(max_w) + position * wrong as f64;
         path.push(format!("w{w}:{j:.0}"));
         if best.as_ref().map(|(held, _, _)| j < *held).unwrap_or(true) {
             best = Some((j, candidate, wrong));
@@ -143,20 +149,20 @@ fn main() -> ExitCode {
     }
     let (j, law, wrong) = best.expect("a width is always tried");
     let truth_wrong = pairs.iter().filter(|(state, next)| truth.step(*state) != *next).count();
-    let truth_j = truth.bits() + position * truth_wrong as f64;
+    let truth_j = truth.bits(max_w) + position * truth_wrong as f64;
     println!("GROWTH|{}|measured", path.join(" "));
     println!(
         "SEARCH|window {}|rules {}|law bits {:.0}|wrong {}|J {j:.0}|measured",
         law.w,
         law.distinct().len(),
-        law.bits(),
+        law.bits(max_w),
         wrong
     );
     println!(
         "TRUTH|window {}|rules {}|law bits {:.0}|wrong {truth_wrong}|J {truth_j:.0}|the planted rules|set",
         truth.w,
         truth.distinct().len(),
-        truth.bits()
+        truth.bits(max_w)
     );
     // **What was not looked at**: every scope of every size, which is the enumeration this run does not do.
     let scopes: f64 = (1..=max_w).map(|w| combinations(n, w) as f64).sum();
