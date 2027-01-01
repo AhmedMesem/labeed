@@ -41,8 +41,18 @@ for a film - and the bit a cell sits at is the mixed radix of that shape with th
 
 ## The rate is not a detail
 
-The learning rate a task ships with is a measured quantity, not a default. On the one-axis task over *Pride and
-Prejudice*, three seeds each, six epochs, eight units:
+The learning rate a task ships with is a measured quantity, not a default. Both corpora this file measures on are
+named here and are reproducible byte for byte:
+
+```
+book    Pride and Prejudice, Project Gutenberg ebook #1342, plain text UTF-8, 772,479 bytes,
+        https://www.gutenberg.org/cache/epub/1342/pg1342.txt,
+        sha256 db9ada266958b1876bb95abedc2e9531813daafcb2ff9c6cf1218d1bfe856883
+source  this repository at ae33d91, src/net.rs (88,713 bytes) followed by src/bin/net.rs (288,420 bytes),
+        377,133 bytes, sha256 df16b3a71558e447132d2354954564d00903bd7e4710f1d3e0164d5adb55bc98
+```
+
+On the book, three seeds each, six epochs, eight units, a window of `15` cells:
 
 ```
 rate     price    range    J        against the 8-bit Markov's J of 3.6458   against the 16-bit one of 3.1282
@@ -53,12 +63,13 @@ rate     price    range    J        against the 8-bit Markov's J of 3.6458   aga
 0.00125  3.2731   0.0381   3.2800   -0.3658                                  +0.1518
 ```
 
-`0.005` is the bottom **on this corpus**: below it the price stops falling and the range stops narrowing. The same sweep
-on this repository's own source has not bottomed at `0.00125`: there the model's `J` is `3.3191` against the 8-bit
-Markov's `4.0898` and the 16-bit one's `3.5895`, so it is ahead of the opponent on `J` while the price itself is still
-falling with the rate. Both corpora are in the section below.
+`0.005` to `0.00125` is a plateau **on this corpus**: the price moves `0.0045` across the two, which is smaller than the
+range across seeds (`0.0381`), so neither rate is a bottom and the two are one level. The same sweep on the source has
+not reached that plateau at `0.00125`: there the model's `J` is `3.3191` against the 8-bit Markov's `4.0898` and the
+16-bit one's `3.5895`, so it is ahead of the opponent on `J` while the price itself is still falling with the rate.
+Both corpora are in the section below.
 
-So the rate the code shipped with is ten times the bottom on the book, and on the tree the difference between `0.05` and
+So the rate the code shipped with is ten to forty times the plateau on the book, and on the tree the difference between `0.05` and
 `0.01` was `1.66` bits a pixel (`4.8319` against `3.1665`). Every number in this file measured at `0.05` is a number
 measured at a rate that was too big, and is worth re-measuring.
 
@@ -92,3 +103,25 @@ arithmetic and not capability. `u16` and `u32` give exactly the same price on bo
 between `u8` and `u16` is the choice between a different predictor and a cheaper one.
 
 **The model is level with a first-order Markov, not ahead of it: `224` bytes level with `8` kilobytes.**
+
+## Capacity was hidden by the rate
+
+An earlier sweep of the units on the book, run at the rate the code shipped with, said capacity was not the problem. It
+was wrong, and the rate was what hid it: at `0.00125` every doubling of the units still pays. Three seeds each, six
+epochs, a window of `15` cells, on the book:
+
+```
+units   price (three seeds)              mean     range    V      V a cell   J
+8       3.2578 / 3.2959 / 3.2655        3.2731   0.0381   224    0.0070     3.2800
+16      3.1726 / 3.1779 / 3.1907        3.1804   0.0181   424    0.0132     3.1936
+32      3.0928 / 3.0931 / 3.1055        3.0971   0.0127   824    0.0256     3.1227
+```
+
+From `8` to `32` units the price falls `0.1760` and `J` falls `0.1573` while the extra bytes cost `0.0186`: each bit
+paid for in units came back nine. The fall per doubling - `-0.0927`, then `-0.0833` - has not started to bend, and the
+range narrows as the units grow, so nothing measured here shows where capacity stops mattering. At `32` units the model
+is level with the 16-bit Markov (`3.1227` against `3.1282`) on `824` bytes against `8192`.
+
+The lesson is not about units. A parameter that is measured at the wrong rate is measured at the wrong point in the
+curve, and every sweep on top of it reads the rate's ceiling as the model's. The units were "not the problem" for as
+long as the rate was the problem.
