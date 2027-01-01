@@ -4,7 +4,7 @@
 //! chain is built from what it says, and the chain is run. What is printed is the chain, its steps and variables, and how
 //! many actions were actually tried - before learning and after it, on the same model.
 
-use labeed::net::{SHARE_CEILING, Action, DIRS, IN, MOVE_FLOOR, NORM_CEILING, Net, OUT, REPEATS, STEPS, VARS, cost, cumulative, ends, judge, run};
+use labeed::net::{SHARE_CEILING, Action, DIRS, IN, MOVE_FLOOR, Net, OUT, REPEATS, STEPS, VARS, cost, cumulative, ends, judge, run};
 
 /// How many actions the search follows at each step, and how many chains it keeps open.
 const BEAM: usize = 8;
@@ -812,11 +812,19 @@ fn main() -> ExitCode {
     let nodes: usize = std::env::var("NODES").ok().and_then(|value| value.parse().ok()).unwrap_or(200);
     // **The ceiling the run is held under**, and whether the sweep is printed: a run with `CAP=0` is the unbounded run
     // and says so on every line it prints about the prior.
-    let cap: f64 = std::env::var("CAP").ok().and_then(|value| value.parse().ok()).unwrap_or(NORM_CEILING);
     let sweep = std::env::var("SWEEP").map(|value| value == "1").unwrap_or(false);
-    // **The ceiling as a property of the prior and not as a norm**: `SHARE` holds the largest share one move may take,
-    // and it wins over `CAP` when it is set, because a number in norm units means a different thing on every model.
-    let share: f64 = std::env::var("SHARE").ok().and_then(|value| value.parse().ok()).unwrap_or(SHARE_CEILING);
+    // **The ceiling as a property of the prior and not as a norm, by default.** `SHARE` holds the largest share one move
+    // may take; `CAP` names a learned norm instead, and naming one is a request for the fixed form, so it wins when it is
+    // set and `SHARE` is what runs when it is not. A norm in the default position would be a number whose meaning changes
+    // with the model, which is the thing this line exists to stop.
+    let (cap, share) = match (
+        std::env::var("CAP").ok().and_then(|value| value.parse::<f64>().ok()),
+        std::env::var("SHARE").ok().and_then(|value| value.parse::<f64>().ok()),
+    ) {
+        (Some(cap), _) => (cap, 0.0),
+        (None, Some(share)) => (0.0, share),
+        (None, None) => (0.0, SHARE_CEILING),
+    };
     // **Which set the run is on.** `SET_SOURCE` names a stage of the curriculum - the naturals or the integers - and the
     // set it builds is the whole of that stage; unset, the set is the one the flags have always built. The stage is a set
     // and not a second loop: the loop below is the same one either way.
@@ -943,10 +951,36 @@ fn main() -> ExitCode {
     // **The states the ceiling is held against**: a fixed sample of the set's own starting states, so the bound is a
     // property of the model on the set and not of the one problem that happened to be in hand. A bound taken at one
     // state leaves the others where they were, which is the whole reason a per-state bound reads open and ends closed.
-    let probes: Vec<([i64; VARS], [i64; VARS])> = train
-        .iter()
-        .map(|problem| (problem.input, problem.output))
-        .collect();
+    // **The states the bound is held against**, and which of them is a question with a cost on both sides. `set` is the
+    // problems it learns on; `reach` - the default - adds the states one move away from a sample of them, which is what
+    // the search reads first; `all` adds the held-out starting states as well, and a bound that needs the states it is
+    // judged on is a bound fitted to the judge. The held-out states are judged in every mode and are in the probe only in
+    // `all`, and on the easy set the property does not hold on them without that: `set` leaves 20 of 22 over half at
+    // `0.7741`, `reach` leaves 13 at `0.6250`, `all` leaves none at `0.5000`.
+    let probe_mode = std::env::var("PROBE").unwrap_or_else(|_| String::from("reach"));
+    let mut probes: Vec<([i64; VARS], [i64; VARS])> = train.iter().map(|problem| (problem.input, problem.output)).collect();
+    if probe_mode == "reach" || probe_mode == "all" {
+        let step = (train.len() / 30).max(1);
+        for problem in train.iter().step_by(step) {
+            for var in 0..VARS {
+                for up in [true, false] {
+                    for times in 1..=REPEATS as i64 {
+                        let one = run(&[Action::new(var, up, times)], &problem.input);
+                        probes.push((one, problem.output));
+                    }
+                }
+            }
+        }
+    }
+    if probe_mode == "all" {
+        probes.extend(held.iter().map(|problem| (problem.input, problem.output)));
+    }
+    println!(
+        "PROBE|set {set_name}|mode {probe_mode}|states {}|the set {}|the held out {}|sha {sha}|set",
+        probes.len(),
+        train.len(),
+        held.len()
+    );
     let mut fresh = Net::new(seed);
     // **The prior before the set learns anything**, on the same states the set will start from, so the line after the set
     // is the same measurement on the same states.
@@ -1266,6 +1300,16 @@ fn main() -> ExitCode {
             let mut prune_clock = std::time::Instant::now();
             let dropped = net.prune();
             mark(7, &mut prune_clock);
+            // **The ceiling again after the prune**, because a prune zeroes numbers and a zeroed number moves the prior:
+            // a bound taken before it is a bound on a model that is not the one being carried. This second call is the
+            // one that makes the printed property true of the model the run ends with.
+            if dropped > 0 && share > 0.0 {
+                let (after_prune, _) = net.bound_share(&probes, share);
+                if after_prune < 1.0 {
+                    bound_hits += 1;
+                    smallest_scale = smallest_scale.min(after_prune);
+                }
+            }
             max_params = max_params.max(net.params());
             min_params = min_params.min(net.params());
             if dropped > 0 {
@@ -1392,6 +1436,9 @@ fn main() -> ExitCode {
     // **The prior the set left**, and - when asked - the same prior at other norms, which is the curve that says whether
     // the size of the weights is what closed the choice.
     print_prior(&net, &train, "end", set_name, cap, sha);
+    // **The same property on the problems the set never saw**, which is the other place it is judged: a bound held only
+    // on the set it was taken on is a bound that has been fitted, and the held-out line is what says whether it travels.
+    print_prior(&net, &held, "end held", set_name, cap, sha);
     if sweep {
         let learned = net.learned_norm();
         if learned > 0.0 {

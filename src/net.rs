@@ -571,25 +571,69 @@ impl Net {
         scale
     }
 
-    /// **The ceiling read off the prior instead of off a norm.** The learned part is scaled down until the prior in
-    /// `state` gives no move more than `share`, found by bisection on the scale factor: the largest share falls
-    /// monotonically as the factor falls, and at zero the prior is exactly uniform, so the answer exists for any `share`
-    /// above `1/24`. The factor and the learned norm it landed on are returned, and a model already inside the share is
-    /// left exactly as it was. This is the same projection as `bound` with the ceiling solved for instead of named.
+    /// **The ceiling read off the prior instead of off a norm, held on every state the run reads.** The numbers `learn`
+    /// moves are the second layer and its bias, and a forward row is linear in them: scaling them by `s` scales the row
+    /// by `s` and moves nothing else, because the hidden layer does not read them. So one forward a state is the whole
+    /// curve of the prior against `s`, and the largest share of a state at `s` is `1 / sum(exp(s*(score - top)))`. The
+    /// factor is the largest one under which no state in `states` gives a move more than `share`; it is found by bisection
+    /// on `s`, with the states ordered by their own spread so the state that will refuse a factor is usually the first
+    /// one read. `states` is the set the run is judged on and not a sample of it: a bound that holds where it looks is
+    /// not a bound.
     pub fn bound_share(&mut self, states: &[([i64; VARS], [i64; VARS])], share: f64) -> (f64, f64) {
-        let worst = |net: &Net| {
-            states
-                .iter()
-                .map(|(state, output)| net.prior(state, output, 0).largest)
-                .fold(0.0f64, f64::max)
+        if share <= 0.0 || states.is_empty() || share <= 1.0 / (VARS * 2 * REPEATS) as f64 {
+            return (1.0, self.learned_norm());
+        }
+        // **One forward a state, read into the twenty-four scores the prior is over.** The row is `OUT` numbers and a
+        // move's score is two of them added, so the shares are a softmax over twenty-four sums and not over the row: a
+        // softmax over the row would be a different number, and the first version of this function bounded that one and
+        // then reported a property it did not hold.
+        let mut rows: Vec<[f64; VARS * 2 * REPEATS]> = states
+            .iter()
+            .map(|(state, output)| {
+                let out = self.forward(state, output, 0);
+                let mut scores = [0.0f64; VARS * 2 * REPEATS];
+                let mut at = 0usize;
+                for var in 0..VARS {
+                    for up in [true, false] {
+                        for times in 1..=REPEATS as i64 {
+                            scores[at] = Net::score_of(&out, &Action::new(var, up, times));
+                            at += 1;
+                        }
+                    }
+                }
+                scores
+            })
+            .collect();
+        // The widest spread first, so a factor that has to be refused is refused on the first state read.
+        rows.sort_by(|left, right| {
+            let spread = |row: &[f64; VARS * 2 * REPEATS]| {
+                let low = row.iter().cloned().fold(f64::INFINITY, f64::min);
+                let high = row.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+                high - low
+            };
+            spread(right).partial_cmp(&spread(left)).unwrap_or(std::cmp::Ordering::Equal)
+        });
+        let worst = |scale: f64| -> f64 {
+            let mut worst = 0.0f64;
+            for row in &rows {
+                let top = row.iter().map(|score| score * scale).fold(f64::NEG_INFINITY, f64::max);
+                let total: f64 = row.iter().map(|score| (score * scale - top).exp()).sum();
+                if total > 0.0 {
+                    worst = worst.max(1.0 / total);
+                }
+                if worst > share {
+                    return worst;
+                }
+            }
+            worst
         };
-        if share <= 0.0 || worst(self) <= share {
+        if worst(1.0) <= share {
             return (1.0, self.learned_norm());
         }
         let (mut low, mut high) = (0.0f64, 1.0f64);
-        for _ in 0..24 {
+        for _ in 0..28 {
             let middle = (low + high) / 2.0;
-            if worst(&self.scaled(middle)) <= share {
+            if worst(middle) <= share {
                 low = middle;
             } else {
                 high = middle;
