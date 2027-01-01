@@ -292,6 +292,7 @@ fn alone(
     depth: usize,
     blocks: Option<(&Blocks, &Scorer)>,
 ) -> (Option<Vec<Action>>, usize) {
+    let sure: f64 = std::env::var("SURE").ok().and_then(|value| value.parse().ok()).unwrap_or(0.0);
     let mut open: Vec<(Vec<Action>, [i64; VARS])> = vec![(Vec::new(), *input)];
     let mut work = 0usize;
     for step in 0..depth {
@@ -303,7 +304,11 @@ fn alone(
             // **The store speaks first when it has this address.** A block is a move that was checked on a state that
             // landed here, so it goes to the front of the list the model would have walked; with no block the list is the
             // model's own and nothing changes.
-            if let Some((blocks, model)) = blocks {
+            // **The store speaks only when the model is not sure.** The margin between its first and second move is the
+            // model's own confidence, and `SURE` is how wide it has to be before the block is ignored: a block that
+            // overrides a model that already knows is a block that costs answers.
+            let margin = ranked.first().map(|one| one.0).unwrap_or(0.0) - ranked.get(1).map(|one| one.0).unwrap_or(0.0);
+            if let Some((blocks, model)) = blocks.filter(|_| margin < sure) {
                 let key = model.hidden(state, output, step);
                 let held = blocks.values[blocks.address(&key)];
                 let moves = labeed::scorer::moves();
@@ -3146,8 +3151,12 @@ Some(Scorer::new(seed))
     );
     // **The set's own J**, with the weights counted once for all of it, beside what it would be if every problem carried
     // the model.
-    let (_, weights, _, _) = judge(0, 0, net.bytes() * 8, 1);
-    let total = cumulative(&prices, &selections, net.bytes() * 8);
+    // **The store is paid for once, like the weights.** A block carried for the whole set is a cost of the set and not of
+    // every problem in it: charging it per problem multiplied one hundred and sixty bytes by three hundred problems and
+    // put the store's price on the wrong line.
+    let store_bits = blocks.as_ref().map(|store| store.bytes()).unwrap_or(0) as f64 * 8.0;
+    let (_, weights, _, _) = judge(0, 0, net.bytes() * 8 + store_bits as usize, 1);
+    let total = cumulative(&prices, &selections, net.bytes() * 8 + store_bits as usize);
     let charged_mean = charged / train.len().max(1) as f64;
     let total_charged = cumulative(&prices, &selections, 0) + charged_mean;
     println!(
