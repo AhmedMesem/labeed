@@ -7,8 +7,9 @@
 //! The reward of a move is `J(parent) - J(child)`: the search is looking for the flip that lowers `J`, and `H` alone is
 //! not the thing it is looking for.
 //!
-//! It stops when no legal flip lowers `J`, or when `J` is under the unigram baseline the run prints first. Either way the
-//! best state it reached is printed with the tree's sha, and a run that did not beat the baseline prints that too.
+//! It stops when no legal flip lowers `J` - and only then. Being under the counted bigram's `J` is not a reason to stop:
+//! the search stops when it has nothing left to try, and a run that ends under the baseline says so on its last line and
+//! keeps searching until it cannot.
 
 use labeed::{BITS, State, bigram, legal, objective, price_rule, rule_bytes};
 use std::collections::HashSet;
@@ -42,7 +43,7 @@ struct Tree {
 impl Tree {
     fn new(state: State, text: &[u8]) -> Tree {
         let (h, n, q) = price_rule(state, text);
-        let j = objective(h, n, rule_bytes());
+        let j = objective(h, n, rule_bytes(), 1);
         let _ = q;
         let mut seen = HashSet::new();
         seen.insert(state);
@@ -54,7 +55,7 @@ impl Tree {
         let (h, n, _q) = price_rule(state, text);
         self.seen.insert(state);
         let m = self.seen.len();
-        (objective(h, n, rule_bytes()) + (m as f64).log2(), h, rule_bytes(), n, m)
+        (objective(h, n, rule_bytes(), m), h, rule_bytes(), n, m)
     }
 
     /// One descent and back, expanding at most one node.
@@ -140,7 +141,7 @@ fn main() -> ExitCode {
     // **The model this one has to beat, on the same text and through the same code.** A counted bigram, its table paid
     // for at `256 * 256` bytes: the comparison is between two models and not between two coders.
     let (base_h, n, base_v, base_q) = bigram(text);
-    let base_j = objective(base_h, n, base_v);
+    let base_j = objective(base_h, n, base_v, 1);
     println!("BASELINE|bigram counted|H {base_h:.6}|q {base_q:.6}|V {base_v} bytes|N {n}|J {base_j:.4}|sha {sha}|measured");
 
     // **The state the search starts from**: every output reads the bit in its own place, which is a wiring that describes
@@ -153,7 +154,7 @@ fn main() -> ExitCode {
 
     let (mut h, mut count, mut q) = price_rule(state, text);
     let mut v = rule_bytes();
-    let mut j = objective(h, count, v);
+    let mut j = objective(h, count, v, 1);
     println!("START|state {state:016x}|H {h:.6}|q {q:.6}|V {v} bytes|N {count}|M 1|predict {j:.4}|select 0.0000|J {j:.4}|sha {sha}|measured");
 
     let mut rounds = 0usize;
@@ -185,7 +186,7 @@ fn main() -> ExitCode {
         let next_v = rule_bytes();
         all = tree.seen.clone();
         let next_m = all.len();
-        let prediction = objective(next_h, next_count, next_v);
+        let prediction = objective(next_h, next_count, next_v, 1);
         let selection = (next_m as f64).log2();
         let next_j = prediction + selection;
         rounds += 1;
@@ -203,7 +204,7 @@ fn main() -> ExitCode {
             break;
         }
     }
-    let prediction = objective(h, count, v);
+    let prediction = objective(h, count, v, 1);
     let selection = (all.len().max(1) as f64).log2();
     println!(
         "BEST|state {state:016x}|H {h:.6}|q {q:.6}|V {v} bytes|N {count}|M {}|predict {prediction:.4}|select {selection:.4}|J {:.4}|baseline H {base_h:.6}|baseline J {base_j:.4}|lower H {}|lower J {}|sha {sha}|measured",

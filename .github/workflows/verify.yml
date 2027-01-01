@@ -89,7 +89,7 @@ jobs:
           set -euo pipefail
           built=$(git rev-parse HEAD)
           echo "built-sha: $built"
-          echo "event-sha: $EVENT_SHA"
+          echo "event-sha: ${EVENT_SHA:-}"
           if [ -z "${EVENT_SHA:-}" ]; then
             echo "::error::no event sha to compare the built tree against"
             exit 1
