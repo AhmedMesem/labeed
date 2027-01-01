@@ -140,8 +140,10 @@ of what it measures now, and none of them has been re-measured on the new draw.
 **A run that learns opens `memory.bin` if it is there and writes it when it ends** (`WEIGHTS`, `src/bin/net.rs`), so a
 second run starts from the lesson the first one left. The same twelve seeds give `hit@1` before the lesson `0.0383` from a
 file that is not there and `0.9939` from one that is: the lesson is then measured against its own result and reads as if it
-did nothing. So a run whose numbers are quoted starts empty, and the lines say so - every `LESSON` and `LESSON-ORDER` line
-carries `scorer fresh` or `scorer loaded`.
+did nothing. So a run whose numbers are quoted starts empty, and the lines that price the lesson say which it was:
+`LESSON` at `scorer {scorer_state}` and `LESSON-ORDER` carry `scorer fresh`, `scorer loaded` or `scorer none`, which is the
+state of the scorer's section of the file when the line printed - `none` when `ORDER=net` loads no scorer at all. The two
+stage lines - the net's lesson from the floor and from the search - price the weights and carry no scorer cell.
 
 The lesson, on `SET=300 RATE=1 LR=0.05 STEPS=4000` at the easy set, seeds `1..12`, a fresh file each run: `hit@1` goes
 from `0.0383` (sd `0.0624`, se `0.0180`) to `0.9796` (sd `0.0321`, se `0.0093`), a change of `+0.9413` a seed (se
