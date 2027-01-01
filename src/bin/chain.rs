@@ -245,12 +245,21 @@ fn draw(
     seed: u64,
 ) -> (Option<Found>, usize) {
     let mut rng = Rng::new(seed);
+    // **The whole budget is spent, and the cheapest chain of it is the answer.** Stopping at the first chain that reaches
+    // answers with the first and not with the cheapest: a chain of two steps and two variables is not the same answer as
+    // one of two steps and one, and a search that stops early cannot tell them apart.
+    let mut best: Option<Found> = None;
+    let mut at = 0;
     for attempt in 1..=rollouts {
         if let Some(candidate) = rollout(input, output, policy, allowed, &mut rng) {
-            return (Some(candidate), attempt);
+            let better = best.map(|held| (candidate.0, candidate.1) < (held.0, held.1)).unwrap_or(true);
+            if better {
+                best = Some(candidate);
+                at = attempt;
+            }
         }
     }
-    (None, rollouts)
+    (best, at)
 }
 
 /// The cheaper of two chains, and the steps and variables are what "cheaper" means.
@@ -336,25 +345,18 @@ fn main() -> ExitCode {
     let mut n_policy = Policy::new();
     let (n_rules, n_moved) = teach(&mut n_policy, &n_teach, &naturals, rollouts, rate);
     println!("WEIGHTS-N|rules that two problems used {n_rules}|moved {n_moved:.4}|size {:.4}|sha {sha}|measured", n_policy.size());
-    let mut n_before = Vec::new();
-    let mut n_after = Vec::new();
     for problem in &n_test {
-        let (before, _, _) = solve(&format!("N|BEFORE|{}", problem.name), &problem.input, &problem.output, &Policy::new(), &naturals, rollouts, 0x5eed);
-        let (after, _, _) = solve(&format!("N|AFTER|{}", problem.name), &problem.input, &problem.output, &n_policy, &naturals, rollouts, 0x5eed);
-        let steps = |found: Option<Found>| found.map(|(steps, _, _)| steps);
+        let (before, _, before_rollouts) = solve(&format!("N|BEFORE|{}", problem.name), &problem.input, &problem.output, &Policy::new(), &naturals, rollouts, 0x5eed);
+        let (after, _, after_rollouts) = solve(&format!("N|AFTER|{}", problem.name), &problem.input, &problem.output, &n_policy, &naturals, rollouts, 0x5eed);
         println!(
-            "TEST-N|{}|before {} steps|after {} steps|lower {}|sha {sha}|measured",
+            "TEST-N|{}|before {} steps|{} vars|after {} steps|{} vars|lower {}|rollouts before {before_rollouts}|rollouts after {after_rollouts}|sha {sha}|measured",
             problem.name,
-            say(steps(before)),
-            say(steps(after)),
-            match (steps(before), steps(after)) {
-                (Some(b), Some(a)) => a < b,
-                (None, Some(_)) => true,
-                _ => false,
-            }
+            say(pick(before, 0)),
+            say(pick(before, 1)),
+            say(pick(after, 0)),
+            say(pick(after, 1)),
+            better(before, after)
         );
-        n_before.push(steps(before));
-        n_after.push(steps(after));
     }
 
     // **The integers**, with the naturals' weights carried over as well as their own.
@@ -362,29 +364,38 @@ fn main() -> ExitCode {
     let (z_rules, z_moved) = teach(&mut z_policy, &z_teach, &integers, rollouts, rate);
     println!("WEIGHTS-Z|rules that two problems used {z_rules}|moved {z_moved:.4}|size {:.4}|sha {sha}|measured", z_policy.size());
     for problem in &z_test {
-        let (before, _, _) = solve(&format!("Z|BEFORE|{}", problem.name), &problem.input, &problem.output, &Policy::new(), &integers, rollouts, 0x5eed);
-        let (after, _, _) = solve(&format!("Z|AFTER|{}", problem.name), &problem.input, &problem.output, &z_policy, &integers, rollouts, 0x5eed);
-        let carried = solve(&format!("Z|FROM-N|{}", problem.name), &problem.input, &problem.output, &n_policy, &integers, rollouts, 0x5eed).0;
-        let steps = |found: Option<Found>| found.map(|(steps, _, _)| steps);
+        let (before, _, before_rollouts) = solve(&format!("Z|BEFORE|{}", problem.name), &problem.input, &problem.output, &Policy::new(), &integers, rollouts, 0x5eed);
+        let (after, _, after_rollouts) = solve(&format!("Z|AFTER|{}", problem.name), &problem.input, &problem.output, &z_policy, &integers, rollouts, 0x5eed);
+        let (carried, _, carried_rollouts) = solve(&format!("Z|FROM-N|{}", problem.name), &problem.input, &problem.output, &n_policy, &integers, rollouts, 0x5eed);
         println!(
-            "TEST-Z|{}|before {} steps|after {} steps|lower {}|the naturals' weights {} steps|lower {}|sha {sha}|measured",
+            "TEST-Z|{}|before {} steps|{} vars|after {} steps|{} vars|lower {}|the naturals' weights {} steps|{} vars|lower {}|rollouts before {before_rollouts}|rollouts after {after_rollouts}|rollouts carried {carried_rollouts}|sha {sha}|measured",
             problem.name,
-            say(steps(before)),
-            say(steps(after)),
-            match (steps(before), steps(after)) {
-                (Some(b), Some(a)) => a < b,
-                (None, Some(_)) => true,
-                _ => false,
-            },
-            say(steps(carried)),
-            match (steps(before), steps(carried)) {
-                (Some(b), Some(a)) => a < b,
-                (None, Some(_)) => true,
-                _ => false,
-            }
+            say(pick(before, 0)),
+            say(pick(before, 1)),
+            say(pick(after, 0)),
+            say(pick(after, 1)),
+            better(before, after),
+            say(pick(carried, 0)),
+            say(pick(carried, 1)),
+            better(before, carried)
         );
     }
     ExitCode::SUCCESS
+}
+
+/// One part of a chain's price: `0` is its steps and `1` its variables.
+fn pick(found: Option<Found>, part: usize) -> Option<usize> {
+    found.map(|(steps, vars, _)| if part == 0 { steps } else { vars })
+}
+
+/// **Whether the second chain is cheaper than the first**, and cheaper means fewer steps and then fewer variables: a chain
+/// of two steps and one variable beats one of two steps and two.
+fn better(before: Option<Found>, after: Option<Found>) -> bool {
+    match (before, after) {
+        (Some(b), Some(a)) => (a.0, a.1) < (b.0, b.1),
+        (None, Some(_)) => true,
+        _ => false,
+    }
 }
 
 /// A step count, or the word for not having one.
@@ -432,5 +443,38 @@ mod teaching_tests {
         assert!(recurring >= 1, "a rule two problems used is a lesson");
         assert!(moved > 0.0);
         assert!(policy.size() > 0.0);
+    }
+}
+
+#[cfg(test)]
+mod price_tests {
+    use super::*;
+
+    #[test]
+    fn a_chain_is_cheaper_when_it_has_fewer_steps_or_the_same_steps_and_fewer_variables() {
+        let two_two = Some((2, 2, 5u64));
+        let two_one = Some((2, 1, 7u64));
+        let one_two = Some((1, 2, 9u64));
+        // Fewer steps wins whatever the variables are.
+        assert!(better(two_two, one_two));
+        // **And the same steps with fewer variables wins too**: the variables are half of the price, and a comparison on
+        // steps alone calls these two equal when one of them is cheaper.
+        assert!(better(two_two, two_one));
+        assert!(!better(two_one, two_two));
+        assert!(!better(two_two, two_two), "a chain is not cheaper than itself");
+        // A chain beats no chain, and no chain beats nothing.
+        assert!(better(None, two_two));
+        assert!(!better(two_two, None));
+        assert!(!better(None, None));
+    }
+
+    #[test]
+    fn the_two_parts_of_a_price_are_read_apart() {
+        let found = Some((3, 2, 1u64));
+        assert_eq!(pick(found, 0), Some(3));
+        assert_eq!(pick(found, 1), Some(2));
+        assert_eq!(pick(None, 0), None);
+        // The distortion: the steps are not the variables.
+        assert_ne!(pick(found, 0), pick(found, 1));
     }
 }
