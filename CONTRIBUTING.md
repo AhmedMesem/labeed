@@ -184,6 +184,13 @@ on the same line: a number that cannot be reproduced is not a number. An in-samp
 model number is printed beside the arm it has to beat, on the same windows, with the blind arm's rates read off the
 teaching rows and never off the rows being measured.
 
+**A number also carries the `sha` it was measured on and the command that reproduces it, or it says it cannot.** The set,
+the seed, the text, the window and the rate are not enough on their own: the same seed draws a different model on a
+different `sha`, and a run in a directory that already holds `memory.bin` is not the run in an empty one - `hit@1` reads
+`0.0383` from no file and `0.9939` from a file a run left. So every number here has a `sha`, the seeds, and the command
+beside it, or it is marked beside itself as the record of what the tree measured then. A number with neither is not
+carried, however right it looks.
+
 ## The geometry is a shape, not a side
 
 A window carries the extent of each axis - `[samples]` for a sound, `[side, side]` for an image, `[rows, cols, frames]`
