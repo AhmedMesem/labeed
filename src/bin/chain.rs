@@ -1,51 +1,129 @@
-//! **The search: a chain of rules, built by flipping bits, checked by running it, and weighted by what it learned.**
+//! **The search: a transformer says which rule, the chain is built from those rules, and the transformer learns.**
 //!
 //! The measure is steps and variables and not bits: a chain is better when it reaches the output in fewer steps with
-//! fewer variables. The search is UCT over one-bit flips of the chain, every node's value is the chain run on the input,
-//! and only a chain that reaches the output can be the answer - there is no "almost" here, because a chain that does not
-//! reach is not a chain.
+//! fewer variables, and a chain that does not reach is not a chain. The search builds a chain a rule at a time - the state
+//! it has produced so far and the output it is aiming at go into the transformer, a distribution over the rules comes
+//! out, and a rule is drawn from it and written into the next slot. Every draw sets seven bits of the chain, and the
+//! chain is run after each one: a chain is a chain because running it lands on the output, not because a line says so.
 //!
-//! **The weights are the memory.** A rule carries a weight, the search tries the heaviest rule's bits first, and a chain
-//! that reaches raises the weight of every rule it used. Nothing is stored anywhere else: no table, no file, no second
-//! structure. A run teaches on one problem and then solves a second problem of the same kind twice - once with the
-//! weights the first problem left and once with none - and prints both step counts, because the only reason to keep a
-//! weight is that it makes the next problem cheaper, and a weight that does not is a printed result and not a hope.
+//! **The transformer's weights are the only memory.** A chain that reaches comes back and raises the weight of every rule
+//! it used, in the state it was used in; there is no table of rules, no store of chains and no file. And because learning
+//! from an expensive chain teaches the wrong rule, a chain that reaches is first **brought down to the cheapest chain
+//! near it** - every rule and every pair of rules around it is run and compared - and only that cheaper chain is learned.
+//!
+//! A run teaches on one problem and then solves a second problem of the same kind twice: once with a fresh transformer
+//! and once with the one the first problem left. Both step counts are printed, because a weight that does not make the
+//! next problem cheaper is a printed result and not a hope.
 
-use labeed::chain::{Op, SLOTS, SLOT_BITS, State, VARS, Weights, cost, preferred, reaches, run, slots, step};
-use std::collections::HashSet;
+use labeed::chain::{
+    Op, RULES, SLOTS, SLOT_BITS, State, VARS, cost, reaches, rule_index, rule_step, run, step, with_step,
+};
+use labeed::policy::Policy;
 use std::process::ExitCode;
 
-const C: f64 = 1.2;
+/// A deterministic stream of numbers, so a run that says `rollouts 2000` can be run again and land on the same chains.
+struct Rng(u64);
 
-struct Node {
-    state: State,
-    value: f64,
-    visits: usize,
-    reward: f64,
-    children: Vec<usize>,
-    tried: Vec<u8>,
+impl Rng {
+    fn new(seed: u64) -> Rng {
+        Rng(seed | 1)
+    }
+
+    fn next(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        x
+    }
+
+    /// A rule drawn from the distribution: the first rule whose share the draw falls inside.
+    fn draw(&mut self, distribution: &[f64; RULES]) -> usize {
+        let target = (self.next() % 1_000_000) as f64 / 1_000_000.0;
+        let mut held = 0.0;
+        for (at, share) in distribution.iter().enumerate() {
+            held += share;
+            if target < held {
+                return at;
+            }
+        }
+        RULES - 1
+    }
 }
 
-/// **What a chain is worth to the search.** A chain that reaches is worth one and a little for being cheap; a chain that
-/// does not reach is worth a fraction of one, and the fraction is how close its numbers land. The fraction is a guide and
-/// not a claim: it is never printed as a result, and a chain that does not reach is never reported as one.
-fn value(state: State, input: &[i64; VARS], output: &[i64; VARS]) -> f64 {
-    if reaches(state, input, output) {
-        let (steps, vars) = cost(state);
-        return 1.0 + 1.0 / (1.0 + (steps + vars) as f64);
+/// The state with a slot's seven bits replaced.
+fn set_field(state: State, slot: usize, value: u64) -> State {
+    let mask = ((1 << SLOT_BITS) - 1) << (slot * SLOT_BITS);
+    (state & !mask) | ((value & ((1 << SLOT_BITS) - 1)) << (slot * SLOT_BITS))
+}
+
+/// **One attempt**: the transformer picks the rules and the chain is run after each one. The first prefix that lands on
+/// the output is the chain this attempt found, and an attempt that runs out of slots found nothing.
+fn rollout(
+    input: &[i64; VARS],
+    output: &[i64; VARS],
+    policy: &Policy,
+    rng: &mut Rng,
+) -> Option<(usize, usize, State)> {
+    let mut chain: State = 0;
+    for slot in 0..SLOTS {
+        let here = run(chain, input);
+        let distribution = policy.distribution(&here, output, slot);
+        let rule = rng.draw(&distribution);
+        chain = set_field(chain, slot, rule_step_field(rule));
+        if reaches(chain, input, output) {
+            let (steps, vars) = cost(chain);
+            return Some((steps, vars, chain));
+        }
     }
-    if cost(state) == (0, 0) {
-        // The empty chain is worth nothing: a chain of no rules is not a step toward the output, and a search that scored
-        // it the same as a chain that already lands one number would sit on it forever.
-        return 0.0;
+    None
+}
+
+/// The seven bits a rule is written as.
+fn rule_step_field(rule: usize) -> u64 {
+    let held = rule_step(rule);
+    let field = labeed::chain::rule_field(rule);
+    debug_assert_eq!(labeed::chain::field_rule(field), Some(rule));
+    debug_assert_eq!(held.a, ((field >> 3) & 0b11) as usize);
+    field
+}
+
+/// **Bringing a chain down.** The rest of the chain is held still and one rule, then every pair of rules, is replaced and
+/// run: a replacement is kept when it still lands on the output and costs fewer steps or fewer variables. It repeats
+/// until a pass finds nothing cheaper, and what comes back is the cheapest chain near the one the search found.
+fn descend(chain: State, input: &[i64; VARS], output: &[i64; VARS]) -> (usize, usize, State) {
+    let mut held = chain;
+    let (mut steps, mut vars) = cost(held);
+    for _ in 0..4 {
+        let mut better = false;
+        for first in 0..SLOTS {
+            for second in first..SLOTS {
+                for one in 0..(1u64 << SLOT_BITS) {
+                    for two in 0..(1u64 << SLOT_BITS) {
+                        let mut trial = set_field(held, first, one);
+                        if second != first {
+                            trial = set_field(trial, second, two);
+                        }
+                        if !reaches(trial, input, output) {
+                            continue;
+                        }
+                        let (trial_steps, trial_vars) = cost(trial);
+                        if (trial_steps, trial_vars) < (steps, vars) {
+                            held = trial;
+                            steps = trial_steps;
+                            vars = trial_vars;
+                            better = true;
+                        }
+                    }
+                }
+            }
+        }
+        if !better {
+            break;
+        }
     }
-    let got = run(state, input);
-    let mut near = 0.0;
-    for index in 0..VARS {
-        let distance = (got[index] as f64 - output[index] as f64).abs();
-        near += 1.0 / (1.0 + distance);
-    }
-    0.5 * near / VARS as f64
+    (steps, vars, held)
 }
 
 fn describe(state: State) -> String {
@@ -60,152 +138,121 @@ fn describe(state: State) -> String {
     out.join(" -> ")
 }
 
-/// **One problem, solved.** The search runs rounds until a round finds a chain that reaches, and the first such chain is
-/// the answer: cheaper chains are the search's next job and not this one. The chain's rules are strengthened as soon as
-/// it is found, which is the whole of what this tree calls learning.
+/// **One problem, solved and brought down.** The rollouts build chains and the first chain that lands is brought down to
+/// the cheapest chain near it; the answer is that cheaper chain, and the number of rollouts it took to find something is
+/// printed beside it.
 fn solve(
     label: &str,
     input: &[i64; VARS],
     output: &[i64; VARS],
-    weights: &mut Weights,
-    iters: usize,
+    policy: &Policy,
+    rollouts: usize,
+    seed: u64,
     sha: &str,
 ) -> (Option<(usize, usize, State)>, usize) {
-    // **How long a chain this run looks for**: what the weights describe, or every slot when nothing is learned.
-    let length = slots(weights);
-    let bits = (length * SLOT_BITS) as u8;
-    println!("{label}|SLOTS|chains of {length} rules|sha {sha}|measured");
-    let mut state: State = 0;
-    let mut seen: HashSet<State> = HashSet::new();
-    seen.insert(state);
+    let mut rng = Rng::new(seed);
     let mut found: Option<(usize, usize, State)> = None;
-
-    for rounds in 1..=12 {
-        let mut nodes = vec![Node { state, value: value(state, input, output), visits: 0, reward: 0.0, children: Vec::new(), tried: Vec::new() }];
-        for _ in 0..iters {
-            let mut at = 0usize;
-            let mut path = vec![0usize];
-            loop {
-                let node = &nodes[at];
-                let free: Vec<u8> = (0..bits).filter(|bit| !node.tried.contains(bit)).collect();
-                // **The weight is read here**: the heaviest rule's bits are tried before the rest, so a rule that paid
-                // off in an earlier problem is the first thing this one tries.
-                let free = preferred(&free, weights);
-                if let Some(bit) = free.first() {
-                    let next = node.state ^ (1u64 << bit);
-                    seen.insert(next);
-                    nodes.push(Node { state: next, value: value(next, input, output), visits: 0, reward: 0.0, children: Vec::new(), tried: Vec::new() });
-                    let child = nodes.len() - 1;
-                    nodes[at].children.push(child);
-                    nodes[at].tried.push(*bit);
-                    path.push(child);
-                    break;
-                }
-                if node.children.is_empty() {
-                    break;
-                }
-                let parent_visits = node.visits.max(1) as f64;
-                let mut chosen = node.children[0];
-                let mut best_score = f64::NEG_INFINITY;
-                for child in &node.children {
-                    let held = &nodes[*child];
-                    let score = if held.visits == 0 {
-                        f64::INFINITY
-                    } else {
-                        held.reward / held.visits as f64 + C * (parent_visits.ln() / held.visits as f64).sqrt()
-                    };
-                    if score > best_score {
-                        best_score = score;
-                        chosen = *child;
-                    }
-                }
-                at = chosen;
-                path.push(at);
-                if nodes[at].visits == 0 {
-                    break;
-                }
-            }
-            let leaf = *path.last().unwrap_or(&0);
-            let leaf_value = nodes[leaf].value;
-            for index in path.iter().rev() {
-                nodes[*index].visits += 1;
-                nodes[*index].reward += leaf_value;
-            }
-        }
-
-        // **What may be the answer**: only a chain that reaches.
-        let mut answer: Option<(usize, usize, State)> = None;
-        let mut climb: Option<(f64, State)> = None;
-        for node in &nodes {
-            if climb.map(|(held, _)| node.value > held).unwrap_or(true) {
-                climb = Some((node.value, node.state));
-            }
-            if reaches(node.state, input, output) {
-                let (steps, vars) = cost(node.state);
-                if answer.map(|(s, v, _)| (steps, vars) < (s, v)).unwrap_or(true) {
-                    answer = Some((steps, vars, node.state));
-                }
-            }
-        }
-        let (steps, vars) = climb.map(|(_, state)| cost(state)).unwrap_or((0, 0));
-        let here = climb.map(|(_, state)| state).unwrap_or(0);
-        println!(
-            "{label}|ROUND|{rounds}|{steps} steps|{vars} vars|reaches {}|{}|states measured {}|sha {sha}|measured",
-            reaches(here, input, output),
-            describe(here),
-            seen.len()
-        );
-        if let Some((steps, vars, chain)) = answer {
-            found = Some((steps, vars, chain));
+    let mut used = 0;
+    for attempt in 1..=rollouts {
+        if let Some(candidate) = rollout(input, output, policy, &mut rng) {
+            found = Some(candidate);
+            used = attempt;
             break;
         }
-        if let Some((_, climbed)) = climb {
-            state = climbed;
+    }
+    match found {
+        Some((steps, vars, chain)) => {
+            let (down_steps, down_vars, down) = descend(chain, input, output);
+            println!(
+                "{label}|FOUND|{steps} steps|{vars} vars|{}|after the descent {down_steps} steps|{down_vars} vars|{}|result {:?}|the output {:?}|rollouts {used}|sha {sha}|measured",
+                describe(chain),
+                describe(down),
+                run(down, input),
+                output
+            );
+            (Some((down_steps, down_vars, down)), used)
+        }
+        None => {
+            println!("{label}|NOTFOUND|no chain reaches the output in {rollouts} rollouts|sha {sha}|measured");
+            (None, rollouts)
         }
     }
-    if let Some((steps, vars, chain)) = found {
-        let raised = weights.strengthen(chain);
-        println!(
-            "{label}|FOUND|{steps} steps|{vars} vars|{}|result {:?}|the output {:?}|rules raised {raised}|sha {sha}|measured",
-            describe(chain),
-            run(chain, input),
-            output
-        );
-    } else {
-        println!("{label}|NOTFOUND|no chain reaches the output|states measured {}|sha {sha}|measured", seen.len());
-    }
-    (found, seen.len())
 }
 
-/// **The floor**: every chain of one rule and every chain of two rules, run and compared. The search finds a chain and
-/// this says whether a shorter one exists, because a chain of two rules is cheap enough to exhaust and a claim that
-/// nothing shorter reaches is worth measuring and not asserting.
-fn floor(input: &[i64; VARS], output: &[i64; VARS]) -> Option<(usize, usize, State)> {
-    let mut best: Option<(usize, usize, State)> = None;
-    let fields: Vec<u64> = (0..(1u64 << SLOT_BITS)).collect();
-    for first in 0..SLOTS {
-        for one in &fields {
-            let single = one << (first * SLOT_BITS);
-            for second in (first + 1)..SLOTS {
-                for two in &fields {
-                    let pair = single | (two << (second * SLOT_BITS));
-                    if reaches(pair, input, output) {
-                        let (steps, vars) = cost(pair);
-                        if best.map(|(s, v, _)| (steps, vars) < (s, v)).unwrap_or(true) {
-                            best = Some((steps, vars, pair));
-                        }
-                    }
-                }
-            }
-            if reaches(single, input, output) {
-                let (steps, vars) = cost(single);
-                if best.map(|(s, v, _)| (steps, vars) < (s, v)).unwrap_or(true) {
-                    best = Some((steps, vars, single));
-                }
-            }
+/// **What learning is here**: every rule the chain used is raised in the state it was used in, walked from the first slot
+/// to the last with the chain run up to that point.
+fn teach(policy: &mut Policy, chain: State, input: &[i64; VARS], output: &[i64; VARS], rate: f64) -> (usize, f64) {
+    let mut prefix: State = 0;
+    let mut rules = 0;
+    let mut moved = 0.0;
+    for slot in 0..SLOTS {
+        let held = step(chain, slot);
+        if held.op == Op::Nop {
+            continue;
         }
+        let here = run(prefix, input);
+        if let Some(rule) = rule_index(&held) {
+            moved += policy.learn(&here, output, slot, rule, rate);
+            rules += 1;
+        }
+        prefix = with_step(prefix, slot, held);
     }
-    best
+    (rules, moved)
+}
+
+fn main() -> ExitCode {
+    let sha = env!("LABEED_HEAD");
+    let rollouts: usize = std::env::var("ROLLOUTS").ok().and_then(|value| value.parse().ok()).unwrap_or(2000);
+    let rate: f64 = std::env::var("RATE").ok().and_then(|value| value.parse().ok()).unwrap_or(1.0);
+
+    // **The first problem**: two numbers in and two numbers out, and nothing else in the vector.
+    let first_in: [i64; VARS] = [2, 3, 0, 0];
+    let first_out: [i64; VARS] = [6, 9, 0, 0];
+    // **The second problem, of the same kind**: the question is whether the weights the first problem left make it
+    // cheaper.
+    let second_in: [i64; VARS] = numbers("IN2").unwrap_or([4, 5, 0, 0]);
+    let second_out: [i64; VARS] = numbers("OUT2").unwrap_or([12, 15, 0, 0]);
+    println!("PROBLEM|first|input {first_in:?}|output {first_out:?}|sha {sha}|set");
+    println!("PROBLEM|second|input {second_in:?}|output {second_out:?}|sha {sha}|set");
+    println!("BUDGET|rollouts {rollouts}|rate {rate}|sha {sha}|set");
+
+    // **Before**: a transformer that has learned nothing, so its distribution is flat and the search is a random draw.
+    let fresh = Policy::new();
+    let (before, before_rollouts) = solve("BEFORE", &second_in, &second_out, &fresh, rollouts, 0x5eed, sha);
+
+    // **Then the first problem is solved**, brought down to its cheapest chain, and that chain is what is learned.
+    let mut taught = Policy::new();
+    let (first, first_rollouts) = solve("TEACH", &first_in, &first_out, &taught, rollouts, 0x5eed, sha);
+    let mut rules_learned = 0;
+    let mut moved = 0.0;
+    if let Some((_steps, _vars, chain)) = first {
+        let (rules, weight) = teach(&mut taught, chain, &first_in, &first_out, rate);
+        rules_learned = rules;
+        moved = weight;
+    }
+    println!("WEIGHTS|rules raised {rules_learned}|moved {moved:.4}|size {:.4}|sha {sha}|measured", taught.size());
+
+    // **And the second problem again**, same budget, same seed, same everything but the weights.
+    let (after, after_rollouts) = solve("AFTER", &second_in, &second_out, &taught, rollouts, 0x5eed, sha);
+
+    let steps_before = before.map(|(steps, _, _)| steps);
+    let steps_after = after.map(|(steps, _, _)| steps);
+    match (steps_before, steps_after) {
+        (Some(b), Some(a)) => println!(
+            "STEPS|before {b}|after {a}|lower {}|rollouts before {before_rollouts}|rollouts after {after_rollouts}|sha {sha}|measured",
+            a < b
+        ),
+        (Some(b), None) => println!("STEPS|before {b}|after none|the weights lost the chain|rollouts before {before_rollouts}|rollouts after {after_rollouts}|sha {sha}|measured"),
+        (None, Some(a)) => println!("STEPS|before none|after {a}|the weights found what a flat draw did not|rollouts before {before_rollouts}|rollouts after {after_rollouts}|sha {sha}|measured"),
+        (None, None) => println!("STEPS|before none|after none|no chain either way|rollouts before {before_rollouts}|rollouts after {after_rollouts}|sha {sha}|measured"),
+    }
+    if let Some((steps, vars, chain)) = first {
+        println!(
+            "LEARNED|{steps} steps|{vars} vars|{}|rollouts {first_rollouts}|sha {sha}|measured",
+            describe(chain)
+        );
+    }
+    ExitCode::SUCCESS
 }
 
 /// A problem from the environment, so a run can be pointed at a second problem without a rebuild.
@@ -223,102 +270,91 @@ fn numbers(name: &str) -> Option<[i64; VARS]> {
     if count == VARS { Some(out) } else { None }
 }
 
-fn main() -> ExitCode {
-    let sha = env!("LABEED_HEAD");
-    let iters: usize = std::env::var("ITERS").ok().and_then(|value| value.parse().ok()).unwrap_or(5000);
-
-    // **The first problem**: two numbers in and two numbers out, and nothing else in the vector. This is the one the tree
-    // learns from.
-    let first_in: [i64; VARS] = [2, 3, 0, 0];
-    let first_out: [i64; VARS] = [6, 9, 0, 0];
-    // **The second problem, of the same kind**: the same rules reach it, and the question is whether the weights the
-    // first problem left make it cheaper.
-    let second_in: [i64; VARS] = numbers("IN2").unwrap_or([4, 5, 0, 0]);
-    let second_out: [i64; VARS] = numbers("OUT2").unwrap_or([10, 15, 0, 0]);
-    println!("PROBLEM|first|input {first_in:?}|output {first_out:?}|sha {sha}|set");
-    println!("PROBLEM|second|input {second_in:?}|output {second_out:?}|sha {sha}|set");
-
-    // **The weights start with nothing learned**, so this is the number before any learning.
-    let mut flat = Weights::new();
-    let (before, before_states) = solve("BEFORE", &second_in, &second_out, &mut flat, iters, sha);
-
-    // **Then the first problem is solved**, and solving it raises the weight of every rule the chain used.
-    let mut taught = Weights::new();
-    let (first, _first_states) = solve("TEACH", &first_in, &first_out, &mut taught, iters, sha);
-    println!("WEIGHTS|raised by the first problem|{:.0} in total|sha {sha}|measured", taught.total());
-
-    // **And the second problem again, with the weights.** Same search, same budget, same everything but the weights.
-    let mut with = taught.clone();
-    let (after, after_states) = solve("AFTER", &second_in, &second_out, &mut with, iters, sha);
-
-    if let Some((steps, vars, chain)) = floor(&second_in, &second_out) {
-        println!("FLOOR|{steps} steps|{vars} vars|{}|the cheapest chain of one or two rules|sha {sha}|measured", describe(chain));
-    } else {
-        println!("FLOOR|none|no chain of one or two rules reaches the output|sha {sha}|measured");
-    }
-
-    let steps_before = before.map(|(steps, _, _)| steps);
-    let steps_after = after.map(|(steps, _, _)| steps);
-    match (steps_before, steps_after) {
-        (Some(b), Some(a)) => println!(
-            "STEPS|before {b}|after {a}|lower {}|states before {before_states}|states after {after_states}|sha {sha}|measured",
-            a < b
-        ),
-        (Some(b), None) => println!("STEPS|before {b}|after none|the weights lost the chain|states before {before_states}|states after {after_states}|sha {sha}|measured"),
-        (None, Some(a)) => println!("STEPS|before none|after {a}|the weights found what the search did not|states before {before_states}|states after {after_states}|sha {sha}|measured"),
-        (None, None) => println!("STEPS|before none|after none|no chain either way|states before {before_states}|states after {after_states}|sha {sha}|measured"),
-    }
-    if let Some((steps, vars, chain)) = first {
-        println!("LEARNED|{steps} steps|{vars} vars|{}|sha {sha}|measured", describe(chain));
-    }
-    ExitCode::SUCCESS
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use labeed::chain::rule_field;
 
-    /// The chain `x[0] *= 3; x[1] += x[0]`, the answer the search settles on.
-    fn answer() -> State {
-        let mut state: State = 0;
-        state = labeed::chain::with_step(state, 0, labeed::chain::Step { op: Op::Mul, a: 0, b: 3, c: 3 });
-        labeed::chain::with_step(state, 1, labeed::chain::Step { op: Op::Add, a: 1, b: 0, c: 0 })
+    fn first() -> ([i64; VARS], [i64; VARS]) {
+        ([2, 3, 0, 0], [6, 9, 0, 0])
     }
 
-    /// A chain that does not reach: it doubles both numbers and stops.
-    fn wrong() -> State {
-        let mut state: State = 0;
-        state = labeed::chain::with_step(state, 0, labeed::chain::Step { op: Op::Add, a: 0, b: 0, c: 0 });
-        labeed::chain::with_step(state, 1, labeed::chain::Step { op: Op::Add, a: 1, b: 1, c: 0 })
+    /// The rule index for an operation, over two variables: the same arithmetic `rule_index` uses, written out so the
+    /// test names a rule without asking the code under test to name it.
+    fn at(op: usize, a: usize, b: usize) -> usize {
+        (op * VARS + a) * VARS + b
     }
 
-    #[test]
-    fn a_chain_that_reaches_is_worth_more_than_one_that_does_not() {
-        let input: [i64; VARS] = [2, 3, 0, 0];
-        let output: [i64; VARS] = [6, 9, 0, 0];
-        assert!(reaches(answer(), &input, &output));
-        assert!(!reaches(wrong(), &input, &output));
-        // The distortion: if a chain that misses scored as high as one that lands, the search would have no reason to
-        // prefer the answer, and this test would be green for the wrong reason.
-        assert!(value(answer(), &input, &output) > value(wrong(), &input, &output));
-        assert!(value(wrong(), &input, &output) > 0.0, "a chain that lands numbers is worth something as a guide");
+    /// The chain `x[1] *= 3; x[0] -= x[2]; x[0] *= 3`, which reaches `[2,3,0,0] -> [6,9,0,0]` in three steps.
+    fn three() -> State {
+        let mut chain: State = 0;
+        chain = set_field(chain, 0, rule_field(at(3, 1, 3)));
+        chain = set_field(chain, 1, rule_field(at(1, 0, 2)));
+        set_field(chain, 2, rule_field(at(3, 0, 3)))
     }
 
     #[test]
-    fn the_empty_chain_is_worth_nothing_so_the_search_leaves_it() {
-        let input: [i64; VARS] = [2, 3, 0, 0];
-        let output: [i64; VARS] = [6, 9, 0, 0];
-        assert_eq!(value(0, &input, &output), 0.0);
-        assert!(value(wrong(), &input, &output) > value(0, &input, &output));
+    fn the_descent_brings_a_chain_down_and_what_comes_back_still_lands() {
+        let (input, output) = first();
+        let chain = three();
+        assert!(reaches(chain, &input, &output), "the chain it starts from reaches");
+        let (steps, vars, down) = descend(chain, &input, &output);
+        assert!(reaches(down, &input, &output), "what comes back still lands on the output");
+        assert!(
+            (steps, vars) < cost(chain),
+            "and it costs less than what went in: {} steps and {} vars against {:?}",
+            steps,
+            vars,
+            cost(chain)
+        );
+        // The distortion: a problem nothing reaches is not brought down to a chain that does.
+        let (_, _, missed) = descend(0, &input, &[6, 8, 0, 0]);
+        assert!(!reaches(missed, &input, &[6, 8, 0, 0]));
     }
 
     #[test]
-    fn a_reaching_chain_is_preferred_to_a_cheaper_one_that_misses() {
-        let input: [i64; VARS] = [2, 3, 0, 0];
-        let output: [i64; VARS] = [6, 9, 0, 0];
-        // `wrong` costs two steps and `answer` costs two, so the step count is not what decides this.
-        assert_eq!(cost(wrong()).0, cost(answer()).0);
-        assert!(value(answer(), &input, &output) > 1.0, "reaching is worth more than one, and a guide is worth less");
-        assert!(value(wrong(), &input, &output) < 1.0);
+    fn the_policy_prefers_the_rule_it_was_shown_and_a_rollout_only_returns_a_chain_that_lands() {
+        let (input, output) = first();
+        // One rule, one state: the policy must prefer it there and only there.
+        let mut policy = Policy::new();
+        let wanted = at(3, 1, 3);
+        policy.learn(&input, &output, 0, wanted, 4.0);
+        assert_eq!(policy.best(&input, &output, 0).0, wanted, "the rule it was shown is the one it prefers");
+        assert_ne!(policy.best(&[9, 9, 0, 0], &[1, 1, 0, 0], 4).0, usize::MAX);
+        // And every chain a rollout hands back has been run and lands on the output - that is what a chain is.
+        let chain = three();
+        let (_, _, down) = descend(chain, &input, &output);
+        let mut taught = Policy::new();
+        teach(&mut taught, down, &input, &output, 1.0);
+        let mut rng = Rng::new(0x5eed);
+        let mut returned = 0;
+        for _ in 0..2000 {
+            if let Some((steps, vars, found)) = rollout(&input, &output, &taught, &mut rng) {
+                assert!(reaches(found, &input, &output), "a rollout only returns a chain that lands");
+                assert!(steps > 0 && vars > 0);
+                returned += 1;
+                if returned == 3 {
+                    break;
+                }
+            }
+        }
+        assert!(returned > 0, "a policy taught a chain that reaches finds it again in this state");
+    }
+
+    #[test]
+    fn an_empty_chain_teaches_nothing_and_the_same_seed_draws_the_same_chain() {
+        let (input, output) = first();
+        let mut taught = Policy::new();
+        let (rules, moved) = teach(&mut taught, 0, &input, &output, 1.0);
+        assert_eq!(rules, 0, "an empty chain has no rule to raise");
+        assert_eq!(moved, 0.0);
+        assert_eq!(taught.size(), 0.0);
+        let mut one = Rng::new(0x5eed);
+        let mut two = Rng::new(0x5eed);
+        assert_eq!(
+            rollout(&input, &output, &Policy::new(), &mut one).map(|(steps, _, _)| steps),
+            rollout(&input, &output, &Policy::new(), &mut two).map(|(steps, _, _)| steps),
+            "the same seed draws the same chain"
+        );
     }
 }
