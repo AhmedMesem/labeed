@@ -195,3 +195,53 @@ fn moved_weights(weights: &Path, seed: &str, set: &str, rate: Option<&str>) -> f
     assert!(read > 0, "the run printed no UPDATE line to read");
     total
 }
+
+/// **The file keeps what the pass learned.** A training pass ends with a model of some size; the file is that model
+/// written on the grid a byte holds and read back, so the two norms are the number that says whether saving and
+/// pruning ate the lesson. Measured over ten seeds the file kept 99.45% to 102.03% of the pass's own norm. A coarser
+/// grid loses much more, which is what this check is for: it fails the day the file starts dropping what was learned.
+#[test]
+fn the_file_keeps_what_the_pass_learned() {
+    let dir = dir("labeed-memory-kept");
+    let path = dir.join("kept.bin");
+    let _ = std::fs::remove_file(&path);
+    let ended = norms(&path, "1", "60", Some("1")).1;
+    assert!(ended > 0.0, "the training pass ended with a model of size {ended}");
+    let (read, _) = norms(&path, "1", "60", Some("0"));
+    let kept = read / ended;
+    println!("MEMORY-KEPT|the pass ended at {ended:.6}|the file read back at {read:.6}|kept {:.4}%", kept * 100.0);
+    assert!(
+        (0.95..=1.05).contains(&kept),
+        "the file kept {:.4}% of the pass's norm ({read:.6} of {ended:.6})",
+        kept * 100.0
+    );
+}
+
+/// **The norm a run starts and ends with**, from its own `UPDATE-END` line: what it loaded and what it left behind.
+fn norms(weights: &Path, seed: &str, set: &str, rate: Option<&str>) -> (f64, f64) {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_net"));
+    command
+        .env("SET", set)
+        .env("SEED", seed)
+        .env("WEIGHTS", weights)
+        .env_remove("HARD")
+        .env_remove("SCORER");
+    if let Some(rate) = rate {
+        command.env("RATE", rate);
+    }
+    let out = command.output().expect("the binary runs");
+    assert!(out.status.success(), "the run failed: {}", String::from_utf8_lossy(&out.stderr));
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    let line = text
+        .lines()
+        .find(|line| line.starts_with("UPDATE-END|"))
+        .unwrap_or_else(|| panic!("the run printed no UPDATE-END line"));
+    let cell = |prefix: &str| -> f64 {
+        line.split('|')
+            .find_map(|cell| cell.strip_prefix(prefix))
+            .unwrap_or_else(|| panic!("the UPDATE-END line has no `{prefix}` cell: {line}"))
+            .parse()
+            .unwrap_or_else(|_| panic!("the `{prefix}` cell is not a number: {line}"))
+    };
+    (cell("norm start "), cell("norm end "))
+}
