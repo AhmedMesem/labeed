@@ -4,7 +4,7 @@
 //! chain is built from what it says, and the chain is run. What is printed is the chain, its steps and variables, and how
 //! many actions were actually tried - before learning and after it, on the same model.
 
-use labeed::net::{Action, DIRS, MOVE_FLOOR, NORM_CEILING, Net, OUT, REPEATS, STEPS, VARS, cost, cumulative, ends, judge, run};
+use labeed::net::{Action, DIRS, IN, MOVE_FLOOR, NORM_CEILING, Net, OUT, REPEATS, STEPS, VARS, cost, cumulative, ends, judge, run};
 
 /// How many actions the search follows at each step, and how many chains it keeps open.
 const BEAM: usize = 8;
@@ -183,7 +183,7 @@ fn solve(
                 // counts only the actions it took is quoting a bill smaller than the one it ran up.
                 let ranked_count = VARS * 2 * REPEATS;
                 work += ranked_count + ranked_count * (ranked_count as f64).log2().ceil() as usize;
-                let ranked = model.ranked(state, step);
+                let ranked = model.ranked(state, output, step);
                 let mut chosen: Vec<Action> = Vec::new();
                 for var in 0..VARS {
                     // **Two per variable and not one**: the model's best and its second best, so a chain that needs a
@@ -225,7 +225,7 @@ fn solve(
         if let Some(chain) = &reached {
             let mut walk = *input;
             for (step, action) in chain.iter().enumerate() {
-                moved += model.learn(&walk, step, action, rate);
+                moved += model.learn(&walk, output, step, action, rate);
                 raised += 1;
                 walk = run(&[*action], &walk);
             }
@@ -256,7 +256,7 @@ fn alone(net: &Net, input: &[i64; VARS], output: &[i64; VARS], depth: usize) -> 
     for step in 0..depth {
         let mut next: Vec<(Vec<Action>, [i64; VARS], f64)> = Vec::new();
         for (chain, state) in &open {
-            let out = net.forward(state, step);
+            let out = net.forward(state, output, step);
             let ranked = Net::ranked_of(&out);
             work += VARS * 2 * REPEATS;
             // **Three of its own best moves at each step**, and the chain is kept or dropped by the score the model gave
@@ -365,7 +365,7 @@ fn mcts(
             // **One forward, twenty-four readings.** The network's answer in a state is one row of numbers and every
             // action's score is a sum of two of them, so the row is asked for once and read for the ranking and for the
             // priors both. Asking it once per action was twenty-four forwards of the same state.
-            let out = net.forward(&state, step);
+            let out = net.forward(&state, output, step);
             let mut lap = std::time::Instant::now();
             let ranked = Net::ranked_of(&out);
             mark(8, &mut lap);
@@ -455,6 +455,184 @@ fn floor(input: &[i64; VARS], output: &[i64; VARS], depth: usize) -> Option<usiz
         frontier = next;
     }
     None
+}
+
+/// **The surfaces the same rule can be written on.** `Same` is the problem as it is. `Swap` is the first two numbers in
+/// each other's slots, which is its own inverse, so one call takes a problem to that surface and the next brings it back.
+/// `Shift` moves every number by the same amount, which leaves every difference between a number and the target exactly
+/// where it was. A rule read from the differences is untouched by the shift and a rule read from the surface is not, so the
+/// shift is the one that separates the two.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Surface {
+    Same,
+    Swap,
+    Shift,
+}
+
+/// **How far the shift moves the numbers**, in the units the problem is written in. Two steps of the feature scale.
+const SHIFT: i64 = 16;
+
+fn encode(state: &[i64; VARS], surface: Surface) -> [i64; VARS] {
+    match surface {
+        Surface::Same => *state,
+        Surface::Swap => [state[1], state[0], state[2], state[3]],
+        Surface::Shift => [
+            state[0] + SHIFT,
+            state[1] + SHIFT,
+            state[2] + SHIFT,
+            state[3] + SHIFT,
+        ],
+    }
+}
+
+/// **The problem as it is**, whatever surface it was written on: the shift undone, the exchange undone, which is the same
+/// call for an exchange and a subtraction for a shift. A transform that only went one way would read a problem on the
+/// surface it is already on and call it the other one.
+fn plain(state: &[i64; VARS], surface: Surface) -> [i64; VARS] {
+    match surface {
+        Surface::Same => *state,
+        Surface::Swap => encode(state, Surface::Swap),
+        Surface::Shift => [
+            state[0] - SHIFT,
+            state[1] - SHIFT,
+            state[2] - SHIFT,
+            state[3] - SHIFT,
+        ],
+    }
+}
+
+/// **The same problem on another surface**, from whichever one it is written on.
+fn move_to(state: &[i64; VARS], from: Surface, to: Surface) -> [i64; VARS] {
+    encode(&plain(state, from), to)
+}
+
+fn surface_name(surface: Surface) -> &'static str {
+    match surface {
+        Surface::Same => "same",
+        Surface::Swap => "swap",
+        Surface::Shift => "shift",
+    }
+}
+
+fn parse_surface(value: &str) -> Option<Surface> {
+    match value {
+        "same" => Some(Surface::Same),
+        "swap" => Some(Surface::Swap),
+        "shift" => Some(Surface::Shift),
+        _ => None,
+    }
+}
+
+/// **The moves that reach, and not only how many there are**: `floor` gives the price, and this walks the chain itself,
+/// one state at a time, by taking an action that leaves one fewer move to go. `None` when the problem is out of reach.
+fn floor_chain(input: &[i64; VARS], output: &[i64; VARS], depth: usize) -> Option<Vec<Action>> {
+    let mut left = floor(input, output, depth)?;
+    let mut state = *input;
+    let mut chain = Vec::new();
+    while left > 0 {
+        let mut chosen: Option<([i64; VARS], Action)> = None;
+        for var in 0..VARS {
+            for up in [true, false] {
+                for times in 1..=REPEATS as i64 {
+                    let action = Action::new(var, up, times);
+                    let after = run(&[action], &state);
+                    // **A state that is the output is nothing left to go**, and `floor` never answers zero: it counts the
+                    // moves from somewhere else, so the last move of a chain is the one that lands and is read here.
+                    let rest = if after == *output { Some(0) } else { floor(&after, output, depth) };
+                    if rest.map(|rest| rest + 1 == left).unwrap_or(false) {
+                        chosen = Some((after, action));
+                    }
+                }
+            }
+        }
+        let (after, action) = chosen?;
+        chain.push(action);
+        state = after;
+        left -= 1;
+    }
+    Some(chain)
+}
+
+/// **Whether the moves that reach are moves the model would have taken**: at every state along the chain, is the move the
+/// chain uses one of the eight the search follows? A model that does not put the winning move in its first eight cannot be
+/// taught by a search that only follows eight, whatever the weights do afterwards.
+fn reach_of(
+    net: &Net,
+    chain: &[Action],
+    input: &[i64; VARS],
+    output: &[i64; VARS],
+    tops: &mut Vec<Vec<usize>>,
+) -> (usize, usize) {
+    let mut state = *input;
+    let mut inside = 0usize;
+    for (step, action) in chain.iter().enumerate() {
+        // **The eight it would follow here**, kept as a signature: a policy that answers the same eight in every state is
+        // a policy that is not reading the state, and a reach that is high for it is a fixed order that happens to fit and
+        // not a lesson. The count of different eights is what tells the two apart.
+        let top: Vec<usize> = net.ranked(&state, output, step).iter().take(BEAM).map(move_id).collect();
+        if top.contains(&move_id(action)) {
+            inside += 1;
+        }
+        tops.push(top);
+        state = run(&[*action], &state);
+    }
+    (inside, chain.len())
+}
+
+/// **How many different first eights a set of states got**, out of how many states. One means the policy is the same
+/// everywhere; one per state means it is reading something.
+fn distinct_tops(tops: &[Vec<usize>]) -> (usize, usize) {
+    let mut seen: Vec<&Vec<usize>> = Vec::new();
+    for top in tops {
+        if !seen.contains(&top) {
+            seen.push(top);
+        }
+    }
+    (seen.len(), tops.len())
+}
+
+/// **What a state-to-action map could get right at all**: the states the set walks through, and how many of them need two
+/// different moves in two different problems. The model reads the numbers and the step and never the output, so this is the
+/// ceiling on anything it can learn from the surface: a state that needs two moves has one answer and cannot be right on
+/// both.
+fn ambiguity(train: &[Problem], depth: usize, read_target: bool) -> (usize, usize, usize, usize) {
+    let mut seen: Vec<(Vec<i64>, Vec<usize>, usize)> = Vec::new();
+    let mut moves = 0usize;
+    // **What the model reads of a state**: the numbers alone, or the numbers and the difference to the target. The two are
+    // the two ceilings, and they are printed apart because the model read the first for every run before this one.
+    let key = |state: &[i64; VARS], output: &[i64; VARS]| -> Vec<i64> {
+        let mut key = state.to_vec();
+        if read_target {
+            for index in 0..VARS {
+                key.push(output[index] - state[index]);
+            }
+        }
+        key
+    };
+    for problem in train {
+        let Some(chain) = floor_chain(&problem.input, &problem.output, depth) else {
+            continue;
+        };
+        let mut state = problem.input;
+        for action in &chain {
+            moves += 1;
+            let id = move_id(action);
+            match seen.iter_mut().find(|(other, _, _)| *other == key(&state, &problem.output)) {
+                Some((_, ids, count)) => {
+                    if !ids.contains(&id) {
+                        ids.push(id);
+                    }
+                    *count += 1;
+                }
+                None => seen.push((key(&state, &problem.output), vec![id], 1)),
+            }
+            state = run(&[*action], &state);
+        }
+    }
+    let states = seen.len();
+    let two_or_more = seen.iter().filter(|(_, ids, _)| ids.len() > 1).count();
+    let answerable: usize = seen.iter().filter(|(_, ids, _)| ids.len() == 1).map(|(_, _, count)| *count).sum();
+    (states, two_or_more, moves, answerable)
 }
 
 fn describe(chain: &[Action]) -> String {
@@ -574,7 +752,7 @@ fn set(count: usize) -> (Vec<Problem>, Vec<Problem>) {
 fn prior_over(net: &Net, problems: &[Problem]) -> (f64, f64, usize, f64, f64) {
     let (mut largest_mean, mut largest_max, mut collapsed, mut moves, mut effective) = (0.0f64, 0.0f64, 0usize, 0.0f64, 0.0f64);
     for problem in problems {
-        let prior = net.prior(&problem.input, 0);
+        let prior = net.prior(&problem.input, &problem.output, 0);
         largest_mean += prior.largest;
         largest_max = largest_max.max(prior.largest);
         if prior.largest > 0.5 {
@@ -618,13 +796,58 @@ fn main() -> ExitCode {
     // and says so on every line it prints about the prior.
     let cap: f64 = std::env::var("CAP").ok().and_then(|value| value.parse().ok()).unwrap_or(NORM_CEILING);
     let sweep = std::env::var("SWEEP").map(|value| value == "1").unwrap_or(false);
-    let (train, held) = if hard { hard_set(count, chain) } else { set(count) };
+    let (mut train, mut held) = if hard { hard_set(count, chain) } else { set(count) };
+    // **The surface the set is given on, and the one it is tested on.** `ENCODE` is where the set is written; `OTHER` is
+    // the surface the same weights are asked about afterwards, and it defaults to the other of the two the set is not on.
+    let here = std::env::var("ENCODE")
+        .ok()
+        .and_then(|value| parse_surface(&value))
+        .unwrap_or(Surface::Same);
+    let there = std::env::var("OTHER")
+        .ok()
+        .and_then(|value| parse_surface(&value))
+        .unwrap_or(match here {
+            Surface::Same => Surface::Swap,
+            _ => Surface::Same,
+        });
+    for problem in train.iter_mut().chain(held.iter_mut()) {
+        problem.input = encode(&problem.input, here);
+        problem.output = encode(&problem.output, here);
+    }
+    let surface = surface_name(here);
 
     println!(
         "SPACE|set {set_name}|actions per state {space}|vars {VARS}|directions {DIRS}|counts {REPEATS}|scores {OUT}|sha {sha}|set"
     );
     println!("SET|set {set_name}|{} problems to work through|{} held out|hard {hard}|chain {chain}|depth {depth}|sha {sha}|set", train.len(), held.len());
     println!("BUDGET|set {set_name}|tries {tries}|rate {rate}|seed {seed}|beam {BEAM}|sha {sha}|set");
+    println!(
+        "SURFACE|set {set_name}|{surface}|{}|tested on {}|sha {sha}|set",
+        match here {
+            Surface::Same => "the numbers where they are",
+            Surface::Swap => "slots 0 and 1 exchanged, the rule unchanged",
+            Surface::Shift => "every number moved by the same amount, every difference unchanged",
+        },
+        surface_name(there)
+    );
+    // **What the model reads, and what it costs to read it.** The surface is kept beside the difference and not replaced
+    // by it, so the feature count is the two together: a run that reads the target pays for four more numbers a unit.
+    println!(
+        "FEATURES|set {set_name}|features {IN}|the numbers {VARS}|the difference to the target {VARS}|the step 1|sha {sha}|set"
+    );
+    // **The ceiling on a model that reads the state and not the output**: the states the set walks through, and how many
+    // of them need two different moves in two different problems. A state that needs two moves has one answer, so this is
+    // the most a map from the surface to a move can ever get right, and it is printed before anything is trained.
+    for (read, what) in [
+        (false, "the numbers alone"),
+        (true, "the numbers and the difference to the target"),
+    ] {
+        let (states, two_or_more, moves, answerable) = ambiguity(&train, depth, read);
+        println!(
+            "AMBIGUOUS|set {set_name}|read {what}|states {states}|states needing two or more different moves {two_or_more}|moves {moves}|on a state with one answer {answerable}|ceiling {:.4}|sha {sha}|measured",
+            if moves == 0 { 0.0 } else { answerable as f64 / moves as f64 }
+        );
+    }
     println!("CAP|set {set_name}|ceiling {cap:.6}|off {}|sha {sha}|set", cap <= 0.0);
     // **What is expected, written before the run.** The steps are expected to start high and fall as the weights move, and
     // the work is expected to fall with them; if the curve comes out flat, that is the result and it is printed as it is.
@@ -781,7 +1004,7 @@ fn main() -> ExitCode {
                 if let Some(chain) = teacher.as_ref().filter(|_| won) {
                         let mut walk = problem.input;
                         for (step, action) in chain.iter().enumerate() {
-                            let ranked = net.ranked(&walk, step);
+                            let ranked = net.ranked(&walk, &problem.output, step);
                             if ranked.first() == Some(action) {
                                 in_one += 1;
                             }
@@ -807,7 +1030,7 @@ fn main() -> ExitCode {
                             // **One forward, read for every action.** The share this step's action held is the softmax of
                             // the twenty-four scores in the state the step was taken in, and the scores are one row of the
                             // network's answer: it was asked twenty-four times for one row, three loops over.
-                            let out = net.forward(&walk, step);
+                            let out = net.forward(&walk, &problem.output, step);
                             let all = Net::ranked_of(&out);
                             let largest = all.iter().map(|(score, _)| *score).fold(f64::NEG_INFINITY, f64::max);
                             let share: f64 = all.iter().map(|(score, _)| (score - largest).exp()).sum::<f64>().max(1e-12);
@@ -840,7 +1063,7 @@ fn main() -> ExitCode {
                         let mut sum = 0.0;
                         for (step, action) in chain.iter().enumerate() {
                             let share = if total > 0.0 { weights[step] / total } else { 1.0 / chain.len() as f64 };
-                            sum += net.learn(&walk, step, action, rate * share);
+                            sum += net.learn(&walk, &problem.output, step, action, rate * share);
                             credited.push(move_id(action));
                             applied += 1;
                             walk = run(&[*action], &walk);
@@ -966,9 +1189,9 @@ fn main() -> ExitCode {
         let mut states = 0usize;
         for problem in train.iter().take(50) {
             let scores: Vec<f64> = net
-                .ranked(&problem.input, 0)
+                .ranked(&problem.input, &problem.output, 0)
                 .iter()
-                .map(|action| net.score(&problem.input, 0, action))
+                .map(|action| net.score(&problem.input, &problem.output, 0, action))
                 .collect();
             let top = scores.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
             let weight: Vec<f64> = scores.iter().map(|score| (score - top).exp()).collect();
@@ -1167,6 +1390,10 @@ fn main() -> ExitCode {
     let mut plain_j: Vec<f64> = Vec::new();
     let (mut wins, mut ties, mut losses) = (0usize, 0usize, 0usize);
     let (mut learned_failed, mut plain_failed) = (0usize, 0usize);
+    // **Whether the winning moves were in the search's first eight on this surface**, so the other surface has a number to
+    // be compared against and not only a count of wins.
+    let mut reach_in: Vec<(usize, usize)> = Vec::new();
+    let mut tops_in: Vec<Vec<usize>> = Vec::new();
     for problem in &held {
         let (learned, learned_work, _, _) = solve(&mut net.clone(), &problem.input, &problem.output, tries, seed, 0.0, depth);
         let (plain, plain_work, _, _) = solve(&mut fresh, &problem.input, &problem.output, tries, seed, 0.0, depth);
@@ -1232,6 +1459,16 @@ fn main() -> ExitCode {
             fresh.bytes(),
             net.bytes() == fresh.bytes()
         );
+        // **The reach of the moves that reach, on the surface this run is on**: the chain the floor walks, and how many of
+        // its moves the model puts in the first eight at the state they are used in.
+        if let Some(chain) = floor_chain(&problem.input, &problem.output, depth) {
+            let (inside, moves) = reach_of(&net, &chain, &problem.input, &problem.output, &mut tops_in);
+            reach_in.push((inside, moves));
+            println!(
+                "REACH|set {set_name}|surface {surface}|{}|moves {moves}|in top eight {inside}|sha {sha}|measured",
+                problem.name
+            );
+        }
     }
     let sort = |values: &mut Vec<f64>| {
         values.sort_by(|left, right| left.partial_cmp(right).unwrap_or(std::cmp::Ordering::Equal));
@@ -1282,6 +1519,132 @@ fn main() -> ExitCode {
         median(&learned_sorted),
         median(&plain_sorted)
     );
+    // **The other surface, the same weights.** The same held-out problems with their numbers in the other slots, and the
+    // moves the rule needs there are the moves it needs here under the other names. A model that learned the rule answers
+    // on both; a model that learned the surface answers only where the surface is the one it saw. The two arms carry the
+    // same shape and the same bytes, so what is compared is the weights and not the size.
+    let other = surface_name(there);
+    let (mut cross_wins, mut cross_ties, mut cross_losses) = (0usize, 0usize, 0usize);
+    let (mut cross_learned_failed, mut cross_plain_failed) = (0usize, 0usize);
+    let mut cross_learned: Vec<f64> = Vec::new();
+    let mut cross_plain: Vec<f64> = Vec::new();
+    let mut reach_cross: Vec<(usize, usize)> = Vec::new();
+    let mut tops_cross: Vec<Vec<usize>> = Vec::new();
+    for problem in &held {
+        // **The other surface, always by the same call**: each of these is its own inverse or a move, so one application
+        // takes a problem from the surface it is on to the one it is tested on.
+        let input = move_to(&problem.input, here, there);
+        let output = move_to(&problem.output, here, there);
+        let (learned, learned_work, _, _) = solve(&mut net.clone(), &input, &output, tries, seed, 0.0, depth);
+        let (plain, plain_work, _, _) = solve(&mut fresh, &input, &output, tries, seed, 0.0, depth);
+        let one = match &learned {
+            Some(chain) => {
+                let (steps, vars) = cost(chain);
+                judge(steps, vars, net.bytes() * 8, learned_work).3
+            }
+            None => {
+                cross_learned_failed += 1;
+                f64::INFINITY
+            }
+        };
+        let two = match &plain {
+            Some(chain) => {
+                let (steps, vars) = cost(chain);
+                judge(steps, vars, fresh.bytes() * 8, plain_work).3
+            }
+            None => {
+                cross_plain_failed += 1;
+                f64::INFINITY
+            }
+        };
+        let verdict = if one < two {
+            cross_wins += 1;
+            "win on the other surface"
+        } else if one > two {
+            cross_losses += 1;
+            "loss on the other surface"
+        } else {
+            cross_ties += 1;
+            "tie"
+        };
+        cross_learned.push(one);
+        cross_plain.push(two);
+        let (inside, moves) = match floor_chain(&input, &output, depth) {
+            Some(chain) => reach_of(&net, &chain, &input, &output, &mut tops_cross),
+            None => (0, 0),
+        };
+        if moves > 0 {
+            reach_cross.push((inside, moves));
+        }
+        println!(
+            "TRANSFER|set {set_name}|trained on {surface}|tested on {other}|{}|learned {}|plain {}|{verdict}|moves {moves}|in top eight {inside}|V learned {} bytes|V plain {} bytes|same V {}|sha {sha}|measured",
+            problem.name,
+            match &learned {
+                Some(chain) => format!("{} steps, {} vars, J-PROBLEM {one:.4}", cost(chain).0, cost(chain).1),
+                None => String::from("NOTFOUND"),
+            },
+            match &plain {
+                Some(chain) => format!("{} steps, {} vars, J-PROBLEM {two:.4}", cost(chain).0, cost(chain).1),
+                None => String::from("NOTFOUND"),
+            },
+            net.bytes(),
+            fresh.bytes(),
+            net.bytes() == fresh.bytes()
+        );
+    }
+    let cross_learned_sorted = sort(&mut cross_learned.clone());
+    let cross_plain_sorted = sort(&mut cross_plain.clone());
+    println!(
+        "TRANSFER-END|set {set_name}|trained on {surface}|tested on {other}|problems {}|learned solved {}|learned failed {cross_learned_failed}|plain solved {}|plain failed {cross_plain_failed}|V learned {} bytes|V plain {} bytes|same V {}|wins {cross_wins}|ties {cross_ties}|losses {cross_losses}|mean learned {:.4}|mean plain {:.4}|median learned {:.4}|median plain {:.4}|sha {sha}|measured",
+        held.len(),
+        held.len() - cross_learned_failed,
+        held.len() - cross_plain_failed,
+        net.bytes(),
+        fresh.bytes(),
+        net.bytes() == fresh.bytes(),
+        mean(&cross_learned),
+        mean(&cross_plain),
+        median(&cross_learned_sorted),
+        median(&cross_plain_sorted)
+    );
+    // **The reach on both surfaces**: the same weights, the same chains, the numbers in other slots. How many of the moves
+    // that reach are still in the model's first eight when the surface changes, and how many problems keep every move.
+    let reach_share = |values: &Vec<(usize, usize)>| -> f64 {
+        let moves: usize = values.iter().map(|(_, moves)| moves).sum();
+        let inside: usize = values.iter().map(|(inside, _)| inside).sum();
+        if moves == 0 { 0.0 } else { inside as f64 / moves as f64 }
+    };
+    println!(
+        "REACH-END|set {set_name}|on {surface}|problems {}|moves {}|in top eight {}|share {:.4}|all in {}|distinct top eights {} of {} states|sha {sha}|measured",
+        reach_in.len(),
+        reach_in.iter().map(|(_, moves)| moves).sum::<usize>(),
+        reach_in.iter().map(|(inside, _)| inside).sum::<usize>(),
+        reach_share(&reach_in),
+        reach_in.iter().filter(|(inside, moves)| inside == moves).count(),
+        distinct_tops(&tops_in).0,
+        distinct_tops(&tops_in).1
+    );
+    println!(
+        "REACH-END|set {set_name}|on {other}|problems {}|moves {}|in top eight {}|share {:.4}|all in {}|distinct top eights {} of {} states|sha {sha}|measured",
+        reach_cross.len(),
+        reach_cross.iter().map(|(_, moves)| moves).sum::<usize>(),
+        reach_cross.iter().map(|(inside, _)| inside).sum::<usize>(),
+        reach_share(&reach_cross),
+        reach_cross.iter().filter(|(inside, moves)| inside == moves).count(),
+        distinct_tops(&tops_cross).0,
+        distinct_tops(&tops_cross).1
+    );
+    // **The gap**: the wins on the surface the model was trained on against the wins on the other one, over the same
+    // problems. That difference is the number the question is about; the two arms and the two reaches say which way it
+    // moved and how far the moves themselves fell.
+    println!(
+        "GAP|set {set_name}|trained on {surface}|in-encoding wins {wins} of {}|cross-encoding wins {cross_wins} of {}|gap {:.4}|in-encoding reach {:.4}|cross-encoding reach {:.4}|sha {sha}|measured",
+        held.len(),
+        held.len(),
+        (wins as f64 - cross_wins as f64) / held.len().max(1) as f64,
+        reach_share(&reach_in),
+        reach_share(&reach_cross)
+    );
 
     // **One line for the size this run worked at**, so a ladder of runs is a ladder of lines: how far the planner is from
     // the floor, what the answers cost at the start and at the end, and which arm was cheaper on the held-out set.
@@ -1311,6 +1674,7 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use labeed::net::reaches;
 
     #[test]
     fn a_problem_that_does_not_reach_does_not_raise_a_weight() {
@@ -1328,6 +1692,81 @@ mod tests {
         assert!(raised > 0, "a chain that reached raises its moves");
         assert!(moved > 0.0, "and the weights moved");
         assert_ne!(net.w2, before, "which is what learning is here");
+    }
+
+    #[test]
+    fn the_other_surface_is_the_same_problem_with_two_numbers_exchanged() {
+        let problem = Problem { name: "t", input: [2, 3, 0, 0], output: [5, 3, 0, 0] };
+        assert_eq!(encode(&problem.input, Surface::Swap), [3, 2, 0, 0], "the first two numbers trade places");
+        assert_eq!(encode(&encode(&problem.input, Surface::Swap), Surface::Swap), problem.input, "and the same call brings it back");
+        assert_eq!(encode(&problem.input, Surface::Same), problem.input, "the first surface is the problem as it is");
+        // **The shift moves the numbers and leaves every difference where it was**, which is what makes it the surface that
+        // separates a rule read from the difference from a rule read from the numbers.
+        let shifted = encode(&problem.input, Surface::Shift);
+        for index in 0..VARS {
+            assert_eq!(shifted[index] - problem.input[index], SHIFT);
+            assert_eq!(
+                (encode(&problem.output, Surface::Shift)[index] - shifted[index]),
+                (problem.output[index] - problem.input[index]),
+                "the difference to the target is the same on both surfaces"
+            );
+        }
+        // **The rule does not change**: the chain that reaches here reaches there, under the other names. A surface that
+        // changed the rule as well would be a different problem and not the same one written twice.
+        let rename = |var: usize| match var {
+            0 => 1,
+            1 => 0,
+            other => other,
+        };
+        let chain = floor_chain(&problem.input, &problem.output, STEPS).expect("one move reaches this");
+        let moved: Vec<Action> = chain.iter().map(|one| Action::new(rename(one.var), one.up, one.times)).collect();
+        assert!(reaches(
+            &moved,
+            &encode(&problem.input, Surface::Swap),
+            &encode(&problem.output, Surface::Swap)
+        ));
+        assert!(!reaches(
+            &chain,
+            &encode(&problem.input, Surface::Swap),
+            &encode(&problem.output, Surface::Swap)
+        ), "the chain of the first surface does not reach on the second one, so the test is a test");
+    }
+
+    #[test]
+    fn the_chain_the_floor_walks_is_as_long_as_the_floor_says_and_it_reaches() {
+        let (train, _) = set(30);
+        for problem in train.iter().take(10) {
+            let price = floor(&problem.input, &problem.output, STEPS).expect("every problem has a chain");
+            let chain = floor_chain(&problem.input, &problem.output, STEPS).expect("and the chain is walked");
+            assert_eq!(chain.len(), price, "{}: the chain is the length the floor charged for", problem.name);
+            assert!(reaches(&chain, &problem.input, &problem.output), "{}: and it lands", problem.name);
+        }
+        // The distortion: a chain that is one move longer than the floor is a chain the walk did not find.
+        let problem = Problem { name: "t", input: [2, 3, 0, 0], output: [5, 3, 0, 0] };
+        assert_eq!(floor_chain(&problem.input, &problem.output, STEPS).map(|chain| chain.len()), Some(1));
+    }
+
+    #[test]
+    fn a_state_that_needs_two_moves_is_counted_as_two_answers() {
+        let train = vec![
+            Problem { name: "a", input: [2, 3, 0, 0], output: [5, 3, 0, 0] },
+            Problem { name: "b", input: [2, 3, 0, 0], output: [-1, 3, 0, 0] },
+            Problem { name: "c", input: [7, 3, 0, 0], output: [8, 3, 0, 0] },
+        ];
+        let (states, two_or_more, moves, answerable) = ambiguity(&train, STEPS, false);
+        // **And the ceiling when the target is read as well**: every problem is then its own state, so nothing is
+        // ambiguous - which is the whole reason the target went into the input.
+        let (with_states, with_two, with_moves, with_answerable) = ambiguity(&train, STEPS, true);
+        assert_eq!(with_moves, moves);
+        assert_eq!(with_states, 3, "three problems read with their target are three states");
+        assert_eq!(with_two, 0, "and none of them needs two different moves");
+        assert_eq!(with_answerable, with_moves, "so every move sits on a state with one answer");
+        assert_eq!(moves, 3, "three problems and one move each");
+        assert_eq!(states, 2, "two starting states between them");
+        assert_eq!(two_or_more, 1, "one of them needs two different moves");
+        assert_eq!(answerable, 1, "so only one problem sits on a state with a single answer");
+        // The distortion: a counter that read the moves instead of the states would call this three states.
+        assert_ne!(states, moves);
     }
 
     #[test]
