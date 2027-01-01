@@ -155,22 +155,6 @@ fn teach(net: &mut Net, chain: &[Action], input: &[i64; VARS], rate: f64) -> (us
     (raised, moved)
 }
 
-/// **How often the model would have said what the teacher said**: for every state along the teacher's chain, the model's
-/// own best action against the one that was taken. This is the number that says whether the student can represent the
-/// lesson at all, and it is measured on the same states before and after.
-fn accuracy(net: &Net, chain: &[Action], input: &[i64; VARS]) -> (usize, usize) {
-    let mut walk = *input;
-    let mut hits = 0usize;
-    for (step, action) in chain.iter().enumerate() {
-        let ranked = net.ranked(&walk, step);
-        if ranked[0] == *action {
-            hits += 1;
-        }
-        walk = run(&[*action], &walk);
-    }
-    (hits, chain.len())
-}
-
 /// **The model alone**: no planner, no distance, only what the weights say. At each step it takes its own best action and
 /// follows it, and what it reaches is what it reaches.
 fn alone(net: &Net, input: &[i64; VARS], output: &[i64; VARS], depth: usize) -> (Option<Vec<Action>>, usize) {
@@ -492,7 +476,6 @@ fn main() -> ExitCode {
     let start_bytes = net.bytes();
     let (mut max_params, mut min_params) = (start_params, start_params);
     let mut gaps: Vec<i64> = Vec::new();
-    let (mut acc_before, mut acc_after, mut acc_states) = (0usize, 0usize, 0usize);
     // **Whether the lesson is applied at all**: the updates that fired, and the model's size either side of them.
     let (mut updates, mut norm_start, mut norm_end) = (0usize, 0.0f64, 0.0f64);
     let mut prices: Vec<f64> = Vec::new();
@@ -527,9 +510,35 @@ fn main() -> ExitCode {
                 if let Some(cheapest) = floor(&problem.input, &problem.output, depth) {
                     gaps.push((plan_steps as i64 - cheapest as i64).max(0));
                 }
-                let (hits_before, states) = accuracy(&net, chain, &problem.input);
+                // **The signal is the outcome of the model's own run**, not what the search chose: the model tries the
+                // problem alone, the fresh model tries it too, and the lesson is whether the model's run was the cheaper
+                // one on `J`. A run that won has its moves raised; a run that lost has them lowered.
+                let (mine, mine_work) = alone(&net, &problem.input, &problem.output, depth);
+                let (theirs, theirs_work) = alone(&fresh, &problem.input, &problem.output, depth);
+                let mine_j = judge(
+                    mine.as_ref().map(|chain| cost(chain).0).unwrap_or(depth + 1),
+                    mine.as_ref().map(|chain| cost(chain).1).unwrap_or(VARS),
+                    net.bytes() * 8,
+                    mine_work,
+                )
+                .3;
+                let theirs_j = judge(
+                    theirs.as_ref().map(|chain| cost(chain).0).unwrap_or(depth + 1),
+                    theirs.as_ref().map(|chain| cost(chain).1).unwrap_or(VARS),
+                    fresh.bytes() * 8,
+                    theirs_work,
+                )
+                .3;
+                let won = mine_j < theirs_j;
                 let before_norm = net.norm();
-                let (raised, moved) = teach(&mut net, chain, &problem.input, rate);
+                let (raised, moved) = match &mine {
+                    Some(chain) => teach(&mut net, chain, &problem.input, if won { rate } else { -rate }),
+                    None => (0usize, 0.0),
+                };
+                println!(
+                    "OUTCOME|set {set_name}|{}|model J {mine_j:.4}|fresh J {theirs_j:.4}|won {won}|credited {raised} moves|sha {sha}|measured",
+                    problem.name
+                );
                 let after_norm = net.norm();
                 updates += raised;
                 if norm_start == 0.0 {
@@ -540,14 +549,6 @@ fn main() -> ExitCode {
                     "UPDATE|set {set_name}|{}|updates applied {raised}|norm before {before_norm:.6}|norm after {after_norm:.6}|delta {:.6}|weights moved {moved:.6}|sha {sha}|measured",
                     problem.name,
                     after_norm - before_norm
-                );
-                let (hits_after, _) = accuracy(&net, chain, &problem.input);
-                acc_before += hits_before;
-                acc_after += hits_after;
-                acc_states += states;
-                println!(
-                    "ACCURACY|set {set_name}|{}|states {states}|before {hits_before}|after {hits_after}|sha {sha}|measured",
-                    problem.name
                 );
                 let (after, after_work) = alone(&net, &problem.input, &problem.output, depth);
                 let (at_limit, low, high) = net.spread();
@@ -601,18 +602,7 @@ fn main() -> ExitCode {
     }
     println!("CURVE-END|set {set_name}|first {first_steps} steps|last {last_steps} steps|lower {}|sha {sha}|measured", last_steps < first_steps);
     // **Does the model get smaller as the set goes on.** If it does not, there is no pruning and that is printed.
-    // **Can the student say what the teacher said**: the share of the teacher's moves the model would have chosen, on the
-    // teacher's own states, before the lesson and after it.
-    if acc_states > 0 {
-        println!(
-            "ACCURACY-END|set {set_name}|{} states|before {acc_before} ({:.4})|after {acc_after} ({:.4})|higher {}|sha {sha}|measured",
-            acc_states,
-            acc_before as f64 / acc_states as f64,
-            acc_after as f64 / acc_states as f64,
-            acc_after as f64 / acc_states as f64 > acc_before as f64 / acc_states as f64
-        );
-    }
-    // **The answer to "does it learn online"**: how many updates fired, and whether the model they fired on changed size.
+    // **Whether the lesson fires at all**: the updates that were applied and the model's size either side of them.
     println!(
         "UPDATE-END|set {set_name}|{solved} problems taught|updates applied {updates}|norm start {norm_start:.6}|norm end {norm_end:.6}|changed {}|sha {sha}|measured",
         updates > 0 && (norm_end - norm_start).abs() > 1e-9
