@@ -678,6 +678,19 @@ fn contested(pushes: &[(Vec<i64>, [usize; 2], [usize; 2])]) -> Vec<(Vec<i64>, us
         .collect()
 }
 
+/// **The gap a lesson is given in one state**: the score of the move that was taken less the best score among the moves
+/// that were not. Read before a lesson and after it, it says whether that lesson helped the state or hurt it.
+fn gap_here(net: &Net, state: &[i64; VARS], output: &[i64; VARS], step: usize, action: &Action) -> f64 {
+    let taken = net.score(state, output, step, action);
+    let mut best = f64::NEG_INFINITY;
+    for one in net.ranked(state, output, step) {
+        if one != *action {
+            best = best.max(net.score(state, output, step, &one));
+        }
+    }
+    taken - best
+}
+
 /// **One state, named by what the model reads there**: the state itself, the difference to the target it is worked
 /// toward, and the step. Two problems that arrive at the same reading are one state to the model, and a map keyed by
 /// anything else counts them twice.
@@ -1175,6 +1188,11 @@ fn main() -> ExitCode {
     let cap: f64 = std::env::var("CAP").ok().and_then(|value| value.parse().ok()).unwrap_or(f64::INFINITY);
     let mut spent = [0.0f64; OUT];
     let (mut binds, mut lessons, mut withheld, mut offered) = (0usize, 0usize, 0.0f64, 0.0f64);
+    // **The shape of a lesson that helps and the shape of one that hurts**, kept apart: the gap it was given, the gap it
+    // left, how much it moved, how much of that landed on one row, how many rows it moved at all, and which row took the
+    // most. Two populations that look different here are two the rule is treating as one.
+    let mut shape = [(0usize, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, [0usize; OUT]); 2];
+
     let gap_start = margins_map(&net, &train, depth);
     let contested_states = contested(&pushes_of(&net, &train, depth));
     let mut taught_states: Vec<(Vec<i64>, usize)> = Vec::new();
@@ -1356,9 +1374,11 @@ fn main() -> ExitCode {
                                 }
                                 offered += asked.iter().sum::<f64>();
                             }
+                            let gap_before = gap_here(&net, &walk, &problem.output, step, action);
                             let before_row = net.w2.clone();
                             sum += net.learn(&walk, &problem.output, step, action, rate * share * scale);
                             lessons += 1;
+                            let gap_after = gap_here(&net, &walk, &problem.output, step, action);
                             for (at, row) in net.w2.iter().enumerate() {
                                 let mut moved = 0.0;
                                 for (value, was) in row.iter().zip(before_row[at].iter()) {
@@ -1370,6 +1390,36 @@ fn main() -> ExitCode {
                                 }
                                 spent[at] += moved;
                                 withheld += asked[at] - moved;
+                            }
+                            // **Which shape this lesson had**, kept on the side it landed on.
+                            {
+                                let which = usize::from(gap_after < gap_before);
+                                let mut whole = 0.0f64;
+                                let mut largest = 0.0f64;
+                                let mut biggest = 0usize;
+                                let mut moved_rows = 0usize;
+                                for (at, row) in net.w2.iter().enumerate() {
+                                    let mut moved = 0.0;
+                                    for (value, was) in row.iter().zip(before_row[at].iter()) {
+                                        moved += (value - was).abs();
+                                    }
+                                    whole += moved;
+                                    if moved > 1.0 / 8.0 {
+                                        moved_rows += 1;
+                                    }
+                                    if moved > largest {
+                                        largest = moved;
+                                        biggest = at;
+                                    }
+                                }
+                                let held = &mut shape[which];
+                                held.0 += 1;
+                                held.1 += gap_before;
+                                held.2 += gap_after;
+                                held.3 += whole;
+                                held.4 += if whole > 0.0 { largest / whole } else { 0.0 };
+                                held.5 += moved_rows as f64;
+                                held.6[biggest] += 1;
                             }
                             let key = key_of(&walk, &problem.output, step);
                             match taught_states.iter_mut().find(|(other, _)| *other == key) {
@@ -1735,6 +1785,23 @@ fn main() -> ExitCode {
             "GAP-PUSH|set {set_name}|rows {OUT}|moved/share/lessons {per_row}|heaviest row {heaviest} share {:.4}|rows above an even share {above_even}|sha {sha}|measured",
             if whole > 0.0 { row_total[heaviest] / whole } else { 0.0 }
         );
+        {
+            let line = |at: usize| {
+                let (n, before, after, whole, share, rows, biggest) = shape[at];
+                let most = (0..OUT).max_by_key(|row| biggest[*row]).unwrap_or(0);
+                format!(
+                    "{} {n} lessons gap {:.4} -> {:.4} moved {:.2} largest share {:.2} rows moved {:.2} biggest row {most} on {} of {n}",
+                    if at == 0 { "helped" } else { "hurt" },
+                    if n > 0 { before / n as f64 } else { 0.0 },
+                    if n > 0 { after / n as f64 } else { 0.0 },
+                    if n > 0 { whole / n as f64 } else { 0.0 },
+                    if n > 0 { share / n as f64 } else { 0.0 },
+                    if n > 0 { rows / n as f64 } else { 0.0 },
+                    biggest[most]
+                )
+            };
+            println!("GAP-SHAPE|set {set_name}|{}|{}|sha {sha}|measured", line(0), line(1));
+        }
         if cap.is_finite() {
             let at_cap = (0..OUT).filter(|row| spent[*row] >= cap - 1e-9).count();
             println!(
