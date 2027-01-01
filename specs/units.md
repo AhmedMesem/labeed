@@ -54,22 +54,30 @@ store is a file, a file is counted in bytes, and a byte is 8 bits.
 `H·N + (k/2)·log2(N)` is the other estimate of the same model term, and the run prints it beside `J` as
 `J bic`. It is a different number: on the reference, `J bic` is 3,353,815.9 bits and `J` is 3,719,375.0.
 
-The third one has its own name now: **`L_xz`** is the checkpoint compressed with `xz -9`, times eight. On
-the reference, `ckpt/C20.bin` (54,904 bytes) compresses to 52,208 bytes, so `L_xz = 417,664` bits. The
-binary never prints it; it is a hand-run measurement of the file on disk, and it is smaller than either
-printed number because `xz` finds structure the run's own accounting does not.
+**`L_xz` is a third quantity with its own name, and it is not on the `J` formula.** It is the checkpoint file on disk
+compressed with `xz -9`, times eight: `ckpt/C20.bin` is 54,904 bytes, it compresses to 52,208 bytes, so `L_xz = 417,664`
+bits. **No binary in this tree prints it**, `xz` is not in the tree, and no check guards it: it is a hand-run measurement
+of a file, and it is quoted only where the file itself is the subject. It is never a column beside `J`, because the two
+are on different quantities - `J` prices the store the run counts, and `L_xz` prices a file on disk.
 
-A number is quoted with the definition it is on. An arm comparison publishes `J` on the formula above and
-`L_xz` beside it, never one in place of the other.
+**The reference is one model: the run line above.** Its numbers are `k = 6,780`, `V = 54,240` bytes, `H = 2.7938`,
+`J = 3,719,375.0` bits, and every one of them is printed by the run that line names. The table below is **not** the
+reference: its rows are three arms, each its own model, and the store column is derived from each row's own `J` and `H` at
+`N = 1,175,999` (`V = (J - H·N)/8`), because no run line for those arms is quoted here.
 
-| arm | `k` | `H` | `J` | `L_xz` |
+| arm | `k` | `H` | `J` | `V`, derived |
 | --- | --- | --- | --- | --- |
-| the tables (reference) | 6,860 | 2.7031 | 3,248,010.4 | 417,664 |
-| the bits on the triangle | 6,060 | 3.5769 | 4,267,532.2 | 368,992 |
-| the point encoding | 6,060 | 3.6038 | 4,299,166.5 | 368,704 |
+| the tables arm | 6,860 | 2.7031 | 3,248,010.4 | 8,645.9 |
+| the bits on the triangle arm | 6,060 | 3.5769 | 4,267,532.2 | 7,637.7 |
+| the point encoding arm | 6,060 | 3.6038 | 4,299,166.5 | 7,637.7 |
 
-Evaluated on `H` as printed, four decimals. The run uses the unrounded mean, which is why the reference's
-printed `J` is 3,248,040.8 and the table says 3,248,010.4: 30.4 bits of rounding, not a second definition.
+Evaluated on `H` as printed, four decimals. The run uses the unrounded mean, which is why the tables arm's printed `J` is
+3,248,040.8 and the row says 3,248,010.4: 30.4 bits of rounding, not a second definition.
+
+**The arms' store is not the file's size, and the two are never quoted for each other.** The tables arm's derived store is
+8,645.9 bytes; the checkpoint on disk is 54,904 bytes and its compressed form is 52,208. Nothing in this tree explains the
+difference - the run's `V` is the store it counts and the file is what the file weighs - so a reader gets both, each with
+the name of the thing it measures, and no arithmetic that mixes them.
 
 ## The law this `J` is read by
 
@@ -88,14 +96,15 @@ every arm is compared against.
 `U+XXXX` a line in order of first appearance, and it is read as declared rather than rebuilt from the
 corpus: a different alphabet on the same weights gives a different number.
 
-**One declaration for every slice of the corpus.** `ledger alphabet TEXT OUT.txt` writes the declaration
-from a text, and it is written from the **largest** text and passed to every slice: a slice carries fewer
-symbols than the whole, so an alphabet generated per slice would make the small end of a curve a model
-with a different input. A symbol a slice does not carry is a row with a zero count, which is the right
-number and not a missing one. The corpus of 31 December 2026 declares **95 symbols** - 161 distinct
-characters in the books, 150 after the typographic fold, 95 after the letters with a diacritic, the
-pilcrow and the pound sign are folded to ASCII - and at 95 symbols a span packs at `ceil(log2 95) = 7`
-bits a symbol, nine symbols to a `u64`.
+**One declaration for every slice of the corpus.** The alphabet is written from the **largest** text and passed to every
+slice: a slice carries fewer symbols than the whole, so an alphabet generated per slice would make the small end of a curve
+a model with a different input. A symbol a slice does not carry is a row with a zero count, which is the right number and
+not a missing one.
+
+**The counts are not quoted here.** `ledger alphabet` wrote the declaration and it left the tree in #458, so nothing now
+prints how many distinct characters a text has or how many survive the typographic fold; the alphabet file is the
+declaration and its size is whatever the file holds. A count that no binary prints is a number without a ground, and it is
+not written down.
 
 ## What is not here
 
