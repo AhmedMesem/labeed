@@ -293,3 +293,36 @@ one-window path. Both were the best of their three seeds, and the middle square 
 (`0.6046`) is not what the code computes now (`0.5905`) after the shape and filter changes, so that comparison cannot be
 reproduced on this tree at all. The verdict stands and the gap was understated: `0.1333` rather than `0.0487`, which
 is 2.7 times.
+
+## What the scorer is
+
+The top move is confined to `11` of `24`; `hit@1` is `0.50` on tree states against `0.99` on the teacher path. The order
+itself does change with the state: `288` distinct full orderings over `300` distinct states.
+
+Measured on `c8a575c`, `SET=300`, `EPOCHS=1`, `STORE=0`:
+
+| counter | teacher path | tree states |
+|---|---|---|
+| `D(S)` — distinct full orderings over the distinct states | `288` of `300` | — |
+| top move — distinct first choices | `11` of `24` | — |
+| `hit@1` | `0.9889` | `0.495` / `0.522` (seeds 1–3) |
+| `states_left` — mean rank of the cheapest move | `1.046` (`se` `0.021`) | `5.257` (`se` `0.292`, `n = 41` seeds) |
+
+**A count of distinct top moves is not `D`.** The first version of this counter counted the first choice and was read
+against the number of states, which produced a false conclusion — "the order is not a function of the state" — from a
+number that could never exceed the number of moves. The ceiling of a top-one count is `24`; on random points it reaches
+`8`–`10` in two dimensions and `22`–`24` in eight or more, so it says nothing about the state. `D` counts full orderings,
+and a top-one count is never called `D` again.
+
+The shape numbers do not move with the seed: `LESSON` top one `0.9889` (two seeds at `0.8778` and `0.9133`), `PRIOR`
+effective `8.32`, largest mean `0.4591`, learned norm `2.046338` — the same on all `18` seeds. So the spread in
+`states_left` on the tree (`1.6` to `8.7`) is the tail of the order meeting a problem set, not a variable.
+
+Every report about the prior prints `D(S)` beside `hit@1`, each with its reading: `se`, `2.8 se`, and the number of
+seeds. `D` above `0.5 * |S|` on the distinct states is the condition the order has to meet, and the current model meets
+it. What controls publication after that is `hit@1` on tree states: it must beat the uniform arm on the same states by
+more than the spread across seeds, or it is zero and is written as zero.
+
+The set is part of the number. The generated set had two live variables and `66` distinct pairs; with four live
+variables it has `300`. A number measured on `66` pairs cannot be compared with one measured on `300`, and a report
+carries the set it was measured on.
