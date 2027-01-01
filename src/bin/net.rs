@@ -1379,7 +1379,7 @@ fn main() -> ExitCode {
         ordered.sort_unstable();
         let spent: usize = ordered.iter().sum();
         println!(
-            "COVERAGE|set {set_name}|problems {}|finished {}|model alone before {model_solved}|model alone after {model_after}|nodes used {spent}|mean {:.1}|median {}|max {}|cap {nodes}|sha {sha}|measured",
+            "COVERAGE|set {set_name}|problems {}|finished {}|model alone before {model_solved}|model alone after {model_after}|nodes used {spent}|mean {:.1}|median {}|max {}|budget {nodes}|sha {sha}|measured",
             train.len(),
             prices.len(),
             spent as f64 / ordered.len().max(1) as f64,
