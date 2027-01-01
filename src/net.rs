@@ -1650,23 +1650,18 @@ pub fn pfilter(axes: usize) -> usize {
 /// stored to carry it, and it is a number the filter can multiply by a weight rather than a table it would have to hold.
 #[derive(Clone, Copy, Debug)]
 pub struct Place {
-    pub rows: usize,
-    pub cols: usize,
+    pub shape: [usize; 3],
+    pub axes: usize,
     /// The pixel being answered, which is the one place the head can read even after the pooling has taken the largest
     /// reading and thrown away where it came from.
-    pub here_row: usize,
-    pub here_col: usize,
+    pub here: [usize; 3],
 }
 
 impl Place {
-    /// Where a row sits, from `-1` at the top to `1` at the bottom.
-    pub fn row(&self, row: usize) -> f64 {
-        if self.rows <= 1 { 0.0 } else { row as f64 / (self.rows - 1) as f64 * 2.0 - 1.0 }
-    }
-
-    /// Where a column sits, from `-1` at the left to `1` at the right.
-    pub fn col(&self, col: usize) -> f64 {
-        if self.cols <= 1 { 0.0 } else { col as f64 / (self.cols - 1) as f64 * 2.0 - 1.0 }
+    /// Where a point sits on one axis, from `-1` at the near end to `1` at the far one.
+    pub fn pos(&self, axis: usize, at: usize) -> f64 {
+        let extent = self.shape[axis];
+        if extent <= 1 { 0.0 } else { at as f64 / (extent - 1) as f64 * 2.0 - 1.0 }
     }
 }
 
@@ -1749,8 +1744,8 @@ impl Painter {
                 for channel in 0..PIXEL {
                     out.push(window.at(point + channel));
                 }
-                out.push(at.row(row));
-                out.push(at.col(col));
+                out.push(at.pos(0, row));
+                out.push(at.pos(1, col));
             }
         }
         out
@@ -1792,7 +1787,9 @@ impl Painter {
             }
         }
         for (bit, value) in out.iter_mut().enumerate() {
-            *value += self.wpos[bit][0] * at.row(at.here_row) + self.wpos[bit][1] * at.col(at.here_col);
+            for axis in 0..self.axes {
+                *value += self.wpos[bit][axis] * at.pos(axis, at.here[axis]);
+            }
         }
         out
     }
@@ -1838,12 +1835,11 @@ impl Painter {
             *value -= step;
             moved += step.abs();
         }
-        let (row_at, col_at) = (at.row(at.here_row), at.col(at.here_col));
+
         for (bit, row) in self.wpos.iter_mut().enumerate() {
-            for (which, value) in row.iter_mut().enumerate() {
-                let input = if which == 0 { row_at } else { col_at };
-                let step = rate * d[bit] * input;
-                *value -= step;
+            for axis in 0..self.axes {
+                let step = rate * d[bit] * at.pos(axis, at.here[axis]);
+                row[axis] -= step;
                 moved += step.abs();
             }
         }
@@ -1925,7 +1921,7 @@ impl Painter {
     }
 
     /// **What the head says at one place**, with the place's own coordinates beside the channels.
-    pub fn scores_at(&self, h: &[f64], row: usize, col: usize, at: &Place) -> [f64; PIXEL] {
+    pub fn scores_at(&self, h: &[f64], at: &Place) -> [f64; PIXEL] {
         let mut out = self.b2;
         for (unit, row_of) in self.w2.iter().enumerate() {
             for (bit, value) in out.iter_mut().enumerate() {
@@ -1933,7 +1929,11 @@ impl Painter {
             }
         }
         for (bit, value) in out.iter_mut().enumerate() {
-            *value += self.wpos[bit][0] * at.row(row) + self.wpos[bit][1] * at.col(col);
+            let mut place = 0.0;
+            for axis in 0..self.axes {
+                place += self.wpos[bit][axis] * at.pos(axis, at.here[axis]);
+            }
+            *value += place;
         }
         out
     }
@@ -1951,7 +1951,7 @@ impl Painter {
             let (row, col) = (coord[0] + window.side() / 2 + 1, coord[1] + window.side() / 2 + 1);
             let _ = (row, col);
             let h = &map[place];
-            let scores = self.scores_at(h, at.here_row, at.here_col, at);
+            let scores = self.scores_at(h, at);
             let p = Painter::chances(&scores);
             let mut d = [0.0; PIXEL];
             for (bit, value) in d.iter_mut().enumerate() {

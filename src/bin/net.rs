@@ -3954,7 +3954,7 @@ fn tree(sha: &str) -> ExitCode {
                     }
                 }
                 pairs.push((window_of(row, col), targets));
-                places.push(Place { rows: image.height, cols: image.width, here_row: row, here_col: col });
+                places.push(Place { shape: [image.height, image.width, 1], axes: 2, here: [row, col, 0] });
             }
         }
     };
@@ -4041,7 +4041,7 @@ fn tree(sha: &str) -> ExitCode {
         for (at, (window, targets)) in set.iter().enumerate() {
             let here = &where_[at];
             let map = net.maps(window, here);
-            let scores = net.scores_at(&map[map.len() - 1], here.here_row, here.here_col, here);
+            let scores = net.scores_at(&map[map.len() - 1], here);
             let p = Painter::chances(&scores);
             let target = &targets[targets.len() - 1];
             for (bit, want) in target.iter().enumerate() {
@@ -4067,7 +4067,7 @@ fn tree(sha: &str) -> ExitCode {
         for (at, (window, targets)) in set.iter().enumerate() {
             let here = &where_[at];
             let map = net.maps(window, here);
-            let scores = net.scores_at(&map[map.len() - 1], here.here_row, here.here_col, here);
+            let scores = net.scores_at(&map[map.len() - 1], here);
             let p = Painter::chances(&scores);
             let target = &targets[targets.len() - 1];
             for (bit, want) in target.iter().enumerate() {
@@ -4150,9 +4150,9 @@ fn tree(sha: &str) -> ExitCode {
                     }
                 }
             }
-            let here = Place { rows: image.height, cols: image.width, here_row: row, here_col: col };
+            let here = Place { shape: [image.height, image.width, 1], axes: 2, here: [row, col, 0] };
             let map = carried.maps(&window, &here);
-            let scores = carried.scores_at(&map[map.len() - 1], row, col, &here);
+            let scores = carried.scores_at(&map[map.len() - 1], &here);
             for channel in 0..CHANNELS {
                 let mut value = 0u8;
                 for (level, at) in LEVELS_AT.iter().enumerate() {
