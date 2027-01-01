@@ -16,10 +16,10 @@ name: verify
 # build is seconds, and a cache that goes stale is a way for a green run to be
 # about something other than the commit it names.
 #
-# Nothing here reads a corpus. `hier` does - it needs a text on disk, which is not
-# in this repository and is not on a runner - and nothing in this workflow runs
-# it. The suite does not: no test reads a file, an environment variable or a
-# socket, so `cargo test` is the whole suite and not a subset chosen to fit.
+# Nothing here reads a corpus. `flip` does - it reads `CORPUS`, and a text is not in
+# this repository and not on a runner - so no step runs it. The suite does not: no
+# test reads a file, an environment variable or a socket, so `cargo test` is the
+# whole suite and not a subset chosen to fit.
 
 # **The protection on `main`, and the one setting that is not optional.** The branch is protected: a pull request is
 # required, `build, suite, clippy` and `the identity the commits carry` must pass, the branch must be up to date, and
@@ -197,6 +197,16 @@ jobs:
       - name: clippy, every warning an error
         run: cargo clippy --all-targets --locked -- -D warnings
 
+  # **The identity a commit carries, as its own job so its name is a name.** It ran as steps inside the build job until
+  # 1 January: GitHub reports a check under its JOB's name, so a required check called "the identity the commits carry"
+  # was a check no job ever sent, and every pull request waited for it forever. A required status check has to have a job
+  # that reports it under exactly that name.
+  identity:
+    name: the identity the commits carry
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
@@ -268,3 +278,4 @@ jobs:
             exit 1
           fi
           [ "$bad" -eq 0 ]
+

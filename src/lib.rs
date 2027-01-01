@@ -107,38 +107,48 @@ pub fn rule_bytes() -> usize {
     (BITS * BITS).div_ceil(8)
 }
 
-/// **The chance the code gives the bit a model names.** One number for both models, because the comparison is between
-/// two models and not between two coders: a bit a model gets right costs `-log2(q)` and a bit it gets wrong costs
-/// `-log2(1-q)`. A model that is right more often pays less, and neither model gets a code of its own.
-pub const Q: f64 = 0.75;
-
-/// The bits one predicted byte costs under that code.
-pub fn code(guessed: u8, actual: u8) -> f64 {
+/// **The code, with the model's own accuracy as its `q`.** A model that names a bit and is right `p` of the time is
+/// charged `-log2 p` for the bits it gets right and `-log2(1-p)` for the ones it gets wrong: the self-information of its
+/// own prediction, which is what a coder built on a model charges. `p` is read off the same text the price is taken over
+/// and is **the model's own**, because one shared `q` favours whichever model it happens to sit nearer to.
+pub fn code(q: f64, guessed: u8, actual: u8) -> f64 {
     let wrong = (guessed ^ actual).count_ones() as usize;
     let right = BITS - wrong;
-    (right as f64) * -(Q.log2()) + (wrong as f64) * -((1.0 - Q).log2())
+    (right as f64) * -(q.log2()) + (wrong as f64) * -((1.0 - q).log2())
 }
 
-/// **`H` for the wiring**, the bits a position, and the positions it was measured on. The same `code` the bigram is
-/// measured with, called on the same text: two models, one ruler.
-pub fn price_rule(state: State, text: &[u8]) -> (f64, usize) {
+/// **The accuracy a model's predictions have on this text**, as a chance a bit, smoothed so that a perfect model is not a
+/// division by zero: `(right + 0.5) / (bits + 1)`.
+pub fn accuracy(right: usize, bits: usize) -> f64 {
+    (right as f64 + 0.5) / (bits as f64 + 1.0)
+}
+
+/// **`H` for the wiring**, the bits a position, and the positions it was measured on. The accuracy is the model's own
+/// and the code is the same function the bigram is measured with: two models, one ruler, and each ruler set to the model
+/// it measures.
+pub fn price_rule(state: State, text: &[u8]) -> (f64, usize, f64) {
     if text.len() < 2 {
-        return (0.0, 0);
+        return (0.0, 0, 0.0);
     }
-    let mut bits = 0.0;
+    let mut right = 0usize;
     for at in 1..text.len() {
-        bits += code(predict(state, text[at - 1]), text[at]);
+        right += BITS - (predict(state, text[at - 1]) ^ text[at]).count_ones() as usize;
     }
     let positions = text.len() - 1;
-    (bits / positions as f64, positions)
+    let q = accuracy(right, positions * BITS);
+    let mut bits = 0.0;
+    for at in 1..text.len() {
+        bits += code(q, predict(state, text[at - 1]), text[at]);
+    }
+    (bits / positions as f64, positions, q)
 }
 
 /// **The counted bigram, on the same ruler.** Its prediction for a byte is the byte that followed the same byte most often
 /// in this text, and its store is the table it needs: `256 * 256` entries of a byte each. This is the model the wiring has
 /// to beat, and it is measured by the same `code` so the comparison is a comparison of models.
-pub fn bigram(text: &[u8]) -> (f64, usize, usize) {
+pub fn bigram(text: &[u8]) -> (f64, usize, usize, f64) {
     if text.len() < 2 {
-        return (0.0, 0, 256 * 256);
+        return (0.0, 0, 256 * 256, 0.0);
     }
     let mut counts = vec![vec![0u32; 256]; 256];
     for at in 1..text.len() {
@@ -154,12 +164,17 @@ pub fn bigram(text: &[u8]) -> (f64, usize, usize) {
         }
         guess[context] = best as u8;
     }
-    let mut bits = 0.0;
+    let mut right = 0usize;
     for at in 1..text.len() {
-        bits += code(guess[text[at - 1] as usize], text[at]);
+        right += BITS - (guess[text[at - 1] as usize] ^ text[at]).count_ones() as usize;
     }
     let positions = text.len() - 1;
-    (bits / positions as f64, positions, 256 * 256)
+    let q = accuracy(right, positions * BITS);
+    let mut bits = 0.0;
+    for at in 1..text.len() {
+        bits += code(q, guess[text[at - 1] as usize], text[at]);
+    }
+    (bits / positions as f64, positions, 256 * 256, q)
 }
 
 /// **`J`, the one number.** `H·N + 8·V`: what the model costs to predict the text, plus what it costs to carry.

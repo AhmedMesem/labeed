@@ -53,9 +53,9 @@ fn a_rule_is_computed_from_the_state_and_not_taken_from_the_text() {
     // The ring is `bit o xor bit o+1` for every output, and the alternating byte `0b1010_1010` differs at every adjacent
     // pair, so every output is one: the rule is computed from the state and the context and from nothing else.
     assert_eq!(predict(state, 0b1010_1010), 0b1111_1111, "xor of a bit with its neighbour on an alternating byte");
-    let (h, n) = price_rule(state, &text);
+    let (h, n, q) = price_rule(state, &text);
     assert_eq!(n, 511, "every position after the first is priced");
-    let want = labeed::code(predict(state, 0b1010_1010), 0b1010_1010);
+    let want = labeed::code(q, predict(state, 0b1010_1010), 0b1010_1010);
     assert!((h - want).abs() < 1e-12, "the price is the code on the rule's own prediction: {h} against {want}");
 }
 
