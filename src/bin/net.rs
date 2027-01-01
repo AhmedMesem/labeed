@@ -1497,14 +1497,13 @@ Some(Scorer::new(seed))
                                 }
                             };
                             let bar = price_of(action);
-                            let cheap = |one: &Action| -> bool { price_of(one) == bar };
-                            if ranked.first().map(|one| cheap(one)).unwrap_or(false) {
+                            if ranked.first().map(|one| price_of(one) == bar).unwrap_or(false) {
                                 in_one += 1;
                             }
-                            if ranked.iter().take(3).any(|one| cheap(one)) {
+                            if ranked.iter().take(3).any(|one| price_of(one) == bar) {
                                 in_three += 1;
                             }
-                            if ranked.iter().take(8).any(|one| cheap(one)) {
+                            if ranked.iter().take(8).any(|one| price_of(one) == bar) {
                                 in_eight += 1;
                             }
                             path_moves += 1;

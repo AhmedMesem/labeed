@@ -9,8 +9,8 @@
 //! different moves are told apart by construction and the question is only whether the lesson can use what it is given.
 
 use crate::net::{
-    Action, BITS, DIRS, GRAIN, GATE_AT, HIDDEN, NORM_CEILING, OUT_STRIDE, REPEATS, S_B1_AT, S_B2_AT, S_W1_AT, S_W2_AT,
-    VARS, V_B1_AT, V_B2_AT, V_W1_AT, V_W2_AT, draw,
+    Action, BITS, DIRS, GRAIN, GATE_AT, HIDDEN, REPEATS, S_W1_AT, S_W2_AT, VARS, V_B1_AT, V_B2_AT, V_W1_AT, V_W2_AT,
+    draw,
 };
 
 /// What the model reads of the state: the four numbers, the four differences to the target, and the step.
@@ -21,8 +21,6 @@ pub const MOVE_IN: usize = DIRS + REPEATS;
 
 /// Everything the model reads: the state and the move, side by side.
 pub const IN: usize = STATE_IN + MOVE_IN;
-
-/// **The gap the energy lesson insists on**, printed by the run and not tuned to make a result look better.
 
 /// Every move the model may be asked about, in one order.
 pub fn moves() -> Vec<Action> {
@@ -35,16 +33,6 @@ pub fn moves() -> Vec<Action> {
         }
     }
     all
-}
-
-/// A small deterministic stream, so a seed is a model and the same seed is the same model.
-fn stream(seed: u64) -> impl FnMut() -> f64 {
-    let mut state = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407) | 1;
-    move || {
-        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-        let bits = (state >> 33) as f64 / (1u64 << 31) as f64;
-        bits * 2.0 - 1.0
-    }
 }
 
 /// **The model: one hidden layer and one number out.**
