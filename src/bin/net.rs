@@ -3996,9 +3996,9 @@ fn tree(sha: &str) -> ExitCode {
         let p = rate.clamp(1e-6, 1.0 - 1e-6);
         if want == 1 { -p.log2() } else { -(1.0 - p).log2() }
     };
-    let price_with = |rates: &[f64; PIXEL]| -> (f64, f64) {
-        let (mut price, mut hit, mut total) = (0.0, 0usize, 0usize);
-        for row in split..image.height {
+    let price_with = |rates: &[f64; PIXEL], rows: std::ops::Range<usize>| -> (f64, f64) {
+        let (mut price, mut hit, mut total, mut pixels) = (0.0, 0usize, 0usize, 0usize);
+        for row in rows {
             for col in side..image.width {
                 for (bit, want) in bits_of(row, col).iter().enumerate() {
                     price += cost(rates[bit], *want);
@@ -4007,14 +4007,15 @@ fn tree(sha: &str) -> ExitCode {
                     }
                     total += 1;
                 }
+                pixels += 1;
             }
         }
-        (price / held_pixels.max(1) as f64, hit as f64 / total.max(1) as f64)
+        (price / pixels.max(1) as f64, hit as f64 / total.max(1) as f64)
     };
-    let (blind, blind_right) = price_with(&taught_rates);
+    let (blind, blind_right) = price_with(&taught_rates, split..image.height);
     // **The oracle**: the same arm read on the held-out rates, which no model can know. Its distance from the blind arm is
     // the part of the gap that is the picture moving rather than the model failing.
-    let (oracle, oracle_right) = price_with(&held_rates);
+    let (oracle, oracle_right) = price_with(&held_rates, split..image.height);
     let shift = blind - oracle;
     let mut apart = 0.0;
     for bit in 0..PIXEL {
@@ -4081,23 +4082,33 @@ fn tree(sha: &str) -> ExitCode {
         }
         (price / set.len().max(1) as f64, hit as f64 / total.max(1) as f64)
     };
+    // **The held-out rows split in two, in order and with nothing shared**: the weight is tuned on the first half and read
+    // once on the second. A weight chosen on the rows it is then measured on is an optimistic number, which is what the
+    // full sweep above the split is: the sweep is kept as the picture of the curve, and the number that decides is the one
+    // the test half gives for the weight the tuning half chose.
+    let half = held.len() / 2;
+    let (tune, tune_places) = (&held[..half], &held_places[..half]);
+    let (test, test_places) = (&held[half..], &held_places[half..]);
+    let test_start = split + (image.height - split) / 2;
     let weights = [0.0, 0.2, 0.4, 0.6, 0.8, 1.0];
     let mut best = (f64::INFINITY, 0.0f64, 0.0f64);
     for weight in weights {
-        let (price, right) = mixed(&carried, &held, &held_places, weight);
+        let (price, right) = mixed(&carried, tune, tune_places, weight);
         println!(
-            "TREE-MIX|set oak|weight {weight:.1}|held-out price {price:.4} bits a pixel|bits right {right:.4}|the blind arm is 0 and the model is 1|sha {sha}|measured"
+            "TREE-TUNE|set oak|weight {weight:.1}|tuning rows {split}..{test_start}|price {price:.4} bits a pixel|bits right {right:.4}|the blind arm is 0 and the model is 1|sha {sha}|measured"
         );
         if price < best.0 {
             best = (price, weight, right);
         }
     }
+    let (blind_test, blind_test_right) = price_with(&taught_rates, test_start..image.height);
+    let (test_price, test_right) = mixed(&carried, test, test_places, best.1);
     println!(
-        "TREE-MIX-BEST|set oak|weight {:.1}|held-out price {:.4} bits a pixel|bits right {:.4}|better than the blind arm {:.4}|the weight costs nothing to carry: it is one number outside the model|sha {sha}|measured",
+        "TREE-TEST|set oak|the weight the tuning half chose {:.1}|its price on the tuning half {:.4} bits a pixel|test rows {test_start}..{}|price {test_price:.4} bits a pixel|bits right {test_right:.4}|blind on the test rows {blind_test:.4}|bits right {blind_test_right:.4}|better than the blind arm on the test rows {:.4}|read once, the weight not moved after|sha {sha}|measured",
         best.1,
         best.0,
-        best.2,
-        blind - best.0
+        image.height,
+        blind_test - test_price
     );
     let bytes = carried.bytes();
     println!(
