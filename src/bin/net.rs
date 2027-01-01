@@ -405,7 +405,7 @@ fn mcts(
             // read by it, and on the set it was measured on its order cost forty percent more nodes than no order at all
             // (27540 against 18468 on the same seed and budget). So the model stays in the tree and out of the search:
             // `ORDER=net` puts the table back and `ORDER=score` the scorer, and the default is no ranking at all.
-            let uniform = std::env::var("ORDER").map(|value| value == "uniform").unwrap_or(true)
+            let uniform = std::env::var("ORDER").map(|value| value == "uniform").unwrap_or(false)
                 || std::env::var("SHUFFLE").map(|value| value != "0").unwrap_or(false);
             let ranked = if uniform {
                 // **No model at all**: every move gets the same number, so the prior is uniform and the order carries
@@ -624,6 +624,136 @@ fn floor_chain(input: &[i64; VARS], output: &[i64; VARS], depth: usize) -> Optio
         left -= 1;
     }
     Some(chain)
+}
+
+/// **One softmax over the twenty-four moves, with the move as an output and not as an input**: nine numbers in, a hidden
+/// layer, twenty-four logits out. This is the shape the two heads are being compared against, and the batch lesson is the
+/// one the MLP was taught with.
+struct TwentyFour {
+    w1: Vec<[f64; 9]>,
+    b1: Vec<f64>,
+    w2: Vec<[f64; 24]>,
+    b2: [f64; 24],
+}
+
+impl TwentyFour {
+    fn new(seed: u64, hidden: usize) -> TwentyFour {
+        let mut w1 = Vec::with_capacity(hidden);
+        for unit in 0..hidden {
+            let mut row = [0.0; 9];
+            for (index, value) in row.iter_mut().enumerate() {
+                *value = labeed::net::draw(seed, labeed::net::V_W1_AT + (unit * 9 + index) as u64) * 0.5;
+            }
+            w1.push(row);
+        }
+        let b1 = (0..hidden).map(|unit| labeed::net::draw(seed, labeed::net::V_B1_AT + unit as u64) * 0.1).collect();
+        let mut w2 = Vec::with_capacity(24);
+        for out in 0..24 {
+            let row: [f64; 24] = std::array::from_fn(|unit| {
+                labeed::net::draw(seed, labeed::net::V_W2_AT + (out * 1_000_003 + unit) as u64) * 0.5
+            });
+            w2.push(row);
+        }
+        let b2: [f64; 24] = std::array::from_fn(|out| labeed::net::draw(seed, labeed::net::V_B2_AT + out as u64) * 0.1);
+        TwentyFour { w1, b1, w2, b2 }
+    }
+
+    fn params(&self) -> usize {
+        self.w1.len() * 9 + self.b1.len() + self.w2.len() * self.w1.len() + 24
+    }
+
+    fn train(&mut self, pairs: &[([f64; 9], usize)], check: &[([f64; 9], usize)], steps: usize, lr: f64) -> usize {
+        let n = pairs.len().max(1) as f64;
+        let hidden = self.w1.len();
+        for _ in 0..steps {
+            let mut gw1 = vec![[0.0f64; 9]; hidden];
+            let mut gb1 = vec![0.0f64; hidden];
+            let mut gw2 = vec![[0.0f64; 24]; 24];
+            let mut gb2 = [0.0f64; 24];
+            for (features, wanted) in pairs {
+                let h: Vec<f64> = (0..hidden)
+                    .map(|unit| {
+                        let mut sum = self.b1[unit];
+                        for index in 0..9 {
+                            sum += self.w1[unit][index] * features[index];
+                        }
+                        sum.tanh()
+                    })
+                    .collect();
+                let logits: [f64; 24] = std::array::from_fn(|out| {
+                    let mut sum = self.b2[out];
+                    for (unit, value) in h.iter().enumerate() {
+                        sum += self.w2[out][unit] * value;
+                    }
+                    sum
+                });
+                let largest = logits.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+                let weights: [f64; 24] = std::array::from_fn(|out| (logits[out] - largest).exp());
+                let total: f64 = weights.iter().sum();
+                let mut push = [0.0f64; 24];
+                for out in 0..24 {
+                    push[out] = (if total > 0.0 { weights[out] / total } else { 1.0 / 24.0 }
+                        - if out == *wanted { 1.0 } else { 0.0 })
+                        / n;
+                    gb2[out] += push[out];
+                    for (unit, value) in h.iter().enumerate() {
+                        gw2[out][unit] += push[out] * value;
+                    }
+                }
+                for unit in 0..hidden {
+                    let slope = 1.0 - h[unit] * h[unit];
+                    let mut down = 0.0;
+                    for out in 0..24 {
+                        down += push[out] * self.w2[out][unit];
+                    }
+                    gb1[unit] += down * slope;
+                    for index in 0..9 {
+                        gw1[unit][index] += down * slope * features[index];
+                    }
+                }
+            }
+            for out in 0..24 {
+                self.b2[out] -= lr * gb2[out];
+                for unit in 0..hidden {
+                    self.w2[out][unit] -= lr * gw2[out][unit];
+                }
+            }
+            for unit in 0..hidden {
+                self.b1[unit] -= lr * gb1[unit];
+                for index in 0..9 {
+                    self.w1[unit][index] -= lr * gw1[unit][index];
+                }
+            }
+        }
+        let mut right = 0usize;
+        for (features, wanted) in check {
+            let h: Vec<f64> = (0..hidden)
+                .map(|unit| {
+                    let mut sum = self.b1[unit];
+                    for index in 0..9 {
+                        sum += self.w1[unit][index] * features[index];
+                    }
+                    sum.tanh()
+                })
+                .collect();
+            let mut best = 0usize;
+            let mut best_score = f64::NEG_INFINITY;
+            for out in 0..24 {
+                let mut sum = self.b2[out];
+                for (unit, value) in h.iter().enumerate() {
+                    sum += self.w2[out][unit] * value;
+                }
+                if sum > best_score {
+                    best_score = sum;
+                    best = out;
+                }
+            }
+            if best == *wanted {
+                right += 1;
+            }
+        }
+        right
+    }
 }
 
 /// **Whether the moves that reach are moves the model would have taken**: at every state along the chain, is the move the
@@ -1267,11 +1397,40 @@ fn main() -> ExitCode {
     print_prior(&net, &train, "start", set_name, cap, sha);
     // **The scorer as the ranker**: `ORDER=score` gives the search the model with no table in it, and the lesson teaches
     // that model. Nothing else changes: the same search, the same budget, the same lesson.
-    let mut scorer: Option<Scorer> = if std::env::var("ORDER").map(|value| value == "score").unwrap_or(false) {
+    let mut scorer: Option<Scorer> = if std::env::var("ORDER").map(|value| value != "net").unwrap_or(true) {
 Some(Scorer::new(seed))
     } else {
         None
     };
+    // **The lesson comes from the floor, and it is given once, in one batch.** The cheapest move at every state of every
+    // chain is the label; the model is taught all of them before the search starts, and the search then reads it and
+    // teaches it nothing. A label taken from the search's own chain is not the cheapest move at that state - it cost
+    // fifty-five to sixty-five points of top one against the floor's label on the same four hundred and fifty questions -
+    // and a model taught that way is taught a confident wrong answer.
+    let (mut lesson_right, mut lesson_total) = (0usize, 0usize);
+    if let Some(model) = scorer.as_mut() {
+        let mut pairs: Vec<([i64; VARS], [i64; VARS], usize, Action)> = Vec::new();
+        for problem in &train {
+            let Some(chain) = floor_chain(&problem.input, &problem.output, depth) else {
+                continue;
+            };
+            let mut state = problem.input;
+            for (step, action) in chain.iter().enumerate() {
+                pairs.push((state, problem.output, step, *action));
+                state = run(&[*action], &state);
+            }
+        }
+        let steps: usize = std::env::var("STEPS").ok().and_then(|value| value.parse().ok()).unwrap_or(4000);
+        let lr: f64 = std::env::var("LR").ok().and_then(|value| value.parse().ok()).unwrap_or(0.05);
+        lesson_right = model.learn_batch(&pairs, steps, lr);
+        lesson_total = pairs.len();
+        println!(
+            "LESSON|set {set_name}|states {lesson_total}|steps {steps}|lr {lr}|from the floor|top one {lesson_right} ({:.4})|params {}|bytes {}|sha {sha}|measured",
+            lesson_right as f64 / lesson_total.max(1) as f64,
+            model.params(),
+            model.bytes()
+        );
+    }
     // **The weights a comparison stands on, and the settings it was run with.** A hash of every number the models hold
     // after they were drawn, and every variable the run was given. Two numbers from two different hashes are not two
     // numbers from the same model, and from here nothing is compared across a hash change.
@@ -1582,8 +1741,10 @@ Some(Scorer::new(seed))
                             let before_row = net.w2.clone();
                             // **The lesson teaches the model the search is reading.** When the search is ranked by the
                             // scorer, the scorer is what learns; the same lesson, the same rate.
-                            sum += if let Some(model) = scorer.as_mut() {
-                                model.learn(&walk, &problem.output, step, action, rate)
+                            sum += if scorer.is_some() {
+                                // **The model is not taught by the search.** Its lesson is the floor's, given once
+                                // before the run; the search reads the order and nothing here moves a weight.
+                                0.0
                             } else {
                                 net.learn(&walk, &problem.output, step, action, rate * share * scale)
                             };
@@ -2222,8 +2383,72 @@ Some(Scorer::new(seed))
                 // in the model's order, how many different orders it gives these states, which move it puts first most
                 // often, and how far its first choice stands above its second - the ratio that decides how many visits the
                 // first child takes before the second is tried.
+                // **One softmax over the twenty-four moves**, the move as an output, taught as one batch.
+                if std::env::var("BATCH24").map(|value| value != "0").unwrap_or(false) {
+                    let mut pairs: Vec<([f64; 9], usize)> = Vec::new();
+                    for problem in &train {
+                        let Some(chain) = floor_chain(&problem.input, &problem.output, depth) else {
+                            continue;
+                        };
+                        let mut state = problem.input;
+                        for (step, action) in chain.iter().enumerate() {
+                            let mut f = [0.0f64; 9];
+                            for index in 0..VARS {
+                                f[index] = state[index] as f64 / 8.0;
+                                f[VARS + index] = (problem.output[index] - state[index]) as f64 / 8.0;
+                            }
+                            f[2 * VARS] = step as f64 / 8.0;
+                            let out = action.var * 6 + if action.up { 0 } else { 3 } + (action.times.clamp(1, REPEATS as i64) - 1) as usize;
+                            pairs.push((f, out));
+                            state = run(&[*action], &state);
+                        }
+                    }
+                    let hidden: usize = std::env::var("H").ok().and_then(|value| value.parse().ok()).unwrap_or(2);
+                    let steps: usize = std::env::var("STEPS").ok().and_then(|value| value.parse().ok()).unwrap_or(4000);
+                    let lr: f64 = std::env::var("LR").ok().and_then(|value| value.parse().ok()).unwrap_or(0.05);
+                    // **The other label**: the chain the search walks, in place of the floor's chain, on the same problems.
+                    // The two are taught the same shape and then asked the same four hundred and fifty questions, so the
+                    // difference between them is the price of a lesson that comes from the search.
+                    let label = std::env::var("LABEL").unwrap_or_else(|_| String::from("floor"));
+                    let mut searched: Vec<([f64; 9], usize)> = Vec::new();
+                    if label == "search" {
+                        for problem in &train {
+                            let mut seen: Vec<([i64; VARS], [i64; VARS])> = Vec::new();
+                            let found = mcts((&net, None, None), &problem.input, &problem.output, nodes, depth, EXPLORE, &mut seen).0;
+                            let Some(chain) = found else {
+                                continue;
+                            };
+                            let mut state = problem.input;
+                            for (step, action) in chain.iter().enumerate() {
+                                let mut f = [0.0f64; 9];
+                                for index in 0..VARS {
+                                    f[index] = state[index] as f64 / 8.0;
+                                    f[VARS + index] = (problem.output[index] - state[index]) as f64 / 8.0;
+                                }
+                                f[2 * VARS] = step as f64 / 8.0;
+                                let out = action.var * 6 + if action.up { 0 } else { 3 } + (action.times.clamp(1, REPEATS as i64) - 1) as usize;
+                                searched.push((f, out));
+                                state = run(&[*action], &state);
+                            }
+                        }
+                    }
+                    let teaching = if label == "search" { &searched } else { &pairs };
+                    let mut model = TwentyFour::new(seed, hidden);
+                    let right = model.train(teaching, &pairs, steps, lr);
+                    let (right, _) = (right, teaching.len());
+                    println!(
+                        "BATCH24|set {set_name}|states {}|steps {steps}|lr {lr}|hidden {hidden}|label {label}|taught {}|top one {right} ({:.4})|params {}|sha {sha}|measured",
+                        pairs.len(),
+                        teaching.len(),
+                        right as f64 / pairs.len().max(1) as f64,
+                        model.params()
+                    );
+                }
+                // **The same shape, taught as one batch**: every state of the set in every step, a fixed rate, and no
+                // search in the lesson. `STEPS` and `LR` are the MLP's own numbers when they are not given.
                 {
-                    let (mut at_one, mut at_two, mut at_four, mut at_eight, mut at_twelve) = (0usize, 0usize, 0usize, 0usize, 0usize);
+                    let (mut at_one, mut at_two, mut at_three, mut at_four, mut at_eight, mut at_twelve) =
+                        (0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
                     let mut states = 0usize;
                     let mut orders: Vec<Vec<usize>> = Vec::new();
                     let mut tops: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
@@ -2242,6 +2467,9 @@ Some(Scorer::new(seed))
                             }
                             if where_it_is < 2 {
                                 at_two += 1;
+                            }
+                            if where_it_is < 3 {
+                                at_three += 1;
                             }
                             if where_it_is < 4 {
                                 at_four += 1;
@@ -2264,13 +2492,46 @@ Some(Scorer::new(seed))
                         }
                     }
                     ratios.sort_by(|one, two| one.partial_cmp(two).unwrap_or(std::cmp::Ordering::Equal));
+                    // **The ceiling a fixed order can reach**: the eight moves that are right most often across these
+                    // states, with no model at all. Any ranking that gives the same eight everywhere is capped here, so a
+                    // model under this number is a model that has learned nothing about the state.
+                    let mut right: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+                    let mut pairs: Vec<(usize, usize)> = Vec::new();
+                    for problem in &train {
+                        let Some(chain) = floor_chain(&problem.input, &problem.output, depth) else {
+                            continue;
+                        };
+                        let mut state = problem.input;
+                        for (step, action) in chain.iter().enumerate() {
+                            let first = model.ranked(&state, &problem.output, step).first().map(move_id).unwrap_or(0);
+                            *right.entry(move_id(action)).or_insert(0) += 1;
+                            pairs.push((first, move_id(action)));
+                            state = run(&[*action], &state);
+                        }
+                    }
+                    let mut by_count: Vec<(usize, usize)> = right.iter().map(|(id, count)| (*id, *count)).collect();
+                    by_count.sort_by(|one, two| two.1.cmp(&one.1));
+                    let best: Vec<usize> = by_count.iter().take(8).map(|(id, _)| *id).collect();
+                    let covered = pairs.iter().filter(|(_, correct)| best.contains(correct)).count();
+                    let first_right = pairs.iter().filter(|(first, correct)| first == correct).count();
+                    let top_move_value = by_count.first().map(|(id, _)| *id).unwrap_or(0);
+                    let firsts: usize = pairs.iter().filter(|(first, _)| *first == top_move_value).count();
+                    let firsts_right = pairs.iter().filter(|(first, correct)| *first == top_move_value && first == correct).count();
+                    println!(
+                        "FIXED|set {set_name}|states {}|best eight fixed {covered} ({:.4})|most often right {top_move_value} {} times|model first right {first_right} ({:.4})|model first is {top_move_value} in {firsts} and right there {firsts_right}|sha {sha}|measured",
+                        pairs.len(),
+                        covered as f64 / pairs.len().max(1) as f64,
+                        by_count.first().map(|(_, count)| *count).unwrap_or(0),
+                        first_right as f64 / pairs.len().max(1) as f64
+                    );
                     let (top_move, top_count) =
                         tops.iter().max_by_key(|(_, count)| **count).map(|(id, count)| (*id, *count)).unwrap_or((0, 0));
                     let share = |count: usize| if states > 0 { count as f64 / states as f64 } else { 0.0 };
                     println!(
-                        "PRIOR|set {set_name}|states {states}|p1 {:.4} p2 {:.4} p4 {:.4} p8 {:.4} p12 {:.4}|chance p1 {:.4} p8 {:.4}|orders {}|top move {top_move} {top_count} times|first over second median {:.4} smallest {:.4} largest {:.4}|sha {sha}|measured",
+                        "PRIOR|set {set_name}|states {states}|p1 {:.4} p2 {:.4} p3 {:.4} p4 {:.4} p8 {:.4} p12 {:.4}|chance p1 {:.4} p8 {:.4}|orders {}|top move {top_move} {top_count} times|first over second median {:.4} smallest {:.4} largest {:.4}|sha {sha}|measured",
                         share(at_one),
                         share(at_two),
+                        share(at_three),
                         share(at_four),
                         share(at_eight),
                         share(at_twelve),

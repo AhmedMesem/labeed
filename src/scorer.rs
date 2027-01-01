@@ -9,7 +9,8 @@
 //! different moves are told apart by construction and the question is only whether the lesson can use what it is given.
 
 use crate::net::{
-    Action, BITS, DIRS, GRAIN, GATE_AT, HIDDEN, REPEATS, S_W1_AT, S_W2_AT, VARS, V_B1_AT, V_B2_AT, V_W1_AT, V_W2_AT,
+    Action, BITS, DIRS, GRAIN, GATE_AT, REPEATS, S_B1_AT, S_B2_AT, S_W1_AT, S_W2_AT, VARS, V_B1_AT, V_B2_AT, V_W1_AT,
+    V_W2_AT,
     draw,
 };
 
@@ -35,40 +36,58 @@ pub fn moves() -> Vec<Action> {
     all
 }
 
-/// **The model: one hidden layer and one number out.**
+/// **The model: nine numbers in, a hidden layer, and twenty-four out.** One output for each move, and the move is an
+/// output and not an input: a shape that takes the move as an input has to be told which move it is scoring, and it spends
+/// its weights on that instead of on the state. Twenty-four outputs over nine inputs is what the plain MLP reaches the
+/// ceiling with, and this is that shape and nothing else.
+pub const HIDDEN: usize = 4;
+pub const OUT: usize = 24;
+
 #[derive(Clone, Debug)]
 pub struct Scorer {
-    pub w1: Vec<[f64; IN]>,
+    pub w1: Vec<[f64; STATE_IN]>,
     pub b1: Vec<f64>,
-    pub w2: Vec<f64>,
-    pub b2: f64,
-    /// **The gate**: one mask of state bits per hidden cell, and one threshold for all of them. A cell works in a state
-    /// when enough of the bits its mask names are set there. The gate is a judgement and not a weight: it is read off the
-    /// state before anything is computed, it never sees the move, and training does not move it. An empty gate is a model
-    /// with no gate, where every cell works in every state.
-    pub gate: Vec<u16>,
-    pub threshold: u32,
+    /// One row per hidden unit, one number for each of the twenty-four moves.
+    pub w2: Vec<[f64; OUT]>,
+    pub b2: [f64; OUT],
+}
+
+/// **Where a move sits among the twenty-four**, in the order `moves` builds them.
+pub fn move_index(action: &Action) -> usize {
+    let up = if action.up { 0 } else { 3 };
+    let times = (action.times.clamp(1, REPEATS as i64) - 1) as usize;
+    action.var * 2 * REPEATS + up + times
 }
 
 impl Scorer {
     pub fn new(seed: u64) -> Scorer {
         let mut w1 = Vec::with_capacity(HIDDEN);
         for unit in 0..HIDDEN {
-            let mut row = [0.0; IN];
+            let mut row = [0.0; STATE_IN];
             for (index, value) in row.iter_mut().enumerate() {
-                *value = draw(seed, S_W1_AT + (unit * IN + index) as u64) * 0.1;
+                *value = draw(seed, S_W1_AT + (unit * STATE_IN + index) as u64) * 0.5;
             }
             w1.push(row);
         }
-        // **The output starts small and not at nothing**: a readout of zeros gives every move the same number, so the
-        // search would open every node on the same move and the first lesson would be the only thing deciding anything.
-        let w2 = (0..HIDDEN).map(|unit| draw(seed, S_W2_AT + unit as u64) * 0.5).collect();
-        Scorer { w1, b1: vec![0.0; HIDDEN], w2, b2: 0.0, gate: Vec::new(), threshold: 0 }
+        let b1 = (0..HIDDEN).map(|unit| draw(seed, S_B1_AT + unit as u64) * 0.1).collect();
+        let mut w2 = Vec::with_capacity(HIDDEN);
+        for unit in 0..HIDDEN {
+            let row: [f64; OUT] = std::array::from_fn(|out| {
+                draw(seed, S_W2_AT + (unit * OUT + out) as u64) * 0.5
+            });
+            w2.push(row);
+        }
+        let b2: [f64; OUT] = std::array::from_fn(|out| draw(seed, S_B2_AT + out as u64) * 0.1);
+        Scorer { w1, b1, w2, b2 }
     }
 
-    /// **The state as the gate reads it**: the low four bits of each number, and nothing else. The gate sees the state
-    /// before the move is written beside it, which is the whole point of a gate: it decides what works before the move
-    /// can reach anything.
+    /// **Kept for the callers that ask for a gate**: this shape has none. A gate read off the state's bits was a way of
+    /// choosing which cells work before the arithmetic, and it cost as much variance as it saved: 13% to 93% on one
+    /// training run. The model is dense and the number is the only thing that decides.
+    pub fn gated(seed: u64, _threshold: u32) -> Scorer {
+        Scorer::new(seed)
+    }
+
     pub fn state_bits(state: &[i64; VARS]) -> u16 {
         let mut bits = 0u16;
         for (index, value) in state.iter().enumerate() {
@@ -77,37 +96,13 @@ impl Scorer {
         bits
     }
 
-    /// **Which cells work in this state**: the masks are fixed when the model is made, the threshold is one number, and
-    /// the move is not an input to this.
-    pub fn open(&self, state: &[i64; VARS]) -> Vec<bool> {
-        if self.gate.is_empty() {
-            return vec![true; self.w1.len()];
-        }
-        let bits = Scorer::state_bits(state);
-        self.gate.iter().map(|mask| (bits & mask).count_ones() >= self.threshold).collect()
+    pub fn open(&self, _state: &[i64; VARS]) -> Vec<bool> {
+        vec![true; self.w1.len()]
     }
 
-    /// **The model with one gate and one threshold**: a mask per hidden cell drawn from the seed, and the threshold given.
-    pub fn gated(seed: u64, threshold: u32) -> Scorer {
-        let mut model = Scorer::new(seed);
-        let mut gate = Vec::with_capacity(HIDDEN);
-        for unit in 0..HIDDEN {
-            let mut mask = 0u16;
-            for bit in 0..16 {
-                if draw(seed, GATE_AT + (unit * 16 + bit) as u64) > 0.0 {
-                    mask |= 1 << bit;
-                }
-            }
-            gate.push(mask);
-        }
-        model.gate = gate;
-        model.threshold = threshold;
-        model
-    }
-
-    /// **What the model reads**: the state's numbers as the table's model read them, and the move's bits beside them.
-    pub fn features(state: &[i64; VARS], output: &[i64; VARS], step: usize, action: &Action) -> [f64; IN] {
-        let mut out = [0.0; IN];
+    /// **What the model reads**: the state's numbers, and nothing about the move. The move is chosen by the readout.
+    pub fn features(state: &[i64; VARS], output: &[i64; VARS], step: usize, _action: &Action) -> [f64; STATE_IN] {
+        let mut out = [0.0; STATE_IN];
         for index in 0..VARS {
             out[index] = state[index] as f64 / 8.0;
         }
@@ -115,108 +110,129 @@ impl Scorer {
             out[VARS + index] = (output[index] - state[index]) as f64 / 8.0;
         }
         out[2 * VARS] = step as f64 / 8.0;
-        out[STATE_IN + action.var * 2 + usize::from(!action.up)] = 1.0;
-        out[STATE_IN + DIRS + (action.times.clamp(1, REPEATS as i64) - 1) as usize] = 1.0;
         out
     }
 
-    pub fn hidden(&self, state: &[i64; VARS], output: &[i64; VARS], step: usize, action: &Action) -> Vec<f64> {
-        let f = Scorer::features(state, output, step, action);
-        let open = self.open(state);
+    pub fn hidden(&self, state: &[i64; VARS], output: &[i64; VARS], step: usize) -> Vec<f64> {
+        let f = Scorer::features(state, output, step, &moves()[0]);
         (0..self.w1.len())
             .map(|unit| {
-                if !open[unit] {
-                    return 0.0;
-                }
                 let mut sum = self.b1[unit];
-                for (index, value) in f.iter().enumerate() {
-                    sum += self.w1[unit][index] * value;
+                for index in 0..STATE_IN {
+                    sum += self.w1[unit][index] * f[index];
                 }
                 sum.tanh()
             })
             .collect()
     }
 
-    /// **The one number**, for this state and this move.
+    fn logits(&self, hidden: &[f64]) -> [f64; OUT] {
+        std::array::from_fn(|out| {
+            let mut sum = self.b2[out];
+            for (unit, value) in hidden.iter().enumerate() {
+                sum += self.w2[unit][out] * value;
+            }
+            sum
+        })
+    }
+
     pub fn score(&self, state: &[i64; VARS], output: &[i64; VARS], step: usize, action: &Action) -> f64 {
-        let h = self.hidden(state, output, step, action);
-        let mut sum = self.b2;
-        for (unit, value) in h.iter().enumerate() {
-            sum += self.w2[unit] * value;
-        }
-        sum
+        let hidden = self.hidden(state, output, step);
+        self.logits(&hidden)[move_index(action)]
     }
 
     /// Every move, best first.
     pub fn ranked(&self, state: &[i64; VARS], output: &[i64; VARS], step: usize) -> Vec<Action> {
-        let mut all: Vec<(f64, Action)> =
-            moves().into_iter().map(|action| (self.score(state, output, step, &action), action)).collect();
+        let hidden = self.hidden(state, output, step);
+        let logits = self.logits(&hidden);
+        let mut all: Vec<(f64, Action)> = moves().into_iter().map(|one| (logits[move_index(&one)], one)).collect();
         all.sort_by(|one, two| two.0.partial_cmp(&one.0).unwrap_or(std::cmp::Ordering::Equal));
         all.into_iter().map(|(_, action)| action).collect()
     }
 
-    /// **The lesson**: the softmax over every move in this state, and the weights moved down its gradient, so the move
-    /// that was taken gains share against the moves that were not. Both layers move, because the move is an input now and
-    /// a first layer that cannot hear it is a first layer that makes the move invisible.
-    pub fn learn(&mut self, state: &[i64; VARS], output: &[i64; VARS], step: usize, action: &Action, rate: f64) -> f64 {
+    /// **The lesson as one batch**: the cross-entropy of the twenty-four over every state in the set, summed and applied
+    /// once a step. A per-state lesson moves the weights on every state it meets, so the states at the end of the set are
+    /// taught at a model the first states never saw.
+    pub fn learn_batch(
+        &mut self,
+        pairs: &[([i64; VARS], [i64; VARS], usize, Action)],
+        steps: usize,
+        rate: f64,
+    ) -> usize {
         let all = moves();
-        let scores: Vec<f64> = all.iter().map(|one| self.score(state, output, step, one)).collect();
-        let largest = scores.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
-        let shares: Vec<f64> = scores.iter().map(|score| (score - largest).exp()).collect();
-        let total: f64 = shares.iter().sum();
-        let shares: Vec<f64> = shares.iter().map(|share| if total > 0.0 { share / total } else { 1.0 / all.len() as f64 }).collect();
-        let hidden: Vec<Vec<f64>> = all.iter().map(|one| self.hidden(state, output, step, one)).collect();
-        let features: Vec<[f64; IN]> = all.iter().map(|one| Scorer::features(state, output, step, one)).collect();
-        let mut moved = 0.0;
-        // The gradient of the cross-entropy on the score of each move: its share, less one where it is the move taken.
-        let gradient: Vec<f64> = all
-            .iter()
-            .enumerate()
-            .map(|(at, one)| shares[at] - if one == action { 1.0 } else { 0.0 })
-            .collect();
-        let open = self.open(state);
-        for unit in 0..self.w2.len() {
-            // **A cell the gate did not open did not run**, so there is nothing to correct in it and its weights are left
-            // where they are; a lesson that moved a closed cell would be teaching a number the state never reads.
-            if !open[unit] {
-                continue;
-            }
-            let mut down = 0.0;
-            for at in 0..all.len() {
-                down += gradient[at] * hidden[at][unit];
-            }
-            let change = -rate * down;
-            self.w2[unit] += change;
-            moved += change.abs();
-            for index in 0..IN {
-                let mut down = 0.0;
-                for at in 0..all.len() {
-                    let slope = 1.0 - hidden[at][unit] * hidden[at][unit];
-                    down += gradient[at] * self.w2[unit] * slope * features[at][index];
+        let n = pairs.len().max(1) as f64;
+        let units = self.w1.len();
+        for _ in 0..steps {
+            let mut gw1 = vec![[0.0f64; STATE_IN]; units];
+            let mut gb1 = vec![0.0f64; units];
+            let mut gw2 = vec![[0.0f64; OUT]; units];
+            let mut gb2 = [0.0f64; OUT];
+            for (state, output, step, action) in pairs {
+                let hidden = self.hidden(state, output, *step);
+                let logits = self.logits(&hidden);
+                let largest = logits.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+                let weights: [f64; OUT] = std::array::from_fn(|out| (logits[out] - largest).exp());
+                let total: f64 = weights.iter().sum();
+                let wanted = move_index(action);
+                let mut push = [0.0f64; OUT];
+                for out in 0..OUT {
+                    push[out] = (if total > 0.0 { weights[out] / total } else { 1.0 / OUT as f64 }
+                        - if out == wanted { 1.0 } else { 0.0 })
+                        / n;
+                    gb2[out] += push[out];
+                    for unit in 0..units {
+                        gw2[unit][out] += push[out] * hidden[unit];
+                    }
                 }
-                let change = -rate * down;
-                self.w1[unit][index] += change;
-                moved += change.abs();
+                let features = Scorer::features(state, output, *step, action);
+                for unit in 0..units {
+                    let slope = 1.0 - hidden[unit] * hidden[unit];
+                    let mut down = 0.0;
+                    for out in 0..OUT {
+                        down += push[out] * self.w2[unit][out];
+                    }
+                    gb1[unit] += down * slope;
+                    for index in 0..STATE_IN {
+                        gw1[unit][index] += down * slope * features[index];
+                    }
+                }
+            }
+            for unit in 0..units {
+                self.b1[unit] -= rate * gb1[unit];
+                for index in 0..STATE_IN {
+                    self.w1[unit][index] -= rate * gw1[unit][index];
+                }
+                for out in 0..OUT {
+                    self.w2[unit][out] -= rate * gw2[unit][out];
+                }
+            }
+            for out in 0..OUT {
+                self.b2[out] -= rate * gb2[out];
             }
         }
-        let change = -rate * gradient.iter().sum::<f64>();
-        self.b2 += change;
-        moved += change.abs();
-        moved
+        let mut right = 0usize;
+        for (state, output, step, action) in pairs {
+            if self.ranked(state, output, *step).first() == Some(action) {
+                right += 1;
+            }
+        }
+        right
+    }
+
+    /// **One state at a time**, kept for the callers that teach as they go: the same cross-entropy, applied at once.
+    pub fn learn(&mut self, state: &[i64; VARS], output: &[i64; VARS], step: usize, action: &Action, rate: f64) -> f64 {
+        let before: Vec<f64> = self.each();
+        self.learn_batch(&[(*state, *output, step, *action)], 1, rate);
+        let after = self.each();
+        before.iter().zip(after.iter()).map(|(one, two)| (one - two).abs()).sum()
     }
 
     pub fn params(&self) -> usize {
-        self.w1.len() * IN + self.b1.len() + self.w2.len() + 1
+        self.w1.len() * STATE_IN + self.b1.len() + self.w2.len() * OUT + OUT
     }
 
-    /// **What the gate costs**: sixteen bits a mask, and it is paid for like everything else.
-    pub fn gate_bytes(&self) -> usize {
-        self.gate.len() * 2
-    }
-
-    /// **What the model costs**: every number it carries at eight bits, which is the price `J` charges it.
     pub fn bytes(&self) -> usize {
-        (self.params() * BITS).div_ceil(8) + self.gate_bytes()
+        (self.params() * BITS).div_ceil(8)
     }
 
     /// Every number the model carries, in one order.
@@ -226,22 +242,31 @@ impl Scorer {
             all.extend(row.iter().cloned());
         }
         all.extend(self.b1.iter().cloned());
-        all.extend(self.w2.iter().cloned());
-        all.push(self.b2);
+        for row in &self.w2 {
+            all.extend(row.iter().cloned());
+        }
+        all.extend(self.b2.iter().cloned());
         all
     }
 
-    /// The weights on the byte grid they are paid for, so what is read is what was written.
+    /// **What a byte costs**: every number written to eight bits, so a model's price is its size and not its precision.
     pub fn quantise(&mut self) {
         for row in self.w1.iter_mut() {
             for value in row.iter_mut() {
                 *value = (*value * GRAIN).round() / GRAIN;
             }
         }
-        for value in self.b1.iter_mut().chain(self.w2.iter_mut()) {
+        for row in self.w2.iter_mut() {
+            for value in row.iter_mut() {
+                *value = (*value * GRAIN).round() / GRAIN;
+            }
+        }
+        for value in self.b1.iter_mut() {
             *value = (*value * GRAIN).round() / GRAIN;
         }
-        self.b2 = (self.b2 * GRAIN).round() / GRAIN;
+        for value in self.b2.iter_mut() {
+            *value = (*value * GRAIN).round() / GRAIN;
+        }
     }
 }
 
