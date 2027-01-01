@@ -3884,13 +3884,6 @@ fn pyramid_run(sha: &str) -> ExitCode {
 // that pixel's six bits; walking the image left to right and top to bottom paints it. Nothing is trained here yet: what
 // this prints is the task, the arm that answers from the marginals alone, and what a model would have to beat.
 
-/// **The price of one bit** at a rate: `-log2` of the side that came up, which is the same price a window's answer is
-/// read at, over one bit instead of two answers.
-fn bit_price(rate: f64) -> f64 {
-    let rate = rate.clamp(1e-12, 1.0 - 1e-12);
-    -rate.log2() * rate - (1.0 - rate).log2() * (1.0 - rate)
-}
-
 /// **The tree task, with a region held out.** The top of the picture is what the model is taught on and the bottom is
 /// never seen: the price is read on the held-out rows with the picture's own context, the picture is painted from the
 /// trained rows down, and the two numbers together are what says whether the model copies or memorises - close is a
@@ -3973,23 +3966,61 @@ fn tree(sha: &str) -> ExitCode {
         println!("TREE|nothing to train or nothing to hold out|taught {}|held out {}|sha {sha}|measured", pairs.len(), held.len());
         return ExitCode::FAILURE;
     }
-    // **What the blind arm answers from**: the rates of the held-out pixels, which is the only region the price is read on.
-    let mut ones = [0usize; PIXEL];
-    let mut pixels = 0usize;
-    for row in split..image.height {
-        for col in side..image.width {
-            let bits = bits_of(row, col);
-            for (bit, value) in bits.iter().enumerate() {
-                ones[bit] += *value as usize;
+    // **What the blind arm answers from**: the rates of the *taught* pixels, because a model only ever knows what it was
+    // shown. Reading the rates off the held-out pixels is an oracle - the answer key priced against itself - and it makes
+    // the opponent unbeatable, which is unfair to the model in the other direction.
+    let rates = |rows: std::ops::Range<usize>| -> ([f64; PIXEL], usize) {
+        let mut ones = [0usize; PIXEL];
+        let mut pixels = 0usize;
+        for row in rows {
+            for col in side..image.width {
+                let bits = bits_of(row, col);
+                for (bit, value) in bits.iter().enumerate() {
+                    ones[bit] += *value as usize;
+                }
+                pixels += 1;
             }
-            pixels += 1;
         }
+        let count = pixels.max(1) as f64;
+        let mut out = [0.0f64; PIXEL];
+        for (bit, one) in ones.iter().enumerate() {
+            out[bit] = *one as f64 / count;
+        }
+        (out, pixels)
+    };
+    let (taught_rates, taught_pixels) = rates(side..split);
+    let (held_rates, held_pixels) = rates(split..image.height);
+    // **The blind arm priced on the held-out pixels**: `-log p` where the pixel is one and `-log(1 - p)` where it is zero,
+    // clamped, so a bit the taught rows never set is expensive and never free.
+    let cost = |rate: f64, want: u8| -> f64 {
+        let p = rate.clamp(1e-6, 1.0 - 1e-6);
+        if want == 1 { -p.log2() } else { -(1.0 - p).log2() }
+    };
+    let price_with = |rates: &[f64; PIXEL]| -> (f64, f64) {
+        let (mut price, mut hit, mut total) = (0.0, 0usize, 0usize);
+        for row in split..image.height {
+            for col in side..image.width {
+                for (bit, want) in bits_of(row, col).iter().enumerate() {
+                    price += cost(rates[bit], *want);
+                    if u8::from(rates[bit] > 0.5) == *want {
+                        hit += 1;
+                    }
+                    total += 1;
+                }
+            }
+        }
+        (price / held_pixels.max(1) as f64, hit as f64 / total.max(1) as f64)
+    };
+    let (blind, blind_right) = price_with(&taught_rates);
+    // **The oracle**: the same arm read on the held-out rates, which no model can know. Its distance from the blind arm is
+    // the part of the gap that is the picture moving rather than the model failing.
+    let (oracle, oracle_right) = price_with(&held_rates);
+    let shift = blind - oracle;
+    let mut apart = 0.0;
+    for bit in 0..PIXEL {
+        apart += (taught_rates[bit] - held_rates[bit]).abs();
     }
-    let count = pixels.max(1) as f64;
-    let mut blind = 0.0;
-    for bit in ones {
-        blind += bit_price(bit as f64 / count);
-    }
+    let apart = apart / PIXEL as f64;
     let mut net = Painter::new(units, seed);
     let mut order: Vec<usize> = (0..pairs.len()).collect();
     let mut work = 0usize;
@@ -4036,14 +4067,17 @@ fn tree(sha: &str) -> ExitCode {
         held.len()
     );
     println!(
-        "TREE-BLIND|set oak|the rates of the held-out pixels only|price {blind:.4} bits a pixel|no model|no work|sha {sha}|measured"
+        "TREE-BLIND|set oak|the rates of the taught pixels ({taught_pixels} of them), priced on the held-out {held_pixels}|price {blind:.4} bits a pixel|bits right {blind_right:.4}|no model|no work|sha {sha}|measured"
+    );
+    println!(
+        "TREE-ORACLE|set oak|the rates of the held-out pixels, which no model can know|price {oracle:.4} bits a pixel|bits right {oracle_right:.4}|the distance between the two halves {shift:.4} bits a pixel|the two rates sit {apart:.4} apart|no model|no work|sha {sha}|measured"
     );
     println!(
         "TREE|set oak|units {units}|taught price {taught_price:.4} bits a pixel (in-sample, not a result)|taught bits right {taught_right:.4} (in-sample)|held-out price {held_price:.4} bits a pixel|held-out bits right {held_right:.4}|blind {blind:.4}|better than blind on the held-out rows {:.4}|the gap between taught and held out {:.4}|V {bytes} bytes|8V {} bits|{:.4} bits a pixel of model|work {work}|seconds {taken:.1}|sha {sha}|measured",
         blind - held_price,
         held_price - taught_price,
         bytes * 8,
-        (bytes * 8) as f64 / count
+        (bytes * 8) as f64 / held_pixels.max(1) as f64
     );
     // **The painting**: the taught rows are the picture itself, and everything below them is painted from what is above,
     // so the part that is shown is the part the model never saw.
