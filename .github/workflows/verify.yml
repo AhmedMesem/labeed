@@ -119,6 +119,10 @@ jobs:
             echo "price|$bin|checked"
           }
           check mcts      'MCTS|c 0.7|sims 4000|graph nodes 45|created before the best 40|deepest 12 of 12|bits 272|wrong 110|J 1763|reads a bit 3.0|measured'
+          # **The world the split is refused on.** The line the price left alone - one law, `C = 1`, the shared table's
+          # own price - is the argument that removing the assignment's second term did not let structure in for free.
+          # It was printed and compared to nothing; it is held here.
+          check classkey  'CLASSKEY|classes 1|window 3|description 8|search 0.00|total 8.00|wrong 110|J 1499|measured'
           check classkey  'CLASSKEY|classes 2|window 3|description 16|search 2.00|total 18.00|wrong 136|J 1861|measured'
           check classkey  'POSITION|classes 12|window 3|law bits 96|wrong 110|J 1587|the assignment is the position itself|measured'
           check shapes    'BEST|world parity|window 4|per-position table w4|J 19230|'
