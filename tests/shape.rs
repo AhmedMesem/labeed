@@ -11,8 +11,9 @@
 
 use labeed::net::{ANSWERS, BITS, CHANNELS, DIRS, FILTER, HIDDEN, IN, LEVELS, LEVELS_AT, OUT, PATCH, PIXEL, REPEATS, SIDE, STEPS, VARS};
 
-/// **The bits a value costs**: `ceil(log2 v)`, the length of `v` written in binary (`4` costs `2`, `6` costs `3`, `8`
-/// costs `3`, `15` costs `4`).
+/// **The bits a value costs**: `ceil(log2 v)`, the bits it takes to name one value out of `v` - `4` costs `2`, `6` costs
+/// `3`, `8` costs `3`, `15` costs `4`. Not the length of `v` in binary: `8` is `1000` there and it is `3` bits to name,
+/// because `3` bits name `8` values and the eighth is the one that was meant.
 fn bits(value: usize) -> usize {
     if value <= 1 { 0 } else { (value - 1).ilog2() as usize + 1 }
 }
@@ -111,8 +112,10 @@ fn every_derived_value_is_the_formula_it_is_called() {
     assert_eq!(OUT, DIRS + REPEATS, "OUT");
     assert_eq!(PIXEL, CHANNELS * LEVELS, "PIXEL");
     assert_eq!(FILTER, PATCH * PATCH * PIXEL, "FILTER");
-    // The levels sit at the thirds of the range, which is a formula of the range and the number of levels - and under
-    // `bits` the one level is the one bit, at `1`.
+    // The levels are pinned at the thirds of a byte's range, written out: `85` and `170`, which is `255/3` and `2*255/3`.
+    // They are not a second choice of value - the thirds are the thirds - and they are not a function of `LEVELS`
+    // either: two levels are the two thirds, and six levels would sit at six other places and would need their own line.
+    // Under `bits` the one level is the one bit, at `1`.
     #[cfg(not(feature = "bits"))]
     assert_eq!(LEVELS_AT.to_vec(), vec![85u8, 170u8], "LEVELS_AT: the thirds of the range");
     #[cfg(feature = "bits")]
@@ -123,7 +126,7 @@ fn every_derived_value_is_the_formula_it_is_called() {
 /// description, so a value is priced by the bits its number needs and not by the syntax that declares it:
 ///
 /// 1. a value counts if the model's behaviour depends on it and no other counted value fixes it;
-/// 2. it costs `ceil(log2 v)` bits;
+/// 2. it costs `ceil(log2 v)` bits - the bits it takes to name one value out of `v`;
 /// 3. a derived value costs nothing - `IN`, `DIRS`, `OUT`, `PIXEL`, `FILTER` and `LEVELS_AT` are formulas, and a formula
 ///    is part of the program, which is carried once and not once a model;
 /// 4. the four rates (`GRAIN`, `NORM_CEILING`, `SHARE_CEILING`, `MOVE_FLOOR`) are values a run picked, not the shape;
