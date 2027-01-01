@@ -4,6 +4,7 @@
 //! chain is built from what it says, and the chain is run. What is printed is the chain, its steps and variables, and how
 //! many actions were actually tried - before learning and after it, on the same model.
 
+use labeed::scorer::Scorer;
 use labeed::net::{SHARE_CEILING, Action, DIRS, IN, MOVE_FLOOR, Net, OUT, REPEATS, STEPS, VARS, cost, cumulative, ends, judge, run};
 
 /// How many actions the search follows at each step, and how many chains it keeps open.
@@ -284,7 +285,10 @@ fn alone(net: &Net, input: &[i64; VARS], output: &[i64; VARS], depth: usize) -> 
 /// for it, plus a term that falls as the node is tried. The prior is the model's distribution over the twenty-four moves,
 /// so a model whose weights have learned opens the branches it believes in first, and a fresh model opens them evenly.
 fn mcts(
-    net: &Net,
+    // **Who ranks this search**: the table, or the scorer with no table in it. The same search either way: only the order
+    // and the priors it opens a node with come from the ranking, so two runs are compared by their rankings and not by
+    // their searches.
+    (net, rank): (&Net, Option<&Scorer>),
     input: &[i64; VARS],
     output: &[i64; VARS],
     budget: usize,
@@ -369,8 +373,19 @@ fn mcts(
             // action's score is a sum of two of them, so the row is asked for once and read for the ranking and for the
             // priors both. Asking it once per action was twenty-four forwards of the same state.
             let out = net.forward(&state, output, step);
+            let scored = rank.map(|model| {
+                let mut all: Vec<(f64, Action)> = labeed::scorer::moves()
+                    .into_iter()
+                    .map(|one| (model.score(&state, output, step, &one), one))
+                    .collect();
+                all.sort_by(|one, two| two.0.partial_cmp(&one.0).unwrap_or(std::cmp::Ordering::Equal));
+                all
+            });
             let mut lap = std::time::Instant::now();
-            let ranked = Net::ranked_of(&out);
+            let ranked = match scored {
+                Some(scored) => scored,
+                None => Net::ranked_of(&out).to_vec(),
+            };
             mark(8, &mut lap);
             // **The scores the ranking was made of, read from it.** The ranking hands back each move with the number it
             // was ordered by, and the priors are that number under a softmax: the twenty-four scores were being computed
@@ -602,6 +617,183 @@ fn reach_of(
 
 /// **How many different first eights a set of states got**, out of how many states. One means the policy is the same
 /// everywhere; one per state means it is reading something.
+/// **The rows a state's lesson lands on, and whether another state pushes them the other way.** `Net::learn` moves the
+/// move that was taken up and the move the model would have taken instead down, so every state names two rows to raise and
+/// two to lower. A row that the set raises from one state and lowers from another is a row serving two states that want
+/// opposite things, and a state whose lesson lands on a contested row has part of its lesson undone by the next state
+/// that shares it. The pushes are read before the set runs, in the same walk and against the same model as the gaps, so
+/// this is a fact about the states and not about the order they are met in.
+fn pushes_of(net: &Net, train: &[Problem], depth: usize) -> Vec<(Vec<i64>, [usize; 2], [usize; 2])> {
+    let mut out: Vec<(Vec<i64>, [usize; 2], [usize; 2])> = Vec::new();
+    for problem in train {
+        let Some(chain) = floor_chain(&problem.input, &problem.output, depth) else {
+            continue;
+        };
+        let mut state = problem.input;
+        for (step, action) in chain.iter().enumerate() {
+            let mut other: Option<Action> = None;
+            let mut best = f64::NEG_INFINITY;
+            for one in net.ranked(&state, &problem.output, step) {
+                if one == *action {
+                    continue;
+                }
+                let score = net.score(&state, &problem.output, step, &one);
+                if score > best {
+                    best = score;
+                    other = Some(one);
+                }
+            }
+            let Some(other) = other else {
+                continue;
+            };
+            let up = [
+                action.var * 2 + usize::from(!action.up),
+                DIRS + (action.times.clamp(1, REPEATS as i64) - 1) as usize,
+            ];
+            let down = [
+                other.var * 2 + usize::from(!other.up),
+                DIRS + (other.times.clamp(1, REPEATS as i64) - 1) as usize,
+            ];
+            out.push((key_of(&state, &problem.output, step), up, down));
+            state = run(&[*action], &state);
+        }
+    }
+    out
+}
+
+/// **How contested each state's rows are**: the number of the four rows it moves that the set also moves the other way.
+/// Four is a state whose lesson nobody else argues with, and zero is a state whose lesson is being undone as it is given.
+fn contested(pushes: &[(Vec<i64>, [usize; 2], [usize; 2])]) -> Vec<(Vec<i64>, usize)> {
+    let mut up = [0usize; OUT];
+    let mut down = [0usize; OUT];
+    for (_, raised, lowered) in pushes {
+        for row in raised {
+            up[*row] += 1;
+        }
+        for row in lowered {
+            down[*row] += 1;
+        }
+    }
+    pushes
+        .iter()
+        .map(|(key, raised, lowered)| {
+            let mut count = 0usize;
+            for row in raised {
+                if down[*row] > 0 {
+                    count += 1;
+                }
+            }
+            for row in lowered {
+                if up[*row] > 0 {
+                    count += 1;
+                }
+            }
+            (key.clone(), count)
+        })
+        .collect()
+}
+
+/// **The gap a lesson is given in one state**: the score of the move that was taken less the best score among the moves
+/// that were not. Read before a lesson and after it, it says whether that lesson helped the state or hurt it.
+fn gap_here(net: &Net, state: &[i64; VARS], output: &[i64; VARS], step: usize, action: &Action) -> f64 {
+    let taken = net.score(state, output, step, action);
+    let mut best = f64::NEG_INFINITY;
+    for one in net.ranked(state, output, step) {
+        if one != *action {
+            best = best.max(net.score(state, output, step, &one));
+        }
+    }
+    taken - best
+}
+
+/// **What the set asks the model to separate, in pairs.** Every state the set walks through offers twenty-four moves, so
+/// the model is asked for twenty-four scores there and the chain it has to prefer is one of them. This counts the states,
+/// the pairs that follow from them, the pairs the winning chain actually needs, how many different moves those pairs are,
+/// and how many different first eights the walked states get: a table of eleven rows can give at most eleven different
+/// answers, and the last number is how many it gives.
+fn pairs(net: &Net, train: &[Problem], depth: usize) -> (usize, usize, usize, usize, usize) {
+    let mut states = 0usize;
+    let mut moves: Vec<usize> = Vec::new();
+    let mut tops: Vec<Vec<usize>> = Vec::new();
+    for problem in train {
+        let Some(chain) = floor_chain(&problem.input, &problem.output, depth) else {
+            continue;
+        };
+        let mut state = problem.input;
+        for (step, action) in chain.iter().enumerate() {
+            states += 1;
+            let id = move_id(action);
+            if !moves.contains(&id) {
+                moves.push(id);
+            }
+            tops.push(net.ranked(&state, &problem.output, step).iter().take(BEAM).map(move_id).collect());
+            state = run(&[*action], &state);
+        }
+    }
+    let asked = states * VARS * 2 * REPEATS;
+    (states, asked, states, moves.len(), distinct_tops(&tops).0)
+}
+
+/// **Which way the eleven rows point.** The score of a move is its row evaluated at the hidden vector, so the ordering of
+/// the twenty-four moves is decided by eleven linear functions and can only differ between states if those rows point in
+/// different directions. This returns, over every pair of rows, the smallest and largest cosine between them and the mean,
+/// how many pairs sit above 0.99, the two singular values of the eleven by `units` matrix and how many of them are real,
+/// and the widest angle between any two rows in degrees. Two units put every row in one plane, so the rank is two at most
+/// and the question is how much of that plane the rows use.
+fn angles(net: &Net) -> (f64, f64, f64, usize, f64, f64, usize, f64) {
+    let units = net.units();
+    let rows: Vec<&Vec<f64>> = net.w2.iter().collect();
+    let norm = |row: &Vec<f64>| row.iter().map(|value| value * value).sum::<f64>().sqrt();
+    let (mut smallest, mut largest, mut sum, mut close, mut pairs) = (f64::INFINITY, f64::NEG_INFINITY, 0.0, 0usize, 0usize);
+    for one in 0..rows.len() {
+        for two in one + 1..rows.len() {
+            let (a, b) = (norm(rows[one]), norm(rows[two]));
+            if a == 0.0 || b == 0.0 {
+                continue;
+            }
+            let dot: f64 = rows[one].iter().zip(rows[two].iter()).map(|(x, y)| x * y).sum();
+            let cos = (dot / (a * b)).clamp(-1.0, 1.0);
+            smallest = smallest.min(cos);
+            largest = largest.max(cos);
+            sum += cos;
+            if cos.abs() > 0.99 {
+                close += 1;
+            }
+            pairs += 1;
+        }
+    }
+    // **The singular values of the matrix the rows form**: the square roots of the eigenvalues of its two by two Gram
+    // matrix, which is all a matrix with two columns can have.
+    let mut gram = vec![vec![0.0f64; units]; units];
+    for row in &rows {
+        for i in 0..units {
+            for j in 0..units {
+                gram[i][j] += row[i] * row[j];
+            }
+        }
+    }
+    let (trace, det) = if units == 2 {
+        (gram[0][0] + gram[1][1], gram[0][0] * gram[1][1] - gram[0][1] * gram[1][0])
+    } else {
+        (gram[0][0], 0.0)
+    };
+    let disc = (trace * trace / 4.0 - det).max(0.0).sqrt();
+    let big = (trace / 2.0 + disc).max(0.0).sqrt();
+    let small = (trace / 2.0 - disc).max(0.0).sqrt();
+    let rank = usize::from(big > 0.0) + usize::from(small > big * 1e-6 && small > 0.0);
+    let spread = if pairs == 0 { 0.0 } else { smallest.clamp(-1.0, 1.0).acos().to_degrees() };
+    (
+        if pairs == 0 { 0.0 } else { smallest },
+        if pairs == 0 { 0.0 } else { largest },
+        if pairs == 0 { 0.0 } else { sum / pairs as f64 },
+        close,
+        big,
+        small,
+        rank,
+        spread,
+    )
+}
+
 /// **One state, named by what the model reads there**: the state itself, the difference to the target it is worked
 /// toward, and the step. Two problems that arrive at the same reading are one state to the model, and a map keyed by
 /// anything else counts them twice.
@@ -925,7 +1117,7 @@ fn main() -> ExitCode {
             if alone(&loaded, &problem.input, &problem.output, depth).0.is_some() {
                 solved += 1;
             }
-            if mcts(&loaded, &problem.input, &problem.output, nodes, depth, EXPLORE, &mut seen).0.is_some() {
+            if mcts((&loaded, None), &problem.input, &problem.output, nodes, depth, EXPLORE, &mut seen).0.is_some() {
                 finished += 1;
             }
         }
@@ -1036,6 +1228,13 @@ fn main() -> ExitCode {
     // **The prior before the set learns anything**, on the same states the set will start from, so the line after the set
     // is the same measurement on the same states.
     print_prior(&net, &train, "start", set_name, cap, sha);
+    // **The scorer as the ranker**: `ORDER=score` gives the search the model with no table in it, and the lesson teaches
+    // that model. Nothing else changes: the same search, the same budget, the same lesson.
+    let mut scorer: Option<Scorer> = if std::env::var("ORDER").map(|value| value == "score").unwrap_or(false) {
+        Some(Scorer::new(seed))
+    } else {
+        None
+    };
     let mut first_steps = 0usize;
     let mut last_steps = 0usize;
     // **The model is paid for once.** Every problem carries its own `J-PROBLEM`, with the whole model on it, and the set
@@ -1088,14 +1287,31 @@ fn main() -> ExitCode {
     // **What every state's gap was before the set, and how many lessons landed on it**, so the states the lesson improved
     // can be told from the states it broke. The rule is not changed by this: the same set, the same lessons, the same
     // numbers, and one line that splits them.
+    // **How much movement each row of the output layer receives over the whole run**, and how many lessons land on it.
+    // A row that many states share is dragged by whichever of them is taught hardest, and the total is the number that
+    // says whether the collapse is one row being pulled or every row being pulled a little.
+    let mut row_total = [0.0f64; OUT];
+    let mut row_lessons = [0usize; OUT];
+    // **The cap on a row, and what it costs**: `CAP` is the most movement one row may take over the whole run, spent down
+    // as the run goes. A lesson that would spend past it is scaled down as a whole, so the moves it makes stay in
+    // proportion and only their size changes.
+    let cap: f64 = std::env::var("CAP").ok().and_then(|value| value.parse().ok()).unwrap_or(f64::INFINITY);
+    let mut spent = [0.0f64; OUT];
+    let (mut binds, mut lessons, mut withheld, mut offered) = (0usize, 0usize, 0.0f64, 0.0f64);
+    // **The shape of a lesson that helps and the shape of one that hurts**, kept apart: the gap it was given, the gap it
+    // left, how much it moved, how much of that landed on one row, how many rows it moved at all, and which row took the
+    // most. Two populations that look different here are two the rule is treating as one.
+    let mut shape = [(0usize, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, [0usize; OUT]); 2];
+
     let gap_start = margins_map(&net, &train, depth);
+    let contested_states = contested(&pushes_of(&net, &train, depth));
     let mut taught_states: Vec<(Vec<i64>, usize)> = Vec::new();
     for (index, problem) in train.iter().enumerate() {
         let mut lap = std::time::Instant::now();
         // **The planner first**: it finds a chain that reaches without asking the model anything, and that chain is what
         // the model is taught. Then the model runs alone, with no planner and no distance, before and after the lesson.
         let mut clock = std::time::Instant::now();
-        let (teacher, plan_work, plan_ops) = mcts(&net, &problem.input, &problem.output, nodes, depth, EXPLORE, &mut seen);
+        let (teacher, plan_work, plan_ops) = mcts((&net, scorer.as_ref()), &problem.input, &problem.output, nodes, depth, EXPLORE, &mut seen);
         // **The window the ceiling is held over**: the most recent states the search read, so the bound follows the run
         // rather than a set fixed before it started.
         if seen.len() > seen_cap {
@@ -1174,7 +1390,7 @@ fn main() -> ExitCode {
                 // problem, and that run is what `learned` against `fresh` is measured by: it is the cost of the comparison
                 // and not the cost of the model, so it is timed apart from the planner and printed apart from it.
                 let mut fresh_clock = std::time::Instant::now();
-                let fresh_run = mcts(&fresh, &problem.input, &problem.output, nodes, depth, EXPLORE, &mut fresh_seen);
+                let fresh_run = mcts((&fresh, None), &problem.input, &problem.output, nodes, depth, EXPLORE, &mut fresh_seen);
                 mark(5, &mut fresh_clock);
                 let (fresh_chain, fresh_nodes, _fresh_ops) = fresh_run;
                 let fresh_run = (fresh_chain, fresh_nodes);
@@ -1248,7 +1464,79 @@ fn main() -> ExitCode {
                         let mut sum = 0.0;
                         for (step, action) in chain.iter().enumerate() {
                             let share = if total > 0.0 { weights[step] / total } else { 1.0 / chain.len() as f64 };
-                            sum += net.learn(&walk, &problem.output, step, action, rate * share);
+                            // **What the lesson would move before the cap is asked**, so the cap scales the lesson and
+                            // not one row of it: the smallest room any row has left decides how much of the lesson goes.
+                            let mut asked = [0.0f64; OUT];
+                            let mut scale = 1.0f64;
+                            if cap.is_finite() {
+                                let mut probe = net.clone();
+                                probe.learn(&walk, &problem.output, step, action, rate * share);
+                                for (at, row) in probe.w2.iter().enumerate() {
+                                    for (value, was) in row.iter().zip(net.w2[at].iter()) {
+                                        asked[at] += (value - was).abs();
+                                    }
+                                    if asked[at] > 0.0 {
+                                        scale = scale.min((cap - spent[at]).max(0.0) / asked[at]);
+                                    }
+                                }
+                                if scale < 1.0 {
+                                    binds += 1;
+                                }
+                                offered += asked.iter().sum::<f64>();
+                            }
+                            let gap_before = gap_here(&net, &walk, &problem.output, step, action);
+                            let before_row = net.w2.clone();
+                            // **The lesson teaches the model the search is reading.** When the search is ranked by the
+                            // scorer, the scorer is what learns; the same lesson, the same rate.
+                            sum += if let Some(model) = scorer.as_mut() {
+                                model.learn(&walk, &problem.output, step, action, rate)
+                            } else {
+                                net.learn(&walk, &problem.output, step, action, rate * share * scale)
+                            };
+                            lessons += 1;
+                            let gap_after = gap_here(&net, &walk, &problem.output, step, action);
+                            for (at, row) in net.w2.iter().enumerate() {
+                                let mut moved = 0.0;
+                                for (value, was) in row.iter().zip(before_row[at].iter()) {
+                                    moved += (value - was).abs();
+                                }
+                                if moved > 0.0 {
+                                    row_total[at] += moved;
+                                    row_lessons[at] += 1;
+                                }
+                                spent[at] += moved;
+                                withheld += asked[at] - moved;
+                            }
+                            // **Which shape this lesson had**, kept on the side it landed on.
+                            {
+                                let which = usize::from(gap_after < gap_before);
+                                let mut whole = 0.0f64;
+                                let mut largest = 0.0f64;
+                                let mut biggest = 0usize;
+                                let mut moved_rows = 0usize;
+                                for (at, row) in net.w2.iter().enumerate() {
+                                    let mut moved = 0.0;
+                                    for (value, was) in row.iter().zip(before_row[at].iter()) {
+                                        moved += (value - was).abs();
+                                    }
+                                    whole += moved;
+                                    if moved > 1.0 / 8.0 {
+                                        moved_rows += 1;
+                                    }
+                                    if moved > largest {
+                                        largest = moved;
+                                        biggest = at;
+                                    }
+                                }
+                                let held = &mut shape[which];
+                                held.0 += 1;
+                                held.1 += gap_before;
+                                held.2 += gap_after;
+                                held.3 += whole;
+                                held.4 += if whole > 0.0 { largest / whole } else { 0.0 };
+                                held.5 += moved_rows as f64;
+                                held.6[biggest] += 1;
+                            }
                             let key = key_of(&walk, &problem.output, step);
                             match taught_states.iter_mut().find(|(other, _)| *other == key) {
                                 Some((_, count)) => *count += 1,
@@ -1538,6 +1826,274 @@ fn main() -> ExitCode {
         }
         let mean = |total: usize, sum: f64| if total == 0 { 0.0 } else { sum / total as f64 };
         let per = |total: usize, sum: usize| if total == 0 { 0.0 } else { sum as f64 / total as f64 };
+        let mut contested_rows = 0usize;
+        let mut per_row = String::new();
+        // **Whether the states that broke are the ones whose rows are argued with**: the mean number of contested rows per
+        // state in each group, the states whose four rows nobody argues with, and how many of the eleven rows are contested
+        // at all. A group that sits on contested rows while the other sits on quiet ones is a fact about the model's size
+        // and not about the rule.
+        {
+            let mut up = [0usize; OUT];
+            let mut down = [0usize; OUT];
+            for (_, raised, lowered) in pushes_of(&net, &train, depth) {
+                for row in raised {
+                    up[row] += 1;
+                }
+                for row in lowered {
+                    down[row] += 1;
+                }
+            }
+            for row in 0..OUT {
+                if up[row] > 0 && down[row] > 0 {
+                    contested_rows += 1;
+                }
+                per_row.push_str(&format!("{row} {}/{} ", up[row], down[row]));
+            }
+        }
+        // **How many of its four rows each state has argued with**, and what the set did to the states at each count. If
+        // the collapse lives at one count and not another, that is the corner the rule has to answer.
+        let mut at_count = [(0usize, 0usize, 0usize, 0usize); 5];
+        for (key, count) in contested_states.iter() {
+            let Some((_, start)) = gap_start.iter().find(|(other, _)| other == key) else {
+                continue;
+            };
+            let Some((_, end)) = gap_end.iter().find(|(other, _)| other == key) else {
+                continue;
+            };
+            let times = taught_states.iter().find(|(other, _)| other == key).map(|(_, times)| *times).unwrap_or(0);
+            let bucket = &mut at_count[(*count).min(4)];
+            bucket.0 += 1;
+            bucket.1 += times;
+            bucket.2 += usize::from(*end > *start);
+            bucket.3 += usize::from(*end < *start);
+        }
+        let counts = at_count
+            .iter()
+            .enumerate()
+            .map(|(at, (states, times, rose, fell))| {
+                format!("{at} rows: {states} states taught {:.2} improved {rose} collapsed {fell}", mean(*states, *times as f64))
+            })
+            .collect::<Vec<String>>()
+            .join("|");
+        // **The push each row takes over the run**, and the share of the whole run's movement that lands on the heaviest
+        // one. A row that carries most of it is a row being dragged by the states that share it; a run that spreads the
+        // movement evenly has no such row and the cap has nothing to bind.
+        let whole: f64 = row_total.iter().sum();
+        let mut heaviest = 0usize;
+        for row in 0..OUT {
+            if row_total[row] > row_total[heaviest] {
+                heaviest = row;
+            }
+        }
+        let per_row = (0..OUT)
+            .map(|row| {
+                format!(
+                    "{row} {:.2}/{:.2} {}",
+                    row_total[row],
+                    if whole > 0.0 { row_total[row] / whole } else { 0.0 },
+                    row_lessons[row]
+                )
+            })
+            .collect::<Vec<String>>()
+            .join("|");
+        let above_even = (0..OUT).filter(|row| row_total[*row] > whole / OUT as f64).count();
+        println!(
+            "GAP-PUSH|set {set_name}|rows {OUT}|moved/share/lessons {per_row}|heaviest row {heaviest} share {:.4}|rows above an even share {above_even}|sha {sha}|measured",
+            if whole > 0.0 { row_total[heaviest] / whole } else { 0.0 }
+        );
+        {
+            let line = |at: usize| {
+                let (n, before, after, whole, share, rows, biggest) = shape[at];
+                let most = (0..OUT).max_by_key(|row| biggest[*row]).unwrap_or(0);
+                format!(
+                    "{} {n} lessons gap {:.4} -> {:.4} moved {:.2} largest share {:.2} rows moved {:.2} biggest row {most} on {} of {n}",
+                    if at == 0 { "helped" } else { "hurt" },
+                    if n > 0 { before / n as f64 } else { 0.0 },
+                    if n > 0 { after / n as f64 } else { 0.0 },
+                    if n > 0 { whole / n as f64 } else { 0.0 },
+                    if n > 0 { share / n as f64 } else { 0.0 },
+                    if n > 0 { rows / n as f64 } else { 0.0 },
+                    biggest[most]
+                )
+            };
+            println!("GAP-SHAPE|set {set_name}|{}|{}|sha {sha}|measured", line(0), line(1));
+            // **Which way the rows point, trained and untrained**, so training that pulls them together is a number and
+            // not a guess. The untrained model is the same seed before a lesson.
+            let units = net.units();
+            let (lo, hi, mean_cos, close, big, small, rank, spread) = angles(&net);
+            println!(
+                "GAP-ANGLES|set {set_name}|trained|rows {OUT}|units {units}|cosine smallest {lo:.4} largest {hi:.4} mean {mean_cos:.4}|pairs above 0.99 {close} of {}|singular {big:.4} and {small:.4} ratio {:.4}|rank {rank}|widest angle {spread:.2} degrees|sha {sha}|measured",
+                OUT * (OUT - 1) / 2,
+                if big > 0.0 { small / big } else { 0.0 }
+            );
+            // **The same set on the model with no table in it.** The move's bits go in beside the state's and one number
+            // comes out, so the four numbers that decide it are read here: the states' first eights, the split, whether
+            // two moves and two states are told apart, and the bytes.
+            if std::env::var("SCORE").map(|value| value != "0").unwrap_or(false) {
+                let gate: Option<u32> = std::env::var("GATE").ok().and_then(|value| value.parse().ok());
+                let mut model = match gate {
+                    Some(threshold) => Scorer::gated(seed, threshold),
+                    None => Scorer::new(seed),
+                };
+                let gaps = |model: &Scorer| -> Vec<(Vec<i64>, f64)> {
+                    let mut out: Vec<(Vec<i64>, f64)> = Vec::new();
+                    for problem in &train {
+                        let Some(chain) = floor_chain(&problem.input, &problem.output, depth) else {
+                            continue;
+                        };
+                        let mut state = problem.input;
+                        for (step, action) in chain.iter().enumerate() {
+                            let taken = model.score(&state, &problem.output, step, action);
+                            let mut best = f64::NEG_INFINITY;
+                            for one in model.ranked(&state, &problem.output, step) {
+                                if one != *action {
+                                    best = best.max(model.score(&state, &problem.output, step, &one));
+                                }
+                            }
+                            out.push((key_of(&state, &problem.output, step), taken - best));
+                            state = run(&[*action], &state);
+                        }
+                    }
+                    out
+                };
+                let before = gaps(&model);
+                let mut visits: Vec<(Vec<i64>, usize)> = Vec::new();
+                for problem in &train {
+                    let Some(chain) = floor_chain(&problem.input, &problem.output, depth) else {
+                        continue;
+                    };
+                    let mut walk = problem.input;
+                    for (step, action) in chain.iter().enumerate() {
+                        model.learn(&walk, &problem.output, step, action, rate);
+                        let key = key_of(&walk, &problem.output, step);
+                        match visits.iter_mut().find(|(other, _)| *other == key) {
+                            Some((_, count)) => *count += 1,
+                            None => visits.push((key, 1)),
+                        }
+                        walk = run(&[*action], &walk);
+                    }
+                }
+                let after = gaps(&model);
+                let (mut improved, mut collapsed, mut taught_i, mut taught_c) = (0usize, 0usize, 0usize, 0usize);
+                let (mut after_i, mut after_c) = (0.0, 0.0);
+                for (key, start) in before.iter() {
+                    let Some((_, end)) = after.iter().find(|(other, _)| other == key) else {
+                        continue;
+                    };
+                    let times = visits.iter().find(|(other, _)| other == key).map(|(_, count)| *count).unwrap_or(0);
+                    if *end > *start {
+                        improved += 1;
+                        after_i += *end;
+                        taught_i += times;
+                    } else if *end < *start {
+                        collapsed += 1;
+                        after_c += *end;
+                        taught_c += times;
+                    }
+                }
+                let eights = |model: &Scorer, set: &[Problem]| -> (usize, usize) {
+                    let mut tops: Vec<Vec<usize>> = Vec::new();
+                    for problem in set {
+                        let Some(chain) = floor_chain(&problem.input, &problem.output, depth) else {
+                            continue;
+                        };
+                        let mut state = problem.input;
+                        for (step, action) in chain.iter().enumerate() {
+                            tops.push(model.ranked(&state, &problem.output, step).iter().take(BEAM).map(move_id).collect());
+                            state = run(&[*action], &state);
+                        }
+                    }
+                    distinct_tops(&tops)
+                };
+                let bare = match gate {
+                    Some(threshold) => Scorer::gated(seed, threshold),
+                    None => Scorer::new(seed),
+                };
+                let (eights_train, states_train) = eights(&model, &train);
+                let (eights_bare, _) = eights(&bare, &train);
+                let (eights_held, states_held) = eights(&model, &held);
+                let (eights_held_bare, _) = eights(&bare, &held);
+                // **Two moves in one state, and one move in two states**: how many pairs keep a difference of more than a
+                // grain once the set has been taught, which is what the table stopped doing.
+                let (mut apart_moves, mut apart_states, mut pairs) = (0usize, 0usize, 0usize);
+                let probe = Action::new(0, true, 3);
+                for problem in &train {
+                    let Some(chain) = floor_chain(&problem.input, &problem.output, depth) else {
+                        continue;
+                    };
+                    let mut state = problem.input;
+                    for (step, action) in chain.iter().enumerate() {
+                        let one = model.score(&state, &problem.output, step, action);
+                        let two = model.score(&state, &problem.output, step, &probe);
+                        let other = model.score(&problem.input, &problem.output, 0, action);
+                        pairs += 1;
+                        if (one - two).abs() > 1.0 / 8.0 {
+                            apart_moves += 1;
+                        }
+                        if (one - other).abs() > 1.0 / 8.0 {
+                            apart_states += 1;
+                        }
+                        state = run(&[*action], &state);
+                    }
+                }
+                // **How many cells the gate opens**, which is the saving the gate claims: a gate that opens every cell
+                // costs its own bits and saves nothing.
+                let (mut opened, mut walked) = (0usize, 0usize);
+                for problem in &train {
+                    let Some(chain) = floor_chain(&problem.input, &problem.output, depth) else {
+                        continue;
+                    };
+                    let mut state = problem.input;
+                    for action in chain.iter() {
+                        opened += model.open(&state).iter().filter(|open| **open).count();
+                        walked += 1;
+                        state = run(&[*action], &state);
+                    }
+                }
+                println!(
+                    "GAP-GATE|set {set_name}|threshold {gate:?}|cells open {:.2} of {}|gate bytes {}|states {walked}|sha {sha}|measured",
+                    if walked > 0 { opened as f64 / walked as f64 } else { 0.0 },
+                    model.open(&train[0].input).len(),
+                    model.gate_bytes()
+                );
+                println!(
+                    "GAP-SCORE|set {set_name}|states {states_train}|improved {improved} after {:.4} taught {:.2}|collapsed {collapsed} after {:.4} taught {:.2}|first eights {eights_train} of {states_train} trained, {eights_bare} untrained|held out {eights_held} of {states_held} trained, {eights_held_bare} untrained|two moves apart {apart_moves} of {pairs}|one move in two states apart {apart_states} of {pairs}|params {}|bytes {}|sha {sha}|measured",
+                    if improved > 0 { after_i / improved as f64 } else { 0.0 },
+                    if improved > 0 { taught_i as f64 / improved as f64 } else { 0.0 },
+                    if collapsed > 0 { after_c / collapsed as f64 } else { 0.0 },
+                    if collapsed > 0 { taught_c as f64 / collapsed as f64 } else { 0.0 },
+                    model.params(),
+                    model.bytes()
+                );
+            }
+            // **What the set asks for, and what the untrained model makes of it**: the states, the pairs, the pairs the
+            // winning chain needs, the moves they are made of, and how many different first eights the states get.
+            {
+                let (states, asked, winning, moves, eights) = pairs(&net, &train, depth);
+                let bare = Net::new(seed);
+                let (_, _, _, _, eights_bare) = pairs(&bare, &train, depth);
+                println!(
+                    "GAP-PAIRS|set {set_name}|states {states}|pairs asked {asked}|winning pairs {winning}|distinct moves on the winning chains {moves}|distinct first eights {eights} of {states} trained|{eights_bare} untrained|rows in the table {OUT}|sha {sha}|measured"
+                );
+            }
+            let bare = Net::new(seed);
+            let (lo, hi, mean_cos, close, big, small, rank, spread) = angles(&bare);
+            println!(
+                "GAP-ANGLES|set {set_name}|untrained|rows {OUT}|units {units}|cosine smallest {lo:.4} largest {hi:.4} mean {mean_cos:.4}|pairs above 0.99 {close} of {}|singular {big:.4} and {small:.4} ratio {:.4}|rank {rank}|widest angle {spread:.2} degrees|sha {sha}|measured",
+                OUT * (OUT - 1) / 2,
+                if big > 0.0 { small / big } else { 0.0 }
+            );
+        }
+        if cap.is_finite() {
+            let at_cap = (0..OUT).filter(|row| spent[*row] >= cap - 1e-9).count();
+            println!(
+                "GAP-CAP|set {set_name}|cap {cap:.2} per row|binds {binds} of {lessons} lessons|rows at the cap {at_cap} of {OUT}|withheld {withheld:.2} of {offered:.2} asked ({:.4})|spent {:.2}|sha {sha}|measured",
+                if offered > 0.0 { withheld / offered } else { 0.0 },
+                spent.iter().sum::<f64>()
+            );
+        }
+        println!("GAP-CONTEST|set {set_name}|{counts}|sha {sha}|measured");
+        println!("GAP-ROW|set {set_name}|{OUT} rows|up/down {per_row}|contested {contested_rows}|sha {sha}|measured");
         println!(
             "GAP-SPLIT|set {set_name}|states {}|improved {improved} before {:.4} after {:.4} ahead before {ahead_i} sign flipped {flipped_i} taught {:.2}|collapsed {collapsed} before {:.4} after {:.4} ahead before {ahead_c} sign flipped {flipped_c} taught {:.2}|unchanged {flat}|sha {sha}|measured",
             gap_start.len(),
