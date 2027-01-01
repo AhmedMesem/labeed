@@ -237,7 +237,9 @@ rate     price    range    J        against the 8-bit Markov's J of 3.6458   aga
 range across seeds (`0.0381`), so neither rate is a bottom and the two are one level. The same sweep on the source has
 not reached that plateau at `0.00125`: there the model's `J` is `3.3191` against the 8-bit Markov's `4.0898` and the
 16-bit one's `3.5895`, so it is ahead of the opponent on `J` while the price itself is still falling with the rate.
-Both corpora are named above.
+Both corpora are named above and both re-run from what is written there - the book at its address and its hash, the
+source as two files of this repository at `ae33d91`. **The tree's `3.0842` is neither of them**: its corpus is the owner's
+file and not in this tree, so that figure is the record of a corpus that is not here and not a number this tree re-runs.
 
 The default the code shipped with was `0.05`, and where that number came from is not recorded anywhere in this tree. It
 is `0.00125` now, by the plateau above, in both the one-axis and the tree paths. Measured at the new default with no
@@ -349,7 +351,8 @@ three epochs goes `-0.1017` then `-0.0761` while the bytes cost `0.0062` then `0
 
 The one-axis task wanted a rate ten to forty times smaller than the one the code shipped. The cat task wants the
 opposite, and the sweep is here because a lesson learned on one task is not a rule for another. Both paths, `IMAGES=60`,
-three seeds each, the fixed middle square as the arm to beat:
+three seeds each, the fixed middle square as the arm to beat. **The images are the owner's files and not this tree's**,
+so this table is the record of what was measured on them and not a number that re-runs here:
 
 ```
 path                      rate      mask IoU (three seeds)              mean     range
