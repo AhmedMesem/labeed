@@ -1016,7 +1016,7 @@ impl WindowNet {
     }
 
     /// **Where a place is**, on the same stride.
-    fn at(side: usize, step: usize, index: usize) -> (usize, usize) {
+    pub fn at(side: usize, step: usize, index: usize) -> (usize, usize) {
         let across = (side.saturating_sub(PATCH)) / step.max(1) + 1;
         ((index / across) * step, (index % across) * step)
     }
@@ -1813,6 +1813,104 @@ impl Painter {
         for row in self.wpos.iter_mut() {
             for value in row.iter_mut() {
                 place(value);
+            }
+        }
+        moved
+    }
+}
+
+impl Painter {
+    /// **The map: a reading a place, kept where it was read.** The head reads every place with the same `1x1` weights, so
+    /// the model pays for the channels and not for the window's area, and the place a reading came from is not thrown
+    /// away before the answer is taken - which is what the pooling did.
+    pub fn maps(&self, window: &Window, at: &Place) -> Vec<Vec<f64>> {
+        let places = WindowNet::places(window.side, 1);
+        let mut out = Vec::with_capacity(places);
+        for place in 0..places {
+            let coord = WindowNet::at(window.side, 1, place);
+            let values = Painter::place(window, &[coord.0, coord.1], at);
+            let mut row = vec![0.0; self.units()];
+            for (unit, filter) in self.w1.iter().enumerate() {
+                let mut sum = self.b1[unit];
+                for (index, value) in values.iter().enumerate() {
+                    sum += filter[index] * value;
+                }
+                row[unit] = sum.tanh();
+            }
+            out.push(row);
+        }
+        out
+    }
+
+    /// **What the head says at one place**, with the place's own coordinates beside the channels.
+    pub fn scores_at(&self, h: &[f64], row: usize, col: usize, at: &Place) -> [f64; PIXEL] {
+        let mut out = self.b2;
+        for (unit, row_of) in self.w2.iter().enumerate() {
+            for (bit, value) in out.iter_mut().enumerate() {
+                *value += row_of[bit] * h[unit];
+            }
+        }
+        for (bit, value) in out.iter_mut().enumerate() {
+            *value += self.wpos[bit][0] * at.row(row) + self.wpos[bit][1] * at.col(col);
+        }
+        out
+    }
+
+    /// **Learning on the whole map**: every place answers the pixel after it, so one window is as many answers as it has
+    /// places and the head is trained on all of them at once. The filter is moved by the blame that comes back through
+    /// every place, which is what a `1x1` head over a map costs.
+    pub fn learn_map(&mut self, window: &Window, targets: &[[u8; PIXEL]], at: &Place, rate: f64) -> f64 {
+        let map = self.maps(window, at);
+        let places = map.len();
+        let mut moved = 0.0;
+        let mut blame = vec![vec![0.0f64; self.units()]; places];
+        for place in 0..places {
+            let coord = WindowNet::at(window.side, 1, place);
+            let (row, col) = (coord.0 + window.side / 2 + 1, coord.1 + window.side / 2 + 1);
+            let _ = (row, col);
+            let h = &map[place];
+            let scores = self.scores_at(h, at.here_row, at.here_col, at);
+            let p = Painter::chances(&scores);
+            let mut d = [0.0; PIXEL];
+            for (bit, value) in d.iter_mut().enumerate() {
+                *value = p[bit] - targets[place][bit] as f64;
+            }
+            for (unit, row_of) in self.w2.iter_mut().enumerate() {
+                for (bit, value) in row_of.iter_mut().enumerate() {
+                    let step = rate * d[bit] * h[unit];
+                    *value -= step;
+                    moved += step.abs();
+                }
+            }
+            for (bit, value) in self.b2.iter_mut().enumerate() {
+                let step = rate * d[bit];
+                *value -= step;
+                moved += step.abs();
+            }
+            for (unit, value) in blame[place].iter_mut().enumerate() {
+                let mut sum = 0.0;
+                for (bit, want) in d.iter().enumerate() {
+                    sum += want * self.w2[unit][bit];
+                }
+                *value = sum * (1.0 - h[unit] * h[unit]);
+            }
+        }
+        // The filter, moved by the blame every place carried back.
+        for (place, coord) in (0..places).map(|place| (place, WindowNet::at(window.side, 1, place))) {
+            let values = Painter::place(window, &[coord.0, coord.1], at);
+            for (unit, filter) in self.w1.iter_mut().enumerate() {
+                let delta = blame[place][unit];
+                if delta == 0.0 {
+                    continue;
+                }
+                for (index, value) in filter.iter_mut().enumerate() {
+                    let step = rate * delta * values[index];
+                    *value -= step;
+                    moved += step.abs();
+                }
+                let step = rate * delta;
+                self.b1[unit] -= step;
+                moved += step.abs();
             }
         }
         moved

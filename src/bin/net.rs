@@ -3935,7 +3935,7 @@ fn tree(sha: &str) -> ExitCode {
         blind += bit_price(rate);
     }
     // **The pixels and what each one's bits are**: the block up and to the left of the pixel, and the pixel itself.
-    let mut pairs: Vec<(Window, [u8; PIXEL])> = Vec::new();
+    let mut pairs: Vec<(Window, Vec<[u8; PIXEL]>)> = Vec::new();
     let mut places: Vec<Place> = Vec::new();
     for row in side..image.height {
         for col in side..image.width {
@@ -3952,14 +3952,24 @@ fn tree(sha: &str) -> ExitCode {
                     }
                 }
             }
-            let mut target = [0u8; PIXEL];
-            for channel in 0..CHANNELS {
-                let value = image.at(row, col, channel);
-                for (level, at) in LEVELS_AT.iter().enumerate() {
-                    target[channel * LEVELS + level] = u8::from(value >= *at);
+            // **A target a place**: the pixel after each place's window, which is what a `1x1` head over the map answers.
+            let places_in_map = WindowNet::places(side, 1);
+            let mut targets = Vec::with_capacity(places_in_map);
+            for place in 0..places_in_map {
+                let coord = WindowNet::at(side, 1, place);
+                let (target_row, target_col) = (row - side + coord.0 + 1, col - side + coord.1 + 1);
+                let mut target = [0u8; PIXEL];
+                if target_row < image.height && target_col < image.width {
+                    for channel in 0..CHANNELS {
+                        let value = image.at(target_row, target_col, channel);
+                        for (level, at) in LEVELS_AT.iter().enumerate() {
+                            target[channel * LEVELS + level] = u8::from(value >= *at);
+                        }
+                    }
                 }
+                targets.push(target);
             }
-            pairs.push((window, target));
+            pairs.push((window, targets));
             places.push(Place { rows: image.height, cols: image.width, here_row: row, here_col: col });
         }
     }
@@ -3970,8 +3980,8 @@ fn tree(sha: &str) -> ExitCode {
     for epoch in 0..epochs {
         shuffle(&mut order, seed ^ ((epoch as u64) << 32));
         for &at in &order {
-            let (window, target) = &pairs[at];
-            net.learn(window, *target, rate, &places[at]);
+            let (window, targets) = &pairs[at];
+            net.learn_map(window, targets, &places[at], rate);
             work += 1;
         }
     }
@@ -3979,8 +3989,11 @@ fn tree(sha: &str) -> ExitCode {
     carried.quantise();
     let price = |net: &Painter| -> f64 {
         let mut total = 0.0;
-        for (at, (window, target)) in pairs.iter().enumerate() {
-            let p = Painter::chances(&net.scores(window, &places[at]));
+        for (at, (window, targets)) in pairs.iter().enumerate() {
+            let here = &places[at];
+            let map = net.maps(window, here);
+            let p = Painter::chances(&net.scores_at(&map[map.len() - 1], here.here_row, here.here_col, here));
+            let target = &targets[targets.len() - 1];
             for (bit, want) in target.iter().enumerate() {
                 let share = if *want == 1 { p[bit] } else { 1.0 - p[bit] };
                 total += price_of(share);
@@ -3990,8 +4003,15 @@ fn tree(sha: &str) -> ExitCode {
     };
     let right = |net: &Painter| -> f64 {
         let mut hit = 0usize;
-        for (at, (window, target)) in pairs.iter().enumerate() {
-            let painted = net.paint(window, &places[at]);
+        for (at, (window, targets)) in pairs.iter().enumerate() {
+            let here = &places[at];
+            let map = net.maps(window, here);
+            let scores = net.scores_at(&map[map.len() - 1], here.here_row, here.here_col, here);
+            let mut painted = [0u8; PIXEL];
+            for (bit, score) in scores.iter().enumerate() {
+                painted[bit] = u8::from(*score > 0.0);
+            }
+            let target = &targets[targets.len() - 1];
             for (bit, want) in target.iter().enumerate() {
                 if painted[bit] == *want {
                     hit += 1;
@@ -4037,7 +4057,12 @@ fn tree(sha: &str) -> ExitCode {
                 }
             }
             let here = Place { rows: image.height, cols: image.width, here_row: row, here_col: col };
-            let bits = carried.paint(&window, &here);
+            let map = carried.maps(&window, &here);
+            let scores = carried.scores_at(&map[map.len() - 1], row, col, &here);
+            let mut bits = [0u8; PIXEL];
+            for (bit, score) in scores.iter().enumerate() {
+                bits[bit] = u8::from(*score > 0.0);
+            }
             for channel in 0..CHANNELS {
                 let mut value = 0u8;
                 for (level, at) in LEVELS_AT.iter().enumerate() {
