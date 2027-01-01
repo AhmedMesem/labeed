@@ -151,6 +151,21 @@ fn pruning_drops_a_number_that_is_nothing_and_keeps_one_that_is_used() {
 }
 
 #[test]
+fn a_curve_is_read_at_its_two_ends() {
+    use labeed::net::ends;
+    // A curve that falls: the last window is cheaper than the first.
+    let falling: Vec<f64> = (0..100).map(|at| 10.0 - at as f64 / 20.0).collect();
+    let (first, last) = ends(&falling, 50).expect("two windows");
+    assert!(last < first, "the last fifty are cheaper");
+    // The distortion: a mean over the whole curve hides it, because the middle is neither end.
+    let whole = falling.iter().sum::<f64>() / 100.0;
+    assert!(whole > last && whole < first, "the whole curve's mean sits between the two ends");
+    // A curve with no second window is not a curve.
+    assert!(ends(&falling, 51).is_none(), "there is no second window to compare");
+    assert!(ends(&[], 50).is_none());
+}
+
+#[test]
 fn the_model_is_paid_for_once_and_not_on_every_problem() {
     use labeed::net::cumulative;
     let prices = [2.0, 6.0, 5.0];
