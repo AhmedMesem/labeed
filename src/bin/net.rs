@@ -4324,6 +4324,21 @@ fn pyramid_run(sha: &str) -> ExitCode {
 /// last third. The weight between the model and the taught rates is chosen on the first half of that third and read once on
 /// the second, so the number the test cells give is the one the weight was not chosen on. Nothing here is special-cased for
 /// two axes: the window is `[LINE]`, a place is one number, and the filter is `PATCH^1 * PIXEL` = eighteen numbers.
+/// **Where the taught part stops.** Two thirds of the stream is taught and the rest is held out, and a window has to fit
+/// above the split for there to be anything to teach. The fraction was written out at both call sites - once over a byte
+/// stream and once over an image's rows - and the two guards disagreed, so it lives here once and both read it.
+const TAUGHT_PARTS: usize = 2;
+const TAUGHT_OF: usize = 3;
+
+fn taught_split(len: usize) -> usize {
+    len * TAUGHT_PARTS / TAUGHT_OF
+}
+
+/// Whether `len` leaves a whole window above the split and a held-out part below it.
+fn split_fits(len: usize, side: usize) -> bool {
+    taught_split(len) > side && len > side * 2
+}
+
 fn line(sha: &str) -> ExitCode {
     let path = std::path::PathBuf::from(std::env::var("TEXT").unwrap_or_else(|_| String::from("corpus.txt")));
     // **The seed and the rate are read before anything else**, so every line this task prints can be run again: a
@@ -4355,7 +4370,7 @@ fn line(sha: &str) -> ExitCode {
         }
         out
     };
-    let split = cells.len() * 2 / 3;
+    let split = taught_split(cells.len());
     let window_of = |row: usize| -> Window {
         let mut window = Window::of(&[side]);
         for down in 0..side {
@@ -4497,7 +4512,9 @@ fn line(sha: &str) -> ExitCode {
     // value of a leaf is the cost of the bits it took - minus the log2 of the chance it gave each one. The search keeps
     // the cheapest prefixes level by level, so it can spend a bit it is unsure of when the bits after it pay for it.
     if let Some(count) = std::env::var("BITSEARCH").ok().and_then(|value| value.parse::<usize>().ok()) {
-        let width: usize = std::env::var("BEAM_BITS").ok().and_then(|value| value.parse().ok()).unwrap_or(2);
+        // **A beam of no bits is not a beam.** `BEAM_BITS=0` emptied the vector and the best-prefix `remove(0)` below
+        // panicked on it; the width is at least one, so there is always a prefix to take.
+        let width: usize = std::env::var("BEAM_BITS").ok().and_then(|value| value.parse().ok()).unwrap_or(2).max(1);
         let mut line: Vec<u8> = cells[split - side..split].to_vec();
         let mut made: Vec<u8> = Vec::with_capacity(count);
         let total = split + count;
@@ -4509,39 +4526,50 @@ fn line(sha: &str) -> ExitCode {
         for step in 0..count {
             let here = Place { shape: [total, 1, 1], axes: 1, here: [split + step, 0, 0] };
             let mut beam: Vec<(u8, f64)> = vec![(0u8, 0.0)];
+            let mut next: Vec<(u8, f64)> = Vec::new();
             for bit in 0..PIXEL {
-                let mut next: Vec<(u8, f64)> = Vec::new();
+                // **The window and its map do not depend on the pick.** They were built inside the pick loop, once for
+                // each of the two picks of each prefix of the beam, and the work falls by `PIXEL * 2 * width` when they
+                // are built once for the bit instead.
+                // **The window is the cells before the one being made**, which is the convention `SAY` reads with: the
+                // cell under construction is the answer and is not part of the question.
+                let row = line.len();
+                let mut window = Window::of(&[side]);
+                for down in 0..side {
+                    for channel in 0..CHANNELS {
+                        for level in 0..LEVELS {
+                            let at = channel * LEVELS + level;
+                            if (line[row - side + down] >> (PIXEL - 1 - at)) & 1 == 1 {
+                                window.set(window.cell(&[down], channel, level));
+                            }
+                        }
+                    }
+                }
+                let map = carried.maps(&window);
+                // **A map with no row is a refusal and not a panic.** `map[map.len() - 1]` wrapped on an empty map and
+                // read past the end of it; a run that cannot read the model says so on a line and stops.
+                let Some(last) = map.last() else {
+                    println!("LINE|the window's map came back empty|bit {bit}|seed {seed}|sha {sha}|measured");
+                    return ExitCode::FAILURE;
+                };
+                let scores = carried.scores_at(last, &here);
+                let chances = Painter::chances(&scores);
+                // **The buffer is reused.** A `Vec::new()` a bit is an allocation a bit for the length of the run.
+                next.clear();
                 for (cell, cost) in beam.iter() {
                     for pick in 0..2u8 {
                         let mut made_cell = *cell;
                         if pick == 1 {
                             made_cell |= 1u8 << (PIXEL - 1 - bit);
                         }
-                        // **The window is the cells before the one being made**, which is the convention `SAY` reads
-                        // with: the cell under construction is the answer and is not part of the question.
-                        let row = line.len();
-                        let mut window = Window::of(&[side]);
-                        for down in 0..side {
-                            for channel in 0..CHANNELS {
-                                for level in 0..LEVELS {
-                                    let at = channel * LEVELS + level;
-                                    if (line[row - side + down] >> (PIXEL - 1 - at)) & 1 == 1 {
-                                        window.set(window.cell(&[down], channel, level));
-                                    }
-                                }
-                            }
-                        }
-                        let map = carried.maps(&window);
-                        let scores = carried.scores_at(&map[map.len() - 1], &here);
-                        let chances = Painter::chances(&scores);
-                        let here = chances.get(bit).copied().unwrap_or(0.5);
-                        let chance = if pick == 1 { here } else { 1.0 - here };
+                        let chance_here = chances.get(bit).copied().unwrap_or(0.5);
+                        let chance = if pick == 1 { chance_here } else { 1.0 - chance_here };
                         next.push((made_cell, cost - chance.clamp(1e-9, 1.0).log2()));
                     }
                 }
                 next.sort_by(|one, two| one.1.partial_cmp(&two.1).unwrap_or(std::cmp::Ordering::Equal));
                 next.truncate(width);
-                beam = next;
+                std::mem::swap(&mut beam, &mut next);
             }
             let (best, cost) = beam.remove(0);
             cost_total += cost;
@@ -4805,8 +4833,8 @@ fn tree(sha: &str) -> ExitCode {
     let seed: u64 = std::env::var("SEED").ok().and_then(|value| value.parse().ok()).unwrap_or(0x5eed);
     let out = std::path::PathBuf::from(std::env::var("PAINT").unwrap_or_else(|_| String::from("tree/made.ppm")));
     // **Where the taught rows stop**: two thirds down, so the held-out rows have the taught ones above them as context.
-    let split = image.height * 2 / 3;
-    if split <= side || image.width <= side {
+    let split = taught_split(image.height);
+    if !split_fits(image.height, side) || image.width <= side {
         println!("TREE|the image is too small for a block and a held-out region|{}x{}|sha {sha}|measured", image.width, image.height);
         return ExitCode::FAILURE;
     }
