@@ -704,7 +704,7 @@ fn main() -> ExitCode {
     let work_ends = ends(&selections, window);
     if let (Some(price_ends), Some(size_ends), Some(work_ends)) = (price_ends, size_ends, work_ends) {
         println!(
-            "CURVE-PRICE|set {set_name}|set {} problems|counted {}|first {window} mean price {:.4}|last {window} mean price {:.4}|lower {}|sha {sha}|measured",
+            "CURVE-PRICE|set {set_name}|problems {}|processed {}|solved {solved}|first {window} mean price {:.4}|last {window} mean price {:.4}|lower {}|sha {sha}|measured",
             train.len(),
             prices.len(),
             price_ends.0,
@@ -712,7 +712,7 @@ fn main() -> ExitCode {
             price_ends.1 < price_ends.0
         );
         println!(
-            "CURVE-SIZE|set {set_name}|set {} problems|counted {}|first {window} mean 8V {:.4}|last {window} mean 8V {:.4}|lower {}|sha {sha}|measured",
+            "CURVE-SIZE|set {set_name}|problems {}|processed {}|solved {solved}|first {window} mean 8V {:.4}|last {window} mean 8V {:.4}|lower {}|sha {sha}|measured",
             train.len(),
             sizes.len(),
             size_ends.0,
@@ -720,7 +720,7 @@ fn main() -> ExitCode {
             size_ends.1 < size_ends.0
         );
         println!(
-            "CURVE-WORK|set {set_name}|set {} problems|counted {}|first {window} mean log2M {:.4}|last {window} mean log2M {:.4}|lower {}|sha {sha}|measured",
+            "CURVE-WORK|set {set_name}|problems {}|processed {}|solved {solved}|first {window} mean log2M {:.4}|last {window} mean log2M {:.4}|lower {}|sha {sha}|measured",
             train.len(),
             selections.len(),
             work_ends.0,
@@ -740,7 +740,7 @@ fn main() -> ExitCode {
         let first: f64 = per_problem[..50].iter().sum::<f64>() / 50.0;
         let last: f64 = per_problem[per_problem.len() - 50..].iter().sum::<f64>() / 50.0;
         println!(
-            "WINDOW|set {set_name}|set {} problems|counted {}|first 50 mean J-PROBLEM {first:.4}|last 50 mean J-PROBLEM {last:.4}|lower {}|sha {sha}|measured",
+            "WINDOW|set {set_name}|problems {}|processed {}|solved {solved}|first 50 mean J-PROBLEM {first:.4}|last 50 mean J-PROBLEM {last:.4}|lower {}|sha {sha}|measured",
             train.len(),
             per_problem.len(),
             last < first
@@ -845,7 +845,7 @@ fn main() -> ExitCode {
     let same = net.bytes() == fresh.bytes();
     let lower = same && wins > losses && median(&learned_sorted) < median(&plain_sorted);
     println!(
-        "HELD-END|set {set_name}|{} held out|counted {}|learned solved {}|learned failed {learned_failed}|plain solved {}|plain failed {plain_failed}|V learned {} bytes|V plain {} bytes|same V {same}|wins {wins}|ties {ties}|losses {losses}|mean learned {:.4}|mean plain {:.4}|median learned {:.4}|median plain {:.4}|lower {lower}|sha {sha}|measured",
+        "HELD-END|set {set_name}|problems {}|processed {}|solved {solved}|held out|learned solved {}|learned failed {learned_failed}|plain solved {}|plain failed {plain_failed}|V learned {} bytes|V plain {} bytes|same V {same}|wins {wins}|ties {ties}|losses {losses}|mean learned {:.4}|mean plain {:.4}|median learned {:.4}|median plain {:.4}|lower {lower}|sha {sha}|measured",
         held.len(),
         learned_j.len(),
         held.len() - learned_failed,
