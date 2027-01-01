@@ -59,6 +59,8 @@ fn run(weights: &Path, seed: &str, set: &str, rate: Option<&str>) -> Run {
                         run.saved = Some(bytes);
                     }
                 }
+                // **A run that could not write says so**, and the file it started with is the one it still has.
+                "not saved" => {}
                 other => panic!("a WEIGHTS line this file does not know: {other} in {line}"),
             }
         }
@@ -387,4 +389,28 @@ fn lesson_order(weights: &Path, seed: &str, set: &str, rate: &str, lr: &str) -> 
         (ratio, cell("whole order distance "))
     };
     (read("before the lesson"), read("after the lesson"))
+}
+
+/// **A write that fails leaves the file that was there.** The bytes go to `memory.bin.tmp` and replace `memory.bin` by a
+/// rename, so the old model is whole until the new one is whole; a directory where the temporary file goes is a write
+/// that cannot start, and the file it started with has to load the numbers it had.
+#[test]
+fn a_write_that_fails_leaves_the_file_that_was_there() {
+    let dir = dir("labeed-memory-atomic");
+    let path = dir.join("memory.bin");
+    let temporary = dir.join("memory.bin.tmp");
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_dir_all(&temporary);
+    let first = run(&path, "1", "40", Some("1"));
+    let before = std::fs::read(&path).expect("the first run wrote no file");
+    assert_eq!(before.len(), first.saved.expect("the first run reported no save"));
+    // **The temporary file's place taken by a directory**: the write cannot start, and the run says so.
+    std::fs::create_dir_all(&temporary).expect("the directory");
+    let second = run(&path, "1", "40", Some("1"));
+    assert!(second.saved.is_none(), "a run whose temporary file could not be made reported a save");
+    let after = std::fs::read(&path).expect("the file");
+    assert_eq!(before, after, "a failed write changed the file it started with");
+    std::fs::remove_dir_all(&temporary).expect("the directory is cleaned up");
+    let read = run(&path, "1", "40", Some("0"));
+    assert_eq!(read.loaded, Some(before.len()), "the file that survived does not load back");
 }

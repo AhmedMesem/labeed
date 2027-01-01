@@ -433,12 +433,4 @@ impl Scorer {
         Scorer::from_section(&bytes[at..])
     }
 
-    /// **Writing the section after the model's own numbers**, so one file is the whole memory and not two.
-    pub fn append_to(&self, path: &std::path::Path) -> std::io::Result<usize> {
-        use std::io::Write;
-        let mut file = std::fs::OpenOptions::new().append(true).open(path)?;
-        let section = self.section();
-        file.write_all(&section)?;
-        Ok(section.len())
-    }
 }
