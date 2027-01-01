@@ -22,8 +22,10 @@ pub const HIDDEN: usize = 2;
 /// float would cost. The file holds one byte per weight and the run reads exactly what it wrote.
 pub const BITS: usize = 8;
 
-/// The finest step a byte can hold: a weight is written as a whole number of these, between -2 and 2.
-pub const GRAIN: f64 = 64.0;
+/// The finest step a byte can hold: a weight is written as a whole number of these, and the byte reaches to `127/GRAIN`.
+/// The range is wide on purpose - a weight that is clipped is a weight the run did not choose - and how many sit at the
+/// limit is printed, so a clip is never silent.
+pub const GRAIN: f64 = 8.0;
 
 /// What the network reads: the four numbers and the step.
 pub const IN: usize = VARS + 1;
@@ -58,6 +60,10 @@ pub struct Net {
     pub b1: [f64; HIDDEN],
     pub w2: Vec<[f64; HIDDEN]>,
     pub b2: [f64; OUT],
+    /// **Which numbers are still carried.** A weight that was pruned is not paid for and not written: it sits at zero
+    /// and the mask says so. The model gets smaller as it learns, which is the only way a model that is worth carrying
+    /// can stay worth carrying.
+    pub dead: Vec<bool>,
 }
 
 /// A small deterministic stream, so a run with a seed can be run again and land on the same weights.
@@ -100,7 +106,8 @@ impl Net {
         for value in b2.iter_mut() {
             *value = next() * 0.1;
         }
-        Net { w1, b1, w2, b2 }
+        let dead = vec![false; w1.len() * IN + b1.len() + w2.len() * HIDDEN + b2.len()];
+        Net { w1, b1, w2, b2, dead }
     }
 
     /// **What the network reads**: the numbers and the step, divided by eight so they sit beside the weights.
@@ -247,7 +254,53 @@ impl Net {
 
     /// **How many numbers the model holds.** Each one costs `BITS` bits, and the model is not free.
     pub fn params(&self) -> usize {
-        self.w1.len() * IN + self.b1.len() + self.w2.len() * HIDDEN + self.b2.len()
+        self.dead.iter().filter(|dead| !**dead).count()
+    }
+
+    /// Every number the model could hold, pruned or not.
+    pub fn total(&self) -> usize {
+        self.dead.len()
+    }
+
+    /// **Pruning**: a number that is nothing is not carried. It is at zero, it moves no answer, and a byte for it is a
+    /// byte the answers pay for. `prune` takes the numbers that quantise to zero and drops them; what is left is what the
+    /// model actually uses, and it is what the file holds.
+    pub fn prune(&mut self) -> usize {
+        let values = self.each();
+        let mut dropped = 0usize;
+        for (at, value) in values.iter().enumerate() {
+            if !self.dead[at] && (*value * GRAIN).round() == 0.0 {
+                self.dead[at] = true;
+                dropped += 1;
+            }
+        }
+        if dropped > 0 {
+            for row in self.w1.iter_mut() {
+                for value in row.iter_mut() {
+                    if (*value * GRAIN).round() == 0.0 {
+                        *value = 0.0;
+                    }
+                }
+            }
+            for value in self.b1.iter_mut() {
+                if (*value * GRAIN).round() == 0.0 {
+                    *value = 0.0;
+                }
+            }
+            for row in self.w2.iter_mut() {
+                for value in row.iter_mut() {
+                    if (*value * GRAIN).round() == 0.0 {
+                        *value = 0.0;
+                    }
+                }
+            }
+            for value in self.b2.iter_mut() {
+                if (*value * GRAIN).round() == 0.0 {
+                    *value = 0.0;
+                }
+            }
+        }
+        dropped
     }
 
     /// **What the weights cost to carry**, in bits: every weight and every bias at `BITS` bits each.
@@ -255,21 +308,52 @@ impl Net {
         self.params() * BITS
     }
 
-    /// What the file that holds them weighs, in bytes: the bits rounded up to the byte.
+    /// **What the file that holds them weighs, in bytes**: the magic, the mask, and one byte for every number still
+    /// carried. `V` is this and not a part of it: a header that is not counted is a header that is not paid for.
     pub fn bytes(&self) -> usize {
-        self.bits().div_ceil(8)
+        4 + self.total().div_ceil(8) + self.bits() / 8
     }
 
-    /// **Writing the weights down.** One file, and it is the whole memory: four counts, then every weight and bias as the
-    /// bits it costs. There is no other store, and a run that does not write this one has learned nothing that lasts.
+    /// **How far the bytes are pushed**: how many numbers sit at the limit of what a byte holds, and the smallest and
+    /// largest of them. A weight that is clipped is a weight the run did not choose, so the count is printed.
+    pub fn spread(&self) -> (usize, f64, f64) {
+        let limit = 127.0 / GRAIN;
+        let mut at_limit = 0usize;
+        let (mut low, mut high) = (f64::INFINITY, f64::NEG_INFINITY);
+        for (value, dead) in self.each().iter().zip(self.dead.iter()) {
+            if *dead {
+                continue;
+            }
+            if value.abs() >= limit - 1.0 / GRAIN {
+                at_limit += 1;
+            }
+            low = low.min(*value);
+            high = high.max(*value);
+        }
+        (at_limit, low, high)
+    }
+
+    /// **Writing the weights down.** One file, and it is the whole memory: the magic, the mask of what is still carried,
+    /// and one byte for every number that is. The shape is in the code and not in the file, because a file that carries
+    /// its own shape pays for it on every problem it answers.
     pub fn save(&self, path: &std::path::Path) -> std::io::Result<usize> {
         use std::io::Write;
         let mut file = std::fs::File::create(path)?;
         file.write_all(MAGIC)?;
-        for count in [self.w1.len(), IN, self.b1.len(), self.w2.len(), HIDDEN, self.b2.len()] {
-            file.write_all(&(count as u64).to_le_bytes())?;
+        let mut mask = vec![0u8; self.total().div_ceil(8)];
+        for (at, dead) in self.dead.iter().enumerate() {
+            if *dead {
+                mask[at / 8] |= 1 << (at % 8);
+            }
         }
-        let packed: Vec<u8> = self.each().iter().map(|value| as_byte(*value)).collect();
+        file.write_all(&mask)?;
+        let packed: Vec<u8> = self
+            .each()
+            .iter()
+            .zip(self.dead.iter())
+            .filter(|(_, dead)| !**dead)
+            .map(|(value, _)| as_byte(*value))
+            .collect();
         file.write_all(&packed)?;
         Ok(self.bytes())
     }
@@ -281,21 +365,18 @@ impl Net {
         if bytes.len() < 4 || &bytes[..4] != MAGIC {
             return None;
         }
-        let mut at = 4usize;
-        let mut counts = [0usize; 6];
-        for count in counts.iter_mut() {
-            let end = at.checked_add(8)?;
-            let slice = bytes.get(at..end)?;
-            *count = u64::from_le_bytes(slice.try_into().ok()?) as usize;
-            at = end;
-        }
-        let [rows1, cols1, rowsb, rows2, cols2, rowsb2] = counts;
-        if (rows1, cols1, rowsb, rows2, cols2, rowsb2) != (HIDDEN, IN, HIDDEN, OUT, HIDDEN, OUT) {
+        let total = HIDDEN * IN + HIDDEN + OUT * HIDDEN + OUT;
+        let mask_bytes = bytes.get(4..4 + total.div_ceil(8))?;
+        let dead: Vec<bool> = (0..total).map(|at| (mask_bytes[at / 8] >> (at % 8)) & 1 == 1).collect();
+        let live = dead.iter().filter(|dead| !**dead).count();
+        let packed = bytes.get(4 + total.div_ceil(8)..4 + total.div_ceil(8) + live * BITS / 8)?;
+        if bytes.len() != 4 + total.div_ceil(8) + live * BITS / 8 {
             return None;
         }
-        let total = rows1 * cols1 + rowsb + rows2 * cols2 + rowsb2;
-        let packed = bytes.get(at..at.checked_add(total * BITS / 8)?)?;
-        let values: Vec<f64> = packed.iter().map(|byte| from_byte(*byte)).collect();
+        let mut read = packed.iter().map(|byte| from_byte(*byte));
+        let values: Vec<f64> = (0..total)
+            .map(|at| if dead[at] { 0.0 } else { read.next().unwrap_or(0.0) })
+            .collect();
         let mut next = values.into_iter();
         let mut w1 = Vec::with_capacity(HIDDEN);
         for _ in 0..HIDDEN {
@@ -321,9 +402,10 @@ impl Net {
         for value in b2.iter_mut() {
             *value = next.next()?;
         }
-        Some(Net { w1, b1, w2, b2 })
+        Some(Net { w1, b1, w2, b2, dead })
     }
 }
+
 
 /// **`J`, the one number the tree is judged on**: the price of the solutions, plus the weights' size in bits, plus the
 /// log of the actions the search tried. The first term is what the answers cost, the second is what

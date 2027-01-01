@@ -69,6 +69,9 @@ fn solve(
             for (chain, state) in &open {
                 // **The width is per variable**: the model's best action for each of the four, so a problem that needs a
                 // second variable is not starved by a model that is sure about the first.
+                // **Ranking is work**: the model orders twenty-four actions before any of them is taken, and a search that
+                // does not count the ordering is a search that quotes a smaller bill than it ran up.
+                work += VARS * 2 * REPEATS;
                 let ranked = model.ranked(state, step);
                 let mut chosen: Vec<Action> = Vec::new();
                 for var in 0..VARS {
@@ -222,13 +225,16 @@ fn set(count: usize) -> (Vec<Problem>, Vec<Problem>) {
 /// nothing about the answer.
 fn line(tag: &str, name: &str, chain: &[Action], work: usize, net: &Net, sha: &str) -> f64 {
     let (steps, vars) = cost(chain);
-    let (price, weights, selection, j) = judge(steps, vars, net.bits(), work);
+    let (price, weights, selection, j) = judge(steps, vars, net.bytes() * 8, work);
     println!(
-        "{tag}|{name}|{steps} steps|{vars} vars|{}|actions {work}|width {BEAM}|params {params}|V {bytes} bytes|{bits} bits|price {price:.4}|8V {weights:.4}|log2M {selection:.4}|J-PROBLEM {j:.4}|8V/price {ratio:.1}x|sha {sha}|measured",
+        "{tag}|{name}|{steps} steps|{vars} vars|{}|actions {work}|width {BEAM}|params {params}|V {bytes} bytes|8V {bits} bits|at limit {limit}|min {low:.3}|max {high:.3}|price {price:.4}|8V {weights:.4}|log2M {selection:.4}|J-PROBLEM {j:.4}|8V/price {ratio:.1}x|sha {sha}|measured",
         describe(chain),
         params = net.params(),
         bytes = net.bytes(),
-        bits = net.bits(),
+        bits = net.bytes() * 8,
+        limit = net.spread().0,
+        low = net.spread().1,
+        high = net.spread().2,
         ratio = weights / price.max(1.0)
     );
     j
@@ -246,6 +252,9 @@ fn main() -> ExitCode {
     println!("BUDGET|tries {tries}|rate {rate}|seed {seed}|beam {BEAM}|sha {sha}|set");
     // **What is expected, written before the run.** The steps are expected to start high and fall as the weights move, and
     // the work is expected to fall with them; if the curve comes out flat, that is the result and it is printed as it is.
+    // **What the search knows and the model does not**: the beam is ordered by the distance to the output, so the planner
+    // has the answer's measure in hand and the model's job is to spend fewer actions of that planner.
+    println!("SEARCH|plans by distance to the output|the model's part is the actions spent, not the steps|sha {sha}|set");
     println!("EXPECT|the last fifty problems cheaper than the first fifty|the curve of steps not flat|held out cheaper after the set than before it|sha {sha}|set");
 
     // **The weights are loaded if they are there and saved when the run ends.** One file, and it is the whole memory: a
@@ -271,6 +280,8 @@ fn main() -> ExitCode {
     let mut sum_selection = 0.0f64;
     let mut solved = 0usize;
     let mut per_problem: Vec<f64> = Vec::new();
+    let start_params = net.params();
+    let start_bytes = net.bytes();
     let mut missed: Vec<usize> = Vec::new();
     let mut unexpressible = 0usize;
     let mut prices: Vec<f64> = Vec::new();
@@ -282,7 +293,7 @@ fn main() -> ExitCode {
                 let j = line("RUN", problem.name, chain, work, &net, sha);
                 per_problem.push(j);
                 let (steps, vars) = cost(chain);
-                let (price, _, selection, _) = judge(steps, vars, net.bits(), work);
+                let (price, _, selection, _) = judge(steps, vars, net.bytes() * 8, work);
                 sum_price += price;
                 sum_selection += selection;
                 prices.push(price);
@@ -292,8 +303,8 @@ fn main() -> ExitCode {
                     first_steps = steps;
                 }
                 last_steps = steps;
-                let (_, weights, _, _) = judge(0, 0, net.bits(), 1);
-                let together = cumulative(&prices, &selections, net.bits());
+                let (_, weights, _, _) = judge(0, 0, net.bytes() * 8, 1);
+                let together = cumulative(&prices, &selections, net.bytes() * 8);
                 println!(
                     "J-CUMULATIVE|{} of {} problems|price sum {sum_price:.4}|8V once {weights:.4}|log2M sum {sum_selection:.4}|J-CUMULATIVE {together:.4}|8V/price {ratio:.1}x|sha {sha}|measured",
                     index + 1,
@@ -317,11 +328,35 @@ fn main() -> ExitCode {
                 }
             }
         }
+        // **The model is pruned after every problem**: a number that is nothing is not carried, and the model that
+        // answers the next problem is the smaller one.
+        {
+            let before_params = net.params();
+            let before_bytes = net.bytes();
+            let dropped = net.prune();
+            if dropped > 0 {
+                println!(
+                    "PRUNE|{}|params {before_params} -> {}|V {before_bytes} bytes -> {} bytes|dropped {dropped}|8V {} -> {}|sha {sha}|measured",
+                    problem.name,
+                    net.params(),
+                    net.bytes(),
+                    before_bytes * 8,
+                    net.bytes() * 8
+                );
+            }
+        }
         if index % 50 == 0 || index + 1 == train.len() {
             println!("CURVE|{}|steps {}|V {} bytes|weights moved {moved:.4}|sha {sha}|measured", problem.name, found.as_ref().map(|chain| cost(chain).0).map(|value| value.to_string()).unwrap_or_else(|| String::from("none")), net.bytes());
         }
     }
     println!("CURVE-END|first {first_steps} steps|last {last_steps} steps|lower {}|sha {sha}|measured", last_steps < first_steps);
+    // **Does the model get smaller as the set goes on.** If it does not, there is no pruning and that is printed.
+    println!(
+        "PRUNE-END|params {start_params} -> {}|V {start_bytes} bytes -> {} bytes|smaller {}|sha {sha}|measured",
+        net.params(),
+        net.bytes(),
+        net.bytes() < start_bytes
+    );
     // **Why a problem has no answer**: the search missed a chain that is there, or the actions cannot say it at all.
     if !missed.is_empty() || unexpressible > 0 {
         println!(
@@ -334,8 +369,8 @@ fn main() -> ExitCode {
     }
     // **The set's own J**, with the weights counted once for all of it, beside what it would be if every problem carried
     // the model.
-    let (_, weights, _, _) = judge(0, 0, net.bits(), 1);
-    let total = cumulative(&prices, &selections, net.bits());
+    let (_, weights, _, _) = judge(0, 0, net.bytes() * 8, 1);
+    let total = cumulative(&prices, &selections, net.bytes() * 8);
     println!(
         "J-CUMULATIVE|{solved} of {} solved|price sum {sum_price:.4}|8V once {weights:.4}|log2M sum {sum_selection:.4}|J-CUMULATIVE {total:.4}|8V/price {ratio:.1}x|sha {sha}|measured",
         train.len(),
@@ -348,48 +383,102 @@ fn main() -> ExitCode {
     if per_problem.len() >= 100 {
         let first: f64 = per_problem[..50].iter().sum::<f64>() / 50.0;
         let last: f64 = per_problem[per_problem.len() - 50..].iter().sum::<f64>() / 50.0;
-        println!("WINDOW|first 50 mean J-PROBLEM {first:.4}|last 50 mean J-PROBLEM {last:.4}|lower {}|sha {sha}|measured", last < first);
+        println!(
+            "WINDOW|set {} problems|counted {}|first 50 mean J-PROBLEM {first:.4}|last 50 mean J-PROBLEM {last:.4}|lower {}|sha {sha}|measured",
+            train.len(),
+            per_problem.len(),
+            last < first
+        );
     }
 
-    // **The held-out problems**, by the weights the set left and by a model that has learned nothing.
-    let (mut learned_sum, mut plain_sum, mut learned_win, mut both) = (0.0f64, 0.0f64, 0usize, 0usize);
+    // **The held-out problems**, by the weights the set left and by a model that has learned nothing. A problem the arm
+    // cannot solve is a loss and not an exclusion: the arm that fails is worse, and a count that drops it is a count that
+    // flatters whichever arm failed.
+    let mut learned_j: Vec<f64> = Vec::new();
+    let mut plain_j: Vec<f64> = Vec::new();
+    let (mut wins, mut ties, mut losses) = (0usize, 0usize, 0usize);
+    let (mut learned_failed, mut plain_failed) = (0usize, 0usize);
     for problem in &held {
         let (learned, learned_work, _) = solve(&mut net.clone(), &problem.input, &problem.output, tries, seed, 0.0);
         let (plain, plain_work, _) = solve(&mut fresh, &problem.input, &problem.output, tries, seed, 0.0);
-        match (&learned, &plain) {
-            (Some(one), Some(two)) => {
-                let (learned_steps, learned_vars) = cost(one);
-                let (plain_steps, plain_vars) = cost(two);
-                let (_, _, _, learned_j) = judge(learned_steps, learned_vars, net.bits(), learned_work);
-                let (_, _, _, plain_j) = judge(plain_steps, plain_vars, fresh.bits(), plain_work);
-                learned_sum += learned_j;
-                plain_sum += plain_j;
-                both += 1;
-                if learned_j < plain_j {
-                    learned_win += 1;
-                }
-                println!(
-                    "HELD|{}|learned {learned_steps} steps|{learned_vars} vars|J-PROBLEM {learned_j:.4}|plain {plain_steps} steps|{plain_vars} vars|J-PROBLEM {plain_j:.4}|lower {}|actions learned {learned_work}|actions plain {plain_work}|sha {sha}|measured",
-                    problem.name,
-                    learned_j < plain_j
-                );
+        let one = match &learned {
+            Some(chain) => {
+                let (steps, vars) = cost(chain);
+                judge(steps, vars, net.bytes() * 8, learned_work).3
             }
-            (learned, plain) => println!(
-                "HELD|{}|learned {}|plain {}|sha {sha}|measured",
-                problem.name,
-                learned.is_some(),
-                plain.is_some()
-            ),
-        }
-    }
-    if both > 0 {
+            None => {
+                learned_failed += 1;
+                f64::INFINITY
+            }
+        };
+        let two = match &plain {
+            Some(chain) => {
+                let (steps, vars) = cost(chain);
+                judge(steps, vars, fresh.bytes() * 8, plain_work).3
+            }
+            None => {
+                plain_failed += 1;
+                f64::INFINITY
+            }
+        };
+        // **The comparison is the two arms on the same problem**: cheaper, the same, or dearer. A problem neither arm
+        // solves is a tie; a problem one arm solves and the other does not is that arm's loss.
+        let verdict = if one < two {
+            wins += 1;
+            "win"
+        } else if one > two {
+            losses += 1;
+            "loss"
+        } else {
+            ties += 1;
+            "tie"
+        };
+        learned_j.push(one);
+        plain_j.push(two);
         println!(
-            "HELD-END|{both} held out|mean J-PROBLEM learned {:.4}|mean J-PROBLEM plain {:.4}|learned cheaper on {learned_win} of {both}|lower {}|sha {sha}|measured",
-            learned_sum / both as f64,
-            plain_sum / both as f64,
-            learned_sum < plain_sum
+            "HELD|{}|learned {}|plain {}|{verdict}|actions learned {learned_work}|actions plain {plain_work}|sha {sha}|measured",
+            problem.name,
+            match &learned {
+                Some(chain) => format!("{} steps, {} vars, J-PROBLEM {one:.4}", cost(chain).0, cost(chain).1),
+                None => String::from("NOTFOUND"),
+            },
+            match &plain {
+                Some(chain) => format!("{} steps, {} vars, J-PROBLEM {two:.4}", cost(chain).0, cost(chain).1),
+                None => String::from("NOTFOUND"),
+            }
         );
     }
+    let sort = |values: &mut Vec<f64>| {
+        values.sort_by(|left, right| left.partial_cmp(right).unwrap_or(std::cmp::Ordering::Equal));
+        values.clone()
+    };
+    let learned_sorted = sort(&mut learned_j.clone());
+    let plain_sorted = sort(&mut plain_j.clone());
+    let median = |values: &Vec<f64>| {
+        if values.is_empty() {
+            f64::INFINITY
+        } else if values.len() % 2 == 1 {
+            values[values.len() / 2]
+        } else {
+            (values[values.len() / 2 - 1] + values[values.len() / 2]) / 2.0
+        }
+    };
+    let mean = |values: &Vec<f64>| values.iter().filter(|value| value.is_finite()).sum::<f64>() / values.iter().filter(|value| value.is_finite()).count().max(1) as f64;
+    // **`lower` is only true when it is true on the count and on the middle**: more wins than losses, and a better median.
+    // A mean is moved by one problem and a count of wins is not, so both are printed and the count decides.
+    let lower = wins > losses && median(&learned_sorted) < median(&plain_sorted);
+    println!(
+        "HELD-END|{} held out|counted {}|learned solved {}|learned failed {learned_failed}|plain solved {}|plain failed {plain_failed}|wins {wins}|ties {ties}|losses {losses}|mean learned {:.4}|mean plain {:.4}|median learned {:.4}|median plain {:.4}|lower {lower}|sha {sha}|measured",
+        held.len(),
+        learned_j.len(),
+        held.len() - learned_failed,
+        held.len() - plain_failed,
+        mean(&learned_j),
+        mean(&plain_j),
+        median(&learned_sorted),
+        median(&plain_sorted)
+    );
+
     match net.save(&path) {
         Ok(bytes) => println!("WEIGHTS|saved|{bytes} bytes|{} bits|{path:?}|sha {sha}|measured", net.bits()),
         Err(reason) => println!("WEIGHTS|not saved|{reason}|sha {sha}|measured"),
