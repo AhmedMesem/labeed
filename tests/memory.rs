@@ -11,6 +11,73 @@
 use std::path::Path;
 use std::process::Command;
 
+/// **A run with the lesson's own rate named**, so a read back can be a read and not a second lesson.
+fn run_quiet(weights: &Path, seed: &str, set: &str, rate: Option<&str>, lr: Option<&str>) -> Run {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_net"));
+    command
+        .env("SET", set)
+        .env("SEED", seed)
+        .env("WEIGHTS", weights)
+        .env_remove("HARD")
+        .env_remove("SCORER");
+    if let Some(rate) = rate {
+        command.env("RATE", rate);
+    }
+    if let Some(lr) = lr {
+        command.env("LR", lr);
+    }
+    let out = command.output().expect("the binary runs");
+    assert!(out.status.success(), "the run failed: {}", String::from_utf8_lossy(&out.stderr));
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    let mut run = Run::default();
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("WEIGHTS|") {
+            let cells: Vec<&str> = rest.split('|').collect();
+            match cells[1] {
+                "fresh" => run.fresh = true,
+                kind @ ("loaded" | "saved") => {
+                    let bytes: usize = cells[2]
+                        .split_whitespace()
+                        .next()
+                        .and_then(|number| number.parse().ok())
+                        .unwrap_or_else(|| panic!("the {kind} line has no byte count: {line}"));
+                    if kind == "loaded" {
+                        run.loaded = Some(bytes);
+                    } else {
+                        run.saved = Some(bytes);
+                    }
+                }
+                "not saved" => {}
+                other => panic!("a WEIGHTS line this file does not know: {other} in {line}"),
+            }
+        }
+        if let Some(rest) = line.strip_prefix("TRAIN-END|") {
+            let count = |key: &str| -> usize {
+                rest.split('|')
+                    .find_map(|cell| cell.strip_prefix(&format!("{key} ")))
+                    .unwrap_or_else(|| panic!("no `{key}` on the line: {line}"))
+                    .parse()
+                    .unwrap_or_else(|_| panic!("the `{key}` cell is not a number: {line}"))
+            };
+            run.problems = count("problems");
+            run.taught = count("taught");
+            run.model_solved = count("model solved");
+        }
+        if let Some(rest) = line.strip_prefix("J-CUMULATIVE|") {
+            let cell = |key: &str| -> f64 {
+                rest.split('|')
+                    .find_map(|cell| cell.strip_prefix(&format!("{key} ")))
+                    .unwrap_or_else(|| panic!("no `{key}` on the line: {line}"))
+                    .parse()
+                    .unwrap_or_else(|_| panic!("the `{key}` cell is not a number: {line}"))
+            };
+            run.charge = cell("8V once");
+            run.j = cell("J-CUMULATIVE");
+        }
+    }
+    run
+}
+
 /// One run of the set, and the numbers this file reads.
 #[derive(Default)]
 struct Run {
@@ -110,7 +177,9 @@ fn the_file_the_run_writes_is_the_file_the_next_run_reads() {
     assert_eq!(wrote.charge, saved as f64 * 8.0, "the charge is not the file's bytes at eight bits each");
     // **Read back with the learning rate at zero**, so the second run writes the numbers it read: a run that learns may
     // grow a unit or prune a weight, and then a different size is the lesson and not the file.
-    let read = run(&path, "1", "40", Some("0"));
+    // **Read back with the lesson's rate at zero too**: the floor lesson is given on every run, and a scorer taught
+    // twice is a different table and a different size - the round trip is the file, not the lesson.
+    let read = run_quiet(&path, "1", "40", Some("0"), Some("0"));
     assert_eq!(read.loaded, Some(saved), "the next run did not read the bytes the first one wrote");
     assert_eq!(read.saved, Some(saved), "reading the file and writing it back changed its size");
 }
@@ -141,7 +210,9 @@ fn the_same_set_twice_with_memory_carried_and_without() {
     let _ = std::fs::remove_file(&path);
     let trained = run(&path, "1", "40", None);
     assert!(trained.fresh, "the training arm did not start fresh");
-    let carried = run(&path, "1", "40", Some("0"));
+    // **The carried arm reads and does not learn**: the floor lesson is given on every run, and a scorer taught twice is
+    // a different table and a different store, which would be a comparison of two files and not of the same one.
+    let carried = run_quiet(&path, "1", "40", Some("0"), Some("0"));
     assert_eq!(carried.loaded, trained.saved, "the carried arm did not read what the training arm wrote");
     assert_eq!(carried.problems, trained.problems, "the two arms ran different sets");
     assert_eq!(carried.charge, trained.charge, "the carried model is charged a different store");
@@ -299,9 +370,9 @@ fn scorer_norm(weights: &Path, seed: &str, set: &str, rate: Option<&str>, prefix
     };
     let bytes = line
         .split('|')
-        .find_map(|cell| cell.strip_suffix(" bytes"))
+        .find_map(|cell| cell.strip_suffix(" weights"))
         .and_then(|count| count.trim().parse().ok())
-        .unwrap_or_else(|| panic!("the line has no byte count: {line}"));
+        .unwrap_or_else(|| panic!("the line has no weight count: {line}"));
     (cell("norm "), bytes)
 }
 
@@ -413,4 +484,64 @@ fn a_write_that_fails_leaves_the_file_that_was_there() {
     std::fs::remove_dir_all(&temporary).expect("the directory is cleaned up");
     let read = run(&path, "1", "40", Some("0"));
     assert_eq!(read.loaded, Some(before.len()), "the file that survived does not load back");
+}
+
+/// **The file carries no number twice.** Every number the model and the scorer hold is written once, in a table, and the
+/// file carries a place into that table instead of the number. This reads the table out of the file on its own and holds
+/// it to that: no value appears twice, and every place points inside it.
+#[test]
+fn the_file_carries_no_number_twice() {
+    let dir = dir("labeed-memory-table");
+    let path = dir.join("t.bin");
+    let _ = std::fs::remove_file(&path);
+    let wrote = run(&path, "1", "40", Some("1"));
+    let bytes = std::fs::read(&path).expect("the file");
+    assert_eq!(Some(bytes.len()), wrote.saved, "the file is not the size the run reported");
+    // **The header, read the way the format says it is**: the magic, the unit count, the mask, and the count of the table.
+    let units = bytes[4] as usize;
+    let total = units * 9 + units + 11 * units + 11;
+    let mut at = 5 + total.div_ceil(8);
+    let raw = bytes[at];
+    at += 1;
+    let distinct = if raw == 0 { 256 } else { raw as usize };
+    let bits = if distinct <= 1 { 1 } else { (distinct - 1).ilog2() as usize + 1 };
+    let live = (0..total).filter(|place| (bytes[5 + place / 8] >> (place % 8)) & 1 == 0).count();
+    at += (live * bits).div_ceil(8);
+    if bytes[at..].starts_with(b"LBDS") {
+        at += 4;
+        let shape = [bytes[at] as usize, bytes[at + 1] as usize, bytes[at + 2] as usize];
+        at += 3;
+        let count = shape[0] * shape[1] + shape[0] + shape[0] * shape[2] + shape[2];
+        at += (count * bits).div_ceil(8);
+    }
+    let table = &bytes[at..at + distinct];
+    assert_eq!(table.len(), distinct, "the table is not the length its count says");
+    let mut seen = std::collections::BTreeSet::new();
+    for value in table {
+        assert!(seen.insert(*value), "the number {value} is in the table twice");
+    }
+    assert_eq!(at + distinct + 1, bytes.len(), "the file is not the header, the places, the table and the check byte");
+}
+
+/// **A file with a byte out of place is refused.** The last byte is the exclusive-or of everything before it, so a model
+/// that lost a byte or gained one is not read as a model that learned something else.
+#[test]
+fn a_file_with_a_byte_out_of_place_is_refused() {
+    let dir = dir("labeed-memory-torn");
+    let path = dir.join("t.bin");
+    let _ = std::fs::remove_file(&path);
+    let wrote = run(&path, "1", "40", Some("1"));
+    let good = std::fs::read(&path).expect("the file");
+    assert_eq!(Some(good.len()), wrote.saved);
+    let mut torn = good.clone();
+    let at = torn.len() / 2;
+    torn[at] ^= 0x01;
+    std::fs::write(&path, &torn).expect("the torn file");
+    let read = run_quiet(&path, "1", "40", Some("0"), Some("0"));
+    assert!(read.fresh, "a file with a byte out of place was read as a model");
+    // **The same file, whole again, is read**: the refusal is the byte and not the path.
+    std::fs::write(&path, &good).expect("the file back");
+    let read = run_quiet(&path, "1", "40", Some("0"), Some("0"));
+    assert!(!read.fresh, "the whole file was refused as well");
+    assert_eq!(read.loaded, Some(good.len()), "the whole file does not load at its size");
 }

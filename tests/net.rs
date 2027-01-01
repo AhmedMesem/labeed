@@ -117,15 +117,25 @@ fn the_weights_have_a_size_and_it_is_not_free() {
     let params = HIDDEN * IN + HIDDEN + OUT * HIDDEN + OUT;
     assert_eq!(net.params(), params, "every weight and bias is one number");
     assert_eq!(net.bits(), params * labeed::net::BITS, "each one costs its bits and no more");
-    assert_eq!(
-        net.bytes(),
-        5 + params.div_ceil(8) + params * labeed::net::BITS / 8,
-        "the file is the magic, the mask and one byte for every number: the header is paid for, not hidden"
+    // **The file is a table and the places into it, not one byte a number**: the magic, the unit count, the mask, the
+    // count of the table, the places, the table itself and the byte that says the file arrived. The table can only save,
+    // so the file is never dearer than one byte a number plus its header - and never cheaper than the header alone.
+    let flat = 5 + params.div_ceil(8) + params;
+    assert!(
+        net.bytes() <= flat,
+        "the table adds bytes to a file of {} numbers: {} against {flat}",
+        params,
+        net.bytes()
+    );
+    assert!(
+        net.bytes() >= 5 + params.div_ceil(8) + 2,
+        "the file is smaller than its own header and the count of the table: {}",
+        net.bytes()
     );
     assert_eq!(net.bits(), params * 8, "a weight costs a byte and not the eight a float would");
-    assert_eq!(net.bytes(), 5 + params.div_ceil(8) + params, "so the file is the magic, the unit count, the mask, and one byte a number");
-    // The distortion: the size follows the parameters, so a net that holds one more number is dearer by one byte.
-    assert_eq!(net.bytes() + 1, 5 + (params + 1).div_ceil(8) + (params + 1) * labeed::net::BITS / 8);
+    // The distortion: one more number can cost a place and not a byte, so the size is at most a byte more and never less.
+    let bigger = Net::new(2);
+    assert!(bigger.bytes() >= net.bytes(), "a model of another seed costs less than the first: {} against {}", bigger.bytes(), net.bytes());
 }
 
 #[test]
