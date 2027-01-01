@@ -1407,6 +1407,9 @@ fn main() -> ExitCode {
     let mut learned_j: Vec<f64> = Vec::new();
     let mut plain_j: Vec<f64> = Vec::new();
     let (mut wins, mut ties, mut losses) = (0usize, 0usize, 0usize);
+    // **Which term a win was won on**: a win on size alone, with the steps and the work tied, is not a win on the answer
+    // and the count says so instead of pooling it with the rest.
+    let (mut wins_price, mut wins_work, mut wins_size, mut wins_unreached) = (0usize, 0usize, 0usize, 0usize);
     let (mut learned_failed, mut plain_failed) = (0usize, 0usize);
     // **Whether the winning moves were in the search's first eight on this surface**, so the other surface has a number to
     // be compared against and not only a count of wins.
@@ -1422,7 +1425,9 @@ fn main() -> ExitCode {
             }
             None => {
                 learned_failed += 1;
-                f64::INFINITY
+                // **A failure is priced, not dropped.** `depth + 1` steps and every variable is the `NOTFOUND` cost the
+                // set already uses, so the two arms' means are over the same problems and a model that fails pays for it.
+                judge(depth + 1, VARS, net.bytes() * 8, learned_work).3
             }
         };
         let two = match &plain {
@@ -1432,7 +1437,7 @@ fn main() -> ExitCode {
             }
             None => {
                 plain_failed += 1;
-                f64::INFINITY
+                judge(depth + 1, VARS, fresh.bytes() * 8, plain_work).3
             }
         };
         // **The comparison is the two arms on the same problem**: cheaper, the same, or dearer. A problem neither arm
@@ -1450,15 +1455,40 @@ fn main() -> ExitCode {
                 "win on size"
             }
         };
-        let verdict = if one < two {
-            wins += 1;
-            on(&learned, learned_work, &plain, plain_work)
-        } else if one > two {
-            losses += 1;
-            "loss on the same terms"
-        } else {
-            ties += 1;
-            "tie"
+        // **A priced failure is not a cheaper answer**: the price orders the two arms, and whether either arm reached at
+        // all is a different question that the price alone would answer wrong when both of them failed.
+        let verdict = match (learned.is_some(), plain.is_some()) {
+            (true, false) => {
+                wins += 1;
+                wins_unreached += 1;
+                "win on the answer, the other arm did not reach"
+            }
+            (false, true) => {
+                losses += 1;
+                "loss on the answer, this arm did not reach"
+            }
+            (false, false) => {
+                ties += 1;
+                "tie, neither arm reached"
+            }
+            (true, true) => {
+                if one < two {
+                    wins += 1;
+                    let term = on(&learned, learned_work, &plain, plain_work);
+                    match term {
+                        "win on price" => wins_price += 1,
+                        "win on work" => wins_work += 1,
+                        _ => wins_size += 1,
+                    }
+                    term
+                } else if one > two {
+                    losses += 1;
+                    "loss on the same terms"
+                } else {
+                    ties += 1;
+                    "tie"
+                }
+            }
         };
         learned_j.push(one);
         plain_j.push(two);
@@ -1525,7 +1555,7 @@ fn main() -> ExitCode {
         "neither the count nor the median"
     };
     println!(
-        "HELD-END|set {set_name}|held out {} problems|processed {}|learned solved {}|learned failed {learned_failed}|plain solved {}|plain failed {plain_failed}|V learned {} bytes|V plain {} bytes|same V {same}|wins {wins}|ties {ties}|losses {losses}|mean learned {:.4} informational|mean plain {:.4} informational|median learned {:.4}|median plain {:.4}|lower {lower} because {why}|sha {sha}|measured",
+        "HELD-END|set {set_name}|held out {} problems|processed {}|learned solved {}|learned failed {learned_failed}|plain solved {}|plain failed {plain_failed}|V learned {} bytes|V plain {} bytes|same V {same}|wins {wins}|wins on price {wins_price}|wins on work {wins_work}|wins on size {wins_size}|wins on the answer alone {wins_unreached}|ties {ties}|losses {losses}|mean learned {:.4} of {}|mean plain {:.4} of {}|median learned {:.4}|median plain {:.4}|lower {lower} because {why}|sha {sha}|measured",
         held.len(),
         learned_j.len(),
         held.len() - learned_failed,
@@ -1533,7 +1563,9 @@ fn main() -> ExitCode {
         net.bytes(),
         fresh.bytes(),
         mean(&learned_j),
+        learned_j.len(),
         mean(&plain_j),
+        plain_j.len(),
         median(&learned_sorted),
         median(&plain_sorted)
     );
