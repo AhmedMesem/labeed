@@ -1050,8 +1050,8 @@ impl WindowNet {
     }
 
     /// **Where a place is**, on the same stride.
-    pub fn at(shape: &[usize], step: usize, index: usize) -> Vec<usize> {
-        let mut coord = vec![0usize; shape.len()];
+    pub fn at(shape: &[usize], step: usize, index: usize) -> [usize; 3] {
+        let mut coord = [0usize; 3];
         let mut rest = index;
         for axis in (0..shape.len()).rev() {
             let span = (shape[axis].saturating_sub(PATCH)) / step.max(1) + 1;
@@ -1066,12 +1066,15 @@ impl WindowNet {
     fn dot(map: &[f64], shape: &[usize], channels: usize, coord: &[usize], filter: &[f64]) -> f64 {
         let mut sum = 0.0;
         let mut at = 0;
-        for cell in WindowNet::cells(shape.len()) {
-            let start = WindowNet::offset(shape, coord, &cell[..shape.len()]) * channels;
+        let axes = shape.len();
+        let mut cell = [0usize; 3];
+        for _ in 0..PATCH.pow(axes as u32) {
+            let start = WindowNet::offset(shape, coord, &cell[..axes]) * channels;
             for channel in 0..channels {
                 sum += filter[at] * map[start + channel];
                 at += 1;
             }
+            WindowNet::next_cell(&mut cell, axes);
         }
         sum
     }
@@ -1098,27 +1101,29 @@ impl WindowNet {
     /// numbers, in the same order a window is: a channel a pixel, across the side and then down it.
     fn patch(map: &[f64], shape: &[usize], channels: usize, at: usize, step: usize) -> Vec<f64> {
         let coord = WindowNet::at(shape, step, at);
-        let mut out = Vec::with_capacity(PATCH.pow(shape.len() as u32) * channels);
-        for cell in WindowNet::cells(shape.len()) {
-            let start = WindowNet::offset(shape, &coord, &cell[..shape.len()]) * channels;
+        let axes = shape.len();
+        let mut out = Vec::with_capacity(PATCH.pow(axes as u32) * channels);
+        let mut cell = [0usize; 3];
+        for _ in 0..PATCH.pow(axes as u32) {
+            let start = WindowNet::offset(shape, &coord[..axes], &cell[..axes]) * channels;
             out.extend_from_slice(&map[start..start + channels]);
+            WindowNet::next_cell(&mut cell, axes);
         }
         out
     }
 
     /// **The cells of the patch a place reads**, in the order a filter holds them: `PATCH` cells an axis, the last axis
     /// fastest. Two axes is the nine cells an image filter has always had, in the order it had them.
-    fn cells(axes: usize) -> impl Iterator<Item = [usize; 3]> {
-        let total = PATCH.pow(axes as u32);
-        (0..total).map(move |index| {
-            let mut cell = [0usize; 3];
-            let mut rest = index;
-            for axis in (0..axes).rev() {
-                cell[axis] = rest % PATCH;
-                rest /= PATCH;
+    /// **The cell after this one**, counting like an odometer with the last axis fastest: no division, which is what the
+    /// inner loop of a lesson is made of. The first cell is all zeros, so a walk starts there and steps `total` times.
+    fn next_cell(cell: &mut [usize; 3], axes: usize) {
+        for axis in (0..axes).rev() {
+            cell[axis] += 1;
+            if cell[axis] < PATCH {
+                return;
             }
-            cell
-        })
+            cell[axis] = 0;
+        }
     }
 
     /// **Where a cell of the patch sits in the map**: the same mixed radix a window uses, the last axis fastest.
@@ -1149,11 +1154,11 @@ impl WindowNet {
         let mut stack = vec![map.clone()];
         for layer in &self.layers {
             let places = WindowNet::places(&shape, step);
-            let coords: Vec<Vec<usize>> = (0..places).map(|at| WindowNet::at(&shape, step, at)).collect();
+            let coords: Vec<[usize; 3]> = (0..places).map(|at| WindowNet::at(&shape, step, at)).collect();
             let mut next = vec![0.0; places * layer.b.len()];
             for (unit, row) in layer.w.iter().enumerate() {
                 for (at, coord) in coords.iter().enumerate() {
-                    let sum = layer.b[unit] + WindowNet::dot(&map, &shape, channels, coord, row);
+                    let sum = layer.b[unit] + WindowNet::dot(&map, &shape, channels, &coord[..shape.len()], row);
                     next[at * layer.b.len() + unit] = sum.tanh();
                 }
             }
@@ -1338,8 +1343,11 @@ impl WindowNet {
                 moved += step.abs();
                 // What the layer below is blamed for, at the places this patch read it.
                 let coord = WindowNet::at(&below_shape, stride, at);
-                for (cell_at, cell) in WindowNet::cells(below_shape.len()).enumerate() {
-                    let index = WindowNet::offset(&below_shape, &coord, &cell[..below_shape.len()]) * below_channels;
+                let below_axes = below_shape.len();
+                let mut cell = [0usize; 3];
+                for cell_at in 0..PATCH.pow(below_axes as u32) {
+                    let index = WindowNet::offset(&below_shape, &coord[..below_axes], &cell[..below_axes]) * below_channels;
+                    WindowNet::next_cell(&mut cell, below_axes);
                     for channel in 0..below_channels {
                         let slope = 1.0 - below[index + channel] * below[index + channel];
                         pass[index + channel] += delta * layer.w[unit][cell_at * below_channels + channel] * slope;
@@ -1479,7 +1487,7 @@ impl PyramidNet {
             let mut at_best = 0usize;
             for at in 0..places {
                 let coord = WindowNet::at(&window.shape, 1, at);
-                let sum = self.layer.b[unit] + WindowNet::dot(&map, &window.shape, PIXEL, &coord, row);
+                let sum = self.layer.b[unit] + WindowNet::dot(&map, &window.shape, PIXEL, &coord[..window.shape.len()], row);
                 if sum > best {
                     best = sum;
                     at_best = at;
@@ -1563,7 +1571,6 @@ impl PyramidNet {
                 let slope = 1.0 - h[level * self.units() + unit] * h[level * self.units() + unit];
                 let delta = back * slope;
                 let at = places[level][unit];
-                let coord = WindowNet::at(&window.shape, 1, at);
                 let patch = WindowNet::patch(&map, &window.shape, PIXEL, at, 1);
                 for (index, value) in self.layer.w[unit].iter_mut().enumerate() {
                     let step = rate * delta * patch[index];
@@ -1753,7 +1760,7 @@ impl Painter {
             let mut at_best = 0usize;
             for place in 0..places {
                 let coord = WindowNet::at(&window.shape, 1, place);
-                let values = Painter::place(window, &coord, at);
+                let values = Painter::place(window, &coord[..window.shape.len()], at);
                 let mut sum = self.b1[unit];
                 for (index, value) in values.iter().enumerate() {
                     sum += row[index] * value;
@@ -1841,7 +1848,7 @@ impl Painter {
             }
             let delta = back * (1.0 - h[unit] * h[unit]);
             let coord = WindowNet::at(&window.shape, 1, where_[unit]);
-            let patch = Painter::place(window, &coord, at);
+            let patch = Painter::place(window, &coord[..window.shape.len()], at);
             for (index, value) in row.iter_mut().enumerate() {
                 let step = rate * delta * patch[index];
                 *value -= step;
@@ -1897,7 +1904,7 @@ impl Painter {
         let mut out = Vec::with_capacity(places);
         for place in 0..places {
             let coord = WindowNet::at(&window.shape, 1, place);
-            let values = Painter::place(window, &coord, at);
+            let values = Painter::place(window, &coord[..window.shape.len()], at);
             let mut row = vec![0.0; self.units()];
             for (unit, filter) in self.w1.iter().enumerate() {
                 let mut sum = self.b1[unit];
@@ -1966,7 +1973,7 @@ impl Painter {
         }
         // The filter, moved by the blame every place carried back.
         for (place, coord) in (0..places).map(|place| (place, WindowNet::at(&window.shape, 1, place))) {
-            let values = Painter::place(window, &coord, at);
+            let values = Painter::place(window, &coord[..window.shape.len()], at);
             for (unit, filter) in self.w1.iter_mut().enumerate() {
                 let delta = blame[place][unit];
                 if delta == 0.0 {

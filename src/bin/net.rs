@@ -4971,7 +4971,7 @@ mod tests {
         assert!(WindowNet::places(&[15, 15], 1) > WindowNet::places(&[7, 7], 1), "a wider window is more readings of the same filter");
         assert_eq!(WindowNet::places(&[7, 7], 1), (7 - PATCH + 1) * (7 - PATCH + 1));
         // The distortion: a model that read the window whole would cost its area, which is the thing this replaces.
-        let whole = 2 * labeed::net::bits(15) + 2 + 2 * ANSWERS + ANSWERS;
+        let whole = 2 * labeed::net::bits(&[15, 15]) + 2 + 2 * ANSWERS + ANSWERS;
         assert!(whole > 10 * small.params(), "the window read whole is more than ten times the filter's price");
     }
 
