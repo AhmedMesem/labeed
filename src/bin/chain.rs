@@ -284,19 +284,18 @@ fn draw(
     let mut rng = Rng::new(seed);
     // **The whole budget is spent, and the cheapest chain of it is the answer.** Stopping at the first chain that reaches
     // answers with the first and not with the cheapest: a chain of two steps and two variables is not the same answer as
-    // one of two steps and one, and a search that stops early cannot tell them apart.
+    // one of two steps and one, and a search that stops early cannot tell them apart. The work is the budget, every time,
+    // and that is the number the caller gets back: an attempt index is where the best was found and not what it cost.
     let mut best: Option<Found> = None;
-    let mut at = 0;
-    for attempt in 1..=rollouts {
+    for _ in 0..rollouts {
         if let Some(candidate) = rollout(input, output, policy, allowed, &mut rng) {
             let better = best.map(|held| (candidate.0, candidate.1) < (held.0, held.1)).unwrap_or(true);
             if better {
                 best = Some(candidate);
-                at = attempt;
             }
         }
     }
-    (best, at)
+    (best, rollouts)
 }
 
 /// The cheaper of two chains, and the steps and variables are what "cheaper" means.
@@ -325,6 +324,8 @@ fn solve(
     seed: u64,
 ) -> Solved {
     let sha = env!("LABEED_HEAD");
+    // **One draw an arm, and the same number of rollouts in each.** A learned arm that was given two draws against the
+    // flat arm's one could not lose, and a comparison it cannot lose says nothing about the learning.
     let (learned, learned_rollouts) = draw(input, output, policy, allowed, rollouts, seed);
     let (flat, flat_rollouts) = draw(input, output, &Policy::new(), allowed, rollouts, seed);
     let found = cheaper(learned, flat);
@@ -339,7 +340,11 @@ fn solve(
         describe(chain),
         run(chain, input),
         output,
-        if found == learned { "learned" } else { "flat" }
+        match (found == learned, found == flat) {
+            (true, true) => "tie",
+            (true, false) => "learned",
+            _ => "flat",
+        }
     );
     let down = descend(chain, input, output, allowed);
     println!("{label}|DESCENT|{} steps|{} vars|{}|sha {sha}|measured", down.0, down.1, describe(down.2));
@@ -354,7 +359,10 @@ fn main() -> ExitCode {
     let integers = allowed(Field::Z);
     println!("FIELD|N|addition, a constant added, multiply by a constant|naturals|sha {sha}|set");
     println!("FIELD|Z|and subtraction, and negative numbers with it|integers|sha {sha}|set");
-    println!("BUDGET|rollouts {rollouts}|rate {rate}|each problem gets the learned draw and a flat draw|sha {sha}|set");
+    let n_allowed = naturals.iter().filter(|ok| **ok).count();
+    let z_allowed = integers.iter().filter(|ok| **ok).count();
+    println!("BUDGET|rollouts {rollouts}|rate {rate}|one draw an arm, the same count in each|sha {sha}|set");
+    println!("ALLOWED|N {n_allowed} of {RULES}|Z {z_allowed} of {RULES}|the field is a hint the run does not pay for|sha {sha}|set");
 
     // **The teaching set**: three problems, and the test set below shares no problem with it.
     let n_teach = [
