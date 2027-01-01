@@ -155,6 +155,22 @@ fn teach(net: &mut Net, chain: &[Action], input: &[i64; VARS], rate: f64) -> (us
     (raised, moved)
 }
 
+/// **How often the model would have said what the teacher said**: for every state along the teacher's chain, the model's
+/// own best action against the one that was taken. This is the number that says whether the student can represent the
+/// lesson at all, and it is measured on the same states before and after.
+fn accuracy(net: &Net, chain: &[Action], input: &[i64; VARS]) -> (usize, usize) {
+    let mut walk = *input;
+    let mut hits = 0usize;
+    for (step, action) in chain.iter().enumerate() {
+        let ranked = net.ranked(&walk, step);
+        if ranked[0] == *action {
+            hits += 1;
+        }
+        walk = run(&[*action], &walk);
+    }
+    (hits, chain.len())
+}
+
 /// **The model alone**: no planner, no distance, only what the weights say. At each step it takes its own best action and
 /// follows it, and what it reaches is what it reaches.
 fn alone(net: &Net, input: &[i64; VARS], output: &[i64; VARS], depth: usize) -> (Option<Vec<Action>>, usize) {
@@ -476,6 +492,7 @@ fn main() -> ExitCode {
     let start_bytes = net.bytes();
     let (mut max_params, mut min_params) = (start_params, start_params);
     let mut gaps: Vec<i64> = Vec::new();
+    let (mut acc_before, mut acc_after, mut acc_states) = (0usize, 0usize, 0usize);
     let mut prices: Vec<f64> = Vec::new();
     let mut selections: Vec<f64> = Vec::new();
     let mut sizes: Vec<f64> = Vec::new();
@@ -508,7 +525,16 @@ fn main() -> ExitCode {
                 if let Some(cheapest) = floor(&problem.input, &problem.output, depth) {
                     gaps.push((plan_steps as i64 - cheapest as i64).max(0));
                 }
+                let (hits_before, states) = accuracy(&net, chain, &problem.input);
                 let (raised, moved) = teach(&mut net, chain, &problem.input, rate);
+                let (hits_after, _) = accuracy(&net, chain, &problem.input);
+                acc_before += hits_before;
+                acc_after += hits_after;
+                acc_states += states;
+                println!(
+                    "ACCURACY|set {set_name}|{}|states {states}|before {hits_before}|after {hits_after}|sha {sha}|measured",
+                    problem.name
+                );
                 let (after, after_work) = alone(&net, &problem.input, &problem.output, depth);
                 let (at_limit, low, high) = net.spread();
                 let (before_price, _, before_sel, before_j) = read(&before, before_work);
@@ -561,6 +587,17 @@ fn main() -> ExitCode {
     }
     println!("CURVE-END|set {set_name}|first {first_steps} steps|last {last_steps} steps|lower {}|sha {sha}|measured", last_steps < first_steps);
     // **Does the model get smaller as the set goes on.** If it does not, there is no pruning and that is printed.
+    // **Can the student say what the teacher said**: the share of the teacher's moves the model would have chosen, on the
+    // teacher's own states, before the lesson and after it.
+    if acc_states > 0 {
+        println!(
+            "ACCURACY-END|set {set_name}|{} states|before {acc_before} ({:.4})|after {acc_after} ({:.4})|higher {}|sha {sha}|measured",
+            acc_states,
+            acc_before as f64 / acc_states as f64,
+            acc_after as f64 / acc_states as f64,
+            acc_after as f64 / acc_states as f64 > acc_before as f64 / acc_states as f64
+        );
+    }
     println!(
         "SIZE-END|set {set_name}|max params {max_params}|min params {min_params}|final {}|V {start_bytes} bytes -> {} bytes|units {}|sha {sha}|measured",
         net.params(),
@@ -568,9 +605,18 @@ fn main() -> ExitCode {
         net.units()
     );
     println!(
-        "PRUNE-END|set {set_name}|params {start_params} -> {}|V {start_bytes} bytes -> {} bytes|smaller {}|sha {sha}|measured",
+        "PRUNE-END|set {set_name}|params {start_params} -> {}|V {start_bytes} bytes -> {} bytes|{}|smaller {}|sha {sha}|measured",
         net.params(),
         net.bytes(),
+        // **Two numbers moving opposite ways say why**: fewer numbers and more bytes means the mask and the unit count
+        // grew, and a line that prints both without the reason is a line that hides one of them.
+        if net.params() < start_params && net.bytes() > start_bytes {
+            "the mask and the unit count grew while the numbers fell"
+        } else if net.params() > start_params && net.bytes() < start_bytes {
+            "the mask and the unit count fell while the numbers grew"
+        } else {
+            "the numbers and the bytes moved together"
+        },
         net.bytes() < start_bytes
     );
     // **The set's own J**, with the weights counted once for all of it, beside what it would be if every problem carried
@@ -671,12 +717,25 @@ fn main() -> ExitCode {
         };
         // **The comparison is the two arms on the same problem**: cheaper, the same, or dearer. A problem neither arm
         // solves is a tie; a problem one arm solves and the other does not is that arm's loss.
+        // **What the win is a win on**: a model that answers in more steps but with less search has not won on the price,
+        // and a line that says only `win` lets the reader take it for the thing they care about.
+        let on = |mine: &Option<Vec<Action>>, my_work: usize, theirs: &Option<Vec<Action>>, their_work: usize| -> &'static str {
+            let my_steps = mine.as_ref().map(|chain| cost(chain).0).unwrap_or(usize::MAX);
+            let their_steps = theirs.as_ref().map(|chain| cost(chain).0).unwrap_or(usize::MAX);
+            if my_steps != their_steps {
+                "win on price"
+            } else if my_work != their_work {
+                "win on work"
+            } else {
+                "win on size"
+            }
+        };
         let verdict = if one < two {
             wins += 1;
-            "win"
+            on(&learned, learned_work, &plain, plain_work)
         } else if one > two {
             losses += 1;
-            "loss"
+            "loss on the same terms"
         } else {
             ties += 1;
             "tie"
