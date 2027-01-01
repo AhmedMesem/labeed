@@ -23,35 +23,6 @@ here plus `2`, and this table is that arithmetic for the numbers this file quote
 | `4.7456` | the blind arm | `6.7456` |
 | `3.5185` | the `64 x 64` Markov over the same cells | `5.5185` |
 
-**The comparisons in this file do not move with the `+2`.** The Markov is a first-order model over the same six-bit
-cells (`symbols = 1 << PIXEL`, `src/bin/net.rs`), so its price and the model's are both bits a cell and both are `+2` on
-a byte. What would move is a sentence comparing this model to something measured on eight bits, and there is none here:
-the `u8` and `u16` in the Markov rows are the width of a count and not the width of a cell.
-
-**`3.6458` is not a separate measurement.** It is the Markov's `J`: its price `3.5185` plus its table's `8V/N`, which is
-`32768 / 257493 = 0.1273`, and the `paid for saturating` column beside it prints that term. The `64 x 64` table is the
-`4096` bytes the paragraph below names.
-
-## Every number here is a cell, and a cell is six bits
-
-`src/bin/net.rs` reads the text as `cells = byte >> 2`, and `PIXEL = CHANNELS * LEVELS = 6` (`src/net.rs`) is the cell
-the window holds and the price is divided by. **So every price in this file is bits a cell, and a cell is a byte's top
-six bits: the two low bits are modelled by nothing and are paid a bit each.** A figure for the whole byte is the figure
-here plus `2`, and this table is that arithmetic for the numbers this file quotes:
-
-| figure here | what it measures | per byte |
-| --- | --- | --- |
-| `3.2731` | the book at the default `0.00125`, `8` units | `5.2731` |
-| `3.1804` | the book at `16` units | `5.1804` |
-| `3.0971` | the book at `32` units | `5.0971` |
-| `3.4560` | the book at `0.01` | `5.4560` |
-| `4.1545` | the book at `0.05` | `6.1545` |
-| `3.2776` / `3.2873` | the book at `0.005` / `0.0025` | `5.2776` / `5.2873` |
-| `3.3048` | the source | `5.3048` |
-| `3.0842` | the tree | `5.0842` |
-| `4.7456` | the blind arm | `6.7456` |
-| `3.5185` | the `64 x 64` Markov over the same cells | `5.5185` |
-
 **The `+2` is on the price and on nothing else.** `8V` is the model's store in bytes and a byte is eight bits
 whatever the cell is, so it does not move. A difference between two arms measured on the same cell does not move either,
 because both sides carry the same `+2`. What moves is one number: the price of one arm, when it is quoted per byte.
