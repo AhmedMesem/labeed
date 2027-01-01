@@ -1,6 +1,6 @@
 //! **The scorer held by tests that fail when the thing it is for is taken away.**
 
-use labeed::scorer::{IN, MOVE_IN, STATE_IN, Scorer, moves};
+use labeed::scorer::{OUT, STATE_IN, Scorer, moves};
 use labeed::net::{Action, VARS};
 
 fn state() -> [i64; VARS] {
@@ -12,19 +12,19 @@ fn output() -> [i64; VARS] {
 }
 
 #[test]
-fn the_move_is_an_input_and_not_a_row() {
-    // **No row per move**: the model holds one number per hidden unit and no table, and the move's bits are read beside
-    // the state's, so the model is asked about the pair and not about the move on its own.
+fn the_move_is_a_row_and_not_an_input() {
+    // **One row per move**: the model reads the state and nothing else, and the twenty-four moves are twenty-four numbers
+    // it puts out. A shape that takes the move as an input has to be told which move it is scoring and spends its weights
+    // on that instead of on the state; that shape capped at forty-four to fifty-five percent of the same questions.
     let net = Scorer::new(0x5eed);
-    assert_eq!(net.w2.len(), net.w1.len(), "one number out, one per unit, and no row per move");
-    assert_eq!(IN, STATE_IN + MOVE_IN);
-    assert_eq!(moves().len(), VARS * 2 * 3);
+    assert_eq!(net.w2.len(), net.w1.len(), "one row per hidden unit");
+    assert_eq!(net.w2[0].len(), OUT, "and one number per move in that row");
+    assert_eq!(OUT, moves().len(), "the outputs are the moves");
     let features = Scorer::features(&state(), &output(), 0, &Action::new(0, true, 3));
-    assert_eq!(features.len(), IN);
-    // The distortion: the state's part does not depend on the move, and the move's part does not depend on the state.
+    assert_eq!(features.len(), STATE_IN, "the state's nine numbers and no move");
+    // The distortion: the state's part does not depend on the move at all, because the move is not in it.
     let other = Scorer::features(&state(), &output(), 0, &Action::new(2, false, 1));
-    assert_eq!(features[..STATE_IN], other[..STATE_IN], "the state reads the same whatever the move");
-    assert_ne!(features[STATE_IN..], other[STATE_IN..], "the move reads differently for two moves");
+    assert_eq!(features, other, "the model reads one thing for one state whatever move is asked about");
 }
 
 #[test]
@@ -66,7 +66,7 @@ fn the_lesson_raises_the_move_it_was_shown_against_the_others() {
 #[test]
 fn the_model_is_paid_for_its_numbers_and_nothing_else() {
     let net = Scorer::new(7);
-    assert_eq!(net.params(), net.w1.len() * IN + net.b1.len() + net.w2.len() + 1);
+    assert_eq!(net.params(), net.w1.len() * STATE_IN + net.b1.len() + net.w2.len() * OUT + OUT);
     assert_eq!(net.bytes(), (net.params() * 8).div_ceil(8));
     assert_eq!(net.each().len(), net.params(), "every number it carries is a number it pays for");
     let mut quantised = net.clone();
