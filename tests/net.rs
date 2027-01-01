@@ -112,3 +112,25 @@ fn a_model_that_wins_steps_but_carries_more_weights_loses_on_j() {
     assert!((selection - 6.0).abs() < 1e-12, "log2 of sixty-four");
     assert!((j - (4.0 + 800.0 + 6.0)).abs() < 1e-12, "J is its three terms added");
 }
+
+#[test]
+fn a_run_that_saved_its_weights_hands_them_to_the_next_run() {
+    let path = std::env::temp_dir().join("labeed-weights-test.bin");
+    let _ = std::fs::remove_file(&path);
+    // The first run: a model that learns on one move and writes itself down.
+    let mut first = Net::new(0x5eed);
+    let action = Action::new(0, true, 3);
+    first.learn(&input(), 0, &action, 1.0);
+    let saved = first.save(&path).expect("the weights are written");
+    assert_eq!(saved, first.size());
+    // The second run: it has to start from those weights and not from a fresh draw.
+    let second = Net::load(&path).expect("the weights are read back");
+    assert_eq!(second.w2, first.w2, "every weight comes back as it went in");
+    assert_eq!(second.b2, first.b2);
+    assert_ne!(second.w2, Net::new(0x5eed).w2, "and what comes back is not a fresh model");
+    assert!((second.score(&input(), 0, &action) - first.score(&input(), 0, &action)).abs() < 1e-12);
+    // The distortion: a file that is not a weights file is a fresh start and not a guess.
+    std::fs::write(&path, b"not weights at all").expect("write");
+    assert!(Net::load(&path).is_none(), "a file that is not weights is refused");
+    let _ = std::fs::remove_file(&path);
+}

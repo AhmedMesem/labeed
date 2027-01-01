@@ -210,7 +210,90 @@ impl Net {
     }
 }
 
+/// The first four bytes of a weights file, so a file that is not one is refused instead of read as numbers.
+const MAGIC: &[u8; 4] = b"LBDW";
+
 impl Net {
+    /// **Writing the weights down.** One file, and it is the whole memory: four counts, then every weight and bias as
+    /// eight bytes. There is no other store, and a run that does not write this one has learned nothing that lasts.
+    pub fn save(&self, path: &std::path::Path) -> std::io::Result<usize> {
+        use std::io::Write;
+        let mut file = std::fs::File::create(path)?;
+        file.write_all(MAGIC)?;
+        for count in [self.w1.len(), IN, self.b1.len(), self.w2.len(), HIDDEN, self.b2.len()] {
+            file.write_all(&(count as u64).to_le_bytes())?;
+        }
+        for row in &self.w1 {
+            for value in row {
+                file.write_all(&value.to_le_bytes())?;
+            }
+        }
+        for value in &self.b1 {
+            file.write_all(&value.to_le_bytes())?;
+        }
+        for row in &self.w2 {
+            for value in row {
+                file.write_all(&value.to_le_bytes())?;
+            }
+        }
+        for value in &self.b2 {
+            file.write_all(&value.to_le_bytes())?;
+        }
+        Ok(self.size())
+    }
+
+    /// **Reading the weights back**, or `None` when there is nothing to read: a file that is missing, short, or not a
+    /// weights file is a fresh start and not a guess.
+    pub fn load(path: &std::path::Path) -> Option<Net> {
+        let bytes = std::fs::read(path).ok()?;
+        if bytes.len() < 4 || &bytes[..4] != MAGIC {
+            return None;
+        }
+        let mut at = 4usize;
+        let mut counts = [0usize; 6];
+        for count in counts.iter_mut() {
+            let end = at.checked_add(8)?;
+            let slice = bytes.get(at..end)?;
+            *count = u64::from_le_bytes(slice.try_into().ok()?) as usize;
+            at = end;
+        }
+        let [rows1, cols1, rowsb, rows2, cols2, rowsb2] = counts;
+        if (rows1, cols1, rowsb, rows2, cols2, rowsb2) != (HIDDEN, IN, HIDDEN, OUT, HIDDEN, OUT) {
+            return None;
+        }
+        let mut next = || -> Option<f64> {
+            let end = at.checked_add(8)?;
+            let slice = bytes.get(at..end)?;
+            at = end;
+            Some(f64::from_le_bytes(slice.try_into().ok()?))
+        };
+        let mut w1 = Vec::with_capacity(HIDDEN);
+        for _ in 0..HIDDEN {
+            let mut row = [0.0; IN];
+            for value in row.iter_mut() {
+                *value = next()?;
+            }
+            w1.push(row);
+        }
+        let mut b1 = [0.0; HIDDEN];
+        for value in b1.iter_mut() {
+            *value = next()?;
+        }
+        let mut w2 = Vec::with_capacity(OUT);
+        for _ in 0..OUT {
+            let mut row = [0.0; HIDDEN];
+            for value in row.iter_mut() {
+                *value = next()?;
+            }
+            w2.push(row);
+        }
+        let mut b2 = [0.0; OUT];
+        for value in b2.iter_mut() {
+            *value = next()?;
+        }
+        Some(Net { w1, b1, w2, b2 })
+    }
+
     /// **What the weights cost to carry**, in bytes: every weight and every bias, at eight bytes each. A model that is
     /// free to hold everything it has seen wins every comparison, and this is the term that stops it.
     pub fn size(&self) -> usize {

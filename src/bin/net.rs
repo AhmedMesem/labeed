@@ -153,7 +153,19 @@ fn main() -> ExitCode {
     // the work is expected to fall with them; if the curve comes out flat, that is the result and it is printed as it is.
     println!("EXPECT|the first problem dearer than the last|the curve of steps not flat|held out cheaper after the set than before it|sha {sha}|set");
 
-    let mut net = Net::new(seed);
+    // **The weights are loaded if they are there and saved when the run ends.** One file, and it is the whole memory: a
+    // run that does not write it has learned nothing that lasts.
+    let path = std::path::PathBuf::from(std::env::var("WEIGHTS").unwrap_or_else(|_| String::from("memory.bin")));
+    let mut net = match Net::load(&path) {
+        Some(loaded) => {
+            println!("WEIGHTS|loaded|{} bytes|{path:?}|sha {sha}|measured", loaded.size());
+            loaded
+        }
+        None => {
+            println!("WEIGHTS|fresh|nothing to load at {path:?}|sha {sha}|measured");
+            Net::new(seed)
+        }
+    };
     let mut fresh = Net::new(seed);
     let mut first_steps = 0usize;
     let mut last_steps = 0usize;
@@ -197,6 +209,10 @@ fn main() -> ExitCode {
                 plain.is_some()
             ),
         }
+    }
+    match net.save(&path) {
+        Ok(bytes) => println!("WEIGHTS|saved|{bytes} bytes|{path:?}|sha {sha}|measured"),
+        Err(reason) => println!("WEIGHTS|not saved|{reason}|sha {sha}|measured"),
     }
     ExitCode::SUCCESS
 }
