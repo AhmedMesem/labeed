@@ -1261,10 +1261,12 @@ fn ranked_by_count(right: &std::collections::HashMap<usize, usize>) -> Vec<(usiz
 /// that was unset: `CONFIG` names every one of these and prints the default the run fell back to. A default that is not
 /// one value is `(per path)`: `RATE` has three of them, `1.0`, `0.02` and `0.00125`, across five read sites, and
 /// `DEPTH` is `STEPS` at one site and `1` at another.
-pub const READS: [(&str, &str); 60] = [
+pub const READS: [(&str, &str); 62] = [
     ("ADDRESS", "false"),
     ("AGE", "0"),
     ("BATCH24", "false"),
+    ("BEAM_BITS", "2"),
+    ("BITSEARCH", "(unset)"),
     ("BLOCKS", "64"),
     ("CAP", "(per path)"),
     ("CHAIN", "3"),
@@ -4175,6 +4177,182 @@ fn line(sha: &str) -> ExitCode {
     // **What the model says when it is asked to keep going**: the same window the training used, its six bits read one at
     // a time, each one the side of `0.5` it falls on, and the cell it names appended to the context. Nothing is repaired
     // and nothing is sampled, so the same seed and the same text give the same cells.
+    // **The bits are the tree.** A move is one bit of the next cell: a node is the prefix of bits decided so far, the two
+    // children are the bit set and the bit clear, the prior is the model's own chance for that bit at that prefix, and the
+    // value of a leaf is the cost of the bits it took - minus the log2 of the chance it gave each one. The search keeps
+    // the cheapest prefixes level by level, so it can spend a bit it is unsure of when the bits after it pay for it.
+    if let Some(count) = std::env::var("BITSEARCH").ok().and_then(|value| value.parse::<usize>().ok()) {
+        let width: usize = std::env::var("BEAM_BITS").ok().and_then(|value| value.parse().ok()).unwrap_or(2);
+        let mut line: Vec<u8> = cells[split - side..split].to_vec();
+        let mut made: Vec<u8> = Vec::with_capacity(count);
+        let total = split + count;
+        let mut cost_total = 0.0f64;
+        let mut bits_right = 0usize;
+        let mut bits_high = 0usize;
+        let mut bits_seen = 0usize;
+        let mut cells_right = 0usize;
+        for step in 0..count {
+            let here = Place { shape: [total, 1, 1], axes: 1, here: [split + step, 0, 0] };
+            let mut beam: Vec<(u8, f64)> = vec![(0u8, 0.0)];
+            for bit in 0..PIXEL {
+                let mut next: Vec<(u8, f64)> = Vec::new();
+                for (cell, cost) in beam.iter() {
+                    for pick in 0..2u8 {
+                        let mut made_cell = *cell;
+                        if pick == 1 {
+                            made_cell |= 1u8 << (PIXEL - 1 - bit);
+                        }
+                        // **The window is the cells before the one being made**, which is the convention `SAY` reads
+                        // with: the cell under construction is the answer and is not part of the question.
+                        let row = line.len();
+                        let mut window = Window::of(&[side]);
+                        for down in 0..side {
+                            for channel in 0..CHANNELS {
+                                for level in 0..LEVELS {
+                                    let at = channel * LEVELS + level;
+                                    if (line[row - side + down] >> (PIXEL - 1 - at)) & 1 == 1 {
+                                        window.set(window.cell(&[down], channel, level));
+                                    }
+                                }
+                            }
+                        }
+                        let map = carried.maps(&window);
+                        let scores = carried.scores_at(&map[map.len() - 1], &here);
+                        let chances = Painter::chances(&scores);
+                        let here = chances.get(bit).copied().unwrap_or(0.5);
+                        let chance = if pick == 1 { here } else { 1.0 - here };
+                        next.push((made_cell, cost - chance.clamp(1e-9, 1.0).log2()));
+                    }
+                }
+                next.sort_by(|one, two| one.1.partial_cmp(&two.1).unwrap_or(std::cmp::Ordering::Equal));
+                next.truncate(width);
+                beam = next;
+            }
+            let (best, cost) = beam.remove(0);
+            cost_total += cost;
+            let mut walked = 0u8;
+            let mut bit = 0usize;
+            while bit < PIXEL {
+                let mut seen = line.clone();
+                seen.push(walked);
+                let row = seen.len();
+                let mut window = Window::of(&[side]);
+                for down in 0..side {
+                    for channel in 0..CHANNELS {
+                        for level in 0..LEVELS {
+                            let at = channel * LEVELS + level;
+                            if (seen[row - side + down] >> (PIXEL - 1 - at)) & 1 == 1 {
+                                window.set(window.cell(&[down], channel, level));
+                            }
+                        }
+                    }
+                }
+                let map = carried.maps(&window);
+                let scores = carried.scores_at(&map[map.len() - 1], &here);
+                let chances = Painter::chances(&scores);
+                let set = (best >> (PIXEL - 1 - bit)) & 1 == 1;
+                let chance = if set { chances[bit] } else { 1.0 - chances[bit] };
+                bits_seen += 1;
+                if chance > 0.99 {
+                    bits_high += 1;
+                }
+                if set {
+                    walked |= 1u8 << (PIXEL - 1 - bit);
+                }
+                bit += 1;
+            }
+            let truth = cells[split + step];
+            let wrong = best ^ truth;
+            bits_right += (0..PIXEL).filter(|bit| (wrong >> (PIXEL - 1 - bit)) & 1 == 0).count();
+            if wrong == 0 {
+                cells_right += 1;
+            }
+            line.push(best);
+            made.push(best);
+        }
+        // **The held price of what it made.** The cells it made are the context and the cells that really come after them
+        // are the answer, so the number says whether the text the tree chose leaves the model better or worse at the text
+        // that was never taught. A price on its own path says only how sure it is of itself.
+        let mut seen = line.clone();
+        seen.extend_from_slice(&cells[(split + count).min(cells.len())..]);
+        let mut held_cost = 0.0f64;
+        let mut held_right = 0usize;
+        let mut held_bits = 0usize;
+        let mut held_cells = 0usize;
+        let mut at = split + count;
+        while at < cells.len() && held_cells < count {
+            let here = Place { shape: [cells.len(), 1, 1], axes: 1, here: [at, 0, 0] };
+            let mut window = Window::of(&[side]);
+            for down in 0..side {
+                for channel in 0..CHANNELS {
+                    for level in 0..LEVELS {
+                        let bit = channel * LEVELS + level;
+                        if (seen[at + down - split] >> (PIXEL - 1 - bit)) & 1 == 1 {
+                            window.set(window.cell(&[down], channel, level));
+                        }
+                    }
+                }
+            }
+            let map = carried.maps(&window);
+            let scores = carried.scores_at(&map[map.len() - 1], &here);
+            let chances = Painter::chances(&scores);
+            let truth = cells[at];
+            for (bit, here) in chances.iter().enumerate() {
+                let set = (truth >> (PIXEL - 1 - bit)) & 1 == 1;
+                let chance = if set { *here } else { 1.0 - *here };
+                held_cost -= chance.clamp(1e-9, 1.0).log2();
+                held_bits += 1;
+                if set == (*here > 0.5) {
+                    held_right += 1;
+                }
+            }
+            held_cells += 1;
+            at += 1;
+        }
+        // **The units that still say something.** A unit whose activation is the same on every held window carries no
+        // difference between one cell and the next, and the count of units that move is the count that can tell them
+        // apart. The number is read on the held windows, never on the ones the model was taught.
+        let mut sum = vec![0.0f64; units];
+        let mut sumsq = vec![0.0f64; units];
+        let mut states = 0usize;
+        for (window, _) in held.iter() {
+            let map = carried.maps(window);
+            for (unit, value) in map[map.len() - 1].iter().enumerate() {
+                sum[unit] += value;
+                sumsq[unit] += value * value;
+            }
+            states += 1;
+        }
+        let mut alive = 0usize;
+        for unit in 0..units {
+            let n = states.max(1) as f64;
+            let mean = sum[unit] / n;
+            if (sumsq[unit] / n - mean * mean).max(0.0).sqrt() >= 0.02 {
+                alive += 1;
+            }
+        }
+        let text: Vec<u8> = made.iter().map(|cell| (cell << 2) | 1).collect();
+        let ones: usize = made.iter().map(|cell| cell.count_ones() as usize).sum();
+        let all = (count.max(1) * PIXEL) as f64;
+        let share = ones as f64 / all;
+        let entropy = if share <= 0.0 || share >= 1.0 {
+            0.0
+        } else {
+            -share * share.log2() - (1.0 - share) * (1.0 - share).log2()
+        };
+        println!(
+            "LINE-BITS|set {}|seed {seed}|cells asked {count}|beam {width} bits wide|cost {cost_total:.4} bits|per cell {:.4}|bits right {:.4}|whole cells right {cells_right} of {count}|bits it gave above 0.99 {bits_high} of {bits_seen}|H of the bits it made {entropy:.4} bits, {} of {} set|held price {:.4} bits a cell over {held_cells} cells|held bits right {:.4}|units alive {alive} of {units}|chosen by the cheapest prefix of the six bits|the window is the {side} cells before the one being made, the convention SAY reads|sha {sha}|measured",
+            path.display(),
+            cost_total / count.max(1) as f64,
+            bits_right as f64 / (count.max(1) * PIXEL) as f64,
+            ones,
+            all,
+            held_cost / held_cells.max(1) as f64,
+            held_right as f64 / held_bits.max(1) as f64
+        );
+        print!("{}", String::from_utf8_lossy(&text));
+        println!();
+    }
     if let Some(count) = std::env::var("SAY").ok().and_then(|value| value.parse::<usize>().ok()) {
         let mut line: Vec<u8> = cells[split - side..split].to_vec();
         let mut made: Vec<u8> = Vec::with_capacity(count);
