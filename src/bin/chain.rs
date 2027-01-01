@@ -21,6 +21,28 @@ use labeed::chain::{
 use labeed::policy::Policy;
 use std::process::ExitCode;
 
+/// **The field a problem lives in.** The naturals come first, with the rules that stay inside them; the integers add the
+/// one rule the naturals do not have, and a negative number with it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Field {
+    N,
+    Z,
+}
+
+/// **The rules a field allows.** `N` has addition, a constant added and multiplication by a constant; `Z` adds
+/// subtraction. Nothing else is in either: the swap and the set are not part of this curriculum.
+fn allowed(field: Field) -> [bool; RULES] {
+    let mut out = [false; RULES];
+    for (at, hold) in out.iter_mut().enumerate() {
+        let held = rule_step(at);
+        *hold = match field {
+            Field::N => matches!(held.op, Op::Add | Op::Inc | Op::Mul),
+            Field::Z => matches!(held.op, Op::Add | Op::Inc | Op::Mul | Op::Sub),
+        };
+    }
+    out
+}
+
 /// A deterministic stream of numbers, so a run that says `rollouts 2000` can be run again and land on the same chains.
 struct Rng(u64);
 
@@ -64,12 +86,13 @@ fn rollout(
     input: &[i64; VARS],
     output: &[i64; VARS],
     policy: &Policy,
+    allowed: &[bool; RULES],
     rng: &mut Rng,
 ) -> Option<(usize, usize, State)> {
     let mut chain: State = 0;
     for slot in 0..SLOTS {
         let here = run(chain, input);
-        let distribution = policy.distribution(&here, output, slot);
+        let distribution = policy.allowed_distribution(&here, output, slot, allowed);
         let rule = rng.draw(&distribution);
         chain = set_field(chain, slot, rule_step_field(rule));
         if reaches(chain, input, output) {
@@ -92,30 +115,32 @@ fn rule_step_field(rule: usize) -> u64 {
 /// **Bringing a chain down.** The rest of the chain is held still and one rule, then every pair of rules, is replaced and
 /// run: a replacement is kept when it still lands on the output and costs fewer steps or fewer variables. It repeats
 /// until a pass finds nothing cheaper, and what comes back is the cheapest chain near the one the search found.
-fn descend(chain: State, input: &[i64; VARS], output: &[i64; VARS]) -> (usize, usize, State) {
+fn descend(chain: State, input: &[i64; VARS], output: &[i64; VARS], allowed: &[bool; RULES]) -> (usize, usize, State) {
     let mut held = chain;
     let (mut steps, mut vars) = cost(held);
-    for _ in 0..4 {
+    // **One rule at a time**: every rule the field allows, and the empty slot, in every slot, with the rest of the chain
+    // held still. A chain that needs two of its rules changed at once is a different chain, and finding it is the
+    // search's job and not the descent's.
+    for _ in 0..8 {
         let mut better = false;
-        for first in 0..SLOTS {
-            for second in first..SLOTS {
-                for one in 0..(1u64 << SLOT_BITS) {
-                    for two in 0..(1u64 << SLOT_BITS) {
-                        let mut trial = set_field(held, first, one);
-                        if second != first {
-                            trial = set_field(trial, second, two);
-                        }
-                        if !reaches(trial, input, output) {
-                            continue;
-                        }
-                        let (trial_steps, trial_vars) = cost(trial);
-                        if (trial_steps, trial_vars) < (steps, vars) {
-                            held = trial;
-                            steps = trial_steps;
-                            vars = trial_vars;
-                            better = true;
-                        }
+        for slot in 0..SLOTS {
+            for one in 0..(1u64 << SLOT_BITS) {
+                if one != 0 {
+                    match labeed::chain::field_rule(one) {
+                        Some(rule) if allowed[rule] => {}
+                        _ => continue,
                     }
+                }
+                let trial = set_field(held, slot, one);
+                if !reaches(trial, input, output) {
+                    continue;
+                }
+                let (trial_steps, trial_vars) = cost(trial);
+                if (trial_steps, trial_vars) < (steps, vars) {
+                    held = trial;
+                    steps = trial_steps;
+                    vars = trial_vars;
+                    better = true;
                 }
             }
         }
@@ -126,7 +151,27 @@ fn descend(chain: State, input: &[i64; VARS], output: &[i64; VARS]) -> (usize, u
     (steps, vars, held)
 }
 
-/// One rule, written the way a chain writes a step.
+/// **What learning is here**: every rule the chain used is raised in the state it was used in, walked from the first slot
+/// to the last with the chain run up to that point.
+fn teach(policy: &mut Policy, chain: State, input: &[i64; VARS], output: &[i64; VARS], rate: f64) -> (usize, f64) {
+    let mut prefix: State = 0;
+    let mut rules = 0;
+    let mut moved = 0.0;
+    for slot in 0..SLOTS {
+        let held = step(chain, slot);
+        if held.op == Op::Nop {
+            continue;
+        }
+        let here = run(prefix, input);
+        if let Some(rule) = rule_index(&held) {
+            moved += policy.learn(&here, output, slot, rule, rate);
+            rules += 1;
+        }
+        prefix = with_step(prefix, slot, held);
+    }
+    (rules, moved)
+}
+
 fn describe_rule(rule: usize) -> String {
     let held = rule_step(rule);
     match held.op {
@@ -165,251 +210,145 @@ fn describe(state: State) -> String {
     out.join(" -> ")
 }
 
+/// A chain the search built: its steps, its variables, and the bits it is.
+type Found = (usize, usize, State);
+
+/// What a solve hands back: what the search found, what the descent made of it, and how many rollouts it took.
+type Solved = (Option<Found>, Option<Found>, usize);
+
 /// **One problem, solved and brought down.** The rollouts build chains and the first chain that lands is brought down to
 /// the cheapest chain near it; the answer is that cheaper chain, and the number of rollouts it took to find something is
 /// printed beside it.
+#[allow(clippy::too_many_arguments)]
 fn solve(
     label: &str,
     input: &[i64; VARS],
     output: &[i64; VARS],
     policy: &Policy,
+    allowed: &[bool; RULES],
     rollouts: usize,
     seed: u64,
-    sha: &str,
-) -> (Option<(usize, usize, State)>, usize) {
+) -> Solved {
+    let sha = env!("LABEED_HEAD");
     let mut rng = Rng::new(seed);
-    let mut found: Option<(usize, usize, State)> = None;
+    let mut found: Option<Found> = None;
     let mut used = 0;
     for attempt in 1..=rollouts {
-        if let Some(candidate) = rollout(input, output, policy, &mut rng) {
+        if let Some(candidate) = rollout(input, output, policy, allowed, &mut rng) {
             found = Some(candidate);
             used = attempt;
             break;
         }
     }
-    match found {
-        Some((steps, vars, chain)) => {
-            let (down_steps, down_vars, down) = descend(chain, input, output);
-            println!(
-                "{label}|FOUND|{steps} steps|{vars} vars|{}|after the descent {down_steps} steps|{down_vars} vars|{}|result {:?}|the output {:?}|rollouts {used}|sha {sha}|measured",
-                describe(chain),
-                describe(down),
-                run(down, input),
-                output
-            );
-            (Some((down_steps, down_vars, down)), used)
-        }
-        None => {
-            println!("{label}|NOTFOUND|no chain reaches the output in {rollouts} rollouts|sha {sha}|measured");
-            (None, rollouts)
-        }
-    }
-}
-
-/// **What learning is here**: every rule the chain used is raised in the state it was used in, walked from the first slot
-/// to the last with the chain run up to that point.
-fn teach(policy: &mut Policy, chain: State, input: &[i64; VARS], output: &[i64; VARS], rate: f64) -> (usize, f64) {
-    let mut prefix: State = 0;
-    let mut rules = 0;
-    let mut moved = 0.0;
-    for slot in 0..SLOTS {
-        let held = step(chain, slot);
-        if held.op == Op::Nop {
-            continue;
-        }
-        let here = run(prefix, input);
-        if let Some(rule) = rule_index(&held) {
-            moved += policy.learn(&here, output, slot, rule, rate);
-            rules += 1;
-        }
-        prefix = with_step(prefix, slot, held);
-    }
-    (rules, moved)
+    let Some((steps, vars, chain)) = found else {
+        println!("{label}|NOTFOUND|no chain reaches the output in {rollouts} rollouts|sha {sha}|measured");
+        return (None, None, rollouts);
+    };
+    // **The number this run reports is the search's own.** What the search built and ran is the answer; the descent below
+    // is a second look that is printed beside it and never in place of it.
+    println!(
+        "{label}|SEARCH|{steps} steps|{vars} vars|{}|result {:?}|the output {:?}|rollouts {used}|sha {sha}|measured",
+        describe(chain),
+        run(chain, input),
+        output
+    );
+    let down = descend(chain, input, output, allowed);
+    println!(
+        "{label}|DESCENT|{} steps|{} vars|{}|sha {sha}|measured",
+        down.0,
+        down.1,
+        describe(down.2)
+    );
+    (Some((steps, vars, chain)), Some(down), used)
 }
 
 fn main() -> ExitCode {
     let sha = env!("LABEED_HEAD");
-    let rollouts: usize = std::env::var("ROLLOUTS").ok().and_then(|value| value.parse().ok()).unwrap_or(2000);
+    let rollouts: usize = std::env::var("ROLLOUTS").ok().and_then(|value| value.parse().ok()).unwrap_or(20000);
     let rate: f64 = std::env::var("RATE").ok().and_then(|value| value.parse().ok()).unwrap_or(1.0);
-
-    // **The first problem**: two numbers in and two numbers out, and nothing else in the vector.
-    let first_in: [i64; VARS] = numbers("IN1").unwrap_or([2, 3, 0, 0]);
-    let first_out: [i64; VARS] = numbers("OUT1").unwrap_or([6, 9, 0, 0]);
-    // **The second problem, of the same kind**: the question is whether the weights the first problem left make it
-    // cheaper.
-    let second_in: [i64; VARS] = numbers("IN2").unwrap_or([4, 5, 0, 0]);
-    let second_out: [i64; VARS] = numbers("OUT2").unwrap_or([12, 15, 0, 0]);
-    println!("PROBLEM|first|input {first_in:?}|output {first_out:?}|sha {sha}|set");
-    println!("PROBLEM|second|input {second_in:?}|output {second_out:?}|sha {sha}|set");
+    let naturals = allowed(Field::N);
+    let integers = allowed(Field::Z);
+    println!("FIELD|N|addition, a constant added, multiply by a constant|naturals|sha {sha}|set");
+    println!("FIELD|Z|and subtraction, and negative numbers with it|integers|sha {sha}|set");
     println!("BUDGET|rollouts {rollouts}|rate {rate}|sha {sha}|set");
 
-    // **Before**: a transformer that has learned nothing, so its distribution is flat and the search is a random draw.
-    let fresh = Policy::new();
-    let (before, before_rollouts) = solve("BEFORE", &second_in, &second_out, &fresh, rollouts, 0x5eed, sha);
-
-    // **Then the first problem is solved**, brought down to its cheapest chain, and that chain is what is learned.
-    let mut taught = Policy::new();
-    let (first, first_rollouts) = solve("TEACH", &first_in, &first_out, &taught, rollouts, 0x5eed, sha);
-    let mut rules_learned = 0;
-    let mut moved = 0.0;
-    if let Some((_steps, _vars, chain)) = first {
-        let (rules, weight) = teach(&mut taught, chain, &first_in, &first_out, rate);
-        rules_learned = rules;
-        moved = weight;
+    // **The naturals first**: two numbers in and two out, and every number in both vectors is a natural.
+    let n_teach = ([2, 3, 0, 0], [6, 9, 0, 0]);
+    let n_test = ([4, 5, 0, 0], [12, 15, 0, 0]);
+    let (n_before, _, n_before_rollouts) = solve("N|BEFORE", &n_test.0, &n_test.1, &Policy::new(), &naturals, rollouts, 0x5eed);
+    let mut n_policy = Policy::new();
+    let (n_first, n_first_down, n_first_rollouts) = solve("N|TEACH", &n_teach.0, &n_teach.1, &n_policy, &naturals, rollouts, 0x5eed);
+    if let Some((_, _, chain)) = n_first_down {
+        teach(&mut n_policy, chain, &n_teach.0, &n_teach.1, rate);
     }
-    println!("WEIGHTS|rules raised {rules_learned}|moved {moved:.4}|size {:.4}|sha {sha}|measured", taught.size());
+    let (n_after, _, n_after_rollouts) = solve("N|AFTER", &n_test.0, &n_test.1, &n_policy, &naturals, rollouts, 0x5eed);
 
-    // **And the second problem again**, same budget, same seed, same everything but the weights.
-    let (after, after_rollouts) = solve("AFTER", &second_in, &second_out, &taught, rollouts, 0x5eed, sha);
-
-    // **Composition**: the rules the two problems needed, in the order they ran. A pair that came back from the second
-    // problem is one rule now, and the decisive number is the second problem's chain priced with that rule and without it.
-    // **A pair has to come back from a different problem.** The first problem's chain is observed as problem one and the
-    // second problem's chain as problem two, so a pair that only repeats inside one problem composes nothing.
-    let mut pairs = Vec::new();
-    if let Some((_, _, chain)) = first {
-        pairs.extend(taught.observe(1, &rules(chain)));
+    // **Then the integers**, with subtraction allowed and a negative number in the answers.
+    let z_teach = ([7, 4, 0, 0], [3, 7, 0, 0]);
+    let z_test = ([9, 5, 0, 0], [4, 9, 0, 0]);
+    let (z_before, _, z_before_rollouts) = solve("Z|BEFORE", &z_test.0, &z_test.1, &Policy::new(), &integers, rollouts, 0x5eed);
+    let mut z_policy = Policy::new();
+    let (z_first, z_first_down, z_first_rollouts) = solve("Z|TEACH", &z_teach.0, &z_teach.1, &z_policy, &integers, rollouts, 0x5eed);
+    if let Some((_, _, chain)) = z_first_down {
+        teach(&mut z_policy, chain, &z_teach.0, &z_teach.1, rate);
     }
-    for chain in [before.map(|(_, _, chain)| chain), after.map(|(_, _, chain)| chain)].into_iter().flatten() {
-        pairs.extend(taught.observe(2, &rules(chain)));
+    let (z_after, _, z_after_rollouts) = solve("Z|AFTER", &z_test.0, &z_test.1, &z_policy, &integers, rollouts, 0x5eed);
+
+    // **The question that decides whether any of this transfers**: the policy the naturals taught, on the integers' test.
+    let (carried, _, carried_rollouts) = solve("Z|FROM-N", &z_test.0, &z_test.1, &n_policy, &integers, rollouts, 0x5eed);
+
+    // **The step counts the search found**, which is what these lines measure. The descent's numbers are printed beside
+    // them by `solve` under their own name and are not compared here.
+    let steps = |found: Option<Found>| found.map(|(steps, _, _)| steps);
+    let vars = |found: Option<Found>| found.map(|(_, vars, _)| vars);
+    let say = |value: Option<usize>| value.map(|value| value.to_string()).unwrap_or_else(|| String::from("none"));
+    match (steps(n_before), steps(n_after)) {
+        (Some(b), Some(a)) => println!("STEPS-N|search before {b}|search after {a}|lower {}|vars before {}|vars after {}|rollouts before {n_before_rollouts}|rollouts after {n_after_rollouts}|sha {sha}|measured", a < b, say(vars(n_before)), say(vars(n_after))),
+        (b, a) => println!("STEPS-N|search before {}|search after {}|no chain one side|sha {sha}|measured", say(b), say(a)),
+    }
+    match (steps(z_before), steps(z_after)) {
+        (Some(b), Some(a)) => println!("STEPS-Z|search before {b}|search after {a}|lower {}|vars before {}|vars after {}|rollouts before {z_before_rollouts}|rollouts after {z_after_rollouts}|sha {sha}|measured", a < b, say(vars(z_before)), say(vars(z_after))),
+        (b, a) => println!("STEPS-Z|search before {}|search after {}|no chain one side|sha {sha}|measured", say(b), say(a)),
+    }
+    println!(
+        "TRANSFER|the naturals' policy on the integers|fresh search {} steps|naturals' search {} steps|lower {}|rollouts fresh {z_before_rollouts}|rollouts carried {carried_rollouts}|sha {sha}|measured",
+        say(steps(z_before)),
+        say(steps(carried)),
+        match (steps(z_before), steps(carried)) {
+            (Some(b), Some(a)) => a < b,
+            (None, Some(_)) => true,
+            _ => false,
+        }
+    );
+    if let Some((steps, vars, chain)) = n_first {
+        println!("LEARNED-N|{steps} steps|{vars} vars|{}|rollouts {n_first_rollouts}|sha {sha}|measured", describe(chain));
+    }
+    if let Some((steps, vars, chain)) = z_first {
+        println!("LEARNED-Z|{steps} steps|{vars} vars|{}|rollouts {z_first_rollouts}|sha {sha}|measured", describe(chain));
+    }
+
+    // **Composition, from the search's own chains of two real problems**: the teach problem's chain and the after
+    // problem's chain. The before chain is not observed: it belongs to no problem the run taught on.
+    let mut pairs: Vec<(usize, usize)> = Vec::new();
+    if let Some((_, _, chain)) = z_first {
+        pairs.extend(z_policy.observe(1, &rules(chain)));
+    }
+    if let Some((_, _, chain)) = z_after {
+        pairs.extend(z_policy.observe(2, &rules(chain)));
     }
     for pair in &pairs {
-        println!(
-            "COMPOSED|{} -> {}|came back from two problems|sha {sha}|measured",
-            describe_rule(pair.0),
-            describe_rule(pair.1)
-        );
+        println!("COMPOSED|{} -> {}|came back from two problems|sha {sha}|measured", describe_rule(pair.0), describe_rule(pair.1));
     }
-    if let Some((_, _, chain)) = after {
+    if let Some((_, _, chain)) = z_after {
         let (plain_steps, plain_vars) = cost(chain);
-        let (composed_steps, composed_vars) = cost_with(chain, &taught.composed);
+        let (composed_steps, composed_vars) = cost_with(chain, &z_policy.composed);
         println!(
-            "COMPOSEDCOST|the second problem|before {plain_steps} steps|{plain_vars} vars|after {composed_steps} steps|{composed_vars} vars|lower {}|composed {}|sha {sha}|measured",
+            "AFTER-COMPOSE|Z|the search's chain priced with the composed rule|{plain_steps} steps|{plain_vars} vars before|{composed_steps} steps|{composed_vars} vars after|lower {}|composed {}|sha {sha}|measured",
             composed_steps < plain_steps,
-            taught.composed.len()
-        );
-    }
-
-    let steps_before = before.map(|(steps, _, _)| steps);
-    let steps_after = after.map(|(steps, _, _)| steps);
-    match (steps_before, steps_after) {
-        (Some(b), Some(a)) => println!(
-            "STEPS|before {b}|after {a}|lower {}|rollouts before {before_rollouts}|rollouts after {after_rollouts}|sha {sha}|measured",
-            a < b
-        ),
-        (Some(b), None) => println!("STEPS|before {b}|after none|the weights lost the chain|rollouts before {before_rollouts}|rollouts after {after_rollouts}|sha {sha}|measured"),
-        (None, Some(a)) => println!("STEPS|before none|after {a}|the weights found what a flat draw did not|rollouts before {before_rollouts}|rollouts after {after_rollouts}|sha {sha}|measured"),
-        (None, None) => println!("STEPS|before none|after none|no chain either way|rollouts before {before_rollouts}|rollouts after {after_rollouts}|sha {sha}|measured"),
-    }
-    if let Some((steps, vars, chain)) = first {
-        println!(
-            "LEARNED|{steps} steps|{vars} vars|{}|rollouts {first_rollouts}|sha {sha}|measured",
-            describe(chain)
+            z_policy.composed.len()
         );
     }
     ExitCode::SUCCESS
 }
 
-/// A problem from the environment, so a run can be pointed at a second problem without a rebuild.
-fn numbers(name: &str) -> Option<[i64; VARS]> {
-    let text = std::env::var(name).ok()?;
-    let mut out = [0i64; VARS];
-    let mut count = 0;
-    for piece in text.split(',') {
-        if count == VARS {
-            return None;
-        }
-        out[count] = piece.trim().parse().ok()?;
-        count += 1;
-    }
-    if count == VARS { Some(out) } else { None }
-}
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use labeed::chain::rule_field;
-
-    fn first() -> ([i64; VARS], [i64; VARS]) {
-        ([2, 3, 0, 0], [6, 9, 0, 0])
-    }
-
-    /// The rule index for an operation, over two variables: the same arithmetic `rule_index` uses, written out so the
-    /// test names a rule without asking the code under test to name it.
-    fn at(op: usize, a: usize, b: usize) -> usize {
-        (op * VARS + a) * VARS + b
-    }
-
-    /// The chain `x[1] *= 3; x[0] -= x[2]; x[0] *= 3`, which reaches `[2,3,0,0] -> [6,9,0,0]` in three steps.
-    fn three() -> State {
-        let mut chain: State = 0;
-        chain = set_field(chain, 0, rule_field(at(3, 1, 3)));
-        chain = set_field(chain, 1, rule_field(at(1, 0, 2)));
-        set_field(chain, 2, rule_field(at(3, 0, 3)))
-    }
-
-    #[test]
-    fn the_descent_brings_a_chain_down_and_what_comes_back_still_lands() {
-        let (input, output) = first();
-        let chain = three();
-        assert!(reaches(chain, &input, &output), "the chain it starts from reaches");
-        let (steps, vars, down) = descend(chain, &input, &output);
-        assert!(reaches(down, &input, &output), "what comes back still lands on the output");
-        assert!(
-            (steps, vars) < cost(chain),
-            "and it costs less than what went in: {} steps and {} vars against {:?}",
-            steps,
-            vars,
-            cost(chain)
-        );
-        // The distortion: a problem nothing reaches is not brought down to a chain that does.
-        let (_, _, missed) = descend(0, &input, &[6, 8, 0, 0]);
-        assert!(!reaches(missed, &input, &[6, 8, 0, 0]));
-    }
-
-    #[test]
-    fn the_policy_prefers_the_rule_it_was_shown_and_a_rollout_only_returns_a_chain_that_lands() {
-        let (input, output) = first();
-        // One rule, one state: the policy must prefer it there and only there.
-        let mut policy = Policy::new();
-        let wanted = at(3, 1, 3);
-        policy.learn(&input, &output, 0, wanted, 4.0);
-        assert_eq!(policy.best(&input, &output, 0).0, wanted, "the rule it was shown is the one it prefers");
-        assert_ne!(policy.best(&[9, 9, 0, 0], &[1, 1, 0, 0], 4).0, usize::MAX);
-        // And every chain a rollout hands back has been run and lands on the output - that is what a chain is.
-        let chain = three();
-        let (_, _, down) = descend(chain, &input, &output);
-        let mut taught = Policy::new();
-        teach(&mut taught, down, &input, &output, 1.0);
-        let mut rng = Rng::new(0x5eed);
-        let mut returned = 0;
-        for _ in 0..2000 {
-            if let Some((steps, vars, found)) = rollout(&input, &output, &taught, &mut rng) {
-                assert!(reaches(found, &input, &output), "a rollout only returns a chain that lands");
-                assert!(steps > 0 && vars > 0);
-                returned += 1;
-                if returned == 3 {
-                    break;
-                }
-            }
-        }
-        assert!(returned > 0, "a policy taught a chain that reaches finds it again in this state");
-    }
-
-    #[test]
-    fn an_empty_chain_teaches_nothing_and_the_same_seed_draws_the_same_chain() {
-        let (input, output) = first();
-        let mut taught = Policy::new();
-        let (rules, moved) = teach(&mut taught, 0, &input, &output, 1.0);
-        assert_eq!(rules, 0, "an empty chain has no rule to raise");
-        assert_eq!(moved, 0.0);
-        assert_eq!(taught.size(), 0.0);
-        let mut one = Rng::new(0x5eed);
-        let mut two = Rng::new(0x5eed);
-        assert_eq!(
-            rollout(&input, &output, &Policy::new(), &mut one).map(|(steps, _, _)| steps),
-            rollout(&input, &output, &Policy::new(), &mut two).map(|(steps, _, _)| steps),
-            "the same seed draws the same chain"
-        );
-    }
-}

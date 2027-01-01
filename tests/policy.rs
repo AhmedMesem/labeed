@@ -30,15 +30,18 @@ fn a_rule_is_written_as_bits_and_read_back_as_the_same_rule() {
 }
 
 #[test]
-fn the_features_are_bounded_and_carry_the_state_and_the_distance() {
+fn the_features_carry_the_state_and_not_the_target() {
     let f = features(&input(), &output(), 1);
     assert_eq!(f.len(), FEATURES);
     assert_eq!(f[0], 1.0, "the constant");
     assert!(f[1] > 0.0, "the slot is in the features");
     assert!((f[2] - 2.0 / 8.0).abs() < 1e-12, "the first number, divided by eight");
-    assert!((f[2 + VARS] - 4.0 / 8.0).abs() < 1e-12, "the distance to the first target, divided by eight");
-    // The distortion: a state of its own target has no distance left, so the feature cannot be the number again.
-    assert_ne!(f[2], f[2 + VARS]);
+    assert!((f[5] - 0.0).abs() < 1e-12, "the fourth number, divided by eight");
+    // **The target is not a feature.** Two problems with the same state and different outputs look the same to the
+    // policy, which is what makes a rule learned here carry to a problem whose answer is somewhere else.
+    let other = features(&input(), &[60, 90, 0, 0], 1);
+    assert_eq!(f, other, "the output is not in the features");
+    assert_eq!(FEATURES, 2 + VARS, "a constant, the slot, and the numbers");
 }
 
 #[test]
@@ -99,4 +102,24 @@ fn a_pair_composes_only_when_a_second_problem_needs_it() {
     assert!(policy.observe(2, &[a, b]).is_empty(), "a pair already composed is not composed again");
     assert!(policy.observe(1, &[b, c]).is_empty(), "a new pair in one problem composes nothing");
     assert_eq!(policy.composed.len(), 1);
+}
+
+#[test]
+fn a_field_that_does_not_allow_a_rule_gives_it_no_share() {
+    let mut policy = Policy::new();
+    let input = [2, 3, 0, 0];
+    let output = [6, 9, 0, 0];
+    // A rule the naturals do not have: subtraction.
+    let sub = VARS * VARS + 1;
+    for _ in 0..8 {
+        policy.learn(&input, &output, 0, sub, 4.0);
+    }
+    let mut allowed = [true; RULES];
+    let plain = policy.distribution(&input, &output, 0);
+    assert!(plain[sub] > 1.0 / RULES as f64, "the policy was taught to want the subtraction here");
+    allowed[sub] = false;
+    let masked = policy.allowed_distribution(&input, &output, 0, &allowed);
+    assert_eq!(masked[sub], 0.0, "a rule the field does not allow gets no share at all");
+    assert!((masked.iter().sum::<f64>() - 1.0).abs() < 1e-9, "and the rest are still a distribution");
+    assert!(masked.iter().enumerate().filter(|(at, _)| *at != sub).map(|(_, share)| share).sum::<f64>() > 0.999);
 }

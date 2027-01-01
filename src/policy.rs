@@ -10,8 +10,10 @@
 
 use crate::chain::{RULES, VARS};
 
-/// What a state is read as: a constant, the slot being filled, the four numbers, and the four distances left to close.
-pub const FEATURES: usize = 2 + 2 * VARS;
+/// What a state is read as: a constant, the slot being filled, and the four numbers. **The target is not in here**: a
+/// policy that is shown how far it is from the answer is reading the answer, and a rule it picks because the answer is
+/// next to it has learned nothing that carries to a problem whose answer is somewhere else.
+pub const FEATURES: usize = 2 + VARS;
 
 /// **The weights, and nothing else.** One row a rule, one column a feature: `RULES * FEATURES` numbers.
 #[derive(Clone, PartialEq, Debug)]
@@ -25,15 +27,15 @@ pub struct Policy {
     pub composed: Vec<(usize, usize)>,
 }
 
-/// The features of a state: the slot being filled, the numbers, and how far each number is from its target. Everything is
-/// divided by eight so that a run on bigger numbers cannot swamp the weights, and the slot by six so it sits beside them.
-pub fn features(state: &[i64; VARS], output: &[i64; VARS], slot: usize) -> [f64; FEATURES] {
+/// The features of a state: the slot being filled and the numbers the chain has produced. Everything is divided by eight
+/// so that a run on bigger numbers cannot swamp the weights, and the slot by six so it sits beside them. The output is
+/// **not** a feature: what the policy knows is the state it is in, and what it is aiming at is the problem's, not its own.
+pub fn features(state: &[i64; VARS], _output: &[i64; VARS], slot: usize) -> [f64; FEATURES] {
     let mut out = [0.0; FEATURES];
     out[0] = 1.0;
     out[1] = slot as f64 / 6.0;
     for index in 0..VARS {
         out[2 + index] = state[index] as f64 / 8.0;
-        out[2 + VARS + index] = (output[index] - state[index]) as f64 / 8.0;
     }
     out
 }
@@ -126,6 +128,32 @@ impl Policy {
             }
         }
         moved
+    }
+
+    /// **The distribution over the rules a field allows.** A rule the field does not allow gets no share at all, and the
+    /// rest are scaled back up to one: a policy trained on the naturals does not spend a draw on a subtraction when the
+    /// run is over the naturals, and it does not pretend the shares it would have given are still shares.
+    pub fn allowed_distribution(
+        &self,
+        state: &[i64; VARS],
+        output: &[i64; VARS],
+        slot: usize,
+        allowed: &[bool; RULES],
+    ) -> [f64; RULES] {
+        let mut p = self.distribution(state, output, slot);
+        let mut total = 0.0;
+        for (at, share) in p.iter_mut().enumerate() {
+            if !allowed[at] {
+                *share = 0.0;
+            }
+            total += *share;
+        }
+        if total > 0.0 {
+            for share in p.iter_mut() {
+                *share /= total;
+            }
+        }
+        p
     }
 
     /// The rule the policy prefers in a state, and the share it gave it.
