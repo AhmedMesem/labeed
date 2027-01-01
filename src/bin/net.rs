@@ -285,7 +285,10 @@ fn alone(net: &Net, input: &[i64; VARS], output: &[i64; VARS], depth: usize) -> 
 /// for it, plus a term that falls as the node is tried. The prior is the model's distribution over the twenty-four moves,
 /// so a model whose weights have learned opens the branches it believes in first, and a fresh model opens them evenly.
 fn mcts(
-    net: &Net,
+    // **Who ranks this search**: the table, or the scorer with no table in it. The same search either way: only the order
+    // and the priors it opens a node with come from the ranking, so two runs are compared by their rankings and not by
+    // their searches.
+    (net, rank): (&Net, Option<&Scorer>),
     input: &[i64; VARS],
     output: &[i64; VARS],
     budget: usize,
@@ -370,8 +373,19 @@ fn mcts(
             // action's score is a sum of two of them, so the row is asked for once and read for the ranking and for the
             // priors both. Asking it once per action was twenty-four forwards of the same state.
             let out = net.forward(&state, output, step);
+            let scored = rank.map(|model| {
+                let mut all: Vec<(f64, Action)> = labeed::scorer::moves()
+                    .into_iter()
+                    .map(|one| (model.score(&state, output, step, &one), one))
+                    .collect();
+                all.sort_by(|one, two| two.0.partial_cmp(&one.0).unwrap_or(std::cmp::Ordering::Equal));
+                all
+            });
             let mut lap = std::time::Instant::now();
-            let ranked = Net::ranked_of(&out);
+            let ranked = match scored {
+                Some(scored) => scored,
+                None => Net::ranked_of(&out).to_vec(),
+            };
             mark(8, &mut lap);
             // **The scores the ranking was made of, read from it.** The ranking hands back each move with the number it
             // was ordered by, and the priors are that number under a softmax: the twenty-four scores were being computed
@@ -1103,7 +1117,7 @@ fn main() -> ExitCode {
             if alone(&loaded, &problem.input, &problem.output, depth).0.is_some() {
                 solved += 1;
             }
-            if mcts(&loaded, &problem.input, &problem.output, nodes, depth, EXPLORE, &mut seen).0.is_some() {
+            if mcts((&loaded, None), &problem.input, &problem.output, nodes, depth, EXPLORE, &mut seen).0.is_some() {
                 finished += 1;
             }
         }
@@ -1214,6 +1228,13 @@ fn main() -> ExitCode {
     // **The prior before the set learns anything**, on the same states the set will start from, so the line after the set
     // is the same measurement on the same states.
     print_prior(&net, &train, "start", set_name, cap, sha);
+    // **The scorer as the ranker**: `ORDER=score` gives the search the model with no table in it, and the lesson teaches
+    // that model. Nothing else changes: the same search, the same budget, the same lesson.
+    let mut scorer: Option<Scorer> = if std::env::var("ORDER").map(|value| value == "score").unwrap_or(false) {
+        Some(Scorer::new(seed))
+    } else {
+        None
+    };
     let mut first_steps = 0usize;
     let mut last_steps = 0usize;
     // **The model is paid for once.** Every problem carries its own `J-PROBLEM`, with the whole model on it, and the set
@@ -1290,7 +1311,7 @@ fn main() -> ExitCode {
         // **The planner first**: it finds a chain that reaches without asking the model anything, and that chain is what
         // the model is taught. Then the model runs alone, with no planner and no distance, before and after the lesson.
         let mut clock = std::time::Instant::now();
-        let (teacher, plan_work, plan_ops) = mcts(&net, &problem.input, &problem.output, nodes, depth, EXPLORE, &mut seen);
+        let (teacher, plan_work, plan_ops) = mcts((&net, scorer.as_ref()), &problem.input, &problem.output, nodes, depth, EXPLORE, &mut seen);
         // **The window the ceiling is held over**: the most recent states the search read, so the bound follows the run
         // rather than a set fixed before it started.
         if seen.len() > seen_cap {
@@ -1369,7 +1390,7 @@ fn main() -> ExitCode {
                 // problem, and that run is what `learned` against `fresh` is measured by: it is the cost of the comparison
                 // and not the cost of the model, so it is timed apart from the planner and printed apart from it.
                 let mut fresh_clock = std::time::Instant::now();
-                let fresh_run = mcts(&fresh, &problem.input, &problem.output, nodes, depth, EXPLORE, &mut fresh_seen);
+                let fresh_run = mcts((&fresh, None), &problem.input, &problem.output, nodes, depth, EXPLORE, &mut fresh_seen);
                 mark(5, &mut fresh_clock);
                 let (fresh_chain, fresh_nodes, _fresh_ops) = fresh_run;
                 let fresh_run = (fresh_chain, fresh_nodes);
@@ -1465,7 +1486,13 @@ fn main() -> ExitCode {
                             }
                             let gap_before = gap_here(&net, &walk, &problem.output, step, action);
                             let before_row = net.w2.clone();
-                            sum += net.learn(&walk, &problem.output, step, action, rate * share * scale);
+                            // **The lesson teaches the model the search is reading.** When the search is ranked by the
+                            // scorer, the scorer is what learns; the same lesson, the same rate.
+                            sum += if let Some(model) = scorer.as_mut() {
+                                model.learn(&walk, &problem.output, step, action, rate)
+                            } else {
+                                net.learn(&walk, &problem.output, step, action, rate * share * scale)
+                            };
                             lessons += 1;
                             let gap_after = gap_here(&net, &walk, &problem.output, step, action);
                             for (at, row) in net.w2.iter().enumerate() {
