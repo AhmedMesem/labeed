@@ -401,7 +401,13 @@ fn mcts(
                 all
             });
             let mut lap = std::time::Instant::now();
-            let ranked = if std::env::var("SHUFFLE").map(|value| value != "0").unwrap_or(false) {
+            // **The search runs on a uniform prior unless it is told otherwise.** The model is taught by the search and
+            // read by it, and on the set it was measured on its order cost forty percent more nodes than no order at all
+            // (27540 against 18468 on the same seed and budget). So the model stays in the tree and out of the search:
+            // `ORDER=net` puts the table back and `ORDER=score` the scorer, and the default is no ranking at all.
+            let uniform = std::env::var("ORDER").map(|value| value == "uniform").unwrap_or(true)
+                || std::env::var("SHUFFLE").map(|value| value != "0").unwrap_or(false);
+            let ranked = if uniform {
                 // **No model at all**: every move gets the same number, so the prior is uniform and the order carries
                 // nothing the model knew. The arm applies to whichever model is ranking, because it is the arm that says
                 // what the ranking is worth.
