@@ -1,0 +1,150 @@
+//! **Does the file the run writes make the next run better?**
+//!
+//! `net` loads `WEIGHTS` if it is there and saves it when the run ends, so `memory.bin` is the whole memory of the model
+//! across runs. These checks are what makes a measurement of it possible: the file the run writes is the file the next run
+//! reads, the same set twice with nothing carried is the same run, and the two arms on one set are the same set with the
+//! same store.
+//!
+//! What they do not say is which arm is better. That is the number the set prints and it goes in the report with the line
+//! it came from; a test that asserts one arm wins is a test that fails the day the model improves.
+
+use std::path::Path;
+use std::process::Command;
+
+/// One run of the set, and the numbers this file reads.
+#[derive(Default)]
+struct Run {
+    fresh: bool,
+    saved: Option<usize>,
+    loaded: Option<usize>,
+    problems: usize,
+    taught: usize,
+    model_solved: usize,
+    charge: f64,
+    j: f64,
+}
+
+/// **A run of `net` on the easy set.** `rate = 0` freezes the weights, so two arms that differ only in the file differ only
+/// in the memory.
+fn run(weights: &Path, seed: &str, set: &str, rate: Option<&str>) -> Run {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_net"));
+    command
+        .env("SET", set)
+        .env("SEED", seed)
+        .env("WEIGHTS", weights)
+        .env_remove("HARD")
+        .env_remove("SCORER");
+    if let Some(rate) = rate {
+        command.env("RATE", rate);
+    }
+    let out = command.output().expect("the binary runs");
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    assert!(out.status.success(), "the run failed: {}", String::from_utf8_lossy(&out.stderr));
+    let mut run = Run::default();
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("WEIGHTS|") {
+            // `WEIGHTS|set easy|loaded|50 bytes|400 bits|"path"|sha ...|measured`, and `fresh` in place of the count.
+            let cells: Vec<&str> = rest.split('|').collect();
+            match cells[1] {
+                "fresh" => run.fresh = true,
+                kind @ ("loaded" | "saved") => {
+                    let bytes: usize = cells[2]
+                        .split_whitespace()
+                        .next()
+                        .and_then(|number| number.parse().ok())
+                        .unwrap_or_else(|| panic!("the {kind} line has no byte count: {line}"));
+                    if kind == "loaded" {
+                        run.loaded = Some(bytes);
+                    } else {
+                        run.saved = Some(bytes);
+                    }
+                }
+                other => panic!("a WEIGHTS line this file does not know: {other} in {line}"),
+            }
+        }
+        if let Some(rest) = line.strip_prefix("J-CUMULATIVE|") {
+            // The set's line is the last one: the run prints it again after every problem.
+            let cell = |key: &str| -> f64 {
+                rest.split('|')
+                    .find_map(|cell| cell.strip_prefix(&format!("{key} ")))
+                    .unwrap_or_else(|| panic!("no `{key}` on the line: {line}"))
+                    .split_whitespace()
+                    .next()
+                    .expect("a number")
+                    .parse()
+                    .unwrap_or_else(|_| panic!("`{key}` is not a number: {line}"))
+            };
+            run.problems = cell("problems") as usize;
+            run.taught = cell("taught") as usize;
+            run.model_solved = cell("model solved") as usize;
+            run.charge = cell("8V once");
+            run.j = cell("J-CUMULATIVE");
+        }
+    }
+    run
+}
+
+fn dir(name: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(name);
+    std::fs::create_dir_all(&dir).expect("a directory");
+    dir
+}
+
+#[test]
+fn the_file_the_run_writes_is_the_file_the_next_run_reads() {
+    let dir = dir("labeed-memory-round-trip");
+    let path = dir.join("m.bin");
+    let _ = std::fs::remove_file(&path);
+    let wrote = run(&path, "1", "40", None);
+    assert!(wrote.fresh, "a run with no file did not say it started fresh");
+    let saved = wrote.saved.expect("the run saved no weights");
+    assert_eq!(
+        std::fs::metadata(&path).expect("the file").len() as usize,
+        saved,
+        "the bytes on disk are not the bytes the run said it wrote"
+    );
+    // **The store is the file.** `8V once` is what the set is charged for carrying the model, and it is the file's own
+    // length at eight bits a byte - a store charged for less than it takes is a store nobody ships.
+    assert_eq!(wrote.charge, saved as f64 * 8.0, "the charge is not the file's bytes at eight bits each");
+    // **Read back with the learning rate at zero**, so the second run writes the numbers it read: a run that learns may
+    // grow a unit or prune a weight, and then a different size is the lesson and not the file.
+    let read = run(&path, "1", "40", Some("0"));
+    assert_eq!(read.loaded, Some(saved), "the next run did not read the bytes the first one wrote");
+    assert_eq!(read.saved, Some(saved), "reading the file and writing it back changed its size");
+}
+
+#[test]
+fn the_same_set_twice_with_nothing_carried_is_the_same_run() {
+    let dir = dir("labeed-memory-twice");
+    let first_path = dir.join("a.bin");
+    let second_path = dir.join("b.bin");
+    let _ = std::fs::remove_file(&first_path);
+    let _ = std::fs::remove_file(&second_path);
+    let first = run(&first_path, "1", "40", None);
+    let second = run(&second_path, "1", "40", None);
+    assert!(first.fresh && second.fresh, "one of the two runs found a file to load");
+    assert_eq!(first.taught, second.taught, "two runs of one set taught different numbers");
+    assert_eq!(first.model_solved, second.model_solved, "two runs of one set solved different numbers");
+    assert_eq!(first.j.to_bits(), second.j.to_bits(), "two runs of one set printed two J's");
+}
+
+/// **The same set twice: with the memory carried and without it.** The first arm runs with no file and writes one; the
+/// second reads it back with the learning rate at zero, so the only thing that differs between the arms is the file. The
+/// numbers are printed by the test and asserted nowhere beyond the set and the store: which arm wins is the measurement,
+/// and a test that holds it holds the model where it is.
+#[test]
+fn the_same_set_twice_with_memory_carried_and_without() {
+    let dir = dir("labeed-memory-two-arms");
+    let path = dir.join("m.bin");
+    let _ = std::fs::remove_file(&path);
+    let trained = run(&path, "1", "40", None);
+    assert!(trained.fresh, "the training arm did not start fresh");
+    let carried = run(&path, "1", "40", Some("0"));
+    assert_eq!(carried.loaded, trained.saved, "the carried arm did not read what the training arm wrote");
+    assert_eq!(carried.problems, trained.problems, "the two arms ran different sets");
+    assert_eq!(carried.charge, trained.charge, "the carried model is charged a different store");
+    println!(
+        "MEMORY|set 40|carried taught {} solved {} J {:.4}|without taught {} solved {} J {:.4}|the store {:.0} bits both ways",
+        carried.taught, carried.model_solved, carried.j, trained.taught, trained.model_solved, trained.j, carried.charge
+    );
+}
