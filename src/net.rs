@@ -367,6 +367,86 @@ pub fn forwards() -> usize {
     FORWARDS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// The first four bytes of the section a run writes beside the model, so a file whose numbers run past the model's own
+/// are read as a section and not as more weights.
+const SECTION: &[u8; 4] = b"LBDS";
+
+/// **How many bits a place in the file's table takes**, one at least: a table of one value is a place that is always
+/// zero, and a reference of no bits is not a reference.
+fn place_bits(distinct: usize) -> usize {
+    if distinct <= 1 { 1 } else { (distinct - 1).ilog2() as usize + 1 }
+}
+
+/// **The places the numbers hold in the file's one table**, adding every value not met before, so the table carries
+/// each number once and the file carries a place instead of a repeat.
+fn places_of(values: &[u8], table: &mut Vec<u8>) -> Vec<usize> {
+    let mut places = Vec::with_capacity(values.len());
+    for value in values {
+        let place = match table.iter().position(|one| one == value) {
+            Some(at) => at,
+            None => {
+                table.push(*value);
+                table.len() - 1
+            }
+        };
+        places.push(place);
+    }
+    places
+}
+
+/// **The places packed at the bits one takes.**
+fn pack_places(places: &[usize], bits: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity((places.len() * bits).div_ceil(8));
+    let mut carry = 0u32;
+    let mut held = 0usize;
+    for place in places {
+        carry |= (*place as u32) << held;
+        held += bits;
+        while held >= 8 {
+            out.push((carry & 0xff) as u8);
+            carry >>= 8;
+            held -= 8;
+        }
+    }
+    if held > 0 {
+        out.push((carry & 0xff) as u8);
+    }
+    out
+}
+
+/// **The numbers a run of places points at**, or `None` when a place is outside the table.
+fn unpack_places(bytes: &[u8], count: usize, bits: usize, table: &[u8]) -> Option<Vec<u8>> {
+    if count == 0 {
+        return Some(Vec::new());
+    }
+    if bytes.len() < (count * bits).div_ceil(8) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(count);
+    let mut carry = 0u32;
+    let mut held = 0usize;
+    let mut at = 0usize;
+    let mask = (1u32 << bits) - 1;
+    for _ in 0..count {
+        while held < bits {
+            carry |= (*bytes.get(at)? as u32) << held;
+            at += 1;
+            held += 8;
+        }
+        let place = (carry & mask) as usize;
+        carry >>= bits;
+        held -= bits;
+        out.push(*table.get(place)?);
+    }
+    Some(out)
+}
+
+/// **The one byte that says the rest arrived**: the exclusive-or of every byte before it, so a file that lost or gained
+/// a byte is refused instead of read as a model that learned something else.
+pub(crate) fn xor_of(bytes: &[u8]) -> u8 {
+    bytes.iter().fold(0u8, |all, byte| all ^ byte)
+}
+
 /// The first four bytes of a weights file, so a file that is not one is refused instead of read as numbers.
 const MAGIC: &[u8; 4] = b"LBDW";
 
@@ -516,7 +596,7 @@ impl Net {
     /// **What the file that holds them weighs, in bytes**: the magic, the mask, and one byte for every number still
     /// carried. `V` is this and not a part of it: a header that is not counted is a header that is not paid for.
     pub fn bytes(&self) -> usize {
-        4 + 1 + self.total().div_ceil(8) + self.bits() / 8
+        self.stored_bytes(None)
     }
 
     /// **Keeping the model inside a size**: when the norm passes `max`, every number is scaled back to it. The direction
@@ -743,9 +823,50 @@ impl Net {
         (at_limit, low, high)
     }
 
-    /// **Writing the weights down.** One file, and it is the whole memory: the magic, the mask of what is still carried,
-    /// and one byte for every number that is. The shape is in the code and not in the file, because a file that carries
-    /// its own shape pays for it on every problem it answers.
+    /// **The file this model writes**, with the section a run carries beside it: the header, one table of every number
+    /// the two of them hold, and a place a number instead of the number itself. The section is `(shape, weights)` and is
+    /// written by the same call, so one file is the whole memory and a number carried twice is written once.
+    fn file_bytes(&self, tail: Option<(&[u8; 3], &[u8])>) -> Vec<u8> {
+        let mut mask = vec![0u8; self.total().div_ceil(8)];
+        for (at, dead) in self.dead.iter().enumerate() {
+            if *dead {
+                mask[at / 8] |= 1 << (at % 8);
+            }
+        }
+        let packed: Vec<u8> = self
+            .each()
+            .iter()
+            .zip(self.dead.iter())
+            .filter(|(_, dead)| !**dead)
+            .map(|(value, _)| as_byte(*value))
+            .collect();
+        let mut table: Vec<u8> = Vec::new();
+        let net_places = places_of(&packed, &mut table);
+        let tail_places = tail.map(|(_, weights)| places_of(weights, &mut table)).unwrap_or_default();
+        let bits = place_bits(table.len());
+        let mut out = Vec::new();
+        out.extend_from_slice(MAGIC);
+        out.push(self.units() as u8);
+        out.extend_from_slice(&mask);
+        out.push(if table.len() == 256 { 0 } else { table.len() as u8 });
+        out.extend_from_slice(&pack_places(&net_places, bits));
+        if let Some((shape, _)) = tail {
+            out.extend_from_slice(SECTION);
+            out.extend_from_slice(shape);
+            out.extend_from_slice(&pack_places(&tail_places, bits));
+        }
+        out.extend_from_slice(&table);
+        let check = xor_of(&out);
+        out.push(check);
+        out
+    }
+
+    /// **What the file costs**, the section beside the model included: the number `8V` is charged for.
+    pub fn stored_bytes(&self, tail: Option<(&[u8; 3], &[u8])>) -> usize {
+        self.file_bytes(tail).len()
+    }
+
+    /// **Writing the weights down.** One file, and it is the whole memory.
     pub fn save(&self, path: &std::path::Path) -> std::io::Result<usize> {
         self.save_with(path, None)
     }
@@ -754,35 +875,15 @@ impl Net {
     /// then replace `memory.bin` by a rename - which is one operation to the kernel, so a run that stops in the middle
     /// leaves the file it started with and never half of the one it was writing. The directory is flushed after the
     /// rename so the name itself is on the disk and not only the bytes under it. A section written by the same run - the
-    /// scorer's - goes into the same file before the rename, so the two are never one without the other.
-    pub fn save_with(&self, path: &std::path::Path, tail: Option<&[u8]>) -> std::io::Result<usize> {
+    /// scorer's - is in the same file before the rename, so the two are never one without the other.
+    pub fn save_with(&self, path: &std::path::Path, tail: Option<(&[u8; 3], &[u8])>) -> std::io::Result<usize> {
         use std::io::Write;
+        let bytes = self.file_bytes(tail);
         let mut temporary = path.as_os_str().to_owned();
         temporary.push(".tmp");
         let temporary = std::path::PathBuf::from(temporary);
         let mut file = std::fs::File::create(&temporary)?;
-        file.write_all(MAGIC)?;
-        file.write_all(&[self.units() as u8])?;
-        let mut mask = vec![0u8; self.total().div_ceil(8)];
-        for (at, dead) in self.dead.iter().enumerate() {
-            if *dead {
-                mask[at / 8] |= 1 << (at % 8);
-            }
-        }
-        file.write_all(&mask)?;
-        let packed: Vec<u8> = self
-            .each()
-            .iter()
-            .zip(self.dead.iter())
-            .filter(|(_, dead)| !**dead)
-            .map(|(value, _)| as_byte(*value))
-            .collect();
-        if let Some(tail) = tail {
-            file.write_all(&packed)?;
-            file.write_all(tail)?;
-        } else {
-            file.write_all(&packed)?;
-        }
+        file.write_all(&bytes)?;
         // **The bytes are on the disk before the name is**, and the name is on the disk before the run ends.
         file.sync_all()?;
         drop(file);
@@ -793,32 +894,59 @@ impl Net {
                 handle.sync_all()?;
             }
         }
-        Ok(self.bytes() + tail.map_or(0, |bytes| bytes.len()))
+        Ok(bytes.len())
     }
 
-    /// **Reading the weights back**, or `None` when there is nothing to read: a file that is missing, short, or not a
-    /// weights file is a fresh start and not a guess.
-    pub fn load(path: &std::path::Path) -> Option<Net> {
+    /// **Reading the whole file back**, or `None` when there is nothing to read: a file that is missing, short, of
+    /// another shape, or with a byte out of place is a fresh start and not a guess. The model comes back with the
+    /// section beside it - its shape and its numbers - so one call reads the whole memory.
+    pub fn load_file(path: &std::path::Path) -> Option<(Net, Option<([u8; 3], Vec<u8>)>)> {
         let bytes = std::fs::read(path).ok()?;
-        if bytes.len() < 4 || &bytes[..4] != MAGIC {
+        if bytes.len() < 6 || &bytes[..4] != MAGIC {
             return None;
         }
         let units = *bytes.get(4)? as usize;
         let total = units * IN + units + OUT * units + OUT;
-        let mask_bytes = bytes.get(5..5 + total.div_ceil(8))?;
-        let dead: Vec<bool> = (0..total).map(|at| (mask_bytes[at / 8] >> (at % 8)) & 1 == 1).collect();
+        let mask_bytes = total.div_ceil(8);
+        let mask = bytes.get(5..5 + mask_bytes)?;
+        let dead: Vec<bool> = (0..total).map(|at| (mask[at / 8] >> (at % 8)) & 1 == 1).collect();
         let live = dead.iter().filter(|dead| !**dead).count();
-        let packed = bytes.get(5 + total.div_ceil(8)..5 + total.div_ceil(8) + live * BITS / 8)?;
-        // **The file may carry a section after the model's own numbers** - the scorer's, written by the same run - so the
-        // model reads what it needs and refuses anything past it that is not a section it knows.
-        let end = 5 + total.div_ceil(8) + live * BITS / 8;
-        if bytes.len() < end {
+        let mut at = 5 + mask_bytes;
+        let raw = *bytes.get(at)?;
+        at += 1;
+        let distinct = if raw == 0 { 256 } else { raw as usize };
+        let bits = place_bits(distinct);
+        let net_refs_len = (live * bits).div_ceil(8);
+        let net_refs = bytes.get(at..at + net_refs_len)?.to_vec();
+        at += net_refs_len;
+        let mut tail: Option<([u8; 3], Vec<u8>, usize)> = None;
+        if bytes.get(at..)?.starts_with(SECTION) {
+            at += SECTION.len();
+            let shape = [*bytes.get(at)?, *bytes.get(at + 1)?, *bytes.get(at + 2)?];
+            at += 3;
+            let count = shape[0] as usize * shape[1] as usize
+                + shape[0] as usize
+                + shape[0] as usize * shape[2] as usize
+                + shape[2] as usize;
+            let refs_len = (count * bits).div_ceil(8);
+            let refs = bytes.get(at..at + refs_len)?.to_vec();
+            at += refs_len;
+            tail = Some((shape, refs, count));
+        }
+        let table = bytes.get(at..at + distinct)?;
+        at += distinct;
+        let check = *bytes.get(at)?;
+        at += 1;
+        if at != bytes.len() {
             return None;
         }
-        if bytes.len() > end && !bytes[end..].starts_with(b"LBDS") {
+        // **The file says it arrived**: a byte out of place anywhere before the last one is a file that is not the one
+        // that was written, and it is refused instead of read as a model that learned something else.
+        if xor_of(&bytes[..bytes.len() - 1]) != check {
             return None;
         }
-        let mut read = packed.iter().map(|byte| from_byte(*byte));
+        let net_values = unpack_places(&net_refs, live, bits, table)?;
+        let mut read = net_values.iter().map(|byte| from_byte(*byte));
         let values: Vec<f64> = (0..total)
             .map(|at| if dead[at] { 0.0 } else { read.next().unwrap_or(0.0) })
             .collect();
@@ -847,10 +975,19 @@ impl Net {
         for value in b2.iter_mut() {
             *value = next.next()?;
         }
-        Some(Net { w1, b1, w2, b2, dead })
+        let net = Net { w1, b1, w2, b2, dead };
+        let tail = match tail {
+            Some((shape, refs, count)) => Some((shape, unpack_places(&refs, count, bits, table)?)),
+            None => None,
+        };
+        Some((net, tail))
+    }
+
+    /// **Reading the weights back**, or `None` when there is nothing to read.
+    pub fn load(path: &std::path::Path) -> Option<Net> {
+        Net::load_file(path).map(|(net, _)| net)
     }
 }
-
 
 /// **`J`, the one number the tree is judged on**: the price of the solutions, plus the weights' size in bits, plus the
 /// log of the actions the search tried. The first term is what the answers cost, the second is what
