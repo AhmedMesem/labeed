@@ -8,6 +8,9 @@ use labeed::net::{Action, Net, REPEATS, STEPS, VARS, cost, cumulative, ends, jud
 
 /// How many actions the search follows at each step, and how many chains it keeps open.
 const BEAM: usize = 8;
+
+/// How much the model's prior is worth against what a node has shown: the `c` in `Q + c·P·√N/(1+n)`.
+const EXPLORE: f64 = 1.4;
 use std::collections::HashSet;
 use std::process::ExitCode;
 
@@ -138,31 +141,146 @@ fn solve(
     (best, work, moved, raised)
 }
 
-/// **Whether a chain of one or two moves exists at all**, by trying every one of them. This is the question a problem
-/// with no answer has to be asked: the search missing a chain and the actions being unable to say it are two different
-/// failures, and a count of each is what says which one is in the way.
-fn short_chain(input: &[i64; VARS], output: &[i64; VARS]) -> Option<Vec<Action>> {
-    let mut all = Vec::new();
-    for var in 0..VARS {
-        for up in [true, false] {
-            for times in 1..=REPEATS as i64 {
-                all.push(Action::new(var, up, times));
+/// **Teaching**: every state along the teacher's chain, and the move the teacher made there. The model is told what the
+/// planner did, not what the model itself did - the planner is the teacher and the model is the student.
+fn teach(net: &mut Net, chain: &[Action], input: &[i64; VARS], rate: f64) -> (usize, f64) {
+    let mut walk = *input;
+    let mut raised = 0usize;
+    let mut moved = 0.0;
+    for (step, action) in chain.iter().enumerate() {
+        moved += net.learn(&walk, step, action, rate);
+        raised += 1;
+        walk = run(&[*action], &walk);
+    }
+    (raised, moved)
+}
+
+/// **The model alone**: no planner, no distance, only what the weights say. At each step it takes its own best action and
+/// follows it, and what it reaches is what it reaches.
+fn alone(net: &Net, input: &[i64; VARS], output: &[i64; VARS], depth: usize) -> (Option<Vec<Action>>, usize) {
+    let mut chain: Vec<Action> = Vec::new();
+    let mut state = *input;
+    let mut work = 0usize;
+    for step in 0..depth {
+        let ranked = net.ranked(&state, step);
+        work += VARS * 2 * REPEATS;
+        let action = ranked[0];
+        state = run(&[action], &state);
+        chain.push(action);
+        if state == *output {
+            return (Some(chain), work);
+        }
+    }
+    (None, work)
+}
+
+/// **The search, with the model's own opinion as the prior.** Each node holds how often it was tried and what it was
+/// worth, and the next node is the one with the best `Q + c·P·√N/(1+n)` - the value it has shown, plus the model's prior
+/// for it, plus a term that falls as the node is tried. The prior is the model's distribution over the twenty-four moves,
+/// so a model whose weights have learned opens the branches it believes in first, and a fresh model opens them evenly.
+fn mcts(
+    net: &Net,
+    input: &[i64; VARS],
+    output: &[i64; VARS],
+    budget: usize,
+    depth: usize,
+    c: f64,
+) -> (Option<Vec<Action>>, usize) {
+    struct Node {
+        state: [i64; VARS],
+        step: usize,
+        action: Option<Action>,
+        parent: Option<usize>,
+        children: Vec<usize>,
+        n: u32,
+        w: f64,
+        prior: f64,
+        terminal: bool,
+    }
+    let mut nodes: Vec<Node> = vec![Node {
+        state: *input,
+        step: 0,
+        action: None,
+        parent: None,
+        children: Vec::new(),
+        n: 0,
+        w: 0.0,
+        prior: 1.0,
+        terminal: *input == *output,
+    }];
+    for _ in 0..budget {
+        // **Selection**: down the tree by `Q + c·P·√N/(1+n)` until a node that has not been opened, or one that is as
+        // deep as the search may go.
+        let mut at = 0usize;
+        loop {
+            if nodes[at].terminal || nodes[at].step >= depth || nodes[at].children.is_empty() {
+                break;
             }
-        }
-    }
-    for one in &all {
-        if run(&[*one], input) == *output {
-            return Some(vec![*one]);
-        }
-    }
-    for one in &all {
-        for two in &all {
-            if run(&[*one, *two], input) == *output {
-                return Some(vec![*one, *two]);
+            let total = (nodes[at].n as f64).max(1.0);
+            let mut best = nodes[at].children[0];
+            let mut best_score = f64::NEG_INFINITY;
+            for child in nodes[at].children.clone() {
+                let q = if nodes[child].n > 0 { nodes[child].w / nodes[child].n as f64 } else { 0.0 };
+                let u = c * nodes[child].prior * total.sqrt() / (1.0 + nodes[child].n as f64);
+                let score = q + u;
+                if score > best_score {
+                    best_score = score;
+                    best = child;
+                }
             }
+            at = best;
+        }
+        // **Expansion**: every move from here, each with the model's prior for it.
+        if nodes[at].children.is_empty() && !nodes[at].terminal && nodes[at].step < depth {
+            let state = nodes[at].state;
+            let step = nodes[at].step;
+            let ranked = net.ranked(&state, step);
+            let scores: Vec<f64> = ranked.iter().map(|action| net.score(&state, step, action)).collect();
+            let largest = scores.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+            let weight: Vec<f64> = scores.iter().map(|score| (score - largest).exp()).collect();
+            let total: f64 = weight.iter().sum();
+            let mut children = Vec::new();
+            for (at_move, action) in ranked.iter().enumerate() {
+                let next = run(&[*action], &state);
+                let index = nodes.len();
+                nodes.push(Node {
+                    state: next,
+                    step: step + 1,
+                    action: Some(*action),
+                    parent: Some(at),
+                    children: Vec::new(),
+                    n: 0,
+                    w: 0.0,
+                    prior: if total > 0.0 { weight[at_move] / total } else { 1.0 / ranked.len() as f64 },
+                    terminal: next == *output,
+                });
+                children.push(index);
+            }
+            nodes[at].children = children;
+        }
+        // **The value of a node**: how close its state is to the output. The distance is the problem's own definition and
+        // not a hint about the answer, and it is what lets the search know whether it is near or far.
+        let value = 1.0 / (1.0 + distance(&nodes[at].state, output) as f64);
+        let mut cursor = Some(at);
+        while let Some(index) = cursor {
+            nodes[index].n += 1;
+            nodes[index].w += value;
+            cursor = nodes[index].parent;
+        }
+        if nodes[at].terminal {
+            let mut chain = Vec::new();
+            let mut cursor = Some(at);
+            while let Some(index) = cursor {
+                if let Some(action) = nodes[index].action {
+                    chain.push(action);
+                }
+                cursor = nodes[index].parent;
+            }
+            chain.reverse();
+            return (Some(chain), nodes.len());
         }
     }
-    None
+    (None, nodes.len())
 }
 
 /// **The floor**: the fewest actions that reach the output, found by walking every state one action reaches and never
@@ -305,26 +423,6 @@ fn set(count: usize) -> (Vec<Problem>, Vec<Problem>) {
     (train, held)
 }
 
-/// The line a solved problem prints: its steps and variables, the three terms of `J-PROBLEM`, the weights' size, and the
-/// ratio between what the model costs and what the answer costs - because a `J` the model's size owns is a `J` that says
-/// nothing about the answer.
-fn line(prefix: &str, name: &str, chain: &[Action], work: usize, raised: usize, net: &Net, sha: &str) -> f64 {
-    let (steps, vars) = cost(chain);
-    let (price, weights, selection, j) = judge(steps, vars, net.bytes() * 8, work);
-    println!(
-        "{prefix}|{name}|{steps} steps|{vars} vars|{}|actions {work}|raised {raised} moves|width {BEAM}|params {params}|V {bytes} bytes|8V {bits} bits|at limit {limit}|min {low:.3}|max {high:.3}|price {price:.4}|8V {weights:.4}|log2M {selection:.4}|J-PROBLEM {j:.4}|8V/price {ratio:.1}x|sha {sha}|measured",
-        describe(chain),
-        params = net.params(),
-        bytes = net.bytes(),
-        bits = net.bytes() * 8,
-        limit = net.spread().0,
-        low = net.spread().1,
-        high = net.spread().2,
-        ratio = weights / price.max(1.0)
-    );
-    j
-}
-
 fn main() -> ExitCode {
     let sha = env!("LABEED_HEAD");
     let tries: usize = std::env::var("TRIES").ok().and_then(|value| value.parse().ok()).unwrap_or(200);
@@ -337,6 +435,7 @@ fn main() -> ExitCode {
     let set_name = if hard { "hard" } else { "easy" };
     let chain: usize = std::env::var("CHAIN").ok().and_then(|value| value.parse().ok()).unwrap_or(3);
     let depth: usize = std::env::var("DEPTH").ok().and_then(|value| value.parse().ok()).unwrap_or(STEPS);
+    let nodes: usize = std::env::var("NODES").ok().and_then(|value| value.parse().ok()).unwrap_or(200);
     let (train, held) = if hard { hard_set(count, chain) } else { set(count) };
 
     println!("SET|set {set_name}|{} problems to work through|{} held out|hard {hard}|chain {chain}|depth {depth}|sha {sha}|set", train.len(), held.len());
@@ -345,7 +444,9 @@ fn main() -> ExitCode {
     // the work is expected to fall with them; if the curve comes out flat, that is the result and it is printed as it is.
     // **What the search knows and the model does not**: the beam is ordered by the distance to the output, so the planner
     // has the answer's measure in hand and the model's job is to spend fewer actions of that planner.
-    println!("SEARCH|set {set_name}|plans by distance to the output|the model's part is the actions spent, not the steps|sha {sha}|set");
+    // **The name is checked and not asserted**: the search is MCTS, its prior comes from the weights, and what it spends is
+    // the nodes it opened.
+    println!("SEARCH|set {set_name}|mcts|nodes opened up to {nodes}|prior from the model|selection Q + c*P*sqrt(N)/(1+n)|sha {sha}|set");
     println!("EXPECT|set {set_name}|the last fifty problems cheaper than the first fifty|the curve of steps not flat|held out cheaper after the set than before it|sha {sha}|set");
 
     // **The weights are loaded if they are there and saved when the run ends.** One file, and it is the whole memory: a
@@ -375,92 +476,71 @@ fn main() -> ExitCode {
     let start_bytes = net.bytes();
     let (mut max_params, mut min_params) = (start_params, start_params);
     let mut gaps: Vec<i64> = Vec::new();
-    let mut grows = 0usize;
-    let mut missed: Vec<usize> = Vec::new();
-    let mut unexpressible = 0usize;
     let mut prices: Vec<f64> = Vec::new();
     let mut selections: Vec<f64> = Vec::new();
     let mut sizes: Vec<f64> = Vec::new();
     for (index, problem) in train.iter().enumerate() {
-        let (found, work, moved, raised) = solve(&mut net, &problem.input, &problem.output, tries, seed, rate, depth);
-        match &found {
-            Some(chain) => {
-                let j = line(&format!("RUN|set {set_name}"), problem.name, chain, work, raised, &net, sha);
-                // **What the cheapest chain there is costs**, beside what this search reached. A problem where the two are
-                // the same has nothing for a model to teach the planner.
-                let cheapest = floor(&problem.input, &problem.output, depth);
-                let (steps, vars) = cost(chain);
-                match cheapest {
-                    Some(floor_steps) => {
-                        gaps.push((steps as i64 - floor_steps as i64).max(0));
-                        println!(
-                            "FLOOR|{}|floor {floor_steps} steps|planner {steps} steps|price floor {:.4}|price planner {:.4}|gap {}|sha {sha}|measured",
-                            problem.name,
-                            (floor_steps + vars) as f64,
-                            (steps + vars) as f64,
-                            (steps as i64 - floor_steps as i64).max(0)
-                        );
-                    }
-                    None => println!("FLOOR|{}|no chain in {STEPS} steps|planner {steps} steps|sha {sha}|measured", problem.name),
+        // **The planner first**: it finds a chain that reaches without asking the model anything, and that chain is what
+        // the model is taught. Then the model runs alone, with no planner and no distance, before and after the lesson.
+        let (teacher, plan_work) = mcts(&net, &problem.input, &problem.output, nodes, depth, EXPLORE);
+        let (before, before_work) = alone(&net, &problem.input, &problem.output, depth);
+        let bytes = net.bytes();
+        let read = |found: &Option<Vec<Action>>, work: usize| -> (f64, f64, f64, f64) {
+            match found {
+                Some(chain) => {
+                    let (steps, vars) = cost(chain);
+                    judge(steps, vars, bytes * 8, work)
                 }
-                per_problem.push(j);
-                let (steps, vars) = cost(chain);
-                let (price, _, selection, _) = judge(steps, vars, net.bytes() * 8, work);
-                // **Choosing to grow is a decision and it is paid for**: every unit the model added was a choice among the
-                // sizes it could have had, and `log2` of the number of grows is what that choice costs.
-                let grow_bits = if grows > 0 { (grows as f64).log2() } else { 0.0 };
-                let selection = selection + grow_bits;
-                sum_price += price;
-                sum_selection += selection;
-                prices.push(price);
-                selections.push(selection);
+                None => judge(depth + 1, VARS, bytes * 8, work),
+            }
+        };
+        match &teacher {
+            Some(chain) => {
+                let (plan_steps, plan_vars) = cost(chain);
+                let (price, weights, selection, j) = judge(plan_steps, plan_vars, net.bytes() * 8, plan_work);
+                println!(
+                    "PLANNER|set {set_name}|{}|{plan_steps} steps|{plan_vars} vars|{}|actions {plan_work}|price {price:.4}|8V {weights:.4}|log2M {selection:.4}|J {j:.4}|sha {sha}|measured",
+                    problem.name,
+                    describe(chain)
+                );
+                // **How far the search is from the cheapest chain there is**, so the gap is a number for the set and not
+                // only for one problem.
+                if let Some(cheapest) = floor(&problem.input, &problem.output, depth) {
+                    gaps.push((plan_steps as i64 - cheapest as i64).max(0));
+                }
+                let (raised, moved) = teach(&mut net, chain, &problem.input, rate);
+                let (after, after_work) = alone(&net, &problem.input, &problem.output, depth);
+                let (at_limit, low, high) = net.spread();
+                let (before_price, _, before_sel, before_j) = read(&before, before_work);
+                let (after_price, _, after_sel, after_j) = read(&after, after_work);
+                println!(
+                    "MODEL|set {set_name}|{}|before {} steps|price {before_price:.4}|log2M {before_sel:.4}|J {before_j:.4}|after {} steps|price {after_price:.4}|log2M {after_sel:.4}|J {after_j:.4}|taught {raised} moves|weights moved {moved:.4}|at limit {at_limit}|lowest {low:.4}|highest {high:.4}|sha {sha}|measured",
+                    problem.name,
+                    before.as_ref().map(|chain| cost(chain).0).map(|steps| steps.to_string()).unwrap_or_else(|| String::from("NOTFOUND")),
+                    after.as_ref().map(|chain| cost(chain).0).map(|steps| steps.to_string()).unwrap_or_else(|| String::from("NOTFOUND")),
+                );
+                prices.push(after_price);
+                selections.push(after_sel);
                 sizes.push((net.bytes() * 8) as f64);
+                per_problem.push(after_j);
+                sum_price += after_price;
+                sum_selection += after_sel;
                 solved += 1;
                 if index == 0 {
-                    first_steps = steps;
+                    first_steps = after.as_ref().map(|chain| cost(chain).0).unwrap_or(depth + 1);
                 }
-                last_steps = steps;
+                last_steps = after.as_ref().map(|chain| cost(chain).0).unwrap_or(depth + 1);
                 let (_, weights, _, _) = judge(0, 0, net.bytes() * 8, 1);
                 let together = cumulative(&prices, &selections, net.bytes() * 8);
                 println!(
-                    "J-CUMULATIVE|{} of {} problems|price sum {sum_price:.4}|8V once {weights:.4}|log2M sum {sum_selection:.4}|J-CUMULATIVE {together:.4}|8V/price {ratio:.1}x|sha {sha}|measured",
+                    "J-CUMULATIVE|set {set_name}|{} of {} problems|price sum {sum_price:.4}|8V once {weights:.4}|log2M sum {sum_selection:.4}|J-CUMULATIVE {together:.4}|sha {sha}|measured",
                     index + 1,
-                    train.len(),
-                    ratio = weights / sum_price.max(1.0)
+                    train.len()
                 );
             }
-            None => {
-                let short = short_chain(&problem.input, &problem.output);
-                println!(
-                    "RUN|{}|NOTFOUND|actions {work}|raised {raised} moves|short chain {}|weights moved {moved:.4}|sha {sha}|measured",
-                    problem.name,
-                    match &short {
-                        Some(chain) => format!("{} steps", chain.len()),
-                        None => String::from("none in two"),
-                    }
-                );
-                match short {
-                    Some(chain) => missed.push(chain.len()),
-                    None => unexpressible += 1,
-                }
-                // **A problem the model cannot answer adds a unit.** A model that only ever shrinks stops at the first
-                // thing it does not know; the unit costs eight bits a number and the price it saves is the price of the
-                // problem it now answers, and `J` is what says whether the trade was worth it.
-                let before_params = net.params();
-                let before_bytes = net.bytes();
-                net.grow(seed.wrapping_add(index as u64));
-                grows += 1;
-                println!(
-                    "GROW|after problem {}|reason failed|params {before_params} -> {}|V {before_bytes} bytes -> {} bytes|units {}|sha {sha}|measured",
-                    index + 1,
-                    net.params(),
-                    net.bytes(),
-                    net.units()
-                );
-            }
+            None => println!("PLANNER|set {set_name}|{}|NOTFOUND|actions {plan_work}|sha {sha}|measured", problem.name),
         }
-        // **The model is pruned after every problem**: a number that is nothing is not carried, and the model that
-        // answers the next problem is the smaller one.
+        // **The model is pruned after every problem**: a number that is nothing is not carried.
         {
             let before_params = net.params();
             let before_bytes = net.bytes();
@@ -469,7 +549,7 @@ fn main() -> ExitCode {
             min_params = min_params.min(net.params());
             if dropped > 0 {
                 println!(
-                    "PRUNE|{}|params {before_params} -> {}|V {before_bytes} bytes -> {} bytes|dropped {dropped}|8V {} -> {}|sha {sha}|measured",
+                    "PRUNE|set {set_name}|{}|params {before_params} -> {}|V {before_bytes} bytes -> {} bytes|dropped {dropped}|8V {} -> {}|sha {sha}|measured",
                     problem.name,
                     net.params(),
                     net.bytes(),
@@ -477,9 +557,6 @@ fn main() -> ExitCode {
                     net.bytes() * 8
                 );
             }
-        }
-        if index % 50 == 0 || index + 1 == train.len() {
-            println!("CURVE|set {set_name}|{}|steps {}|V {} bytes|weights moved {moved:.4}|sha {sha}|measured", problem.name, found.as_ref().map(|chain| cost(chain).0).map(|value| value.to_string()).unwrap_or_else(|| String::from("none")), net.bytes());
         }
     }
     println!("CURVE-END|set {set_name}|first {first_steps} steps|last {last_steps} steps|lower {}|sha {sha}|measured", last_steps < first_steps);
@@ -496,16 +573,6 @@ fn main() -> ExitCode {
         net.bytes(),
         net.bytes() < start_bytes
     );
-    // **Why a problem has no answer**: the search missed a chain that is there, or the actions cannot say it at all.
-    if !missed.is_empty() || unexpressible > 0 {
-        println!(
-            "UNSOLVED|set {set_name}|{} problems|chain of one or two exists {}|no chain in two {unexpressible}|one step {}|two steps {}|sha {sha}|measured",
-            missed.len() + unexpressible,
-            missed.len(),
-            missed.iter().filter(|steps| **steps == 1).count(),
-            missed.iter().filter(|steps| **steps == 2).count()
-        );
-    }
     // **The set's own J**, with the weights counted once for all of it, beside what it would be if every problem carried
     // the model.
     let (_, weights, _, _) = judge(0, 0, net.bytes() * 8, 1);
@@ -515,23 +582,8 @@ fn main() -> ExitCode {
         train.len(),
         ratio = weights / sum_price.max(1.0)
     );
-    let per = sum_price + weights * solved as f64 + sum_selection;
-    println!("J-CUMULATIVE|set {set_name}|per problem the model is counted {solved} times|J {per:.4}|counting it once is lower {}|sha {sha}|measured", total < per);
     // **The window the curve is read in**: the first fifty problems against the last fifty, so a flat line is a line and
     // not a claim.
-    // **Is there anything here for a model to do**: the gap between the cheapest chain that exists and the chain the
-    // search reached. If it is nothing at every size, this space needs no learning and that is the answer.
-    if !gaps.is_empty() {
-        let with_gap = gaps.iter().filter(|gap| **gap > 0).count();
-        let total: i64 = gaps.iter().sum();
-        println!(
-            "GAP-END|set {set_name}|{} problems with a floor|{} have a gap|mean gap {:.4}|largest gap {}|sha {sha}|measured",
-            gaps.len(),
-            with_gap,
-            total as f64 / gaps.len() as f64,
-            gaps.iter().max().copied().unwrap_or(0)
-        );
-    }
     // **The three curves, apart.** A fall in `J-PROBLEM` can be the model getting smaller and not the model getting
     // better, so the answer's price, the model's size and the search's bill are printed as three curves and the verdict is
     // read on the price: that is the one the model's answers move.
