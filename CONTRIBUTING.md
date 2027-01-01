@@ -135,6 +135,20 @@ shifted every number after it. The weights are now drawn at their own addresses,
 different model: re-running any line here gives a different number. These are the record of what the tree measured then and not
 of what it measures now, and none of them has been re-measured on the new draw.
 
+## The lesson is measured from a file, and the line says which
+
+**A run that learns opens `memory.bin` if it is there and writes it when it ends** (`WEIGHTS`, `src/bin/net.rs`), so a
+second run starts from the lesson the first one left. The same twelve seeds give `hit@1` before the lesson `0.0383` from a
+file that is not there and `0.9939` from one that is: the lesson is then measured against its own result and reads as if it
+did nothing. So a run whose numbers are quoted starts empty, and the lines say so - every `LESSON` and `LESSON-ORDER` line
+carries `scorer fresh` or `scorer loaded`.
+
+The lesson, on `SET=300 RATE=1 LR=0.05 STEPS=4000` at the easy set, seeds `1..12`, a fresh file each run: `hit@1` goes
+from `0.0383` (sd `0.0624`, se `0.0180`) to `0.9796` (sd `0.0321`, se `0.0093`), a change of `+0.9413` a seed (se
+`0.0188`) and the right sign on `12` of `12`. The whole-order distance goes from `0.5017` (se `0.0188`) to `0.3121` (se
+`0.0059`), `-0.1896` a seed (se `0.0209`), right sign on `12` of `12`. The floor's own move sits at `12.3` of `24` before
+the lesson and `1.05` after.
+
 ## Numbers
 
 **Every number in this file that was measured on a single seed is a mean waiting to be written.** The tree's held-out
@@ -176,7 +190,9 @@ once a model; and the rates are values a run picked - the shape is `16` bits: `S
 3 (`2`), `ANSWERS` 2 (`1`), `SIDE` 15 (`4`), `CHANNELS` 3 (`2`), `LEVELS` 2 (`1`), `PATCH` 3 (`2`). The bit cell is `19`:
 `SIDE` 120 costs `7` and `PATCH` 24 costs `5`, and the one channel and the one level cost nothing, so the bit cell is three
 more bits of shape for the same fifteen bytes of context. `BITS` 8 (`3`, the machine's byte) and `VARS` 4 (`2`, the
-problem's width) sit beside it and are charged to neither, so the sums are `21` and `24`.
+problem's width) sit beside it and are charged to neither, so the sums are `21` and `24`. The suite that holds these
+numbers is `tests/shape.rs`, and it is three tests: the shape's price, the same price under `bits`, and the store being
+the weights and not the shape.
 
 ## The rate is not a detail
 
