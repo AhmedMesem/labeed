@@ -255,17 +255,63 @@ fn move_id(action: &Action) -> usize {
     action.var * 2 * REPEATS + usize::from(!action.up) * REPEATS + (action.times - 1) as usize
 }
 
+/// **The block store the model writes and reads**: an address taken from the model's own hidden vector, cut to four bits
+/// a number, and five bits of value per address. The rule is one line and it is the whole handover: a block for this
+/// address speaks, and when there is none the model does. The store is written only from states whose move is known - the
+/// chain the floor found - so a block is a fact that was checked, not a guess that was repeated.
+struct Blocks {
+    values: Vec<Option<usize>>,
+    hidden: usize,
+}
+
+impl Blocks {
+    fn new(addresses: usize, hidden: usize) -> Blocks {
+        Blocks { values: vec![None; addresses], hidden }
+    }
+
+    fn address(&self, key: &[f64]) -> usize {
+        let mut hash = 0u64;
+        for value in key.iter() {
+            let step = ((value.clamp(-1.0, 1.0) + 1.0) * 8.0) as u64 & 0xF;
+            hash = splitmix64(hash ^ 0x9e37_79b9_7f4a_7c15, step);
+        }
+        (hash % self.values.len().max(1) as u64) as usize
+    }
+
+    fn bytes(&self) -> usize {
+        (self.values.len() * 5).div_ceil(8)
+    }
+}
+
 /// **The model alone**: no planner, no distance, only what the weights say. At each step it takes its own best action and
 /// follows it, and what it reaches is what it reaches.
-fn alone(net: &Net, input: &[i64; VARS], output: &[i64; VARS], depth: usize) -> (Option<Vec<Action>>, usize) {
+fn alone(
+    net: &Net,
+    input: &[i64; VARS],
+    output: &[i64; VARS],
+    depth: usize,
+    blocks: Option<(&Blocks, &Scorer)>,
+) -> (Option<Vec<Action>>, usize) {
     let mut open: Vec<(Vec<Action>, [i64; VARS])> = vec![(Vec::new(), *input)];
     let mut work = 0usize;
     for step in 0..depth {
         let mut next: Vec<(Vec<Action>, [i64; VARS], f64)> = Vec::new();
         for (chain, state) in &open {
             let out = net.forward(state, output, step);
-            let ranked = Net::ranked_of(&out);
+            let mut ranked: Vec<(f64, Action)> = Net::ranked_of(&out).to_vec();
             work += VARS * 2 * REPEATS;
+            // **The store speaks first when it has this address.** A block is a move that was checked on a state that
+            // landed here, so it goes to the front of the list the model would have walked; with no block the list is the
+            // model's own and nothing changes.
+            if let Some((blocks, model)) = blocks {
+                let key = model.hidden(state, output, step);
+                if let Some(held) = blocks.values[blocks.address(&key)] {
+                    if let Some(action) = labeed::scorer::moves().get(held) {
+                        ranked.retain(|(_, one)| one != action);
+                        ranked.insert(0, (f64::INFINITY, *action));
+                    }
+                }
+            }
             // **Three of its own best moves at each step**, and the chain is kept or dropped by the score the model gave
             // the move - so the run is the model's opinion widened and never a look at the output.
             for (_, action) in ranked.iter().take(3) {
@@ -1284,7 +1330,7 @@ fn main() -> ExitCode {
         // measurement of a model and not a lesson, so the window is thrown away with the run.
         let mut seen: Vec<([i64; VARS], [i64; VARS])> = Vec::new();
         for problem in train.iter().chain(held.iter()) {
-            if alone(&loaded, &problem.input, &problem.output, depth).0.is_some() {
+            if alone(&loaded, &problem.input, &problem.output, depth, None).0.is_some() {
                 solved += 1;
             }
             if mcts((&loaded, None, None), &problem.input, &problem.output, nodes, depth, EXPLORE, &mut seen).0.is_some() {
@@ -1405,6 +1451,14 @@ Some(Scorer::new(seed))
     } else {
         None
     };
+    // **The store the model writes and reads**, off unless `STORE` asks for it: the same run, with and without, is the
+    // only way to say whether a block is worth its five bits.
+    let mut blocks: Option<Blocks> = if std::env::var("STORE").map(|value| value != "0").unwrap_or(false) {
+        let slots: usize = std::env::var("SLOTS").ok().and_then(|value| value.parse().ok()).unwrap_or(256);
+        Some(Blocks::new(slots, labeed::scorer::HIDDEN))
+    } else {
+        None
+    };
     // **The lesson comes from the floor, and it is given once, in one batch.** The cheapest move at every state of every
     // chain is the label; the model is taught all of them before the search starts, and the search then reads it and
     // teaches it nothing. A label taken from the search's own chain is not the cheapest move at that state - it cost
@@ -1431,6 +1485,28 @@ Some(Scorer::new(seed))
             lesson_right as f64 / lesson_total.max(1) as f64,
             model.params(),
             model.bytes()
+        );
+    }
+    // **What the store learns from**: the states on the chain the floor found, and the move that was right there. A block
+    // is written only where the answer was checked, so nothing the search guessed its way to ends up stored as a fact.
+    if let (Some(store), Some(model)) = (blocks.as_mut(), scorer.as_ref()) {
+        for problem in &train {
+            let Some(chain) = floor_chain(&problem.input, &problem.output, depth) else {
+                continue;
+            };
+            let mut state = problem.input;
+            for (step, action) in chain.iter().enumerate() {
+                let key = model.hidden(&state, &problem.output, step);
+                let at = store.address(&key);
+                store.values[at] = Some(labeed::scorer::move_index(action));
+                state = run(&[*action], &state);
+            }
+        }
+        println!(
+            "STORE|set {set_name}|addresses {}|filled {}|bytes {}|written from the floor chains|sha {sha}|measured",
+            store.values.len(),
+            store.values.iter().filter(|value| value.is_some()).count(),
+            store.bytes()
         );
     }
     // **The rule changes between epochs, and the same states come back.** Epoch one asks for the cheapest move, epoch two
@@ -1948,7 +2024,7 @@ Some(Scorer::new(seed))
         mark(0, &mut clock);
         search_ops += plan_ops;
         search_nodes += plan_work;
-        let (before, before_work) = alone(&net, &problem.input, &problem.output, depth);
+        let (before, before_work) = alone(&net, &problem.input, &problem.output, depth, blocks.as_ref().zip(scorer.as_ref()));
         mark(1, &mut clock);
         let bytes = net.bytes();
         let read = |found: &Option<Vec<Action>>, work: usize| -> (f64, f64, f64, f64) {
@@ -1999,11 +2075,11 @@ Some(Scorer::new(seed))
                 // path are reinforced in the share the model's own prior gave them; if it lost, nothing is reinforced.
                 // Nothing the search chose is copied - the outcome is the signal and the prior is the weight.
                 // The model's own solve rate is a diagnostic now, not the gate on learning.
-                let (mine, _mine_work) = alone(&net, &problem.input, &problem.output, depth);
+                let (mine, _mine_work) = alone(&net, &problem.input, &problem.output, depth, blocks.as_ref().zip(scorer.as_ref()));
                 if mine.is_some() {
                     model_solved += 1;
                 }
-                let (_theirs, _theirs_work) = alone(&fresh, &problem.input, &problem.output, depth);
+                let (_theirs, _theirs_work) = alone(&fresh, &problem.input, &problem.output, depth, None);
                 let j_of = |found: &Option<Vec<Action>>, work: usize, bytes: usize| {
                     judge(
                         found.as_ref().map(|chain| cost(chain).0).unwrap_or(depth + 1),
@@ -2282,7 +2358,7 @@ Some(Scorer::new(seed))
                     problem.name,
                     after_norm - before_norm
                 );
-                let (after, after_work) = alone(&net, &problem.input, &problem.output, depth);
+                let (after, after_work) = alone(&net, &problem.input, &problem.output, depth, blocks.as_ref().zip(scorer.as_ref()));
                 if after.is_some() {
                     model_after += 1;
                 }
@@ -2315,7 +2391,7 @@ Some(Scorer::new(seed))
                 // **The model is asked the question the search could not answer**, so the after count is over the whole
                 // set and not over the part of it the search happened to reach. Nothing was taught here, so this is the
                 // same model the `before` count asked.
-                if alone(&net, &problem.input, &problem.output, depth).0.is_some() {
+                if alone(&net, &problem.input, &problem.output, depth, blocks.as_ref().zip(scorer.as_ref())).0.is_some() {
                     model_after += 1;
                 }
             }
