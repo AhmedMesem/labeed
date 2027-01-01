@@ -24,6 +24,11 @@ use labeed::world::{Rng, Trajectory};
 use labeed::knobs;
 
 const FLOOR: f64 = 1e-6;
+/// **What the program costs, and how it was measured.** `PROGRAM_BITS` is the table routine's size, measured through
+/// `xz -9` net of the container. A byte count of code is a measurement and not a choice.
+#[allow(dead_code)]
+const CLAIMS: [&str; 1] = ["PROGRAM_BITS"];
+
 const PROGRAM_BITS: f64 = 2048.0;
 
 fn window_key(n: usize, w: usize, state: u16, bit: usize) -> usize {

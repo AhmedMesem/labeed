@@ -14,8 +14,7 @@ use std::path::Path;
 /// picked has nothing to measure, and a `const ASSUMED` that nothing reads is a list the compiler warns about; so the
 /// label is written here, once, with the file and the name. A constant added anywhere in the tree and named neither in
 /// its file's lists nor here fails the test below.
-const REGISTRY: [&str; 42] = [
-const REGISTRY: [&str; 56] = [
+const REGISTRY: [&str; 45] = [
     "src/bin/commits/main.rs::LABELS",
     // The build's own identity: the commit, the time and the dirty flag that `build.rs` bakes in. A format, and not a
     // number a run picked.
@@ -79,6 +78,10 @@ const REGISTRY: [&str; 56] = [
     "src/bin/planet.rs::YEAR",
     "src/bin/planet.rs::YEARS",
     "src/bin/shapes.rs::FLOOR",
+    // The planets' and the moons' names: a label the lines print, not a quantity a run picked.
+    "src/bin/extract.rs::NAMES",
+    "src/bin/kepler.rs::NAMES",
+    "src/bin/kepler.rs::MNAMES",
 ];
 
 /// The names in a `const NAME: [&str; N] = [ ... ];` array of strings, or the empty set when the file has none.

@@ -20,6 +20,12 @@
 
 use std::process::ExitCode;
 
+/// **Where the two numbers came from.** `A` and `T` are the NASA NSSDCA Planetary Fact Sheet's mean distance and
+/// orbital period - a published measurement, not a choice of this tree. The planet names beside them are a label the
+/// lines print, not a quantity a run picked, so they are named in `REGISTRY`.
+#[allow(dead_code)]
+const CLAIMS: [&str; 2] = ["A", "T"];
+
 /// Mean distance from the Sun, `10^6 km`, NASA NSSDCA Planetary Fact Sheet (metric).
 const A: [f64; 8] = [57.9, 108.2, 149.6, 228.0, 778.5, 1432.0, 2867.0, 4515.0];
 /// Orbital period, days, same source.

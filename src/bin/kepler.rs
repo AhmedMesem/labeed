@@ -9,6 +9,14 @@
 use std::process::ExitCode;
 
 /// Mean distance from the Sun, `10^6 km`, NASA NSSDCA Planetary Fact Sheet (metric).
+/// **Where these numbers came from.** `A`, `T`, `MA` and `MT` are the NASA NSSDCA fact sheet's mean distances and
+/// orbital periods, the planets' and the four Galilean moons' - published measurements, not choices of this tree.
+/// `ROUTINE_BITS` and `PROGRAM_BITS` are byte counts of code, measured through `xz -9` net of the container: the
+/// fitting routine and the whole binary. The names are labels the lines print and are named in `REGISTRY`.
+#[allow(dead_code)]
+const CLAIMS: [&str; 6] = ["A", "T", "MA", "MT", "ROUTINE_BITS", "PROGRAM_BITS"];
+
+
 const A: [f64; 8] = [57.9, 108.2, 149.6, 228.0, 778.5, 1432.0, 2867.0, 4515.0];
 /// Orbital period, days, same source.
 const T: [f64; 8] = [88.0, 224.7, 365.2, 687.0, 4331.0, 10747.0, 30589.0, 59800.0];
