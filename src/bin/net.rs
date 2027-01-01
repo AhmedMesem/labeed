@@ -1256,6 +1256,282 @@ fn ranked_by_count(right: &std::collections::HashMap<usize, usize>) -> Vec<(usiz
     by_count
 }
 
+// ===== the arithmetic path: the numbers enter as bits and the answer leaves as bits =====
+//
+// **The cell is the only representation there is.** A number is written into cells as a byte's top six bits - the same
+// six bits a pixel carries - and nothing else about it reaches the model: not the number, not its digits, not a column,
+// not a carry, not an instruction. The model is handed the cells of the two operands and the cell of the operation, and
+// it answers the cells of the result one after another, each painted cell becoming part of the window the next one is
+// read from. If the answer is right, the bits carried it, and if it is wrong there is nothing under the bits to blame.
+
+/// One problem of the arithmetic set: two numbers, the operation's cell, and the answer as an integer.
+#[derive(Clone, Copy)]
+struct Sum {
+    a: u64,
+    b: u64,
+    op: u8,
+    r: i64,
+}
+
+/// The three operations, named by the number their cell holds.
+const OPS: [&str; 3] = ["add", "sub", "mul"];
+
+/// **A number as its cells, the low six bits first**, so the carry walks from the first cell the model paints to the last
+/// one and the answer is painted in the order it is built.
+fn cells_of(value: u64, bits: usize) -> Vec<u8> {
+    (0..bits / PIXEL).map(|half| ((value >> (PIXEL * half)) & 63) as u8).collect()
+}
+
+/// **The window a cell is read from**: one axis of cells, a cell its six bits, in the order `Window::cell` reads them.
+fn window_of(cells: &[u8]) -> Window {
+    let mut window = Window::of(&[cells.len()]);
+    for (at, cell) in cells.iter().enumerate() {
+        for bit in 0..PIXEL {
+            if (cell >> (PIXEL - 1 - bit)) & 1 == 1 {
+                window.set(window.cell(&[at], bit / LEVELS, bit % LEVELS));
+            }
+        }
+    }
+    window
+}
+
+/// **Where the cell being painted sits**: one past the window's last cell, because it is the cell after them.
+fn place_after(cells: usize) -> Place {
+    Place { shape: [cells.max(1), 1, 1], axes: 1, here: [cells, 0, 0] }
+}
+
+/// **The set**, drawn by address from the seed, so a seed is the same set on every build: `bits` bits a number, the
+/// answer in `2 * bits` bits of two's complement, which holds a sum, a difference and a product of two of them.
+fn sums(count: usize, bits: usize, answer: usize, op: u8, seed: u64) -> Vec<Sum> {
+    let span = 1u64 << bits;
+    let mask = (1i64 << answer) - 1;
+    let mut out = Vec::with_capacity(count);
+    for at in 0..count as u64 {
+        let a = splitmix64(seed ^ ((op as u64 + 1) << 48), at * 2) % span;
+        let b = splitmix64(seed ^ ((op as u64 + 1) << 48), at * 2 + 1) % span;
+        let r = match op {
+            0 => a as i64 + b as i64,
+            1 => a as i64 - b as i64,
+            _ => a as i64 * b as i64,
+        } & mask;
+        out.push(Sum { a, b, op, r });
+    }
+    out
+}
+
+/// **What one problem gives the model, one answer cell at a time**: the operation's cell, the operand cells, and then the
+/// answer's cells with the ones already painted appended. Nothing but cells goes in, and the target is six bits.
+fn windows_of(sum: &Sum, bits: usize, width: usize) -> Vec<(Window, [u8; PIXEL])> {
+    let mut cells = vec![sum.op];
+    cells.extend(cells_of(sum.a, bits));
+    cells.extend(cells_of(sum.b, bits));
+    let answer = sum.r & ((1i64 << width) - 1);
+    let mut out = Vec::with_capacity(width / PIXEL);
+    for half in 0..width / PIXEL {
+        let cell = ((answer >> (PIXEL * half)) & 63) as u8;
+        let mut target = [0u8; PIXEL];
+        for (bit, value) in target.iter_mut().enumerate() {
+            *value = (cell >> (PIXEL - 1 - bit)) & 1;
+        }
+        out.push((window_of(&cells), target));
+        cells.push(cell);
+    }
+    out
+}
+
+/// **Teaching the path**: the same painter the line and the tree are taught with, one window at a time, in the order the
+/// answer is painted. Nothing about arithmetic is in the loop - the cells are the input and the cells are the lesson.
+fn teach_calc(set: &[Sum], bits: usize, width: usize, units: usize, seed: u64, epochs: usize, rate: f64) -> Painter {
+    let mut net = Painter::new(units, seed, 1);
+    let mut order: Vec<usize> = (0..set.len()).collect();
+    for epoch in 0..epochs {
+        shuffle(&mut order, seed ^ ((epoch as u64 + 1) << 32));
+        for &at in &order {
+            for (window, target) in windows_of(&set[at], bits, width) {
+                let place = place_after(window.shape[0]);
+                net.learn(&window, target, rate, &place);
+            }
+        }
+    }
+    net.quantise();
+    net
+}
+
+/// **What the path costs on a set, with nothing repaired**: each cell is painted from the cells before it, the painted
+/// cell is what the next window reads, and the price is what the true bits cost under the model's own chances. A model
+/// that is wrong early is paid for the rest of the problem, which is what a path that paints its own input costs.
+fn calc_price(net: &Painter, set: &[Sum], bits: usize, width: usize) -> (f64, f64, usize) {
+    let (mut price, mut right, mut total, mut exact) = (0.0, 0usize, 0usize, 0usize);
+    for sum in set {
+        let mut cells = vec![sum.op];
+        cells.extend(cells_of(sum.a, bits));
+        cells.extend(cells_of(sum.b, bits));
+        let answer = sum.r & ((1i64 << width) - 1);
+        let mut all = true;
+        for half in 0..width / PIXEL {
+            let cell = ((answer >> (PIXEL * half)) & 63) as u8;
+            let window = window_of(&cells);
+            let place = place_after(cells.len());
+            let p = Painter::chances(&net.scores(&window, &place));
+            let mut painted = 0u8;
+            for (bit, chance) in p.iter().enumerate() {
+                let one = (cell >> (PIXEL - 1 - bit)) & 1;
+                price += price_of(if one == 1 { *chance } else { 1.0 - *chance });
+                if u8::from(*chance > 0.5) == one {
+                    right += 1;
+                } else {
+                    all = false;
+                }
+                total += 1;
+                if *chance > 0.5 {
+                    painted |= 1 << (PIXEL - 1 - bit);
+                }
+            }
+            cells.push(painted);
+        }
+        exact += usize::from(all);
+    }
+    (price / set.len().max(1) as f64, right as f64 / total.max(1) as f64, exact)
+}
+
+/// **The arm that reads nothing**: each answer bit's rate on the taught set, priced on the held one. It is the least a
+/// model that ignores the problem can say, and a path that does not beat it has not read the operands.
+fn calc_blind(taught: &[Sum], held: &[Sum], width: usize) -> f64 {
+    let mask = (1i64 << width) - 1;
+    let mut ones = vec![0usize; width];
+    for sum in taught {
+        let answer = sum.r & mask;
+        for (bit, one) in ones.iter_mut().enumerate() {
+            *one += ((answer >> (width - 1 - bit)) & 1) as usize;
+        }
+    }
+    let rates: Vec<f64> = ones.iter().map(|one| *one as f64 / taught.len().max(1) as f64).collect();
+    let mut price = 0.0;
+    for sum in held {
+        let answer = sum.r & mask;
+        for (bit, rate) in rates.iter().enumerate() {
+            let rate = rate.clamp(1e-6, 1.0 - 1e-6);
+            let one = (answer >> (width - 1 - bit)) & 1;
+            price += price_of(if one == 1 { rate } else { 1.0 - rate });
+        }
+    }
+    price / held.len().max(1) as f64
+}
+
+/// **What the chain machine can answer on this set.** Its actions move one variable by one, two or three and a chain is
+/// at most `STEPS` of them, so a variable moves by at most `STEPS * 3` and the moves over the variables add up to the
+/// chain's length. A problem is answerable exactly when every variable's distance from the input is a sum of one to three
+/// a move and the moves all the variables need together fit in `STEPS`.
+fn chain_answers(sum: &Sum) -> Option<usize> {
+    let input = [sum.a as i64, sum.b as i64, 0, 0];
+    let output = [sum.r, sum.b as i64, 0, 0];
+    let mut moves = 0usize;
+    for (from, to) in input.iter().zip(output.iter()) {
+        moves += ((to - from).unsigned_abs() as usize).div_ceil(3);
+    }
+    (moves <= STEPS).then_some(moves)
+}
+
+/// **The arithmetic path.** `MODE=calc` runs this: three operations at one and at two cells a number, the painter the
+/// line and the tree are read with, a sweep of sizes, and the chain machine's reach beside it on the same problems and
+/// under the same weights. The two prices are printed in the units each machine answers in, and the units are not the
+/// same units: the path pays bits a bit and the chain pays a move out of its twenty-four.
+fn calc(sha: &str) -> ExitCode {
+    let seed: u64 = std::env::var("SEED").ok().and_then(|value| value.parse().ok()).unwrap_or(0x5eed);
+    let count: usize = std::env::var("PROBLEMS").ok().and_then(|value| value.parse().ok()).unwrap_or(600);
+    let held_count: usize = std::env::var("HELD").ok().and_then(|value| value.parse().ok()).unwrap_or(100);
+    let epochs: usize = std::env::var("EPOCHS").ok().and_then(|value| value.parse().ok()).unwrap_or(20);
+    let rate: f64 = std::env::var("RATE").ok().and_then(|value| value.parse().ok()).unwrap_or(0.05);
+    let sizes: Vec<usize> = std::env::var("UNITS")
+        .ok()
+        .map(|list| list.split(',').filter_map(|one| one.trim().parse().ok()).collect())
+        .unwrap_or_else(|| vec![2, 4, 8, 16, 32]);
+    let widths: Vec<usize> = std::env::var("WIDTH")
+        .ok()
+        .map(|list| list.split(',').filter_map(|one| one.trim().parse().ok()).collect())
+        .unwrap_or_else(|| vec![6, 12]);
+    // **The answer's width, when a run wants it the input's own**: a multiplication whose product is cut to the width
+    // of its factors. It is the same operation with a shorter path, so it says whether a multiplication is hard or a
+    // long answer is.
+    let wrap = std::env::var("WRAP").is_ok_and(|value| value == "1");
+    let chain_bits = 24f64.log2();
+    // **The chain machine's own model**, built here and not quoted: its bytes are the budget the painter has to stand at
+    // to be compared with it, and a number typed in would be a number about another tree.
+    let chain_v = Net::new(seed).bytes() * 8;
+    for &bits in &widths {
+        for (op, name) in OPS.iter().enumerate() {
+            // **How wide the answer is**: `2 * bits` unless the run asks for the answer to be cut to the input's own
+            // width, which is how a multiplication is measured with its answer the same length as what it was given.
+            let width = if wrap { bits } else { 2 * bits };
+            let taught = sums(count, bits, width, op as u8, seed);
+            let held = sums(held_count, bits, width, op as u8, seed ^ 0x0f0f_0f0f);
+            let blind = calc_blind(&taught, &held, width);
+            // **The chain machine on the same problems**: the ones it can answer, the moves it takes, and what its own
+            // answer costs - one move is one of twenty-four, so a move is `log2(24)` bits.
+            let answerable: Vec<Sum> = held.iter().copied().filter(|sum| chain_answers(sum).is_some()).collect();
+            let moves: usize = answerable.iter().filter_map(chain_answers).sum();
+            let chain_price = if answerable.is_empty() {
+                f64::INFINITY
+            } else {
+                moves as f64 / answerable.len() as f64 * chain_bits
+            };
+            let chain_j = moves as f64 * chain_bits + chain_v as f64;
+            let mut best = (f64::INFINITY, 0usize, 0.0f64, 0.0f64, 0usize);
+            let mut equal: Option<(usize, usize, f64)> = None;
+            for &units in &sizes {
+                let net = teach_calc(&taught, bits, width, units, seed, epochs, rate);
+                let bytes = net.bytes();
+                let (price, right, exact) = calc_price(&net, &held, bits, width);
+                // **What it costs on the problems it was taught on**, beside the held ones: a held price close to the
+                // taught price is a model that reads the operands, and a held price far above it is a table of the
+                // problems it was shown.
+                let (taught_price, _, taught_exact) = calc_price(&net, &taught, bits, width);
+                let positions = width as f64;
+                // **The set's `J`**: what the answers cost over every held problem, and the weights paid once. The chain
+                // machine's is `moves * log2(24) + 8V` over the problems it can answer, which is the same arithmetic
+                // once its answer is priced in bits instead of in moves.
+                let j = price * held.len() as f64 + bytes as f64 * 8.0;
+                println!(
+                    "CALC|task {name}|width {bits}|a number {} cells, an answer {} cells|taught {count}|held {held_count}|units {units}|V {bytes} bytes|bits a problem blind {blind:.4}|bits a problem model {price:.4}|bits a problem taught {taught_price:.4}|bits a position {:.4}|bits right {right:.4}|exact {exact} of {held_count}|exact taught {taught_exact} of {count}|J of the set {j:.4}|rate {rate}|seed {seed}|sha {sha}|measured",
+                    bits / PIXEL,
+                    width / PIXEL,
+                    price / positions
+                );
+                if j < best.0 {
+                    best = (j, units, price, right, exact);
+                }
+                // **The same budget and the same problems**: the smallest painter in the sweep at or above the chain
+                // machine's own bits, read on the problems the chain machine can answer and nowhere else.
+                if bytes * 8 >= chain_v && equal.is_none() {
+                    let (on_chain, _, _) = calc_price(&net, &answerable, bits, width);
+                    equal = Some((units, bytes, on_chain));
+                }
+            }
+            println!(
+                "CALC-BEST|task {name}|width {bits}|units {}|bits a problem {:.4}|bits right {:.4}|exact {} of {held_count}|blind {blind:.4}|J of the set {:.4}|the chain machine answers {} of {held_count}|its price {chain_price:.4} bits a problem on those|its J of the set {chain_j:.4}|a move is {chain_bits:.5} bits|sha {sha}|measured",
+                best.1,
+                best.2,
+                best.3,
+                best.4,
+                best.0,
+                answerable.len()
+            );
+            match equal {
+                Some((units, bytes, price)) => println!(
+                    "CALC-EQUAL|task {name}|width {bits}|the chain machine V {chain_v} bits|the painter units {units} V {} bits|the same {} problems|the chain machine {chain_price:.4} bits a problem|the painter {price:.4} bits a problem|the chain machine J of the set {chain_j:.4}|the painter J on the same problems {:.4}|sha {sha}|measured",
+                    bytes * 8,
+                    answerable.len(),
+                    price * answerable.len() as f64 + bytes as f64 * 8.0
+                ),
+                None => println!(
+                    "CALC-EQUAL|task {name}|width {bits}|the chain machine V {chain_v} bits|no painter in the sweep is that small|sha {sha}|measured"
+                ),
+            }
+        }
+    }
+    ExitCode::SUCCESS
+}
+
 fn main() -> ExitCode {
     let sha = env!("LABEED_HEAD");
     // **Which thing the binary was asked about.** The arithmetic set is what this binary has always been, so the mode is
@@ -1272,6 +1548,9 @@ fn main() -> ExitCode {
     }
     if std::env::var("MODE").is_ok_and(|mode| mode == "line") {
         return line(sha);
+    }
+    if std::env::var("MODE").is_ok_and(|mode| mode == "calc") {
+        return calc(sha);
     }
     let tries: usize = std::env::var("TRIES").ok().and_then(|value| value.parse().ok()).unwrap_or(200);
     let rate: f64 = std::env::var("RATE").ok().and_then(|value| value.parse().ok()).unwrap_or(1.0);
