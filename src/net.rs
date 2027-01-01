@@ -109,6 +109,40 @@ fn stream(seed: u64) -> impl FnMut() -> f64 {
     }
 }
 
+/// **A number by its own address and not by its turn.** The draw is a hash of the seed and the parameter's position, so a
+/// parameter gets the same number however many parameters come before it. A change of shape no longer shifts the weights
+/// a comparison is standing on: two builds of the same seed agree wherever they carry the same number.
+pub fn splitmix64(seed: u64, at: u64) -> u64 {
+    let mut z = seed ^ at.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    z = z.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let mut x = z;
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+/// One number in `[-1, 1)` at an address.
+pub fn draw(seed: u64, at: u64) -> f64 {
+    (splitmix64(seed, at) >> 11) as f64 / (1u64 << 53) as f64 * 2.0 - 1.0
+}
+
+/// The address spaces: one for each group of numbers a model carries, so a row and a bias never share an address.
+pub const W1_AT: u64 = 0x0100_0000_0000_0000;
+pub const B1_AT: u64 = 0x0200_0000_0000_0000;
+pub const W2_AT: u64 = 0x0300_0000_0000_0000;
+pub const B2_AT: u64 = 0x0400_0000_0000_0000;
+pub const S_W1_AT: u64 = 0x0500_0000_0000_0000;
+pub const S_B1_AT: u64 = 0x0600_0000_0000_0000;
+pub const S_W2_AT: u64 = 0x0700_0000_0000_0000;
+pub const S_B2_AT: u64 = 0x0800_0000_0000_0000;
+pub const GATE_AT: u64 = 0x0900_0000_0000_0000;
+pub const V_W1_AT: u64 = 0x0a00_0000_0000_0000;
+pub const V_B1_AT: u64 = 0x0b00_0000_0000_0000;
+pub const V_W2_AT: u64 = 0x0c00_0000_0000_0000;
+pub const V_B2_AT: u64 = 0x0d00_0000_0000_0000;
+/// A stride wide enough that two outputs never meet on one address for any hidden count a run would carry.
+pub const OUT_STRIDE: u64 = 1_000_003;
+
 /// **Where a move is built among the twenty-four**: variable, direction, count, in the order the ranking builds them.
 fn place(action: &Action) -> (usize, usize, i64) {
     (action.var, usize::from(!action.up), action.times)
@@ -118,31 +152,22 @@ impl Net {
     /// **The weights a run starts from.** Small and drawn from the seed: nothing has been learned, and the first actions
     /// are the network's guess and not a rule anybody wrote.
     pub fn new(seed: u64) -> Net {
-        let mut next = stream(seed);
         let mut w1 = Vec::with_capacity(HIDDEN);
-        for _ in 0..HIDDEN {
+        for unit in 0..HIDDEN {
             let mut row = [0.0; IN];
-            for value in row.iter_mut() {
-                *value = next() * 0.5;
+            for (index, value) in row.iter_mut().enumerate() {
+                *value = draw(seed, W1_AT + (unit * IN + index) as u64) * 0.5;
             }
             w1.push(row);
         }
-        let mut b1 = vec![0.0; HIDDEN];
-        for value in b1.iter_mut() {
-            *value = next() * 0.1;
-        }
+        let b1: Vec<f64> = (0..HIDDEN).map(|unit| draw(seed, B1_AT + unit as u64) * 0.1).collect();
         let mut w2 = Vec::with_capacity(OUT);
-        for _ in 0..OUT {
-            let mut row = vec![0.0; HIDDEN];
-            for value in row.iter_mut() {
-                *value = next() * 0.5;
-            }
+        for out in 0..OUT {
+            let row: Vec<f64> =
+                (0..HIDDEN).map(|unit| draw(seed, W2_AT + out as u64 * OUT_STRIDE + unit as u64) * 0.5).collect();
             w2.push(row);
         }
-        let mut b2 = [0.0; OUT];
-        for value in b2.iter_mut() {
-            *value = next() * 0.1;
-        }
+        let b2: [f64; OUT] = std::array::from_fn(|out| draw(seed, B2_AT + out as u64) * 0.1);
         let dead = vec![false; w1.len() * IN + b1.len() + w2.len() * HIDDEN + b2.len()];
         // The mask is one entry for every number the model holds, in the order `each` reads them.
         Net { w1, b1, w2, b2, dead }
@@ -257,15 +282,14 @@ impl Net {
     /// **A flip**: the weights move by a little noise, so the next proposal is a different one. This is the search's
     /// hand, and it is on the weights and not on a list.
     pub fn perturb(&mut self, scale: f64, seed: u64) {
-        let mut next = stream(seed);
-        for row in self.w1.iter_mut() {
-            for value in row.iter_mut() {
-                *value += next() * scale;
+        for (unit, row) in self.w1.iter_mut().enumerate() {
+            for (index, value) in row.iter_mut().enumerate() {
+                *value += draw(seed, W1_AT + (unit * IN + index) as u64) * scale;
             }
         }
-        for row in self.w2.iter_mut() {
-            for value in row.iter_mut() {
-                *value += next() * scale;
+        for (out, row) in self.w2.iter_mut().enumerate() {
+            for (unit, value) in row.iter_mut().enumerate() {
+                *value += draw(seed, W2_AT + out as u64 * OUT_STRIDE + unit as u64) * scale;
             }
         }
     }
@@ -279,6 +303,11 @@ impl Net {
         let direction = action.var * 2 + usize::from(!action.up);
         let count = (action.times.clamp(1, REPEATS as i64) - 1) as usize;
         let mut moved = 0.0;
+        // **The first layer learns too.** A readout that moves alone leaves the features where the seed put them, so the
+        // model can only reweight a random projection of the state and its order ends up saying the most frequent move.
+        // The state's numbers are read once here and the output's own push is carried back through the readout to them.
+        let features = Net::features(state, output, step);
+        let mut down = vec![0.0f64; h.len()];
         for head in 0..2 {
             let (chosen, size, offset) = if head == 0 { (direction, DIRS, 0) } else { (count, REPEATS, DIRS) };
             let largest = out[offset..offset + size].iter().cloned().fold(f64::NEG_INFINITY, f64::max);
@@ -306,7 +335,16 @@ impl Net {
                     self.dead[at_w2] = false;
                     self.w2[offset + at][index] += step_size;
                     moved += step_size.abs();
+                    down[index] += move_by * self.w2[offset + at][index];
                 }
+            }
+        }
+        for (unit, row) in self.w1.iter_mut().enumerate() {
+            let slope = 1.0 - h[unit] * h[unit];
+            for (index, value) in row.iter_mut().enumerate() {
+                let change = rate * down[unit] * slope * features[index];
+                *value += change;
+                moved += change.abs();
             }
         }
         moved
@@ -372,15 +410,17 @@ impl Net {
     /// **Growing**: one more hidden unit, wired to every input and to every action, and the mask grows with it. The unit
     /// is added at the end, so every number that was carried keeps its place and its byte.
     pub fn grow(&mut self, seed: u64) -> usize {
-        let mut next = stream(seed);
+        // **The new unit's numbers come from its own address**, which is where it would have been drawn had the model been
+        // built with it from the start: a unit added at the end leaves every number before it where it was.
+        let unit = self.w1.len();
         let mut row = [0.0; IN];
-        for value in row.iter_mut() {
-            *value = next() * 0.5;
+        for (index, value) in row.iter_mut().enumerate() {
+            *value = draw(seed, W1_AT + (unit * IN + index) as u64) * 0.5;
         }
         self.w1.push(row);
-        self.b1.push(next() * 0.1);
-        for unit in self.w2.iter_mut() {
-            unit.push(next() * 0.5);
+        self.b1.push(draw(seed, B1_AT + unit as u64) * 0.1);
+        for (out, head) in self.w2.iter_mut().enumerate() {
+            head.push(draw(seed, W2_AT + out as u64 * OUT_STRIDE + unit as u64) * 0.5);
         }
         // The mask is rebuilt in the order `each` reads the numbers, and the new unit is at the end of each group.
         let mut dead = Vec::with_capacity(self.dead.len() + IN + 1 + OUT);

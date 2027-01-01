@@ -4,8 +4,11 @@
 //! chain is built from what it says, and the chain is run. What is printed is the chain, its steps and variables, and how
 //! many actions were actually tried - before learning and after it, on the same model.
 
-use labeed::scorer::Scorer;
-use labeed::net::{SHARE_CEILING, Action, DIRS, IN, MOVE_FLOOR, Net, OUT, REPEATS, STEPS, VARS, cost, cumulative, ends, judge, run};
+use labeed::scorer::{Scorer, Value};
+use labeed::net::{
+    SHARE_CEILING, Action, DIRS, IN, MOVE_FLOOR, Net, OUT, REPEATS, STEPS, VARS, cost, cumulative, ends, judge, run,
+    splitmix64,
+};
 
 /// How many actions the search follows at each step, and how many chains it keeps open.
 const BEAM: usize = 8;
@@ -288,7 +291,7 @@ fn mcts(
     // **Who ranks this search**: the table, or the scorer with no table in it. The same search either way: only the order
     // and the priors it opens a node with come from the ranking, so two runs are compared by their rankings and not by
     // their searches.
-    (net, rank): (&Net, Option<&Scorer>),
+    (net, rank, value): (&Net, Option<&Scorer>, Option<&Value>),
     input: &[i64; VARS],
     output: &[i64; VARS],
     budget: usize,
@@ -353,7 +356,23 @@ fn mcts(
             let first = nodes[at].first_child;
             let count = nodes[at].child_count;
             for (offset, child) in nodes[first..first + count].iter().enumerate() {
-                let q = if child.n > 0 { child.w / child.n as f64 } else { 0.0 };
+                let q = match value {
+                    // **The value says what a child is worth and the visits only order it**: `Q` comes from the head, not
+                    // from the rollout's average, so the search is choosing by the position and not by how often it looked.
+                    // The cost is measured negative and smaller is better, so it is squashed onto nothing to one here and
+                    // the arithmetic of the choice is left alone.
+                    Some(head) => {
+                        let worth = head.eval(&nodes[first + offset].state, output, nodes[first + offset].step);
+                        1.0 / (1.0 + (-worth).max(0.0))
+                    }
+                    None => {
+                        if child.n > 0 {
+                            child.w / child.n as f64
+                        } else {
+                            0.0
+                        }
+                    }
+                };
                 let u = c * child.prior * total.sqrt() / (1.0 + child.n as f64);
                 let score = q + u;
                 if score > best_score {
@@ -382,9 +401,21 @@ fn mcts(
                 all
             });
             let mut lap = std::time::Instant::now();
-            let ranked = match scored {
-                Some(scored) => scored,
-                None => Net::ranked_of(&out).to_vec(),
+            let ranked = if std::env::var("SHUFFLE").map(|value| value != "0").unwrap_or(false) {
+                // **No model at all**: every move gets the same number, so the prior is uniform and the order carries
+                // nothing the model knew. The arm applies to whichever model is ranking, because it is the arm that says
+                // what the ranking is worth.
+                let mut shuffled = scored.unwrap_or_else(|| Net::ranked_of(&out).to_vec());
+                for (score, _) in shuffled.iter_mut() {
+                    *score = 0.0;
+                }
+                shuffled.sort_by_key(|(_, action)| (move_id(action) * 2_654_435_761) % 97);
+                shuffled
+            } else {
+                match scored {
+                    Some(scored) => scored,
+                    None => Net::ranked_of(&out).to_vec(),
+                }
             };
             mark(8, &mut lap);
             // **The scores the ranking was made of, read from it.** The ranking hands back each move with the number it
@@ -1117,7 +1148,7 @@ fn main() -> ExitCode {
             if alone(&loaded, &problem.input, &problem.output, depth).0.is_some() {
                 solved += 1;
             }
-            if mcts((&loaded, None), &problem.input, &problem.output, nodes, depth, EXPLORE, &mut seen).0.is_some() {
+            if mcts((&loaded, None, None), &problem.input, &problem.output, nodes, depth, EXPLORE, &mut seen).0.is_some() {
                 finished += 1;
             }
         }
@@ -1231,10 +1262,30 @@ fn main() -> ExitCode {
     // **The scorer as the ranker**: `ORDER=score` gives the search the model with no table in it, and the lesson teaches
     // that model. Nothing else changes: the same search, the same budget, the same lesson.
     let mut scorer: Option<Scorer> = if std::env::var("ORDER").map(|value| value == "score").unwrap_or(false) {
-        Some(Scorer::new(seed))
+Some(Scorer::new(seed))
     } else {
         None
     };
+    // **The weights a comparison stands on, and the settings it was run with.** A hash of every number the models hold
+    // after they were drawn, and every variable the run was given. Two numbers from two different hashes are not two
+    // numbers from the same model, and from here nothing is compared across a hash change.
+    {
+        let mut hash = seed;
+        for value in net.each() {
+            hash = splitmix64(hash, value.to_bits());
+        }
+        if let Some(model) = scorer.as_ref() {
+            for value in model.each() {
+                hash = splitmix64(hash, value.to_bits());
+            }
+        }
+        let mut settings: Vec<String> = std::env::vars()
+            .filter(|(name, _)| !name.starts_with("WEIGHTS"))
+            .map(|(name, value)| format!("{name}={value}"))
+            .collect();
+        settings.sort();
+        println!("CONFIG|set {set_name}|seed {seed}|weights {hash:016x}|sha {sha}|{}|measured", settings.join(" "));
+    }
     let mut first_steps = 0usize;
     let mut last_steps = 0usize;
     // **The model is paid for once.** Every problem carries its own `J-PROBLEM`, with the whole model on it, and the set
@@ -1302,16 +1353,30 @@ fn main() -> ExitCode {
     // left, how much it moved, how much of that landed on one row, how many rows it moved at all, and which row took the
     // most. Two populations that look different here are two the rule is treating as one.
     let mut shape = [(0usize, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, [0usize; OUT]); 2];
+    // **The value head**: the same state with no move, taught the cost that was measured on the chain the search won with
+    // - the price left plus the log2 of the work - and the model's own bits left out, because they are carried either way.
+    // It is taught only when the search is ranked by a model, because then it is the search that reads it.
+    // **`VALUE=0` runs the same search with the rollout's `Q` back**, so the value can be judged against its own absence.
+    let use_value = std::env::var("VALUE").map(|value| value != "0").unwrap_or(true);
+    let mut value = Value::new(seed);
+    let mut value_residuals: Vec<f64> = Vec::new();
+    // **The target's own scale**: the largest `|ΔJ|` the lessons have actually shown, so the head is taught a ratio and
+    // the number it is divided by is measured and printed rather than chosen.
+    let mut value_scale = 1.0f64;
 
     let gap_start = margins_map(&net, &train, depth);
     let contested_states = contested(&pushes_of(&net, &train, depth));
     let mut taught_states: Vec<(Vec<i64>, usize)> = Vec::new();
+    // **How many times the set is gone through.** One pass is the old run; more passes give the lesson more chances at
+    // the same states, which is the question the counts answer: whether the order is short of lessons or of something else.
+    let passes: usize = std::env::var("PASSES").ok().and_then(|value| value.parse().ok()).unwrap_or(1);
+    for _pass in 0..passes {
     for (index, problem) in train.iter().enumerate() {
         let mut lap = std::time::Instant::now();
         // **The planner first**: it finds a chain that reaches without asking the model anything, and that chain is what
         // the model is taught. Then the model runs alone, with no planner and no distance, before and after the lesson.
         let mut clock = std::time::Instant::now();
-        let (teacher, plan_work, plan_ops) = mcts((&net, scorer.as_ref()), &problem.input, &problem.output, nodes, depth, EXPLORE, &mut seen);
+        let (teacher, plan_work, plan_ops) = mcts((&net, scorer.as_ref(), if use_value { Some(&value) } else { None }), &problem.input, &problem.output, nodes, depth, EXPLORE, &mut seen);
         // **The window the ceiling is held over**: the most recent states the search read, so the bound follows the run
         // rather than a set fixed before it started.
         if seen.len() > seen_cap {
@@ -1390,7 +1455,7 @@ fn main() -> ExitCode {
                 // problem, and that run is what `learned` against `fresh` is measured by: it is the cost of the comparison
                 // and not the cost of the model, so it is timed apart from the planner and printed apart from it.
                 let mut fresh_clock = std::time::Instant::now();
-                let fresh_run = mcts((&fresh, None), &problem.input, &problem.output, nodes, depth, EXPLORE, &mut fresh_seen);
+                let fresh_run = mcts((&fresh, None, None), &problem.input, &problem.output, nodes, depth, EXPLORE, &mut fresh_seen);
                 mark(5, &mut fresh_clock);
                 let (fresh_chain, fresh_nodes, _fresh_ops) = fresh_run;
                 let fresh_run = (fresh_chain, fresh_nodes);
@@ -1494,6 +1559,19 @@ fn main() -> ExitCode {
                                 net.learn(&walk, &problem.output, step, action, rate * share * scale)
                             };
                             lessons += 1;
+                            // **The value's lesson is the cost left in this state**: the price of the moves still to be
+                            // made, the variables still wrong, and the log2 of the work the search spent - the model's own
+                            // bits are left out. Negative because a smaller cost is a better state, and the residual it
+                            // started from is kept so the run can print how wrong the head was and not only that it ran.
+                            if scorer.is_some() {
+                                let steps_left = (chain.len() - step) as f64;
+                                let vars_left =
+                                    walk.iter().zip(problem.output.iter()).filter(|(one, two)| one != two).count() as f64;
+                                let work_left = (plan_work.max(1) as f64).log2();
+                                let target = -(steps_left + vars_left + work_left);
+                                value_scale = value_scale.max(target.abs());
+                                value_residuals.push(value.learn(&walk, &problem.output, step, target / value_scale, rate).abs());
+                            }
                             let gap_after = gap_here(&net, &walk, &problem.output, step, action);
                             for (at, row) in net.w2.iter().enumerate() {
                                 let mut moved = 0.0;
@@ -1690,6 +1768,7 @@ fn main() -> ExitCode {
             charged += net.bytes() as f64 * 8.0;
         }
         mark(4, &mut lap);
+    }
     }
     profile_line(search_ops, search_nodes, train.len());
     println!("CURVE-END|set {set_name}|first {first_steps} steps|last {last_steps} steps|lower {}|sha {sha}|measured", last_steps < first_steps);
@@ -2039,23 +2118,140 @@ fn main() -> ExitCode {
                 // **How many cells the gate opens**, which is the saving the gate claims: a gate that opens every cell
                 // costs its own bits and saves nothing.
                 let (mut opened, mut walked) = (0usize, 0usize);
+                let (mut shut, mut ever_closed) = (0usize, 0usize);
                 for problem in &train {
                     let Some(chain) = floor_chain(&problem.input, &problem.output, depth) else {
                         continue;
                     };
                     let mut state = problem.input;
                     for action in chain.iter() {
-                        opened += model.open(&state).iter().filter(|open| **open).count();
+                        let cells = model.open(&state);
+                        let on = cells.iter().filter(|open| **open).count();
+                        opened += on;
+                        if on == 0 {
+                            shut += 1;
+                            ever_closed += 1;
+                        }
                         walked += 1;
                         state = run(&[*action], &state);
                     }
                 }
                 println!(
-                    "GAP-GATE|set {set_name}|threshold {gate:?}|cells open {:.2} of {}|gate bytes {}|states {walked}|sha {sha}|measured",
+                    "GAP-GATE|set {set_name}|threshold {gate:?}|cells open {:.2} of {}|states with every cell shut {shut}|ever closed {ever_closed}|sha {sha}|measured",
                     if walked > 0 { opened as f64 / walked as f64 } else { 0.0 },
-                    model.open(&train[0].input).len(),
-                    model.gate_bytes()
+                    model.open(&train[0].input).len()
                 );
+                if !value_residuals.is_empty() {
+                    let mut sorted = value_residuals.clone();
+                    sorted.sort_by(|one, two| one.partial_cmp(two).unwrap_or(std::cmp::Ordering::Equal));
+                    let mean = sorted.iter().sum::<f64>() / sorted.len() as f64;
+                    println!(
+                        "VALUE|set {set_name}|lessons {}|largest |dJ| {:.4}|residual smallest {:.4} median {:.4} largest {:.4} mean {:.4}|sha {sha}|measured",
+                        sorted.len(),
+                        value_scale,
+                        sorted[0],
+                        sorted[sorted.len() / 2],
+                        sorted[sorted.len() - 1],
+                        mean
+                    );
+                }
+                {
+                    let (mut first_train, mut walked_train, mut first_held, mut walked_held) = (0usize, 0usize, 0usize, 0usize);
+                    for problem in &train {
+                        let Some(chain) = floor_chain(&problem.input, &problem.output, depth) else {
+                            continue;
+                        };
+                        let mut state = problem.input;
+                        for (step, action) in chain.iter().enumerate() {
+                            if model.ranked(&state, &problem.output, step).first() == Some(action) {
+                                first_train += 1;
+                            }
+                            walked_train += 1;
+                            state = run(&[*action], &state);
+                        }
+                    }
+                    for problem in &held {
+                        let Some(chain) = floor_chain(&problem.input, &problem.output, depth) else {
+                            continue;
+                        };
+                        let mut state = problem.input;
+                        for (step, action) in chain.iter().enumerate() {
+                            if model.ranked(&state, &problem.output, step).first() == Some(action) {
+                                first_held += 1;
+                            }
+                            walked_held += 1;
+                            state = run(&[*action], &state);
+                        }
+                    }
+                    println!(
+                        "GAP-FIRST|set {set_name}|top one on a winning chain {first_train} of {walked_train}|held out {first_held} of {walked_held}|chance one in {}|sha {sha}|measured",
+                        VARS * 2 * REPEATS
+                    );
+                }
+                // **What the prior is worth on its own, with no search and no budget**: where the move that was taken stands
+                // in the model's order, how many different orders it gives these states, which move it puts first most
+                // often, and how far its first choice stands above its second - the ratio that decides how many visits the
+                // first child takes before the second is tried.
+                {
+                    let (mut at_one, mut at_two, mut at_four, mut at_eight, mut at_twelve) = (0usize, 0usize, 0usize, 0usize, 0usize);
+                    let mut states = 0usize;
+                    let mut orders: Vec<Vec<usize>> = Vec::new();
+                    let mut tops: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+                    let mut ratios: Vec<f64> = Vec::new();
+                    for problem in &train {
+                        let Some(chain) = floor_chain(&problem.input, &problem.output, depth) else {
+                            continue;
+                        };
+                        let mut state = problem.input;
+                        for (step, action) in chain.iter().enumerate() {
+                            let ranked = model.ranked(&state, &problem.output, step);
+                            let order: Vec<usize> = ranked.iter().map(move_id).collect();
+                            let where_it_is = order.iter().position(|id| *id == move_id(action)).unwrap_or(order.len());
+                            if where_it_is < 1 {
+                                at_one += 1;
+                            }
+                            if where_it_is < 2 {
+                                at_two += 1;
+                            }
+                            if where_it_is < 4 {
+                                at_four += 1;
+                            }
+                            if where_it_is < 8 {
+                                at_eight += 1;
+                            }
+                            if where_it_is < 12 {
+                                at_twelve += 1;
+                            }
+                            states += 1;
+                            *tops.entry(order[0]).or_insert(0) += 1;
+                            let first = model.score(&state, &problem.output, step, &ranked[0]);
+                            let second = model.score(&state, &problem.output, step, &ranked[1]);
+                            ratios.push((first - second).exp());
+                            if !orders.contains(&order) {
+                                orders.push(order);
+                            }
+                            state = run(&[*action], &state);
+                        }
+                    }
+                    ratios.sort_by(|one, two| one.partial_cmp(two).unwrap_or(std::cmp::Ordering::Equal));
+                    let (top_move, top_count) =
+                        tops.iter().max_by_key(|(_, count)| **count).map(|(id, count)| (*id, *count)).unwrap_or((0, 0));
+                    let share = |count: usize| if states > 0 { count as f64 / states as f64 } else { 0.0 };
+                    println!(
+                        "PRIOR|set {set_name}|states {states}|p1 {:.4} p2 {:.4} p4 {:.4} p8 {:.4} p12 {:.4}|chance p1 {:.4} p8 {:.4}|orders {}|top move {top_move} {top_count} times|first over second median {:.4} smallest {:.4} largest {:.4}|sha {sha}|measured",
+                        share(at_one),
+                        share(at_two),
+                        share(at_four),
+                        share(at_eight),
+                        share(at_twelve),
+                        1.0 / 24.0,
+                        8.0 / 24.0,
+                        orders.len(),
+                        ratios[ratios.len() / 2],
+                        ratios[0],
+                        ratios[ratios.len() - 1]
+                    );
+                }
                 println!(
                     "GAP-SCORE|set {set_name}|states {states_train}|improved {improved} after {:.4} taught {:.2}|collapsed {collapsed} after {:.4} taught {:.2}|first eights {eights_train} of {states_train} trained, {eights_bare} untrained|held out {eights_held} of {states_held} trained, {eights_held_bare} untrained|two moves apart {apart_moves} of {pairs}|one move in two states apart {apart_states} of {pairs}|params {}|bytes {}|sha {sha}|measured",
                     if improved > 0 { after_i / improved as f64 } else { 0.0 },
