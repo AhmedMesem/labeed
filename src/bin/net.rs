@@ -927,7 +927,7 @@ fn main() -> ExitCode {
                 let (_, weights, _, _) = judge(0, 0, net.bytes() * 8, 1);
                 let together = cumulative(&prices, &selections, net.bytes() * 8);
                 println!(
-                    "J-CUMULATIVE|set {set_name}|taught {taught} of {} problems|model solved {model_solved}|price sum {sum_price:.4}|8V once {weights:.4}|log2M sum {sum_selection:.4}|J-CUMULATIVE {together:.4}|sha {sha}|measured",
+                    "J-CUMULATIVE|set {set_name}|problems {}|taught {taught}|model solved {model_solved}|price sum {sum_price:.4}|8V once {weights:.4}|log2M sum {sum_selection:.4}|J-CUMULATIVE {together:.4}|sha {sha}|measured",
                     train.len()
                 );
             }
@@ -1099,7 +1099,7 @@ fn main() -> ExitCode {
     let (_, weights, _, _) = judge(0, 0, net.bytes() * 8, 1);
     let total = cumulative(&prices, &selections, net.bytes() * 8);
     println!(
-        "J-CUMULATIVE|set {set_name}|taught {taught} of {} problems|model solved {model_solved}|price sum {sum_price:.4}|8V once {weights:.4}|log2M sum {sum_selection:.4}|J-CUMULATIVE {total:.4}|8V/price {ratio:.1}x|sha {sha}|measured",
+        "J-CUMULATIVE|set {set_name}|problems {}|taught {taught}|model solved {model_solved}|price sum {sum_price:.4}|8V once {weights:.4}|log2M sum {sum_selection:.4}|J-CUMULATIVE {total:.4}|8V/price {ratio:.1}x|sha {sha}|measured",
         train.len(),
         ratio = weights / sum_price.max(1.0)
     );
