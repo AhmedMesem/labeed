@@ -261,12 +261,11 @@ fn move_id(action: &Action) -> usize {
 /// chain the floor found - so a block is a fact that was checked, not a guess that was repeated.
 struct Blocks {
     values: Vec<Option<usize>>,
-    hidden: usize,
 }
 
 impl Blocks {
-    fn new(addresses: usize, hidden: usize) -> Blocks {
-        Blocks { values: vec![None; addresses], hidden }
+    fn new(addresses: usize) -> Blocks {
+        Blocks { values: vec![None; addresses] }
     }
 
     fn address(&self, key: &[f64]) -> usize {
@@ -305,11 +304,11 @@ fn alone(
             // model's own and nothing changes.
             if let Some((blocks, model)) = blocks {
                 let key = model.hidden(state, output, step);
-                if let Some(held) = blocks.values[blocks.address(&key)] {
-                    if let Some(action) = labeed::scorer::moves().get(held) {
-                        ranked.retain(|(_, one)| one != action);
-                        ranked.insert(0, (f64::INFINITY, *action));
-                    }
+                let held = blocks.values[blocks.address(&key)];
+                let moves = labeed::scorer::moves();
+                if let Some(action) = held.and_then(|held| moves.get(held)) {
+                    ranked.retain(|(_, one)| one != action);
+                    ranked.insert(0, (f64::INFINITY, *action));
                 }
             }
             // **Three of its own best moves at each step**, and the chain is kept or dropped by the score the model gave
@@ -1455,7 +1454,7 @@ Some(Scorer::new(seed))
     // only way to say whether a block is worth its five bits.
     let mut blocks: Option<Blocks> = if std::env::var("STORE").map(|value| value != "0").unwrap_or(false) {
         let slots: usize = std::env::var("SLOTS").ok().and_then(|value| value.parse().ok()).unwrap_or(256);
-        Some(Blocks::new(slots, labeed::scorer::HIDDEN))
+        Some(Blocks::new(slots))
     } else {
         None
     };
