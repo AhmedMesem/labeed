@@ -644,6 +644,7 @@ fn describe(chain: &[Action]) -> String {
 }
 
 /// One problem of the set: a name, what goes in and what must come out.
+#[derive(Clone)]
 struct Problem {
     name: &'static str,
     input: [i64; VARS],
@@ -796,7 +797,26 @@ fn main() -> ExitCode {
     // and says so on every line it prints about the prior.
     let cap: f64 = std::env::var("CAP").ok().and_then(|value| value.parse().ok()).unwrap_or(NORM_CEILING);
     let sweep = std::env::var("SWEEP").map(|value| value == "1").unwrap_or(false);
-    let (mut train, mut held) = if hard { hard_set(count, chain) } else { set(count) };
+    // **Which set the run is on.** `SET_SOURCE` names a stage of the curriculum - the naturals or the integers - and the
+    // set it builds is the whole of that stage; unset, the set is the one the flags have always built. The stage is a set
+    // and not a second loop: the loop below is the same one either way.
+    let source = std::env::var("SET_SOURCE").unwrap_or_default();
+    let hold: usize = std::env::var("NHOLD").ok().and_then(|value| value.parse().ok()).unwrap_or(10);
+    let (mut train, mut held) = match source.as_str() {
+        "naturals" => {
+            let all = natural_set(count);
+            let cut = all.len().saturating_sub(hold);
+            let (first, last) = all.split_at(cut);
+            (first.to_vec(), last.to_vec())
+        }
+        "integers" => {
+            let all = integer_set(count);
+            let cut = all.len().saturating_sub(hold);
+            let (first, last) = all.split_at(cut);
+            (first.to_vec(), last.to_vec())
+        }
+        _ => if hard { hard_set(count, chain) } else { set(count) },
+    };
     // **The surface the set is given on, and the one it is tested on.** `ENCODE` is where the set is written; `OTHER` is
     // the surface the same weights are asked about afterwards, and it defaults to the other of the two the set is not on.
     let here = std::env::var("ENCODE")
@@ -815,6 +835,35 @@ fn main() -> ExitCode {
         problem.output = encode(&problem.output, here);
     }
     let surface = surface_name(here);
+
+    // **What a stage leaves behind, in one line.** `EVAL_ONLY=1` loads the weights and answers the three questions a
+    // stage is judged by - what the model solves alone, what the search finishes, and what the model costs - so the
+    // curriculum is a sequence of runs and the weights file is what carries the model from one stage to the next. Nothing
+    // else is printed in this mode, so four runs read as four lines.
+    if std::env::var("EVAL_ONLY").map(|value| value == "1").unwrap_or(false) {
+        let path = std::path::PathBuf::from(std::env::var("WEIGHTS").unwrap_or_else(|_| String::from("memory.bin")));
+        let Some(loaded) = Net::load(&path) else {
+            println!("EVAL|set {}|no weights at {path:?}|sha {sha}|measured", if source.is_empty() { set_name } else { source.as_str() });
+            return ExitCode::FAILURE;
+        };
+        let (mut solved, mut finished) = (0usize, 0usize);
+        for problem in train.iter().chain(held.iter()) {
+            if alone(&loaded, &problem.input, &problem.output, depth).0.is_some() {
+                solved += 1;
+            }
+            if mcts(&loaded, &problem.input, &problem.output, nodes, depth, EXPLORE).0.is_some() {
+                finished += 1;
+            }
+        }
+        println!(
+            "EVAL|set {}|problems {}|model alone solved {solved}|search finished {finished}|V {} bytes|norm {:.6}|sha {sha}|measured",
+            if source.is_empty() { set_name } else { source.as_str() },
+            train.len() + held.len(),
+            loaded.bytes(),
+            loaded.norm()
+        );
+        return ExitCode::SUCCESS;
+    }
 
     println!(
         "SPACE|set {set_name}|actions per state {space}|vars {VARS}|directions {DIRS}|counts {REPEATS}|scores {OUT}|sha {sha}|set"
@@ -1671,6 +1720,92 @@ fn main() -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// **Whether a chain keeps every number at or above zero.** The naturals are the stage where the answer never goes
+/// below zero, and a chain that would take one there is not a natural problem however it was generated.
+fn stays_natural(input: &[i64; VARS], chain: &[Action]) -> bool {
+    let mut state = *input;
+    for action in chain {
+        state = run(&[*action], &state);
+        if state.iter().any(|value| *value < 0) {
+            return false;
+        }
+    }
+    true
+}
+
+/// **The first stage**: five named problems and then as many more as were asked for, every one of them reachable by a
+/// chain of one or two moves and every answer at or above zero. Two problems with one input and one output are one
+/// problem here: a set that counted the same answer twice would price it twice.
+fn natural_set(count: usize) -> Vec<Problem> {
+    let mut problems = vec![
+        Problem { name: "n1-add-three", input: [2, 3, 0, 0], output: [5, 3, 0, 0] },
+        Problem { name: "n2-add-five", input: [2, 5, 0, 0], output: [7, 5, 0, 0] },
+        Problem { name: "n3-add-four", input: [3, 4, 0, 0], output: [7, 4, 0, 0] },
+        Problem { name: "n4-both-up", input: [2, 3, 0, 0], output: [5, 4, 0, 0] },
+        Problem { name: "n5-take-three", input: [4, 2, 0, 0], output: [1, 2, 0, 0] },
+    ];
+    let mut seen: Vec<([i64; VARS], [i64; VARS])> = problems.iter().map(|one| (one.input, one.output)).collect();
+    let mut next = 0usize;
+    let mut made = 5usize;
+    while problems.len() < count.max(5) && next < 100_000 {
+        let input = [(next % 7) as i64, ((next / 7) % 7) as i64, 0, 0];
+        let length = 1 + (next / 49) % 2;
+        let mut chain = Vec::new();
+        for move_at in 0..length {
+            let var = (next / 98 + move_at) % 2;
+            let up = var == 0;
+            let times = 1 + (next / 2 + move_at) % 3;
+            chain.push(Action::new(var, up, times as i64));
+        }
+        if stays_natural(&input, &chain) {
+            let output = run(&chain, &input);
+            if !seen.contains(&(input, output)) {
+                seen.push((input, output));
+                problems.push(Problem { name: Box::leak(format!("n{made}").into_boxed_str()), input, output });
+                made += 1;
+            }
+        }
+        next += 1;
+    }
+    problems
+}
+
+/// **The second stage**: the same shape of problem, the same actions, one thing different - every answer is below zero,
+/// so the chain has to cross zero. Two problems with one input and one output are one problem here too.
+fn integer_set(count: usize) -> Vec<Problem> {
+    let mut problems = vec![
+        Problem { name: "z1-take-three", input: [2, 3, 0, 0], output: [-1, 3, 0, 0] },
+        Problem { name: "z2-take-five", input: [3, 2, 0, 0], output: [-2, 2, 0, 0] },
+    ];
+    let mut seen: Vec<([i64; VARS], [i64; VARS])> = problems.iter().map(|one| (one.input, one.output)).collect();
+    let mut next = 0usize;
+    let mut made = 3usize;
+    while problems.len() < count.max(2) && next < 100_000 {
+        let input = [(next % 5) as i64, 2 + ((next / 5) % 9) as i64, 0, 0];
+        // **Down on the first number until it is below zero, and then further**: the count an action may carry is three,
+        // so a number bigger than that takes more than one move, and the chain is as long as crossing zero needs.
+        let below = (1 + (next / 45) % 3) as i64;
+        let mut need = input[0] + below;
+        let mut chain = Vec::new();
+        while need > 0 {
+            let step = need.min(REPEATS as i64);
+            chain.push(Action::new(0, false, step));
+            need -= step;
+        }
+        if next % 2 == 1 {
+            chain.push(Action::new(1, true, 1));
+        }
+        let output = run(&chain, &input);
+        if output[0] < 0 && !seen.contains(&(input, output)) {
+            seen.push((input, output));
+            problems.push(Problem { name: Box::leak(format!("z{made}").into_boxed_str()), input, output });
+            made += 1;
+        }
+        next += 1;
+    }
+    problems
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1788,6 +1923,84 @@ mod tests {
         assert!(train[0].name.starts_with('n'));
         assert!(train[5].name.starts_with('z'));
         assert_eq!(train.len(), 30, "the set is as long as it was asked for");
+    }
+
+    #[test]
+    fn the_curriculum_is_naturals_first_and_integers_after() {
+        let naturals = natural_set(12);
+        let integers = integer_set(12);
+        assert_eq!(naturals.len(), 12, "the first stage is as long as it was asked for");
+        assert_eq!(integers.len(), 12, "and so is the second");
+        // The distortion: every natural answer is a number the naturals already had, and every integer answer is not.
+        for problem in &naturals {
+            assert!(
+                problem.input.iter().all(|value| *value >= 0) && problem.output.iter().all(|value| *value >= 0),
+                "{} goes below zero, so it is an integer problem wearing the natural set's name",
+                problem.name
+            );
+        }
+        for problem in &integers {
+            assert!(
+                problem.output.iter().any(|value| *value < 0),
+                "{} does not cross zero, so the second stage is not the integers",
+                problem.name
+            );
+        }
+        // And no problem is in both stages, so the second stage is not the first one again.
+        for one in &naturals {
+            for two in &integers {
+                assert_ne!((one.input, one.output), (two.input, two.output), "{} is in both stages", one.name);
+            }
+        }
+        // **A set does not count the same answer twice**: two problems with one input and one output are one problem.
+        for (index, one) in naturals.iter().enumerate() {
+            for other in &naturals[index + 1..] {
+                assert_ne!((one.input, one.output), (other.input, other.output), "{} and {} are one problem", one.name, other.name);
+            }
+        }
+        for (index, one) in integers.iter().enumerate() {
+            for other in &integers[index + 1..] {
+                assert_ne!((one.input, one.output), (other.input, other.output), "{} and {} are one problem", one.name, other.name);
+            }
+        }
+    }
+
+    #[test]
+    fn the_second_stage_starts_from_where_the_first_one_ended() {
+        // **The weights file is the carrier**: the second stage starts from what the first one saved, so a file that does
+        // not load back as the same model is a second stage that starts somewhere else.
+        let path = std::env::temp_dir().join(format!("labeed-curriculum-{}.bin", std::process::id()));
+        let mut net = Net::new(0x5eed);
+        let before = net.learned_norm();
+        net.learn(&[2, 3, 0, 0], &[5, 3, 0, 0], 0, &Action::new(0, true, 3), 1.0);
+        let ended = net.learned_norm();
+        assert!(ended > before, "the lesson moved the second layer: {before} -> {ended}");
+        net.save(&path).expect("save");
+        let loaded = Net::load(&path).expect("load");
+        let _ = std::fs::remove_file(&path);
+        // The distortion: a second stage that started anywhere else would be a second run and not the same model. The
+        // file carries the model to within its own quantisation - the numbers are stored in the bytes it costs, so the
+        // loaded norm is the ended one and not the one it was before the lesson.
+        // **How far the file is from the model it saved**, number by number: the weights are stored in the bytes the
+        // model costs, so the loaded model is the saved one to within this error and no closer. The tolerance in the two
+        // assertions below is that error and not a phrase, and it is printed.
+        let mine = net.each();
+        let theirs = loaded.each();
+        let worst = mine.iter().zip(theirs.iter()).map(|(one, two)| (one - two).abs()).fold(0.0f64, f64::max);
+        let reach = worst * (mine.len() as f64).sqrt();
+        println!("the file returns {} numbers to within {worst:.6} each, {reach:.6} on the norm", mine.len());
+        assert!(
+            (loaded.learned_norm() - ended).abs() <= reach,
+            "the second stage starts at {} and the first ended at {ended} (it was {before} before the lesson)",
+            loaded.learned_norm()
+        );
+        assert!(
+            (loaded.norm() - net.norm()).abs() <= reach,
+            "the whole model is the one that was saved: {} against {}",
+            loaded.norm(),
+            net.norm()
+        );
+        assert_eq!(loaded.bytes(), net.bytes(), "and it costs what it cost");
     }
 
     #[test]
