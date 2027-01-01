@@ -1,24 +1,47 @@
 # labeed
 
-A model in the integers: two levels, the characters inside a word and the words between each other,
-and a count table mixed into its logits.
+Two models and one number. The first is a **wiring**: `src/lib.rs` carries a state of `72` bits - eight
+gates, each an operation and two sources, and one bit of confidence each - and `src/bin/flip.rs`
+searches it one legal flip at a time with `J` measured on the text at every node. The second is the
+**weights**: `src/net.rs` is a network with one hidden layer that reads four numbers and the step and
+says which variable, which direction and how many times, and `src/bin/net.rs` runs it on the tasks.
+`src/scorer.rs` scores a state and a move as one number with no row per move. Both models are priced by
+the same `J` (`objective` in `src/lib.rs`).
 
-**The tree carries no code on 1 January.** Every file under `src/` left in the commit that carries
-this paragraph, and `src/lib.rs` is empty so the crate still builds and the two required checks still
-report. What the model was, and every number it printed, is in the history at
-`b343ed2f36b850a228f44c96eaf8cf5a8689d6f3`. The crate is the model work that used to live in
-`sigha-app/Sigha` as `crates/labeed`, moved out with its history; the commits are the ones that
-touched that path, not a fresh copy.
+The model that was here before 1 January - the two-level transformer with a count in its logits, and
+every number it printed - is in the history at `b343ed2f36b850a228f44c96eaf8cf5a8689d6f3`. The crate
+came in from `AhmedMesem/rutrix` as `crates/rutrix` and was renamed `labeed`; the history is the
+commits that touched that path - two hundred and thirty-three of them - and not a fresh copy.
 
-There is no build-time width: `LABEED_D` is gone and no width is fixed when the crate is built.
-`build.rs` is still here, and it does not set a width: it reads `git rev-parse HEAD`, whether the tree
-was dirty, and the build time, and hands them to the crate as `LABEED_HEAD`, `LABEED_DIRTY` and
-`LABEED_BUILT`, so a binary can say which tree it was built from instead of which tree it is sitting
-in. With `src/` empty nothing reads the three yet; the script stays because it is the build's identity
-and not the model's.
+## The wiring
 
-The model's persistent state is a file the run names with `SAVE` and reads back with `LOAD`; the
-tree carries none.
+`State` is a `u128`. Bit `o * 8 + k` is set when output `o` reads context bit `k`, and bits `64..72`
+are the eight outputs' confidence. A gate is `Gate { op, a, b, sharp }` and its operation is one of
+`OPS`: `xor`, `and`, `or` and `coin`. `coin` is the one that is not a function of the context - it
+gives both bits a half, which is what a model that knows nothing says, and it is what makes a uniform
+model expressible and its price exactly eight bits a byte. `chance` turns a gate and a context into the
+chance of the bit, `bit_cost` prices the bit that came, and the eight costs add up to
+`-log2 P(the byte that came)` under the product the gates describe.
+
+A move flips one of the seventy-two bits, and `legal` refuses the flips that leave a context bit unread,
+so every state the search can reach is a model. `rule_bytes()` is nine bytes: the store is the state,
+and there is no table to carry. `flip` is UCT over those flips with no rollouts - a node's value is `J`
+measured on the text, which is the same arithmetic the decision is made on - and the reward of a move is
+`J(parent) - J(child)`. It stops when no legal flip lowers `J`, and a run that ends under the counted
+bigram's `J` says so on its last line and keeps searching.
+
+## The weights
+
+`src/net.rs` is the model that chooses. Input `[x0, x1, x2, x3, k]`: the four numbers and the step,
+divided by eight so a run on bigger numbers cannot swamp the weights. One hidden layer of `HIDDEN`
+units with `tanh`, and two heads: `DIRS` scores for the variable and the direction, `REPEATS` scores for
+how many times. A weight is one byte - `BITS` bits at `GRAIN` steps - and the run reads exactly what it
+wrote: the file carries the magic `LBDW`.
+
+A chain is a sequence of actions and it is a chain because running it lands on the output: `run` applies
+it, `reaches` says whether it lands, and `cost` prices it. `NORM_CEILING` and `SHARE_CEILING` are the
+projection on the second layer that keeps one move from holding more than half of the prior; they are
+projections and not terms in the price, and every line prints the one it ran under.
 
 ## The objective
 
@@ -30,6 +53,10 @@ Every change is judged by one number:
 is the model's size in bytes - one byte for every weight and every bias - and `8·V` is what those
 bytes cost in bits. `M` is the actions the search tried, so `log2(M)` is what it cost to name the one
 it picked out of the ones it looked at.
+
+The same function prices the wiring: `price_rule` gives `H·N` on the text, `rule_bytes()` gives the
+nine bytes of store, and `M` is the flips the round measured - the node carries its own `M` so the
+number a round prints is the number the search compared on.
 
 The model is one model and it is paid for once. A single problem prints `J-PROBLEM`, with the whole
 model on that one problem, because that is what the problem costs if it is the only one. The set
@@ -48,24 +75,20 @@ Every model is a bet on how many problems it will be asked. A store of `8·V` bi
 bits of answers to pay for itself, so the number of problems a model is carried across belongs beside
 the number it printed, not left out of it.
 
-## What the two sets print
+## The tasks, and their numbers
 
-The run works through a set of problems and prints, for each one, the cheapest chain that exists and the chain the
-search reached:
+`CONTRIBUTING.md` carries the measurements: the tree, the book and the source with three seeds and a
+range each, the cats task, the units sweep, and the opponent's bytes. Every number there is printed
+with the corpus, the seed, the window and the rate it was measured at, and a number without its line is
+not a result.
 
-    cargo run --release --bin net                        # the easy set
-    SET=300 TRIES=200 HARD=1 cargo run --release --bin net   # the hard set
-
-Measured on `553187e7228b7c38d753f98f81198ebf66d2dcd8`:
+The block below is the record at `553187e7228b7c38d753f98f81198ebf66d2dcd8` and not a number on the
+tree that is here now; it is kept because the record keeps what it printed.
 
     easy set: GAP-END|297 problems with a floor|97 have a gap|mean gap 0.3300|largest gap 2
               CURVE-PRICE 3.2400 -> 3.3200 lower false | LEARN|the drop is learning false
     hard set: GAP-END|298 problems with a floor|197 have a gap|mean gap 1.4329|largest gap 4
               CURVE-PRICE 5.4200 -> 5.1800 lower true  | LEARN|the drop is learning true
-
-So the easy set is not a set with no gap: a third of it has one, worth a third of a step on average, and the answers'
-price does not fall over it. The hard set has a gap on two thirds of it and the price does fall there. The gap is what
-says whether a set can measure a model at all.
 
 ## The one rule a merge keeps
 
@@ -86,5 +109,7 @@ change has to keep true are `cargo build --all-targets --locked`, `cargo test --
 `cargo clippy --all-targets --locked -- -D warnings`, and `.github/workflows/verify.yml` runs them
 on every pull request and on main.
 
-The run requires its text and defaults none: `flip` reads `CORPUS`, prints its lines and exits 2 if it is
-missing. A text is not in this repository and not on a runner, so no step in `verify.yml` runs them.
+`flip` reads its text from `CORPUS` and falls back to `corpus/train.txt` when the key is not set
+(`src/bin/flip.rs`); a file that is not there is a run with no text and not a run on a default. The one
+text in this repository is `tests/line/text.txt`, which is a fixture and not a corpus, and the suite
+spawns `net` on it.
