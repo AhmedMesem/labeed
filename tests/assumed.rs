@@ -14,7 +14,7 @@ use std::path::Path;
 /// picked has nothing to measure, and a `const ASSUMED` that nothing reads is a list the compiler warns about; so the
 /// label is written here, once, with the file and the name. A constant added anywhere in the tree and named neither in
 /// its file's lists nor here fails the test below.
-const REGISTRY: [&str; 46] = [
+const REGISTRY: [&str; 59] = [
     "src/bin/commits/main.rs::LABELS",
     // The build's own identity: the commit, the time and the dirty flag that `build.rs` bakes in. A format, and not a
     // number a run picked.
@@ -82,6 +82,25 @@ const REGISTRY: [&str; 46] = [
     "src/bin/planet.rs::TILT",
     "src/bin/planet.rs::YEAR",
     "src/bin/planet.rs::YEARS",
+    // **The same planet, in the second binary that builds it.** `planet_extract.rs` carries the world's specification -
+    // the bands, the days, the years, the step, the tilt, the two time constants and the noise - at the same values as
+    // `planet.rs`, and the line above says why those are a specification and not a measurement. The four below them are
+    // the extractor's own grid: `HALVES` is the half-day resolution a lag is drawn from, `SHIFT_DAYS` the offsets a lag
+    // may take, `COLUMNS` the four columns a law is built from, and `SUBSETS` the fifteen non-empty subsets of the three
+    // that may move. A shape of the search, and no run picked it.
+    "src/bin/planet_extract.rs::L",
+    "src/bin/planet_extract.rs::DAYS",
+    "src/bin/planet_extract.rs::YEARS",
+    "src/bin/planet_extract.rs::STEP",
+    "src/bin/planet_extract.rs::YEAR",
+    "src/bin/planet_extract.rs::TILT",
+    "src/bin/planet_extract.rs::SIGMA",
+    "src/bin/planet_extract.rs::TAU_LAND",
+    "src/bin/planet_extract.rs::TAU_SEA",
+    "src/bin/planet_extract.rs::HALVES",
+    "src/bin/planet_extract.rs::SHIFT_DAYS",
+    "src/bin/planet_extract.rs::COLUMNS",
+    "src/bin/planet_extract.rs::SUBSETS",
     "src/bin/shapes.rs::FLOOR",
     // The planets' and the moons' names: a label the lines print, not a quantity a run picked.
     "src/bin/extract.rs::NAMES",
