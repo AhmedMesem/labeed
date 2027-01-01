@@ -151,11 +151,12 @@ fn main() -> ExitCode {
                 seen.entry(cell_of(byte)).or_default().insert(byte);
             }
         }
+        // The distinct byte values the text is made of, counted once each: a field named for what it counts, because
+        // `symbols` is a word this program uses for the answer's length as well.
         let symbols: usize = seen.values().map(|held| held.len()).sum();
         let merged: usize = seen.values().filter(|held| held.len() > 1).map(|held| held.len()).sum();
         println!(
-            "DISCRIMINATE|{language}|symbols {symbols}|cells {}|symbols merged with another {merged}|live cells {}|a merged symbol is one input to every weight|measured",
-            seen.len(),
+            "DISCRIMINATE|{language}|distinct symbols {symbols}|cells {}|symbols merged with another {merged}|a merged symbol is one input to every weight|measured",
             seen.len()
         );
     }
@@ -183,7 +184,7 @@ fn main() -> ExitCode {
         let retry = (width * lost_symbols) as f64;
         report.push((width, lost, lost_symbols, written + retry));
         println!(
-            "WIDTH|{width} bits a cell|symbols {symbols}|answers lost {lost}|symbols lost {lost_symbols}|bits written {written:.0}|retry {retry:.0}|J {:.0} bits|a lost answer is paid for twice|measured",
+            "WIDTH|{width} bits a cell|answer symbols {symbols}|answers lost {lost}|answer symbols lost {lost_symbols}|bits written {written:.0}|retry {retry:.0}|J {:.0} bits|a lost answer is paid for twice|measured",
             written + retry
         );
     }
