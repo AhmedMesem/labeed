@@ -7,7 +7,7 @@
 use labeed::net::{Action, Net, STEPS, VARS, cost, judge, run};
 
 /// How many actions the search follows at each step, and how many chains it keeps open.
-const BEAM: usize = 3;
+const BEAM: usize = 4;
 use std::process::ExitCode;
 
 /// How far a state is from the output: the sum of the distances, which is the signal every move is judged by.
@@ -46,16 +46,18 @@ fn solve(
         for step in 0..STEPS {
             let mut next_open: Vec<(Vec<Action>, [i64; VARS])> = Vec::new();
             for (chain, state) in &open {
+                // **The width is per variable**: the model's best action for each of the four, so a problem that needs a
+                // second variable is not starved by a model that is sure about the first.
                 let ranked = model.ranked(state, step);
-                for action in ranked.iter().take(BEAM) {
+                let mut chosen: Vec<Action> = Vec::new();
+                for var in 0..VARS {
+                    if let Some(action) = ranked.iter().find(|action| action.var == var) {
+                        chosen.push(*action);
+                    }
+                }
+                for action in chosen.iter().take(BEAM) {
                     work += 1;
-                    let before = distance(state, output);
                     let next = run(&[*action], state);
-                    let after = distance(&next, output);
-                    // **The signal is the move itself**: closer and the action is raised in this state, further and it is
-                    // lowered. No solved problem is needed for this, and no store is written to.
-                    let sign = if after < before { 1.0 } else { -1.0 };
-                    moved += model.learn(state, step, action, rate * sign);
                     let mut grown = chain.clone();
                     grown.push(*action);
                     if next == *output {
@@ -73,6 +75,18 @@ fn solve(
             open = next_open;
             if best.is_some() {
                 break;
+            }
+            // **The local signal**: a move is learned from by whether the chain it is part of reached. The attempt's chains
+            // are walked at the end of the step, and the actions of the ones that reached are raised while the actions of
+            // the ones that did not are lowered. Nothing here reads the output at the moment of the move.
+            let reached = open.iter().any(|(_, state)| *state == *output);
+            for (chain, _) in &open {
+                let mut walk = *input;
+                for (step, action) in chain.iter().enumerate() {
+                    let sign = if reached { 1.0 } else { -1.0 };
+                    moved += net.learn(&walk, step, action, rate * sign);
+                    walk = run(&[*action], &walk);
+                }
             }
         }
         // What the attempts learned goes back into the model the next attempt starts from.
@@ -121,7 +135,7 @@ fn line(tag: &str, name: &str, chain: &[Action], work: usize, bytes: usize, sha:
     let (steps, vars) = cost(chain);
     let (price, weights, selection, j) = judge(steps, vars, bytes, work);
     println!(
-        "{tag}|{name}|{steps} steps|{vars} vars|{}|actions {work}|price {price:.4}|8V {weights:.4}|log2M {selection:.4}|J {j:.4}|sha {sha}|measured",
+        "{tag}|{name}|{steps} steps|{vars} vars|{}|actions {work}|width {BEAM}|V {bytes} bytes|price {price:.4}|8V {weights:.4}|log2M {selection:.4}|J {j:.4}|sha {sha}|measured",
         describe(chain)
     );
 }

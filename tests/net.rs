@@ -81,7 +81,7 @@ fn the_shape_this_tree_reports_is_one_action_and_it_reaches() {
     // The distortion: the same variable, one time too few, does not reach.
     assert!(!reaches(&[Action::new(0, true, 2)], &input(), &[5, 3, 0, 0]));
     assert_eq!(OUT, DIRS + REPEATS);
-    assert_eq!(HIDDEN, 8, "the hidden layer the run builds");
+    assert_eq!(HIDDEN, 2, "the hidden layer the run builds, and it is small because the weights are paid for");
 }
 
 #[test]

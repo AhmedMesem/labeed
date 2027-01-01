@@ -14,8 +14,9 @@ pub const VARS: usize = 4;
 /// The longest chain a run may build.
 pub const STEPS: usize = 6;
 
-/// The hidden units.
-pub const HIDDEN: usize = 8;
+/// The hidden units. **Two**, because the weights are paid for at eight bits a byte and a model that costs more than the
+/// problems it answers is a model that loses on `J` however well it answers them.
+pub const HIDDEN: usize = 2;
 
 /// What the network reads: the four numbers and the step.
 pub const IN: usize = VARS + 1;
