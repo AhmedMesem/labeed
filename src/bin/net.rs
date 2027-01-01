@@ -1169,6 +1169,12 @@ fn main() -> ExitCode {
     // says whether the collapse is one row being pulled or every row being pulled a little.
     let mut row_total = [0.0f64; OUT];
     let mut row_lessons = [0usize; OUT];
+    // **The cap on a row, and what it costs**: `CAP` is the most movement one row may take over the whole run, spent down
+    // as the run goes. A lesson that would spend past it is scaled down as a whole, so the moves it makes stay in
+    // proportion and only their size changes.
+    let cap: f64 = std::env::var("CAP").ok().and_then(|value| value.parse().ok()).unwrap_or(f64::INFINITY);
+    let mut spent = [0.0f64; OUT];
+    let (mut binds, mut lessons, mut withheld, mut offered) = (0usize, 0usize, 0.0f64, 0.0f64);
     let gap_start = margins_map(&net, &train, depth);
     let contested_states = contested(&pushes_of(&net, &train, depth));
     let mut taught_states: Vec<(Vec<i64>, usize)> = Vec::new();
@@ -1330,8 +1336,29 @@ fn main() -> ExitCode {
                         let mut sum = 0.0;
                         for (step, action) in chain.iter().enumerate() {
                             let share = if total > 0.0 { weights[step] / total } else { 1.0 / chain.len() as f64 };
+                            // **What the lesson would move before the cap is asked**, so the cap scales the lesson and
+                            // not one row of it: the smallest room any row has left decides how much of the lesson goes.
+                            let mut asked = [0.0f64; OUT];
+                            let mut scale = 1.0f64;
+                            if cap.is_finite() {
+                                let mut probe = net.clone();
+                                probe.learn(&walk, &problem.output, step, action, rate * share);
+                                for (at, row) in probe.w2.iter().enumerate() {
+                                    for (value, was) in row.iter().zip(net.w2[at].iter()) {
+                                        asked[at] += (value - was).abs();
+                                    }
+                                    if asked[at] > 0.0 {
+                                        scale = scale.min((cap - spent[at]).max(0.0) / asked[at]);
+                                    }
+                                }
+                                if scale < 1.0 {
+                                    binds += 1;
+                                }
+                                offered += asked.iter().sum::<f64>();
+                            }
                             let before_row = net.w2.clone();
-                            sum += net.learn(&walk, &problem.output, step, action, rate * share);
+                            sum += net.learn(&walk, &problem.output, step, action, rate * share * scale);
+                            lessons += 1;
                             for (at, row) in net.w2.iter().enumerate() {
                                 let mut moved = 0.0;
                                 for (value, was) in row.iter().zip(before_row[at].iter()) {
@@ -1341,6 +1368,8 @@ fn main() -> ExitCode {
                                     row_total[at] += moved;
                                     row_lessons[at] += 1;
                                 }
+                                spent[at] += moved;
+                                withheld += asked[at] - moved;
                             }
                             let key = key_of(&walk, &problem.output, step);
                             match taught_states.iter_mut().find(|(other, _)| *other == key) {
@@ -1706,6 +1735,14 @@ fn main() -> ExitCode {
             "GAP-PUSH|set {set_name}|rows {OUT}|moved/share/lessons {per_row}|heaviest row {heaviest} share {:.4}|rows above an even share {above_even}|sha {sha}|measured",
             if whole > 0.0 { row_total[heaviest] / whole } else { 0.0 }
         );
+        if cap.is_finite() {
+            let at_cap = (0..OUT).filter(|row| spent[*row] >= cap - 1e-9).count();
+            println!(
+                "GAP-CAP|set {set_name}|cap {cap:.2} per row|binds {binds} of {lessons} lessons|rows at the cap {at_cap} of {OUT}|withheld {withheld:.2} of {offered:.2} asked ({:.4})|spent {:.2}|sha {sha}|measured",
+                if offered > 0.0 { withheld / offered } else { 0.0 },
+                spent.iter().sum::<f64>()
+            );
+        }
         println!("GAP-CONTEST|set {set_name}|{counts}|sha {sha}|measured");
         println!("GAP-ROW|set {set_name}|{OUT} rows|up/down {per_row}|contested {contested_rows}|sha {sha}|measured");
         println!(
