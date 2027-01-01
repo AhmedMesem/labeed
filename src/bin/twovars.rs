@@ -63,6 +63,15 @@
 //! second class does not pay, the key stays at `C = 1`, and it is cheaper than the planted arm. `BREAKEVEN` prints the N
 //! that would have been needed, so a refusal is a price and not a miss.
 //!
+//! **Started from the truth, to separate a shape from a fit.** `PLANTED-START` trains the planted classes from the planted
+//! weights, and `KEY-START` trains the key's own classes from the form of the variable most of each class holds. The number
+//! that matters there is the loss and not the J: a J carries the search that found the classes, and in those arms the
+//! classes are given. At `n = 24`, on the seeds where the key took four classes, the key-start arm lands on the planted
+//! loss, over it by -7.03, -1.57 and -4.50 bits, with the weights moved by 94.93, 76.80 and 2.51: the shape can hold the
+//! world, and the 106.62 and 112.08 bits its `J` sits above the planted arm's are the description of four classes against
+//! two. On the seeds where it stayed at one class the same arm is 64.74 and 149.01 bits above the planted loss: one form
+//! cannot be two. **No row moves by zero**, so no verdict here is a fit that did nothing.
+//!
 //! **No subtraction in the model's forward pass or in the decision.** A logit is a sum of products, a loss is a sum, and a
 //! split is kept by comparing two sums. The subtractions in the file are the optimizer's step and `1.0 - p` in the
 //! entropy, and neither is the model's arithmetic.
@@ -160,6 +169,9 @@ struct Forms {
     /// `w` window weights and the bias, one row a class.
     weights: Vec<Vec<f64>>,
     search: f64,
+    /// **How far the training moved the weights from where it started**, summed over every weight. Zero is a fit that did
+    /// nothing, and a number is the fit's own account of whether it was working.
+    moved: f64,
 }
 
 impl Forms {
@@ -223,14 +235,15 @@ impl Forms {
     fn line(&self, tag: &str, pairs: &[(u32, u32)]) -> String {
         let loss = self.loss(pairs);
         format!(
-            "{tag}|classes {}|window {}|weights {}|description {:.0}|search {:.2}|total {:.2}|loss {loss:.2}|J {:.2}|measured",
+            "{tag}|classes {}|window {}|weights {}|description {:.0}|search {:.2}|total {:.2}|loss {loss:.2}|J {:.2}|moved {:.6}|measured",
             self.classes,
             self.u * 2,
             self.classes * (self.window() + 1),
             self.description(),
             self.search,
             self.bits(),
-            self.bits() + loss
+            self.bits() + loss,
+            self.moved
         )
     }
 }
@@ -308,7 +321,16 @@ fn solve(a: &mut [Vec<f64>], b: &mut [f64]) -> Vec<f64> {
 /// **The training**: Newton steps on the cross entropy of each class, which is convex in the weights, from zero. A sample
 /// is one bit of one next state, and it belongs to the class its position reads. The step count is the run's, printed,
 /// and there is no learning rate: the curvature is the step.
-fn train(n: usize, h: usize, u: usize, class_of: &[usize], classes: usize, pairs: &[(u32, u32)], steps: usize) -> Forms {
+fn train(n: usize, _h: usize, u: usize, class_of: &[usize], classes: usize, pairs: &[(u32, u32)], steps: usize) -> Forms {
+    let d = 2 * u + 1;
+    train_from(n, u, class_of, classes, pairs, steps, &vec![vec![0.0; d]; classes])
+}
+
+/// **The same fit, from weights the run names.** The planted law's own weights are a start, and so is the form of the
+/// variable each class mostly holds: a fit that lands on the planted assignment from there says the shape can write the
+/// world, and a fit that does not says it cannot, whatever the search does.
+fn train_from(n: usize, u: usize, class_of: &[usize], classes: usize, pairs: &[(u32, u32)], steps: usize, start: &[Vec<f64>]) -> Forms {
+    let h = n / 2;
     let window = 2 * u;
     let d = window + 1;
     let mut model = Forms {
@@ -317,8 +339,9 @@ fn train(n: usize, h: usize, u: usize, class_of: &[usize], classes: usize, pairs
         u,
         classes,
         class_of: class_of.to_vec(),
-        weights: vec![vec![0.0; d]; classes],
+        weights: start.to_vec(),
         search: 0.0,
+        moved: 0.0,
     };
     for _ in 0..steps {
         for class in 0..classes {
@@ -376,6 +399,12 @@ fn train(n: usize, h: usize, u: usize, class_of: &[usize], classes: usize, pairs
             }
         }
     }
+    model.moved = model
+        .weights
+        .iter()
+        .zip(start.iter())
+        .map(|(row, from)| row.iter().zip(from.iter()).map(|(held, was)| (held - was).abs()).sum::<f64>())
+        .sum();
     model
 }
 
@@ -446,6 +475,28 @@ fn walk(law: &Forms, start: u32, steps: usize, rng: &mut Stream) -> Vec<(u32, u3
     pairs
 }
 
+/// **The planted law on another key's classes**: each class starts from the form of the variable most of its positions hold.
+/// A key that cannot hold the world will drift away from that start; a key that can will stay on it.
+fn planted_start(key: &Forms, law: &Forms, h: usize) -> Vec<Vec<f64>> {
+    let mut start = vec![vec![0.0; key.window() + 1]; key.classes];
+    for (class, row) in start.iter_mut().enumerate() {
+        let mut low = 0usize;
+        let mut high = 0usize;
+        for (bit, held) in key.class_of.iter().enumerate() {
+            if *held == class {
+                if bit < h {
+                    low += 1;
+                } else {
+                    high += 1;
+                }
+            }
+        }
+        let var = usize::from(high > low).min(law.weights.len() - 1);
+        *row = law.weights[var].clone();
+    }
+    start
+}
+
 /// **The assignment as classes in the order they first appear**, so two assignments are the same shape when they name the
 /// same partition and not when they happen to number it the same way.
 fn canonical(class_of: &[usize]) -> Vec<usize> {
@@ -499,6 +550,8 @@ fn main() -> ExitCode {
     );
 
     let mut found = [[0usize; 2]; 2];
+    let mut starts = [[0usize; 2]; 2];
+    let mut over_start = [[0.0f64; 2]; 2];
     let mut learned = [0usize; 2];
     let mut over = [[0.0f64; 2]; 2];
     let mut gap_floor = [0.0f64; 2];
@@ -537,6 +590,7 @@ fn main() -> ExitCode {
                 class_of: (0..n).map(|bit| if classes == 1 { 0 } else { bit / h }).collect(),
                 weights: if classes == 1 { vec![rule_a.clone()] } else { vec![rule_a.clone(), rule_b.clone()] },
                 search: 0.0,
+                moved: 0.0,
             };
             let pairs = walk(&planted, start, steps, &mut rng);
             let floor_bits = floor(&planted, &pairs);
@@ -550,6 +604,11 @@ fn main() -> ExitCode {
             let planted_model = train(n, h, u, &planted.class_of, classes, &pairs, newton);
             println!("{}", shared.line("SHARED", &pairs));
             println!("{}", planted_model.line("PLANTED", &pairs));
+            // **The planted classes started from the planted weights.** The shape is the truth's own, so what this arm
+            // reports is the fit: a movement of zero with a loss at the floor is a fit that had nothing to do, and a
+            // movement away from the floor is the optimizer's.
+            let planted_started = train_from(n, u, &planted.class_of, classes, &pairs, newton, &planted.weights);
+            println!("{}", planted_started.line("PLANTED-START", &pairs));
             let learned_now = planted_model.loss(&pairs) - floor_bits;
             println!(
                 "LEARN|{world}|seed {k}|planted loss {:.2}|floor {floor_bits:.2}|over floor {learned_now:.2} bits|learned {}|measured",
@@ -585,6 +644,22 @@ fn main() -> ExitCode {
                     classes_line(&planted.class_of),
                     u8::from(same)
                 );
+                // **The key's own classes, started from the planted forms.** This is the arm that separates a shape that
+                // cannot write the world from a fit that cannot reach it: same classes as the key, same transitions, and
+                // the weights begin at the truth instead of at zero.
+                let mut started = train_from(n, u, &grown.class_of, grown.classes, &pairs, newton, &planted_start(&grown, &planted, h));
+                started.search = grown.search;
+                println!("{}", started.line(&format!("KEY-START|{}", family.name()), &pairs));
+                // **The question is the shape's, so the number is the loss and not the J.** A J carries the search that
+                // found the classes, and the classes are given here; what the fit can hold is the loss.
+                let started_over = started.loss(&pairs) - planted_model.loss(&pairs);
+                println!(
+                    "START|{world}|{}|seed {k}|key-start loss {:.2}|planted loss {:.2}|over {started_over:.2} bits|moved {:.6}|measured",
+                    family.name(),
+                    started.loss(&pairs),
+                    planted_model.loss(&pairs),
+                    started.moved
+                );
                 let grown_j = grown.bits() + grown.loss(&pairs);
                 let shared_j = shared.bits() + shared.loss(&pairs);
                 let over_planted = grown_j - planted_j;
@@ -596,6 +671,8 @@ fn main() -> ExitCode {
                     u8::from(grown_j < shared_j)
                 );
                 found[index][arm] += usize::from(same);
+                starts[index][arm] += usize::from(started_over < 1.0);
+                over_start[index][arm] += started_over;
                 over[index][arm] += over_planted;
             }
         }
@@ -613,10 +690,12 @@ fn main() -> ExitCode {
         );
         for (arm, family) in families.iter().enumerate() {
             println!(
-                "SUMMARY|{world}|{}|n {n}|seeds {seeds}|found planted {} of {seeds}|over planted mean {:.2} bits|measured",
+                "SUMMARY|{world}|{}|n {n}|seeds {seeds}|found planted {} of {seeds}|over planted mean {:.2} bits|key-start at planted loss {} of {seeds}|key-start loss over planted mean {:.2} bits|measured",
                 family.name(),
                 found[index][arm],
-                over[index][arm] / seeds as f64
+                over[index][arm] / seeds as f64,
+                starts[index][arm],
+                over_start[index][arm] / seeds as f64
             );
         }
     }
