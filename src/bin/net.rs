@@ -75,7 +75,10 @@ fn solve(
                 // second variable is not starved by a model that is sure about the first.
                 // **Ranking is work**: the model orders twenty-four actions before any of them is taken, and a search that
                 // does not count the ordering is a search that quotes a smaller bill than it ran up.
-                work += VARS * 2 * REPEATS;
+                // **Ranking is work, and so is the sort**: every action is scored and then ordered, and a search that
+                // counts only the actions it took is quoting a bill smaller than the one it ran up.
+                let ranked_count = VARS * 2 * REPEATS;
+                work += ranked_count + ranked_count * (ranked_count as f64).log2().ceil() as usize;
                 let ranked = model.ranked(state, step);
                 let mut chosen: Vec<Action> = Vec::new();
                 for var in 0..VARS {
@@ -305,11 +308,11 @@ fn set(count: usize) -> (Vec<Problem>, Vec<Problem>) {
 /// The line a solved problem prints: its steps and variables, the three terms of `J-PROBLEM`, the weights' size, and the
 /// ratio between what the model costs and what the answer costs - because a `J` the model's size owns is a `J` that says
 /// nothing about the answer.
-fn line(tag: &str, name: &str, chain: &[Action], work: usize, raised: usize, net: &Net, sha: &str) -> f64 {
+fn line(prefix: &str, name: &str, chain: &[Action], work: usize, raised: usize, net: &Net, sha: &str) -> f64 {
     let (steps, vars) = cost(chain);
     let (price, weights, selection, j) = judge(steps, vars, net.bytes() * 8, work);
     println!(
-        "{tag}|{name}|{steps} steps|{vars} vars|{}|actions {work}|raised {raised} moves|width {BEAM}|params {params}|V {bytes} bytes|8V {bits} bits|at limit {limit}|min {low:.3}|max {high:.3}|price {price:.4}|8V {weights:.4}|log2M {selection:.4}|J-PROBLEM {j:.4}|8V/price {ratio:.1}x|sha {sha}|measured",
+        "{prefix}|{name}|{steps} steps|{vars} vars|{}|actions {work}|raised {raised} moves|width {BEAM}|params {params}|V {bytes} bytes|8V {bits} bits|at limit {limit}|min {low:.3}|max {high:.3}|price {price:.4}|8V {weights:.4}|log2M {selection:.4}|J-PROBLEM {j:.4}|8V/price {ratio:.1}x|sha {sha}|measured",
         describe(chain),
         params = net.params(),
         bytes = net.bytes(),
@@ -329,29 +332,32 @@ fn main() -> ExitCode {
     let seed: u64 = std::env::var("SEED").ok().and_then(|value| value.parse().ok()).unwrap_or(0x5eed);
     let count: usize = std::env::var("SET").ok().and_then(|value| value.parse().ok()).unwrap_or(300);
     let hard = std::env::var("HARD").map(|value| value == "1").unwrap_or(false);
+    // **Every line says which set it came from.** Two sets and two answers to the same question is how a number gets
+    // read as a different number, so the set is on the line and not in the reader's memory.
+    let set_name = if hard { "hard" } else { "easy" };
     let chain: usize = std::env::var("CHAIN").ok().and_then(|value| value.parse().ok()).unwrap_or(3);
     let depth: usize = std::env::var("DEPTH").ok().and_then(|value| value.parse().ok()).unwrap_or(STEPS);
     let (train, held) = if hard { hard_set(count, chain) } else { set(count) };
 
-    println!("SET|{} problems to work through|{} held out|hard {hard}|chain {chain}|depth {depth}|sha {sha}|set", train.len(), held.len());
-    println!("BUDGET|tries {tries}|rate {rate}|seed {seed}|beam {BEAM}|sha {sha}|set");
+    println!("SET|set {set_name}|{} problems to work through|{} held out|hard {hard}|chain {chain}|depth {depth}|sha {sha}|set", train.len(), held.len());
+    println!("BUDGET|set {set_name}|tries {tries}|rate {rate}|seed {seed}|beam {BEAM}|sha {sha}|set");
     // **What is expected, written before the run.** The steps are expected to start high and fall as the weights move, and
     // the work is expected to fall with them; if the curve comes out flat, that is the result and it is printed as it is.
     // **What the search knows and the model does not**: the beam is ordered by the distance to the output, so the planner
     // has the answer's measure in hand and the model's job is to spend fewer actions of that planner.
-    println!("SEARCH|plans by distance to the output|the model's part is the actions spent, not the steps|sha {sha}|set");
-    println!("EXPECT|the last fifty problems cheaper than the first fifty|the curve of steps not flat|held out cheaper after the set than before it|sha {sha}|set");
+    println!("SEARCH|set {set_name}|plans by distance to the output|the model's part is the actions spent, not the steps|sha {sha}|set");
+    println!("EXPECT|set {set_name}|the last fifty problems cheaper than the first fifty|the curve of steps not flat|held out cheaper after the set than before it|sha {sha}|set");
 
     // **The weights are loaded if they are there and saved when the run ends.** One file, and it is the whole memory: a
     // run that does not write it has learned nothing that lasts.
     let path = std::path::PathBuf::from(std::env::var("WEIGHTS").unwrap_or_else(|_| String::from("memory.bin")));
     let mut net = match Net::load(&path) {
         Some(loaded) => {
-            println!("WEIGHTS|loaded|{} bytes|{} bits|{path:?}|sha {sha}|measured", loaded.bytes(), loaded.bits());
+            println!("WEIGHTS|set {set_name}|loaded|{} bytes|{} bits|{path:?}|sha {sha}|measured", loaded.bytes(), loaded.bits());
             loaded
         }
         None => {
-            println!("WEIGHTS|fresh|nothing to load at {path:?}|sha {sha}|measured");
+            println!("WEIGHTS|set {set_name}|fresh|nothing to load at {path:?}|sha {sha}|measured");
             Net::new(seed)
         }
     };
@@ -369,6 +375,7 @@ fn main() -> ExitCode {
     let start_bytes = net.bytes();
     let (mut max_params, mut min_params) = (start_params, start_params);
     let mut gaps: Vec<i64> = Vec::new();
+    let mut grows = 0usize;
     let mut missed: Vec<usize> = Vec::new();
     let mut unexpressible = 0usize;
     let mut prices: Vec<f64> = Vec::new();
@@ -378,7 +385,7 @@ fn main() -> ExitCode {
         let (found, work, moved, raised) = solve(&mut net, &problem.input, &problem.output, tries, seed, rate, depth);
         match &found {
             Some(chain) => {
-                let j = line("RUN", problem.name, chain, work, raised, &net, sha);
+                let j = line(&format!("RUN|set {set_name}"), problem.name, chain, work, raised, &net, sha);
                 // **What the cheapest chain there is costs**, beside what this search reached. A problem where the two are
                 // the same has nothing for a model to teach the planner.
                 let cheapest = floor(&problem.input, &problem.output, depth);
@@ -399,6 +406,10 @@ fn main() -> ExitCode {
                 per_problem.push(j);
                 let (steps, vars) = cost(chain);
                 let (price, _, selection, _) = judge(steps, vars, net.bytes() * 8, work);
+                // **Choosing to grow is a decision and it is paid for**: every unit the model added was a choice among the
+                // sizes it could have had, and `log2` of the number of grows is what that choice costs.
+                let grow_bits = if grows > 0 { (grows as f64).log2() } else { 0.0 };
+                let selection = selection + grow_bits;
                 sum_price += price;
                 sum_selection += selection;
                 prices.push(price);
@@ -438,6 +449,7 @@ fn main() -> ExitCode {
                 let before_params = net.params();
                 let before_bytes = net.bytes();
                 net.grow(seed.wrapping_add(index as u64));
+                grows += 1;
                 println!(
                     "GROW|after problem {}|reason failed|params {before_params} -> {}|V {before_bytes} bytes -> {} bytes|units {}|sha {sha}|measured",
                     index + 1,
@@ -467,19 +479,19 @@ fn main() -> ExitCode {
             }
         }
         if index % 50 == 0 || index + 1 == train.len() {
-            println!("CURVE|{}|steps {}|V {} bytes|weights moved {moved:.4}|sha {sha}|measured", problem.name, found.as_ref().map(|chain| cost(chain).0).map(|value| value.to_string()).unwrap_or_else(|| String::from("none")), net.bytes());
+            println!("CURVE|set {set_name}|{}|steps {}|V {} bytes|weights moved {moved:.4}|sha {sha}|measured", problem.name, found.as_ref().map(|chain| cost(chain).0).map(|value| value.to_string()).unwrap_or_else(|| String::from("none")), net.bytes());
         }
     }
-    println!("CURVE-END|first {first_steps} steps|last {last_steps} steps|lower {}|sha {sha}|measured", last_steps < first_steps);
+    println!("CURVE-END|set {set_name}|first {first_steps} steps|last {last_steps} steps|lower {}|sha {sha}|measured", last_steps < first_steps);
     // **Does the model get smaller as the set goes on.** If it does not, there is no pruning and that is printed.
     println!(
-        "SIZE-END|max params {max_params}|min params {min_params}|final {}|V {start_bytes} bytes -> {} bytes|units {}|sha {sha}|measured",
+        "SIZE-END|set {set_name}|max params {max_params}|min params {min_params}|final {}|V {start_bytes} bytes -> {} bytes|units {}|sha {sha}|measured",
         net.params(),
         net.bytes(),
         net.units()
     );
     println!(
-        "PRUNE-END|params {start_params} -> {}|V {start_bytes} bytes -> {} bytes|smaller {}|sha {sha}|measured",
+        "PRUNE-END|set {set_name}|params {start_params} -> {}|V {start_bytes} bytes -> {} bytes|smaller {}|sha {sha}|measured",
         net.params(),
         net.bytes(),
         net.bytes() < start_bytes
@@ -487,7 +499,7 @@ fn main() -> ExitCode {
     // **Why a problem has no answer**: the search missed a chain that is there, or the actions cannot say it at all.
     if !missed.is_empty() || unexpressible > 0 {
         println!(
-            "UNSOLVED|{} problems|chain of one or two exists {}|no chain in two {unexpressible}|one step {}|two steps {}|sha {sha}|measured",
+            "UNSOLVED|set {set_name}|{} problems|chain of one or two exists {}|no chain in two {unexpressible}|one step {}|two steps {}|sha {sha}|measured",
             missed.len() + unexpressible,
             missed.len(),
             missed.iter().filter(|steps| **steps == 1).count(),
@@ -499,12 +511,12 @@ fn main() -> ExitCode {
     let (_, weights, _, _) = judge(0, 0, net.bytes() * 8, 1);
     let total = cumulative(&prices, &selections, net.bytes() * 8);
     println!(
-        "J-CUMULATIVE|{solved} of {} solved|price sum {sum_price:.4}|8V once {weights:.4}|log2M sum {sum_selection:.4}|J-CUMULATIVE {total:.4}|8V/price {ratio:.1}x|sha {sha}|measured",
+        "J-CUMULATIVE|set {set_name}|{solved} of {} solved|price sum {sum_price:.4}|8V once {weights:.4}|log2M sum {sum_selection:.4}|J-CUMULATIVE {total:.4}|8V/price {ratio:.1}x|sha {sha}|measured",
         train.len(),
         ratio = weights / sum_price.max(1.0)
     );
     let per = sum_price + weights * solved as f64 + sum_selection;
-    println!("J-CUMULATIVE|per problem the model is counted {solved} times|J {per:.4}|counting it once is lower {}|sha {sha}|measured", total < per);
+    println!("J-CUMULATIVE|set {set_name}|per problem the model is counted {solved} times|J {per:.4}|counting it once is lower {}|sha {sha}|measured", total < per);
     // **The window the curve is read in**: the first fifty problems against the last fifty, so a flat line is a line and
     // not a claim.
     // **Is there anything here for a model to do**: the gap between the cheapest chain that exists and the chain the
@@ -513,7 +525,7 @@ fn main() -> ExitCode {
         let with_gap = gaps.iter().filter(|gap| **gap > 0).count();
         let total: i64 = gaps.iter().sum();
         println!(
-            "GAP-END|{} problems with a floor|{} have a gap|mean gap {:.4}|largest gap {}|sha {sha}|measured",
+            "GAP-END|set {set_name}|{} problems with a floor|{} have a gap|mean gap {:.4}|largest gap {}|sha {sha}|measured",
             gaps.len(),
             with_gap,
             total as f64 / gaps.len() as f64,
@@ -529,7 +541,7 @@ fn main() -> ExitCode {
     let work_ends = ends(&selections, window);
     if let (Some(price_ends), Some(size_ends), Some(work_ends)) = (price_ends, size_ends, work_ends) {
         println!(
-            "CURVE-PRICE|set {} problems|counted {}|first {window} mean price {:.4}|last {window} mean price {:.4}|lower {}|sha {sha}|measured",
+            "CURVE-PRICE|set {set_name}|set {} problems|counted {}|first {window} mean price {:.4}|last {window} mean price {:.4}|lower {}|sha {sha}|measured",
             train.len(),
             prices.len(),
             price_ends.0,
@@ -537,7 +549,7 @@ fn main() -> ExitCode {
             price_ends.1 < price_ends.0
         );
         println!(
-            "CURVE-SIZE|set {} problems|counted {}|first {window} mean 8V {:.4}|last {window} mean 8V {:.4}|lower {}|sha {sha}|measured",
+            "CURVE-SIZE|set {set_name}|set {} problems|counted {}|first {window} mean 8V {:.4}|last {window} mean 8V {:.4}|lower {}|sha {sha}|measured",
             train.len(),
             sizes.len(),
             size_ends.0,
@@ -545,7 +557,7 @@ fn main() -> ExitCode {
             size_ends.1 < size_ends.0
         );
         println!(
-            "CURVE-WORK|set {} problems|counted {}|first {window} mean log2M {:.4}|last {window} mean log2M {:.4}|lower {}|sha {sha}|measured",
+            "CURVE-WORK|set {set_name}|set {} problems|counted {}|first {window} mean log2M {:.4}|last {window} mean log2M {:.4}|lower {}|sha {sha}|measured",
             train.len(),
             selections.len(),
             work_ends.0,
@@ -556,7 +568,7 @@ fn main() -> ExitCode {
         // has not learned, and that sentence is printed instead of a curve that looks like it fell.
         let learning = price_ends.1 < price_ends.0;
         println!(
-            "LEARN|price lower {learning}|size lower {}|work lower {}|the drop is learning {learning}|sha {sha}|measured",
+            "LEARN|set {set_name}|price lower {learning}|size lower {}|work lower {}|the drop is learning {learning}|sha {sha}|measured",
             size_ends.1 < size_ends.0,
             work_ends.1 < work_ends.0
         );
@@ -565,7 +577,7 @@ fn main() -> ExitCode {
         let first: f64 = per_problem[..50].iter().sum::<f64>() / 50.0;
         let last: f64 = per_problem[per_problem.len() - 50..].iter().sum::<f64>() / 50.0;
         println!(
-            "WINDOW|set {} problems|counted {}|first 50 mean J-PROBLEM {first:.4}|last 50 mean J-PROBLEM {last:.4}|lower {}|sha {sha}|measured",
+            "WINDOW|set {set_name}|set {} problems|counted {}|first 50 mean J-PROBLEM {first:.4}|last 50 mean J-PROBLEM {last:.4}|lower {}|sha {sha}|measured",
             train.len(),
             per_problem.len(),
             last < first
@@ -620,7 +632,7 @@ fn main() -> ExitCode {
         learned_j.push(one);
         plain_j.push(two);
         println!(
-            "HELD|{}|learned {}|plain {}|{verdict}|V learned {} bytes|V plain {} bytes|same V {}|actions learned {learned_work}|actions plain {plain_work}|sha {sha}|measured",
+            "HELD|set {set_name}|{}|learned {}|plain {}|{verdict}|V learned {} bytes|V plain {} bytes|same V {}|actions learned {learned_work}|actions plain {plain_work}|sha {sha}|measured",
             problem.name,
             match &learned {
                 Some(chain) => format!("{} steps, {} vars, J-PROBLEM {one:.4}", cost(chain).0, cost(chain).1),
@@ -657,7 +669,7 @@ fn main() -> ExitCode {
     let same = net.bytes() == fresh.bytes();
     let lower = same && wins > losses && median(&learned_sorted) < median(&plain_sorted);
     println!(
-        "HELD-END|{} held out|counted {}|learned solved {}|learned failed {learned_failed}|plain solved {}|plain failed {plain_failed}|V learned {} bytes|V plain {} bytes|same V {same}|wins {wins}|ties {ties}|losses {losses}|mean learned {:.4}|mean plain {:.4}|median learned {:.4}|median plain {:.4}|lower {lower}|sha {sha}|measured",
+        "HELD-END|set {set_name}|{} held out|counted {}|learned solved {}|learned failed {learned_failed}|plain solved {}|plain failed {plain_failed}|V learned {} bytes|V plain {} bytes|same V {same}|wins {wins}|ties {ties}|losses {losses}|mean learned {:.4}|mean plain {:.4}|median learned {:.4}|median plain {:.4}|lower {lower}|sha {sha}|measured",
         held.len(),
         learned_j.len(),
         held.len() - learned_failed,
@@ -677,7 +689,7 @@ fn main() -> ExitCode {
         ends(&prices, window),
     ) {
         println!(
-            "LADDER|chain {chain}|depth {depth}|set {} problems|counted {}|mean gap {gap_mean:.4}|price first {:.4}|price last {:.4}|price change {:.4}|wins {wins}|ties {ties}|losses {losses}|V learned {} bytes|V plain {} bytes|same V {}|sha {sha}|measured",
+            "LADDER|set {set_name}|chain {chain}|depth {depth}|set {} problems|counted {}|mean gap {gap_mean:.4}|price first {:.4}|price last {:.4}|price change {:.4}|wins {wins}|ties {ties}|losses {losses}|V learned {} bytes|V plain {} bytes|same V {}|sha {sha}|measured",
             train.len(),
             prices.len(),
             price_ends.0,
@@ -689,8 +701,8 @@ fn main() -> ExitCode {
         );
     }
     match net.save(&path) {
-        Ok(bytes) => println!("WEIGHTS|saved|{bytes} bytes|{} bits|{path:?}|sha {sha}|measured", net.bits()),
-        Err(reason) => println!("WEIGHTS|not saved|{reason}|sha {sha}|measured"),
+        Ok(bytes) => println!("WEIGHTS|set {set_name}|saved|{bytes} bytes|{} bits|{path:?}|sha {sha}|measured", net.bits()),
+        Err(reason) => println!("WEIGHTS|set {set_name}|not saved|{reason}|sha {sha}|measured"),
     }
     ExitCode::SUCCESS
 }
