@@ -7104,6 +7104,12 @@ fn main() {
             if !cuts.is_empty() {
                 let parts = price_by_bucket(&w, slice, d, alphabet, max_len, &cuts);
                 for (index, (bits, counted)) in parts.iter().enumerate() {
+                    // **An empty bucket is not a number.** A window narrower than the first cut leaves the far buckets with
+                    // no position, and `0/0` printed as `H 0.000000` reads like a measurement of zero. A bucket with no
+                    // position is skipped and the line says nothing, which is what it has to say.
+                    if *counted == 0 {
+                        continue;
+                    }
                     let low = if index == 0 { 0 } else { cuts[index - 1] };
                     let high = cuts
                         .get(index)
