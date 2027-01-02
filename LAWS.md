@@ -467,7 +467,19 @@ falsify" the fewest-variables claim is not a result and has moved to the validit
 - **Measured (kept).** sub mod 2^8 by re-encoding costs 3.8 bits; identity transfer on add mod 2^9
   costs 3.4 bits. The difference, 0.4 bits, is data code, not encoder code.
 - **Holds under.** As in L9.
-- **Status.** The measurement is MEASURED. The resolution is CITED, not ours.
+- **Decision (2027-01-02, with v2).** `8V` stays, and refined MDL's `(d/2)·log2 n` is not adopted as the
+  charge. `8V` is a code and `(d/2)·log2 n` is a bound: `J` claims to be the length of an actual description,
+  something that can be written out and shipped, and `8V` is the measured number of bits in the file.
+  Parametric complexity is an asymptotic bound, so charging it inside `J` would make `J` an upper bound on a
+  length rather than a length, which is a different object. Refined MDL was built for model selection in the
+  asymptotic regime, not for pricing a file.
+- **What travels with every `J` figure because of it.** `8V` does not depend on `n`, so it is crude as a
+  selection criterion, and the crossover `N* = 8·dV/dH` is a statement about this code rather than about an
+  asymptotically optimal one. That limit belongs beside the number and not left implicit.
+- **Consequence for the record above.** A re-encoding scored as free transfer is now a stated property of this
+  code, not a gap in it.
+- **Status.** The measurement is MEASURED. The resolution is CITED, not ours. The charge is DECIDED: `8V`, as
+  above, and that decision is a record rather than a measurement - it changes no figure.
 
 #### L13. Prior break-even is a mixture-code question
 
