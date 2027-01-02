@@ -29,6 +29,8 @@
 pub mod cache;
 /// The baseline the transformer is measured against: one byte of context, counted.
 pub mod bigram;
+/// The facts the weights do not hold: rows of `(context -> next)` written at run time and priced in `V`.
+pub mod facts;
 /// The model: a latent chain and the bit balance of every step it is made of.
 pub mod latent;
 /// The declarations, and the macro that turns one into code, a price line and a test.

@@ -122,6 +122,16 @@ step! {
     earns: crate::latent::earn_readout,
 }
 
+step! {
+    name: facttable,
+    model: crate::facts::Facts,
+    formula: "row <- (c, x) iff N*(H_new - H_old) + 8*(k+1) < 0",
+    reads: ["k", "sure", "rows", "text"],
+    law: "state",
+    pays: crate::facts::pays_facts,
+    earns: crate::facts::earn_facts,
+}
+
 /// The three `STEP` lines, in the order the model runs them.
 pub fn lines(map: &Map, text: &[u8], steps: usize) -> Vec<String> {
     vec![
