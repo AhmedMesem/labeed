@@ -54,7 +54,7 @@ fn main() -> ExitCode {
     let total: usize = env_number("TOTAL", 0);
 
     let mut net = Net::new(Config::new(d, layers, heads, ff, ctx), seed);
-    let mut adam = Adam::new(&net);
+    let mut adam = Adam::new(&net.tensors());
     let mut step = 0usize;
     if let Ok(path) = std::env::var("LOAD") {
         match Net::load(&path) {

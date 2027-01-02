@@ -218,7 +218,7 @@ fn the_fresh_model_is_a_coin() {
 fn training_lowers_the_loss() {
     let mut net = Net::new(Config::new(32, 1, 2, 64, 16), 11);
     let tokens = Tokenizer.encode(&text());
-    let mut adam = Adam::new(&net);
+    let mut adam = Adam::new(&net.tensors());
     let schedule = Schedule {
         steps: 60,
         batch: 2,
@@ -241,7 +241,7 @@ fn training_lowers_the_loss() {
 fn the_checkpoint_round_trips() {
     let cfg = Config::new(8, 2, 2, 16, 4);
     let mut net = Net::new(cfg, 13);
-    let mut adam = Adam::new(&net);
+    let mut adam = Adam::new(&net.tensors());
     let tokens = Tokenizer.encode(&text()[..64]);
     let schedule = Schedule {
         steps: 3,
@@ -282,7 +282,7 @@ fn the_checkpoint_round_trips() {
 fn the_grain_costs_little() {
     let mut net = Net::new(Config::new(16, 1, 2, 32, 8), 11);
     let tokens = Tokenizer.encode(&text());
-    let mut adam = Adam::new(&net);
+    let mut adam = Adam::new(&net.tensors());
     let schedule = Schedule {
         steps: 20,
         batch: 2,
@@ -319,8 +319,8 @@ fn the_seed_is_the_model() {
     let tokens = Tokenizer.encode(&text()[..64]);
     let mut left = a;
     let mut right = b;
-    let mut adam_left = Adam::new(&left);
-    let mut adam_right = Adam::new(&right);
+    let mut adam_left = Adam::new(&left.tensors());
+    let mut adam_right = Adam::new(&right.tensors());
     let schedule = Schedule {
         steps: 3,
         batch: 2,
@@ -342,7 +342,7 @@ fn the_seed_is_the_model() {
 fn every_declaration_is_measured() {
     let mut net = Net::new(Config::new(16, 1, 2, 32, 8), 11);
     let tokens = Tokenizer.encode(&text());
-    let mut adam = Adam::new(&net);
+    let mut adam = Adam::new(&net.tensors());
     let schedule = Schedule {
         steps: 10,
         batch: 2,
@@ -373,4 +373,43 @@ fn every_declaration_is_measured() {
     for balance in &balances {
         assert!(balance.pays.is_finite() && balance.earns.is_finite());
     }
+}
+
+/// **The memory path's gradient.** A memory row is read by the tokens and carries no target, so its gradient
+/// comes only through the attention; the parameters' gradients must be the same difference they are without a
+/// memory, or a model that reads a pyramid is a model whose backward pass is unchecked.
+#[test]
+fn the_memory_path_is_the_difference() {
+    let cfg = Config::new(8, 1, 2, 8, 5);
+    let mut net = Net::new(cfg, 19);
+    let mem = vec![vec![0.3, -0.2, 0.1, 0.0, 0.4, -0.5, 0.2, 0.1], vec![-0.1, 0.2, 0.3, -0.4, 0.0, 0.1, -0.2, 0.5]];
+    let tokens = vec![7u16, 8, 9];
+    let targets = vec![8u16, 9, 10];
+    let (analytic, dmem) = transformer::backward_seq(&net, &mem, &tokens, &targets);
+    assert_eq!(dmem.len(), mem.len());
+    let loss = |net: &Net| {
+        let trace = transformer::forward_seq(net, &mem, &tokens, Ablate::None);
+        let mut bits = 0.0;
+        for t in 0..tokens.len() {
+            bits += transformer::bits_at(&trace, mem.len() + t, targets[t]);
+        }
+        bits / tokens.len() as f64
+    };
+    assert!((loss(&net) - analytic.loss).abs() < 1e-12);
+    let h = 1e-6;
+    let mut worst: f64 = 0.0;
+    let tensors = net.tensors().len();
+    for at in 0..tensors {
+        let len = net.tensors()[at].len();
+        for i in 0..len {
+            let old = net.tensors_mut()[at][i];
+            net.tensors_mut()[at][i] = old + h;
+            let plus = loss(&net);
+            net.tensors_mut()[at][i] = old - h;
+            let minus = loss(&net);
+            net.tensors_mut()[at][i] = old;
+            worst = worst.max(((plus - minus) / (2.0 * h) - analytic.tensors()[at][i]).abs());
+        }
+    }
+    assert!(worst < 2e-6, "the largest disagreement on the memory path is {worst}");
 }
