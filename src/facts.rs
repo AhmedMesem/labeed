@@ -131,6 +131,16 @@ impl Facts {
         self.index.get(context).copied()
     }
 
+    /// Put a row in without a gate: the one way a store is rebuilt from a file, where the decision was
+    /// already made and paid for at the run that wrote it.
+    pub fn insert(&mut self, context: &[u8], next: u8) {
+        if self.index.contains_key(context) {
+            return;
+        }
+        self.index.insert(context.to_vec(), next);
+        self.rows.push((context.to_vec(), next));
+    }
+
     /// The rows written so far.
     pub fn written(&self) -> usize {
         self.rows.len()
