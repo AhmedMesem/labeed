@@ -70,11 +70,12 @@ that is not there is a run with no text and not a run on a default.
 One measured run, from `compare` on Pride and Prejudice (Gutenberg #1342, sha256 `db9ada26…`), trained on the
 first 600,000 bytes and held out on the next 100,000:
 
-    EVAL|text corpus/held.txt|held out yes|bytes 100000|positions 799744|H trained 0.381986|H after 0.381864
-    BASE|bigram|H 0.427324|positions 799992|table 65536 bytes|not priced
-    MAP|d 16|V 289 bytes|H 0.859933|N 199984
-    PRICE|H 0.381864|N 799744|8V 966400.0000|log2M 8.0000|J 1271801.2709 bits|J per position 1.590260
-    THRESHOLD|dV 120511 bytes|dH 0.477116 bits a bit|N pays 2020657|positions|N pays in text 252582 bytes
+    BASE|bigram|order 1|H 0.427324|N 799992|table 65536 bytes|not priced|measured
+    MAP|d 16|depth 18|bytes 120000|epochs 40|cap 2048|rate 0.1|stride 469|V 289 bytes|H 0.930568|N 799984|bits a bit|measured
+    TRANSFORMER|d 64|layers 2|heads 4|ff 256|ctx 64|step 1350|V 79795 bytes|H 0.381986|N 799744|bits a bit|measured
+    PRICE|model map|H 0.930568|N 799984|8V 2312.0000|log2M 4.2479|J 746756.1568 bits|J per position 0.933464|computed
+    PRICE|model transformer|H 0.381986|N 799744|8V 638360.0000|log2M 8.0000|J 943859.2012 bits|J per position 1.180202|computed
+    THRESHOLD|dV 79506 bytes|dH 0.548582 bits a bit|N pays 1159440|positions|N pays in text 144930 bytes|computed
 
 ## The one rule a merge keeps
 
