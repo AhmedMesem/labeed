@@ -6,6 +6,11 @@ Everything that produced a number on 2 January 2027, in one archive. Companion d
   into 10 laws, 2 prior-art records that keep their measurements, and 6 deletions.
 - `LAWS_2027-01-02.md` -- v1, superseded. Kept as the record of what was circulated first.
 
+- `analyses/nonlinearity.md` -- **added after v2, and not a law.** What the parts of the model that cost no bits
+  are carrying: five ablation arms, the linearity radius, and the preimage table. One checkpoint, `ckpt-a.txt` at
+  step 1350, one corpus; the ranking is a property of that model. Artifacts: `src/bin/nonlinear.rs`,
+  `src/bin/linearity.rs`.
+
 This file maps each artifact to the law entries it supports and the command that reproduces its
 numbers.
 
