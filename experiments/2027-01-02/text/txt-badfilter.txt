@@ -1,0 +1,6 @@
+RUN|accepted 0|refused 12|priced 4|screened 8|wrote 0 bytes|store 0 bytes|penalty 0|patterns 0|elite 0|measured
+HELD|H A 0.886860|N A 479984|H B 0.885458|N B 479984|bits a bit|measured
+BADFILTER|screened 8|dropped 8|would have paid 2|forgone 2189.3 bits|store 0 bits|break-even 0.0 dropped payers|measured
+SEARCH|arm badfilter|candidates 12|priced 4|screened 8|full pricings saved 8|penalty coverage 0.000|threshold -4.4|not a term in J|measured
+PROGRAM|arm badfilter|A|NH 425678.4 bits|8V 2312.0 bits|log2M 4.2479 bits|H 0.886860|N 479984|V 289 bytes|J 427994.6747|measured
+PROGRAM|arm badfilter|B|NH 425005.8 bits|8V 2312.0 bits|log2M 4.2479 bits|H 0.885458|N 479984|V 289 bytes|J 427322.0904|measured
