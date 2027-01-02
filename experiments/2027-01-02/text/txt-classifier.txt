@@ -1,0 +1,4 @@
+RUN|accepted 4|refused 8|priced 5|screened 7|wrote 325 bytes|store 8 bytes|penalty 0|patterns 0|elite 0|measured
+SEARCH|arm classifier|candidates 12|priced 5|screened 7|full pricings saved 7|penalty coverage 0.000|threshold -4.4|not a term in J|measured
+PROGRAM|arm classifier|A|NH 398601.9 bits|8V 2376.0 bits|log2M 4.2479 bits|H 0.830448|N 479984|V 297 bytes|J 400982.1134|measured
+PROGRAM|arm classifier|B|NH 397488.4 bits|8V 2376.0 bits|log2M 4.2479 bits|H 0.828129|N 479984|V 297 bytes|J 399868.6901|measured

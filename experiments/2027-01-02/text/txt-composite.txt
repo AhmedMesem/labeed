@@ -1,0 +1,7 @@
+RUN|accepted 1|refused 11|priced 5|screened 7|wrote 116 bytes|store 777 bytes|penalty 48|patterns 16|elite 1|measured
+HELD|H A 0.885636|N A 479984|H B 0.883241|N B 479984|bits a bit|measured
+SCRATCH|H B 0.859844|N 479984|V 289 bytes|stride 783|epochs 80|positions 327620|trained on B alone, the arm's whole budget|measured
+SEARCH|arm composite|candidates 12|priced 5|screened 7|full pricings saved 7|penalty coverage 0.000|not a term in J|measured
+PROGRAM|arm composite|A|NH 425091.2 bits|8V 8528.0 bits|log2M 4.2479 bits|H 0.885636|N 479984|V 1066 bytes|J 433623.4276|measured
+PROGRAM|arm composite|B|NH 423941.7 bits|8V 8528.0 bits|log2M 4.2479 bits|H 0.883241|N 479984|V 1066 bytes|J 432473.9344|measured
+SCRATCHJ|arm composite|B only|J 415027.5154 bits|dJ B vs scratch -17446.4190|computed
