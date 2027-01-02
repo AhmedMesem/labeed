@@ -194,11 +194,20 @@ fn the_pays_are_the_model_term() {
     // the model term is the payload plus that header, and the two are added here rather than inside a tensor.
     let expected = (net.payload() * BITS) as f64 + (cfg.vocab as f64).log2();
     assert!((total - expected).abs() < 1e-9, "the declarations pay {total} and the model term is {expected}");
-    assert_eq!(net.store_bits(), expected - (cfg.vocab as f64).log2() + (transformer::STORE_HEADER * BITS) as f64, "the header is counted in the store");
+    assert_eq!(
+        net.store_bits(),
+        expected - (cfg.vocab as f64).log2()
+            + ((transformer::STORE_HEADER + transformer::CONTAINER_HEADER) * BITS) as f64,
+        "the store's header and the container around it are counted"
+    );
     // The store is the tensors and their scales, and the shape's own count is the same number.
     let counted: usize = net.tensors().iter().map(|t| t.len() + SCALE).sum();
     assert_eq!(counted, net.payload());
-    assert_eq!(net.bytes(), counted + transformer::STORE_HEADER, "V is the payload and the header");
+    assert_eq!(
+        net.bytes(),
+        counted + transformer::STORE_HEADER + transformer::CONTAINER_HEADER,
+        "V is the payload, the store's header and the container it ships in"
+    );
     assert_eq!(cfg.bytes(), net.bytes());
     assert_eq!(net.tensors().len(), cfg.tensors());
     for (name, tensor) in transformer::tensor_names(cfg.layers).iter().zip(net.tensors().iter()) {
@@ -466,7 +475,10 @@ fn four_levels_are_two_bits_and_the_store_follows() {
     let values: usize = net.tensors().iter().map(|tensor| tensor.len()).sum();
     assert_eq!(
         two_bit.bytes_at(4),
-        transformer::STORE_HEADER + (values * 2).div_ceil(8) + transformer::SCALE * net.tensors().len(),
+        transformer::CONTAINER_HEADER
+            + transformer::STORE_HEADER
+            + (values * 2).div_ceil(8)
+            + transformer::SCALE * net.tensors().len(),
         "a store at two bits is its header, its two bits a weight, and its scales"
     );
     // The byte grain is the one this tree always wrote, to the byte.

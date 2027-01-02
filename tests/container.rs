@@ -55,7 +55,7 @@ fn a_container_round_trips_and_its_weights_still_decode() {
     assert_eq!(read.bytes(), container.bytes());
 
     let store = Int8Store::decode(read.section("weights").expect("the weights are there")).expect("a store");
-    assert_eq!(store.bytes(), cfg.bytes(), "the weights section is the store and its length is V");
+    assert_eq!(store.shipped(), cfg.bytes(), "the weights section is the store, and V is the container it ships in");
 
     // A name that is already in the container is refused rather than shadowed.
     assert!(container.push("weights", vec![0]).is_err());
