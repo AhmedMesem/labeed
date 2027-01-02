@@ -41,8 +41,34 @@ it is - but the size of the first gap was mostly an artefact of the reversal ope
 direction. Arm 2 as first run is a lower bound on the model's direction-specificity only if spelling were free; it
 is not, which is why the second arm was needed.
 
+## The third arm: adjacency destroyed
+
+The word-order arm preserves adjacency - every adjacent pair survives, reversed - so its gap already includes the
+cost of unseen reversed bigrams. The arm that removes adjacency altogether shuffles the words within each line, same
+words, same byte count, same 1975 lines, seed 20270102:
+
+    arm                                      H          gap against forward   what it moves
+    forward held text (baseline)             0.381986   -                      -
+    word order reversed within lines         0.442009   +0.060023              direction and adjacency
+    word order shuffled within lines         0.448030   +0.066044              adjacency alone
+
+**The decomposition, both components derived on the same line as the numbers:**
+
+    adjacency        +0.066044 bits a bit   (derived: shuffled - forward)
+    direction        -0.006021 bits a bit   (derived: reversed - shuffled)
+
+**The model is close to a bag of words.** Shuffling costs 0.066044 bits a bit; reversing, which keeps every adjacent
+pair, costs 0.006021 *less* than shuffling. So adjacency - local pairs and whatever syntax survives a reversal - is
+worth about six thousandths of a bit a bit, and the direction of the text on its own is worth nothing measurable
+once adjacency is gone: the sign is negative, because reversed text still carries its pairs.
+
+**This is a statement about this model at `D=64`, 2 layers, `ctx=64`, on this checkpoint - not about English.** A
+deeper stack or a wider context could use order the model here cannot.
+
 ## What is not measured
 
+- **The shuffle arm has one seed** (20270102) and one shuffle per line; a different shuffle would move the number
+  by the variance of the word-order effect, which is not measured here.
 - **Arm 1 is not run**: retraining on reversed text at the same budget (3 x 450 steps, the checkpoint's own
   configuration) and measuring on reversed held text. That arm says how much of the corpus's learnable structure is
   direction-dependent, which is a different question from how much of this model's knowledge is.
