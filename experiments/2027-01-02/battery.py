@@ -59,6 +59,36 @@ def unpack_bytes(data):
     return bits
 
 
+# **The class a coder is in, and why, fixed before the measurement and not after it.** An order-0 coder cannot
+# represent a long-range period by construction; a dictionary coder cannot help on i.i.d. bits by construction.
+# Those are statements about the designs, so the expectation follows from the design and a coder that fails a class
+# it does not claim is not a bug. A coder that fails its own class is.
+NULL = 'null'
+ORDER0 = 'order-0'
+DICTIONARY = 'dictionary'
+NULL_WHY = 'passes every incompressible source and must fail every compressible one: that is its purpose'
+ORDER0_WHY = 'a code over single symbols cannot represent a long-range period, and reaches H(p) on i.i.d. bits'
+DICTIONARY_WHY = 'repeated substrings only; on i.i.d. bits it expands, which is correct for this design'
+
+# Which sources each class is REQUIRED on, by name prefix. Everything not listed is reported and not required.
+REQUIRED = {
+    NULL: {'A1': 'pass', 'A2': 'pass', 'A3': 'pass', 'B1': 'fail', 'B2': 'fail'},
+    ORDER0: {'A1': 'pass', 'B1': 'pass'},
+    DICTIONARY: {'B2': 'pass'},
+}
+
+
+def verdict(cls, source_name, measured_pass):
+    """`required`, `ok`, `why` for one cell: what this class owes this source, and whether it paid it."""
+    prefix = source_name.split()[0]
+    owed = REQUIRED.get(cls, {}).get(prefix)
+    if owed is None:
+        return False, True, 'not required on %s for a %s coder' % (prefix, cls)
+    if owed == 'pass':
+        return True, measured_pass, 'required to pass on %s' % prefix
+    return True, (not measured_pass), 'required to fail on %s' % prefix
+
+
 def coders():
     """The tree's own compressors, one tuple per coder, called through `target/release/coder`.
 
@@ -82,10 +112,10 @@ def coders():
             return done.stdout
         return run
 
-    out = [('store', lambda b: b),
-           ('tree-lz77', through('lz77')),
-           ('tree-huffman', through('huffman')),
-           ('tree-store', through('store'))]
+    out = [('store', lambda b: b, NULL, NULL_WHY),
+           ('tree-lz77', through('lz77'), DICTIONARY, DICTIONARY_WHY),
+           ('tree-huffman', through('huffman'), ORDER0, ORDER0_WHY),
+           ('tree-store', through('store'), NULL, NULL_WHY)]
     return out
 
 
@@ -235,7 +265,7 @@ def run():
         rec = {'params': s['params'], 'direction': direction, 'unit': s['unit'], 'floor': floor,
                'in_bytes': len(data), 'in_bits_per_unit': in_bits_per_unit,
                'floor_note': s['floor_note'], 'coders': {}}
-        for name, fn in coders():
+        for name, fn, cls, why in coders():
             t1 = time.time()
             comp = fn(data)
             bps = 8 * len(comp) / units
@@ -246,16 +276,18 @@ def run():
             else:
                 ok = bps <= floor + 0.5 * (in_bits_per_unit - floor)
                 criterion = 'measured <= floor + half the provable gain'
-            rec['coders'][name] = {'out_bytes': len(comp), 'bits_per_unit': bps, 'distance': dist,
+            required, ok, owed = verdict(cls, s['name'], ok)
+            rec['coders'][name] = {'class': cls, 'class_why': why, 'required': required, 'owed': owed,
+                                   'out_bytes': len(comp), 'bits_per_unit': bps, 'distance': dist,
                                    'pass': ok, 'criterion': criterion,
                                    'frac_of_gain': (in_bits_per_unit - bps) /
                                                    (in_bits_per_unit - floor) if in_bits_per_unit > floor else None,
                                    'secs': round(time.time() - t1, 1)}
-            print('   %-7s %9d bytes  %.5f bits/%s  distance %+8.5f  %s' % (
-                name, len(comp), bps, s['unit'], dist, 'pass' if ok else 'FAIL'))
+            print('   %-13s %-11s %9d bytes  %.5f bits/%s  distance %+8.5f  %s  [%s]' % (
+                name, cls, len(comp), bps, s['unit'], dist, 'pass' if ok else 'FAIL', owed))
             if not ok:
-                out['failures'].append('%s / %s: %.5f vs floor %.5f (%s)' % (
-                    s['name'], name, bps, floor, criterion))
+                out['failures'].append('%s / %s (%s): %.5f vs floor %.5f, %s' % (
+                    s['name'], name, cls, bps, floor, owed))
         out['sources'][s['name']] = rec
 
     out['secs'] = round(time.time() - t0, 1)
