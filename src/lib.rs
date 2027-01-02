@@ -39,6 +39,7 @@ pub mod facts;
 /// The geometry: the update preconditioned by the Fisher, and what the metric buys in steps.
 pub mod geom;
 /// The model: a latent chain and the bit balance of every step it is made of.
+pub mod int8;
 pub mod latent;
 /// The whole store in one file: the weights, the blocks, the optimiser and the fact table.
 pub mod store;

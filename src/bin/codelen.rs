@@ -113,6 +113,22 @@ fn main() -> ExitCode {
         eval.len()
     );
 
+    // **The store as a file, and as a packed file.** `Config::bytes()` counts the weights and their scales;
+    // the file carries a header as well, and the packed length is what a general-purpose compressor finds in the
+    // same bytes. The smaller of the two is the store that is actually carried.
+    let int8 = labeed::int8::Int8Store::from_net(&net);
+    let packed = int8.compress();
+    println!(
+        "V8|store {} bytes|header {}|payload {}|packed {} bytes|packed over store {:.4}|8V store {:.4}|8V packed {:.4}|measured",
+        int8.bytes(),
+        labeed::int8::HEADER,
+        int8.payload(),
+        packed.len(),
+        packed.len() as f64 / int8.bytes() as f64,
+        int8.bits(),
+        (packed.len() * labeed::BITS) as f64
+    );
+
     let store = Price::from_env();
     let j_bigram = line("bigram", store, h_bigram, n_bits, VOCAB, bigram.bytes(), &code(&bigram.counts));
     let j_map = line("map", store, h_map, n_bits, steps + 1, map.bytes(), &map_code);
