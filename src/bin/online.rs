@@ -23,6 +23,22 @@ use std::str::FromStr;
 
 use labeed::latent::{self, Map};
 
+/// **The replay buffer**: a sample of what has already streamed, kept as bytes because bytes are what it
+/// costs. It is stored state and not a cache: a byte in it is eight bits of `V` from the moment it is kept,
+/// and the gate that reads it pays for it whether or not the update it judges is accepted.
+fn keep(replay: &mut Vec<u8>, piece: &[u8], cap: usize) {
+    replay.extend_from_slice(piece);
+    // Past the cap the sample is thinned by half rather than truncated: a buffer that dropped its oldest
+    // bytes would be a buffer that only ever holds the present, and the point of it is the past.
+    while replay.len() > cap {
+        let mut thinned = Vec::with_capacity(replay.len() / 2);
+        for at in (0..replay.len()).step_by(2) {
+            thinned.push(replay[at]);
+        }
+        *replay = thinned;
+    }
+}
+
 fn env_number<T: FromStr>(key: &str, fallback: T) -> T {
     std::env::var(key).ok().and_then(|v| v.parse().ok()).unwrap_or(fallback)
 }
@@ -68,6 +84,8 @@ fn main() -> ExitCode {
     let total_steps: usize = env_number("TOTAL_STEPS", 409_600);
     let offline_epochs: usize = env_number("EPOCHS", 100);
     let offline_cap: usize = env_number("CAP", 4096);
+    let replay_cap: usize = env_number("REPLAY", 4096);
+    let gate = std::env::var("GATE").map(|value| value != "0").unwrap_or(true);
     let steps = latent::depth(d);
 
     // The stream: chunks of `chunk` bytes, and the budget spread over them in position steps.
@@ -81,12 +99,14 @@ fn main() -> ExitCode {
     let mut map = Map::new(seed, d);
     map.quantize();
     let v0 = map.bytes();
-    let mut before = map.clone();
 
     let mut bits_seen = 0.0f64;
     let mut positions_seen = 0usize;
     let mut wrote = 0usize;
     let mut updates = 0usize;
+    let mut accepted = 0usize;
+    let mut refused = 0usize;
+    let mut replay: Vec<u8> = Vec::new();
     for at in 0..chunks {
         let piece = &text[at * chunk..(at + 1) * chunk];
         // Predict the chunk with the model that stands now, then update on it. The order is the point: the
@@ -94,17 +114,45 @@ fn main() -> ExitCode {
         let (h, n) = latent::bits_per_position(&map, piece, steps, true);
         bits_seen += h * n as f64;
         positions_seen += n;
-        latent::train(&mut map, piece, 1, rate, steps, per_chunk, clip);
-        map.quantize();
-        wrote += written(&before, &map);
-        before = map.clone();
+        // **The gate.** An update is proposed on the chunk and accepted only when it pays on the new text
+        // and does not cost the old text more than it saves: `N_new·ΔH_new + N_replay·ΔH_replay + 8·ΔV < 0`.
+        // Without the gate the update is permanent, which is what this run used to do and what `GATE=0` runs
+        // again, so the two are one text and one budget with one condition between them.
+        let mut candidate = map.clone();
+        latent::train(&mut candidate, piece, 1, rate, steps, per_chunk, clip);
+        candidate.quantize();
+        let dv = written(&map, &candidate);
+        let mut dj = 0.0;
+        let mut accepted_now = true;
+        if gate && !replay.is_empty() {
+            let (h_new_before, n_new) = latent::bits_per_position(&map, piece, steps, true);
+            let (h_new_after, _) = latent::bits_per_position(&candidate, piece, steps, true);
+            let (h_rep_before, n_rep) = latent::bits_per_position(&map, &replay, steps, true);
+            let (h_rep_after, _) = latent::bits_per_position(&candidate, &replay, steps, true);
+            let d_new = (h_new_after - h_new_before) * (n_new * 8) as f64;
+            let d_rep = (h_rep_after - h_rep_before) * (n_rep * 8) as f64;
+            dj = d_new + d_rep + 8.0 * dv as f64;
+            accepted_now = dj < 0.0;
+            if !accepted_now {
+                refused += 1;
+            }
+        }
+        if accepted_now {
+            map = candidate;
+            wrote += dv;
+            accepted += 1;
+        }
+        keep(&mut replay, piece, replay_cap);
         updates += 1;
-        let j = bits_seen + 8.0 * v0 as f64 + 8.0 * wrote as f64 + (steps + 1) as f64;
+        let j = bits_seen + 8.0 * (v0 + replay.len()) as f64 + 8.0 * wrote as f64 + (steps + 1) as f64;
         if updates <= 3 || updates % 100 == 0 || updates == chunks {
             println!(
-                "ONLINE|update {updates}|bytes {}|N {positions_seen}|bits {bits_seen:.4}|8dV {:.4}|V {v0}|J {j:.4}|H {:.6}|measured",
+                "ONLINE|update {updates}|bytes {}|N {positions_seen}|bits {bits_seen:.4}|8dV {:.4}|V {}|replay {} bytes|dJ {dj:.4}|{}|J {j:.4}|H {:.6}|measured",
                 (at + 1) * chunk,
                 8.0 * wrote as f64,
+                v0 + replay.len(),
+                replay.len(),
+                if accepted_now { "accepted" } else { "refused" },
                 bits_seen / positions_seen as f64,
             );
         }
@@ -122,10 +170,12 @@ fn main() -> ExitCode {
     let (h_off, n_off) = latent::bits_per_position(&off, &text, steps, true);
     let j_off = h_off * n_off as f64 + 8.0 * off.bytes() as f64 + (steps + 1) as f64;
 
-    let j_online = bits_seen + 8.0 * v0 as f64 + 8.0 * wrote as f64 + (steps + 1) as f64;
+    let j_online = bits_seen + 8.0 * (v0 + replay.len()) as f64 + 8.0 * wrote as f64 + (steps + 1) as f64;
     println!(
-        "SUMMARY|text {path}|bytes {}|chunk {chunk}|updates {updates}|budget {total_steps} positions|per chunk {per_chunk}|d {d}|depth {steps}|seed {seed}|rate {rate}|measured",
-        text.len()
+        "SUMMARY|text {path}|bytes {}|chunk {chunk}|updates {updates}|gate {}|accepted {accepted}|refused {refused}|wrote {wrote} bytes|replay cap {replay_cap}|replay {} bytes|budget {total_steps} positions|per chunk {per_chunk}|d {d}|depth {steps}|seed {seed}|rate {rate}|measured",
+        text.len(),
+        if gate { "on" } else { "off" },
+        replay.len()
     );
     println!(
         "STATIC|H {h_static:.6}|N {n_static}|bits {:.4}|8V {:.4}|J {j_static:.4}|bits a bit|measured",
@@ -133,10 +183,11 @@ fn main() -> ExitCode {
         8.0 * v0 as f64
     );
     println!(
-        "ONLINE|H {:.6}|N {positions_seen}|bits {bits_seen:.4}|8V {:.4}|8dV {:.4}|J {j_online:.4}|bits a bit|measured",
+        "ONLINE|H {:.6}|N {positions_seen}|bits {bits_seen:.4}|8V {:.4}|8dV {:.4}|8 replay {:.4}|J {j_online:.4}|bits a bit|measured",
         bits_seen / positions_seen as f64,
-        8.0 * v0 as f64,
-        8.0 * wrote as f64
+        8.0 * (v0 + replay.len()) as f64,
+        8.0 * wrote as f64,
+        8.0 * replay.len() as f64,
     );
     println!(
         "OFFLINE|H {h_off:.6}|N {n_off}|bits {:.4}|8V {:.4}|J {j_off:.4}|seen the text yes|bits a bit|measured",
