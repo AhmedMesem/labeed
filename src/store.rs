@@ -192,6 +192,16 @@ impl Store {
         }
         let step = reader.u64()? as usize;
         let adam_t = reader.u64()? as usize;
+        // **The optimiser's count and the walk's count are the same count.** `Adam::step` increments `t` once
+        // a step, so a store whose two numbers differ is a store written by two different walks or by a
+        // writer that dropped one of them, and a resume would carry the wrong bias correction into every
+        // update. The loader refuses it and names both numbers instead of continuing on a wrong optimiser.
+        if adam_t != step {
+            return Err(Error::new(
+                ErrorKind::InvalidData,
+                format!("memory.bin says step {step} and adam.t {adam_t}: the optimiser's count and the walk's count are one count"),
+            ));
+        }
         let beta1 = reader.f64()?;
         let beta2 = reader.f64()?;
         let eps = reader.f64()?;

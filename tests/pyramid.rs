@@ -171,3 +171,17 @@ fn training_lowers_the_reconstruction() {
     assert!(report.last < report.first, "the loss went from {} to {}", report.first, report.last);
     assert!(after < before, "the reconstruction went from {before} to {after} bits a bit");
 }
+
+/// **One window rule.** A window longer than the context is refused by the pyramid in the same words the
+/// transformer refuses it, instead of being silently cut to fit.
+#[test]
+fn a_window_longer_than_the_context_is_refused() {
+    let cfg = Config::new(8, 2, 16, 16, 4, 1, Pool::Mean, true, false);
+    let pyr = Pyramid::new(cfg, 3);
+    let long = vec![7u8; cfg.ctx + 1];
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| pyramid::forward(&pyr, &long)));
+    assert!(caught.is_err(), "a window of {} bytes against a context of {}", long.len(), cfg.ctx);
+    // And a window of no bytes is refused for the same reason, in the same words.
+    let nothing = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| pyramid::forward(&pyr, &[])));
+    assert!(nothing.is_err());
+}

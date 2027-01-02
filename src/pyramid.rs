@@ -1006,8 +1006,17 @@ pub fn forward_with(pyr: &Pyramid, bytes: &[u8], ablate: Ablate) -> Trace {
     let cfg = pyr.cfg;
     let d = cfg.d;
     let steps = cfg.steps();
-    let t_len = bytes.len().min(cfg.ctx);
-    assert!(t_len > 0, "a window of no bytes has nothing to read");
+    // **One window rule for the whole tree.** A window is at most `ctx` bytes and it is not silently cut to
+    // fit: `transformer::forward_with` refuses a sequence longer than its context and this refuses the same
+    // thing, so a caller that hands a model more than it reads is a caller that finds out, once, in the same
+    // words. A window of no bytes has nothing to read and is refused for the same reason.
+    assert!(
+        !bytes.is_empty() && bytes.len() <= cfg.ctx,
+        "a window of {} bytes does not fit a context of {}",
+        bytes.len(),
+        cfg.ctx
+    );
+    let t_len = bytes.len();
 
     let mut x0 = vec![vec![0.0; d]; t_len];
     for t in 0..t_len {
