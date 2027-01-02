@@ -113,3 +113,25 @@ fn the_chain_is_a_map() {
         assert!(mu + c <= 64);
     }
 }
+
+/// **The sample covers every bit offset.** The positions are bits, so a stride that is a multiple of four
+/// samples one residue of a byte: at `CAP = 4096` on a 600,000-byte text the stride is 1172, every sampled
+/// position is 0 mod 4, and two of the eight bit positions are the only ones a pass ever reads. The stride is
+/// odd for that reason, and an odd stride is coprime with eight, so the sample walks through all of them.
+#[test]
+fn the_sample_covers_every_bit_offset() {
+    let rows = 4_800_000;
+    for cap in [1usize, 7, 100, 4093, 4096, 10_000, 600_000] {
+        let stride = latent::sample_stride(rows, cap);
+        assert!(stride % 2 == 1, "cap {cap}: stride {stride} is even, so half the offsets are never read");
+        let mut seen = [false; labeed::BITS];
+        for k in 0..labeed::BITS {
+            seen[(k * stride) % labeed::BITS] = true;
+        }
+        assert!(seen.iter().all(|s| *s), "cap {cap}: stride {stride} misses a bit offset");
+    }
+    // The stride a full pass takes is one: no sampling, every position read.
+    assert_eq!(latent::sample_stride(1000, 4096), 1);
+    // And the one that aliased is now odd.
+    assert_eq!(latent::sample_stride(4_800_000, 4096) % 2, 1);
+}
