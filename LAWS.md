@@ -19,6 +19,13 @@ It prices the whole tree: a weight, a row of a fact table, a rank-`r` adapter an
 `8·ΔV` against the `N·ΔH` they buy. It is the definition of the value, so no model of its class can be
 against it, and every other law here is a consequence of it rather than a second judge.
 
+**A limit on every `J` figure in this file.** `J` is measured on the model *before* it is written down: `H` comes
+from the f64 weights, while the model a reader runs is the dequantised one, so the two are not the same model.
+Measured on `corpus/ckpt-a.txt` at `N 799744` by `src/bin/readpath.rs`, the running model is dearer by 33.9 bits
+at the six-bit default and by 8,260 bits at four bits a weight. At six bits `V` is identical on both sides, so that
+delta is `N·dH` alone. Four bits is where the store stops being nearly free; that is a statement about the size of
+the gap and not a recommendation against six. This is a caveat on a figure, not a law.
+
 ## The destiny law
 
 The orbit of a deterministic map has a tail `μ` and a cycle `c`. The orbit written out costs `(μ + c)·n` bits
