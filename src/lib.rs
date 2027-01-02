@@ -35,6 +35,7 @@ pub mod bigram;
 /// What a store costs to write down: a dictionary of its values and a reference a value.
 pub mod code;
 /// The facts the weights do not hold: rows of `(context -> next)` written at run time and priced in `V`.
+pub mod container;
 pub mod facts;
 /// The geometry: the update preconditioned by the Fisher, and what the metric buys in steps.
 pub mod geom;
