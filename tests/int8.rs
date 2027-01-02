@@ -98,3 +98,32 @@ fn the_packed_store_sits_between_the_ceiling_and_the_file() {
         packed.len()
     );
 }
+
+/// **A generated position table is not in the file.** With the sixth-root table the store writes one tensor
+/// fewer, `V` is smaller by the table's own bytes, and the store still decodes to the model it encoded - the
+/// table comes back from the shape, not from the file.
+#[test]
+fn a_generated_table_costs_no_stored_bytes() {
+    use labeed::transformer::Pos;
+    let mut cfg = Config::new(16, 1, 2, 32, 8);
+    let learned = store(cfg);
+    cfg.pos = Pos::SixthRoot;
+    let generated = store(cfg);
+
+    assert_eq!(learned.tensors.len(), generated.tensors.len() + 1, "one tensor fewer is written");
+    assert!(generated.bytes() < learned.bytes(), "the store is smaller: {} against {}", generated.bytes(), learned.bytes());
+    assert_eq!(cfg.payload(), cfg.stored_weights() + 8 * cfg.stored_tensors());
+
+    let file = generated.encode();
+    let read = Int8Store::decode(&file).expect("the file this build wrote");
+    assert_eq!(read.tensors, generated.tensors, "the weights come back");
+    assert_eq!(read.bytes(), generated.bytes());
+    // And the table the model carries is the generated one, not a draw.
+    let net = Net::new(cfg, 5);
+    for row in 0..cfg.ctx {
+        for col in 0..cfg.d {
+            let want = cfg.pos.value(row, col).expect("a generated table has a value");
+            assert!((net.pos[row * cfg.d + col] - want).abs() < 1e-12, "row {row} col {col}");
+        }
+    }
+}

@@ -79,7 +79,9 @@ impl Int8Store {
         let tensors = net
             .tensors()
             .into_iter()
-            .map(|tensor| {
+            .enumerate()
+            .filter(|(at, _)| !(*at == 1 && net.cfg.pos != crate::transformer::Pos::Learned))
+            .map(|(_, tensor)| {
                 let high = tensor.iter().fold(0.0f64, |m, v| m.max(v.abs()));
                 // The compander's sigma is tied to the tensor's range, not its variance: built on the variance
                 // it maps everything past 2.4 sigma to the top level, and the norm gains are thirty sigma out.
@@ -162,13 +164,19 @@ impl Int8Store {
         for word in words.iter_mut() {
             *word = reader.word()? as usize;
         }
-        let cfg = Config::new(words[1], words[2], words[3], words[4], words[5]);
+        let mut cfg = Config::new(words[1], words[2], words[3], words[4], words[5]);
         if cfg.vocab != words[0] || cfg.ctx != words[5] {
             return Err(Int8Error::Shape(format!("vocab {} and ctx {} are not this model", words[0], words[6])));
         }
         // The lengths are the shape's, not the file's: a tensor's size follows from the configuration, so the
         // file carries no length of its own and its length stays `bytes()` and the header exactly.
-        let lens: Vec<usize> = Net::new(cfg, 0).tensors().iter().map(|tensor| tensor.len()).collect();
+        // A generated position table is not in the file: the count says how many tensors were written, and the
+        // shape says how many the model has, so a count one short is a table the two ends generate.
+        let mut lens: Vec<usize> = Net::new(cfg, 0).tensors().iter().map(|tensor| tensor.len()).collect();
+        if words[6] + 1 == lens.len() {
+            lens.remove(1);
+            cfg.pos = crate::transformer::Pos::SixthRoot;
+        }
         if lens.len() != words[6] {
             return Err(Int8Error::Shape(format!("{} tensors where the shape has {}", words[6], lens.len())));
         }
@@ -185,8 +193,8 @@ impl Int8Store {
         }
         let store = Int8Store { cfg, tensors };
         let values: usize = store.tensors.iter().map(|t| t.values.len()).sum();
-        if values != cfg.weights() {
-            return Err(Int8Error::Shape(format!("{values} weights where the shape has {}", cfg.weights())));
+        if values != cfg.stored_weights() {
+            return Err(Int8Error::Shape(format!("{values} weights where the shape stores {}", cfg.stored_weights())));
         }
         Ok(store)
     }
