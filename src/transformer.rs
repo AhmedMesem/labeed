@@ -82,6 +82,37 @@ pub struct Config {
     pub heads: usize,
     pub ff: usize,
     pub ctx: usize,
+    /// How a position is told apart from another one.
+    pub pos: Pos,
+}
+
+/// **Where the position information comes from.** `Learned` is a table the walk fits, `ctx·d` weights of the
+/// store. `SixthRoot` generates it: the entry for position `p` and dimension pair `j` is `omega^((j+1)·p)` with
+/// `omega` a sixth root of unity, so the table costs no stored bits at all - both ends compute it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pos {
+    Learned,
+    SixthRoot,
+}
+
+impl Pos {
+    pub fn name(self) -> &'static str {
+        match self {
+            Pos::Learned => "learned",
+            Pos::SixthRoot => "sixth root",
+        }
+    }
+
+    /// The weight a generated table puts at `row · d + col`, or `None` when the table is learned.
+    pub fn value(self, row: usize, col: usize) -> Option<f64> {
+        match self {
+            Pos::Learned => None,
+            Pos::SixthRoot => {
+                let angle = std::f64::consts::PI / 3.0 * ((col / 2 + 1) * row) as f64;
+                Some(if col % 2 == 0 { angle.cos() } else { angle.sin() })
+            }
+        }
+    }
 }
 
 impl Config {
@@ -90,12 +121,18 @@ impl Config {
     pub fn new(d: usize, layers: usize, heads: usize, ff: usize, ctx: usize) -> Config {
         assert!(d > 0 && layers > 0 && heads > 0 && ff > 0 && ctx > 1, "a shape with a zero is not a shape");
         assert!(d.is_multiple_of(heads), "d {d} is not divisible by {heads} heads");
-        Config { vocab: VOCAB, d, layers, heads, ff, ctx }
+        Config { vocab: VOCAB, d, layers, heads, ff, ctx, pos: Pos::Learned }
     }
 
     /// The width one head reads: `d/heads`.
     pub fn dk(&self) -> usize {
         self.d / self.heads
+    }
+
+    /// The weights the shape carries that the store has to write down: everything, but not a table the two
+    /// ends can generate.
+    pub fn stored_weights(&self) -> usize {
+        self.weights() - if self.pos == Pos::Learned { 0 } else { self.ctx * self.d }
     }
 
     /// The weights the shape carries, without the scales.
@@ -113,7 +150,12 @@ impl Config {
 
     /// The payload in bytes: every weight, and eight bytes of scale for every tensor.
     pub fn payload(&self) -> usize {
-        self.weights() + SCALE * self.tensors()
+        self.stored_weights() + SCALE * self.stored_tensors()
+    }
+
+    /// The tensors the store writes: a generated position table is not one of them.
+    pub fn stored_tensors(&self) -> usize {
+        self.tensors() - if self.pos == Pos::Learned { 0 } else { 1 }
     }
 
     /// **`V`: the length of what ships.** The weights are a section of a shipped file: the container's own
@@ -204,7 +246,14 @@ impl Net {
         let residual = INIT_STD / ((2 * cfg.layers) as f64).sqrt();
         let mut id = 0usize;
         let tok = tensor(cfg.vocab * d, seed, &mut id, INIT_STD);
-        let pos = tensor(cfg.ctx * d, seed, &mut id, INIT_STD);
+        let mut pos = tensor(cfg.ctx * d, seed, &mut id, INIT_STD);
+        if cfg.pos == Pos::SixthRoot {
+            for row in 0..cfg.ctx {
+                for col in 0..d {
+                    pos[row * d + col] = cfg.pos.value(row, col).unwrap_or(0.0);
+                }
+            }
+        }
         let mut blocks = Vec::with_capacity(cfg.layers);
         for _ in 0..cfg.layers {
             let ln1_g = ones(d, seed, &mut id);
@@ -1277,6 +1326,17 @@ pub fn train(net: &mut Net, tokens: &[u16], schedule: &Schedule, adam: &mut Adam
         grad.scale(schedule.batch as f64);
         let loss = grad.loss;
         adam.apply(net.tensors_mut(), &grad.tensors(), schedule.rate_at(at), schedule.weight_decay, schedule.clip);
+        // **A generated position table is not trained.** Both ends compute it from the shape, so a step that
+        // moved it would be a step the store could not reproduce; it is put back after every update.
+        if net.cfg.pos != Pos::Learned {
+            let cfg = net.cfg;
+            let table = &mut net.tensors_mut()[1];
+            for row in 0..cfg.ctx {
+                for col in 0..cfg.d {
+                    table[row * cfg.d + col] = cfg.pos.value(row, col).unwrap_or(0.0);
+                }
+            }
+        }
         if step < 20 {
             first += loss;
         }
