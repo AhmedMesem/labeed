@@ -17,13 +17,17 @@ Everything that produced a number on 2 January 2027, in one archive. Companion d
   `src/bin/gain.rs`.
 
 - `analyses/battery.md` and `battery.py` -- **the compressor battery, wired to this tree's coders.** Seven sources
-  with provable floors, four coders, 28 cells, eleven failing: every `store` cell is the null coder doing its job,
-  and the three real ones are a dictionary coder on i.i.d. bits and an order-0 coder on a 96-byte period. The CI step
-  carries a class - null, order-0, dictionary - with the reason beside it, and the expectation follows from the
-  design, so the battery runs clean at 7 sources, 4 coders, 0 failures. The two numbers worth keeping: LZ77 expands
-  i.i.d. bits by 3.8 percent, and an order-0 code sits at 0.504 against a floor of 0.00133 on the 96-byte period,
-  which is why `J` is a length relative to a named coder. Provenance: `src/bin/coder.rs` and `battery.py` entered at
+  with provable floors, four coders, 28 cells. Each coder carries a class - null, order-0, dictionary - with the
+  reason beside it, and the expectation follows from the design rather than from what it passed, so the battery runs
+  clean at 7 sources, 4 coders, 0 failures and its step is in CI. The two numbers worth keeping: LZ77 expands i.i.d.
+  bits by 3.8 percent, and an order-0 code sits at 0.504 against a floor of 0.00133 on the 96-byte period, which is
+  why `J` is a length relative to a named coder. Provenance: `src/bin/coder.rs` and `battery.py` entered at
   `3ca6e4a`, whose message does not mention them. Artifacts: `src/bin/coder.rs`, `results/battery.json`.
+
+- `analyses/reversal.md` -- **added after v2, and not a law.** Reading the input backwards, within lines. Character
+  reversal costs +0.342697 bits a bit and word-order reversal +0.060023, so the decomposition is direction 0.060023
+  and lexicon and spelling 0.282674 (derived). The model's knowledge is mostly direction-neutral. Arm 1, retraining
+  on reversed text, is not run.
 
 This file maps each artifact to the law entries it supports and the command that reproduces its
 numbers.
