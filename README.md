@@ -59,6 +59,7 @@ that is not there is a run with no text and not a run on a default.
     # what the parts that cost no bits are carrying: five ablations, the linearity radius, the preimage test
     LOAD=corpus/ckpt.txt ./target/release/nonlinear
     LOAD=corpus/ckpt.txt ./target/release/linearity
+    LOAD=corpus/ckpt.txt ./target/release/gain
 
     # the whole store in one file, and the same J on both sides of it
     LOAD=corpus/ckpt.txt SAVE=corpus/memory.bin ./target/release/memory

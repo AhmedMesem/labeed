@@ -11,6 +11,11 @@ Everything that produced a number on 2 January 2027, in one archive. Companion d
   step 1350, one corpus; the ranking is a property of that model. Artifacts: `src/bin/nonlinear.rs`,
   `src/bin/linearity.rs`.
 
+- `analyses/gain.md` -- **added after v2, and not a law.** How far a perturbation grows through the stack, per
+  block and end to end, for the baseline, the norm-off arm and the two arms that do not touch the norm. It records
+  a falsified mechanism: the norm is not a contraction, it is the source of the amplification. Artifact:
+  `src/bin/gain.rs`.
+
 This file maps each artifact to the law entries it supports and the command that reproduces its
 numbers.
 
