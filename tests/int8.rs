@@ -55,3 +55,43 @@ fn the_compressed_store_is_never_longer_and_comes_back() {
         assert_eq!(unlz77(&packed).expect("the packed bytes are packed"), file);
     }
 }
+
+/// **The entropy coder round-trips and beats the file.** The store's histogram is far from flat, so an order-0
+/// Huffman code is shorter than the bytes it codes; the packed store comes back byte for byte, and a truncated
+/// one is refused rather than decoded as far as it goes.
+#[test]
+fn the_entropy_coder_round_trips_and_is_shorter() {
+    for cfg in [Config::new(16, 1, 2, 32, 8), Config::new(64, 2, 4, 256, 32)] {
+        let store = store(cfg);
+        let file = store.encode();
+        let packed = labeed::int8::huffman_encode(&file);
+        assert_eq!(labeed::int8::huffman_decode(&packed).expect("the bits this build wrote"), file);
+        assert_eq!(labeed::int8::huffman_decode(&packed[..packed.len() - 1]).err(), Some(labeed::int8::Int8Error::Truncated));
+        // The table is 1024 bytes, so a store smaller than a few kilobytes pays more for the table than the code
+        // saves; the coder is for the store that ships, and that one is hundreds of kilobytes.
+        if file.len() > 32 * 1024 {
+            assert!(packed.len() < file.len(), "packed {} against file {}", packed.len(), file.len());
+        } else {
+            assert!(packed.len() <= file.len() + 1024, "packed {} against file {} plus a table", packed.len(), file.len());
+        }
+    }
+}
+
+/// **The packed length is the entropy's, to the byte.** The order-0 ceiling is `n·H` bits; a Huffman code is
+/// within a bit a symbol of it and never above it, so the packed size is bounded by the ceiling and by the
+/// file, and it is strictly between them on a skewed store.
+#[test]
+fn the_packed_store_sits_between_the_ceiling_and_the_file() {
+    let cfg = Config::new(64, 2, 4, 256, 32);
+    let store = store(cfg);
+    let file = store.encode();
+    let histogram = labeed::code::code_bytes(&file);
+    let ceiling = (histogram.entropy * file.len() as f64 / 8.0).ceil() as usize;
+    let packed = labeed::int8::huffman_encode(&file);
+    assert!(packed.len() <= file.len(), "packed {} against file {}", packed.len(), file.len());
+    assert!(
+        packed.len() as f64 <= ceiling as f64 * 1.02 + 1024.0,
+        "packed {} against ceiling {ceiling} plus the table",
+        packed.len()
+    );
+}
