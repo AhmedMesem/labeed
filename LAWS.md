@@ -80,3 +80,51 @@ Two measurements, so nobody derives them again.
 - **The checkpoint is not the store.** `memory.bin` is the working file: every weight as an `f64` and the
   optimiser's two moments, most of it not weights at all. It is scratch, it is never shipped, and it is never
   in `V`.
+
+## The bounds framework, and what in it is measured
+
+`J` is not a definition. It is an achievable code length, and it sits between two computable numbers. Each line
+below is the formula, where it is stated, and the artifact the number came from - or the word that says no
+number exists yet.
+
+1. **The upper bound.** `J = N·H + 8·V + log2(M)` is a code that exists and is paid for: a model written down,
+   and a text read against it. `LAWS.md:8`, `src/lib.rs:95` (`objective`). Measured on every `PRICE` line, e.g.
+   `codelen` on `corpus/ckpt-a.txt`: `J flat 1028492.2974` for the transformer at N 159744.
+
+2. **The lower bound.** `J_floor(b) = N·(H0 + dH_floor(b)) + 8·V(b)`, with
+   `dH_floor(b) = sigma^2·2^(-2b)·2·pi·e·G` and `G = 1/12` for the cubic cell a per-tensor uniform scale is.
+   `src/bin/grainfloor.rs`, the `GRAIN` line's `floor` column and the module page. Measured on
+   `corpus/ckpt-a.txt`: floor `0.000000042242` at eight bits against the store's `0.000000223347`.
+
+3. **`J >= J_floor`, and the gap is quantiser efficiency.** `src/bin/grainfloor.rs`, the `efficiency` column.
+   Measured: measured over floor is `5.2873, 5.3266, 5.8926, 10.2768` at 8, 6, 4 and 2 bits - 1.20 to 1.68 bits a
+   weight of headroom. The `J` form of the same ratio reads 1.0000 to 1.0112 because `8V` dominates `J` and the
+   floor models only the distortion penalty on `H`, so the distortion ratio is the informative one.
+
+4. **The quantiser and the entropy coder compete for the same redundancy, and it cannot be collected twice.**
+   `src/bin/perchannel.rs`, the `BLOCK` lines. Measured (#665): per-channel scaling moved the store from `104064`
+   to `118706` packed bytes *while halving distortion* - `5.2873` to `2.1552` - because a per-tensor scale leaves
+   the byte histogram skewed (6.7996 bits a byte) and a finer scale flattens it, so Huffman hands back what the
+   quantiser saved. This is the law that closes the grain question: a saving that shows up in distortion and not
+   in the packed length is not a saving.
+
+5. **The compander costs no bytes; a codebook costs `2^b` floats a tensor.** `src/bin/perchannel.rs:132`
+   (`compand`), whose map is analytic and known to both ends. Measured for the compander (zero bytes, and the
+   six-bit store lands at `79589` packed against `104110`); **stated-not-measured** for the Lloyd-Max codebook -
+   no codebook path is written in this tree, so its price is arithmetic and not a file.
+
+6. **The symmetry law.** `L(G-invariant description) = L(free description) - log2|G|`; the hexagonal case gives
+   `|G| = 6`, so `2.58` bits. **Stated-not-measured.** Nothing in this tree constructs a `G`-invariant description
+   or a hexagonal cell, so the number is the formula's and no run produced it.
+
+7. **The selection term.** `log2(M)`, one choice among `M` states. `src/lib.rs:95` (`objective`), pinned by
+   `tests/laws.rs`. Measured where the term was wrong: #652 charged `M` instead of `log2(M)` in five lines and
+   every `J` moved `14.7521` bits, which is `19 - log2(19)` at depth 18.
+
+8. **The crossover.** `N* = 8·dV/dH`: the text length at which a bigger store's better `H` pays for its bytes.
+   `src/lib.rs:103` (`threshold`), printed by `compare`'s `THRESHOLD` line. Measured on `corpus/held.txt`:
+   `THRESHOLD|dV 120511 bytes|dH 0.477116 bits a bit|N pays 2020657|positions`.
+
+Two of the eight are stated and not measured, and they are marked so rather than sitting in the list as if a run
+had produced them. A law whose number has no artifact is a claim; the difference matters more here than anywhere,
+because this section is what someone would check the tree against.
