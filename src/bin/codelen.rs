@@ -55,7 +55,10 @@ fn main() -> ExitCode {
     let held_path = std::env::var("EVAL").unwrap_or_else(|_| "corpus/held.txt".to_string());
     let text = read(&text_path);
     let held = read(&held_path);
-    let cap: usize = env_number("CAP", 20_000);
+    // **The whole held file by default.** A slice is faster and it is a trap: a report that prices a slice and
+    // another that prices the file give two `N`s, and reading one line's `H` against the other's `J` looks like a
+    // defect in the pricing. `CAP` still takes a slice when a run needs one, and every line prints its own `N`.
+    let cap: usize = env_number("CAP", usize::MAX);
     let eval = &held[..cap.min(held.len())];
     let n_bits = eval.len() * BITS;
 
