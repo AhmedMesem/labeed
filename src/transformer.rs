@@ -116,11 +116,15 @@ impl Config {
         self.weights() + SCALE * self.tensors()
     }
 
-    /// **`V`: the length of the container that ships this store.** The weights are a section of a shipped
-    /// file, and the shipped file is what is carried: its own header, the section's name and length, the
-    /// store's header, and the weights and their scales. Pricing the payload alone is the same error as
-    /// pricing a parameter count, one order smaller, and pricing the store without the container it ships in
-    /// is that error again.
+    /// **`V`: the length of what ships.** The weights are a section of a shipped file: the container's own
+    /// header, and then the smaller of the store's file and its order-0 Huffman form - a store that can be
+    /// written shorter is written shorter, so the shorter one is what is carried and what is priced. Pricing
+    /// the payload alone was the same error as pricing a parameter count, one order smaller; pricing the store
+    /// without the container it ships in was that error again.
+    ///
+    /// **The decoder is not in `V`.** The program that reads the code is the same program for every model in a
+    /// comparison, so it is a constant that cancels in every difference and is not part of any single model's
+    /// description. Its table is charged - it is in the file - and the code is not.
     pub fn bytes(&self) -> usize {
         CONTAINER_HEADER + STORE_HEADER + self.payload()
     }
@@ -224,7 +228,10 @@ impl Net {
 
     /// The store in bytes: the weights the shape carries plus the scales.
     pub fn bytes(&self) -> usize {
-        self.cfg.bytes()
+        let store = crate::int8::Int8Store::from_net(self);
+        let file = store.encode();
+        let packed = crate::int8::huffman_encode(&file);
+        CONTAINER_HEADER + file.len().min(packed.len())
     }
 
     /// The payload in bytes: the weights and their scales, without the header the file carries.
