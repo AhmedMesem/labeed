@@ -367,6 +367,16 @@ pub fn bits_per_position(map: &Map, text: &[u8], steps: usize, attention: bool) 
     (bits / rows.len() as f64, rows.len())
 }
 
+/// **The stride a pass takes through the positions.** `ceil(rows/cap)` is the count that fits the cap, and
+/// it is made odd because the positions are bits: a stride that is a multiple of four samples one residue of
+/// a byte and never the other, so two of the eight bit positions are the only ones the descent ever sees and
+/// the map learns a text with six of its eight bits missing. An odd stride is coprime with eight, so the
+/// sampled positions walk through every offset, whatever the cap.
+pub fn sample_stride(rows: usize, cap: usize) -> usize {
+    let stride = rows.div_ceil(cap.max(1)).max(1);
+    if stride.is_multiple_of(2) { stride + 1 } else { stride }
+}
+
 /// **Training: the weights move by the gradient, and the rate is the one the line prints.**
 ///
 /// `cap` bounds the positions one epoch reads, because a full pass over a book is a clock and not a model
@@ -379,7 +389,7 @@ pub fn train(map: &mut Map, text: &[u8], epochs: usize, rate: f64, steps: usize,
     if rows.is_empty() || epochs == 0 {
         return 0;
     }
-    let stride = rows.len().div_ceil(cap.max(1)).max(1);
+    let stride = sample_stride(rows.len(), cap);
     let d = map.d;
     for _ in 0..epochs {
         let mut gw = vec![0.0; d * d];
