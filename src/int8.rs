@@ -27,8 +27,8 @@ use crate::BITS;
 pub const INT8_MAGIC: &[u8] = b"labeed-int8 1\n";
 
 /// The bytes a store file spends before its first weight: the magic, and the six words of shape and the word
-/// that counts the tensors.
-pub const HEADER: usize = INT8_MAGIC.len() + 7 * 8;
+/// that counts the tensors. It is the same number `Config::bytes()` charges, and a test holds the two together.
+pub const HEADER: usize = crate::transformer::STORE_HEADER;
 
 /// One tensor as it is carried: a scale and a byte a weight.
 #[derive(Clone, Debug, PartialEq)]
@@ -99,12 +99,12 @@ impl Int8Store {
         out
     }
 
-    /// **`V`: the store's length as a file**, header and all.
+    /// **`V`: the store's length as a file**, header and all - which is `Config::bytes()`.
     pub fn bytes(&self) -> usize {
-        HEADER + self.payload()
+        self.cfg.bytes()
     }
 
-    /// The weights and their scales, which is the part `Config::bytes()` counts.
+    /// The weights and their scales, without the header: the part `Config::payload()` counts.
     pub fn payload(&self) -> usize {
         SCALE * self.tensors.len() + self.tensors.iter().map(|tensor| tensor.values.len()).sum::<usize>()
     }
