@@ -61,6 +61,32 @@ product by less (0.881 against 0.844). The activation ablation is the one that m
 is consistent with the activation being inside the block rather than at its boundaries. So the norm is isolated as
 the cause of the end-to-end amplification and the other two are not.
 
+## Gain against `H`, the four arms side by side
+
+Both columns are from the same checkpoint and the same held text. `H` is from `src/bin/nonlinear.rs`, the gain from
+`src/bin/gain.rs`, both at `epsilon 1e-4` where the gain is flat across the three epsilons tried.
+
+    arm                 end-to-end gain   H          top-1
+    softmax frozen      4.8663            0.406904   0.342770
+    baseline            4.8365            0.381986   0.377961
+    activation identity 2.9945            0.469073   0.302937
+    norm off            1.0000            0.897127   0.039793
+
+**The ordering matches at the ends and not in the middle.** The lowest gain by a wide margin is the norm-off arm
+(1.0000) and it is also by a wide margin the flattest distribution (`H` 0.897127); the next lowest gain (2.9945) is
+the next flattest (0.469073). But the two highest gains are 0.6 percent apart (4.8663 against 4.8365) while their
+`H` differs by 6.5 percent (0.406904 against 0.381986), and the arm with the *higher* gain is the one with the
+*flatter* distribution. So the gain orders these four arms coarsely and does not order the top two at all: **gain is
+not a sufficient statistic for `H`**, and nothing here should be read as "gain sets the temperature" as a law. What
+the four arms do support is the weaker, measured statement: removing the normalisation drops the end-to-end gain to
+1.0000 and flattens the distribution further than any other arm, which is the direction the mechanism predicts.
+
+**The corrected mechanism, beside the falsification and not instead of it.** The norm supplies the gain; the gain
+sets the logit spread; the logit spread sets the effective temperature; removing the norm drops the gain to 1.0000,
+which flattens the distribution. That chain is consistent with the ablation's 411,981 bits and does not need the
+contraction story. It is offered as an explanation and not as a measurement: the measured facts are the gain
+column, the `H` column, and the ordering statement above, on one checkpoint at step 1350.
+
 **What this does to the earlier explanation.** The temperature reading in `nonlinearity.md` - that the norm fixes
 the scale the softmax's sharpness depends on - survives, but the stronger claim that the norm is a *contraction*
 does not, and the numbers say it is the opposite. The 411,981 bits stand as measured; the mechanism offered for
