@@ -182,3 +182,73 @@ impl Price {
 pub fn objective(price: Price, h: f64, n: usize, code: &Code, flat: usize, m: usize) -> f64 {
     h * n as f64 + price.bits(code, flat) + (m.max(1) as f64).log2()
 }
+
+/// **The dictionary form written down.** `code_bytes` says what a dictionary of the store's values would cost;
+/// this writes it: the distinct values at a byte each, then a reference at each place at the width the table
+/// needs, packed most significant bit first. A store that is only a projection until it is a byte string is a
+/// store nobody can ship, so the form is real and its length is the file's.
+pub fn encode_bytes(values: &[u8]) -> Vec<u8> {
+    let mut table: Vec<u8> = values.to_vec();
+    table.sort_unstable();
+    table.dedup();
+    let ref_bits = if table.len() <= 1 { 0 } else { (table.len() as f64).log2().ceil() as usize };
+    let mut out = Vec::with_capacity(12 + table.len() + (values.len() * ref_bits).div_ceil(8));
+    out.extend_from_slice(&(table.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(values.len() as u64).to_le_bytes());
+    out.extend_from_slice(&table);
+    let mut bits = 0u64;
+    let mut used = 0usize;
+    for value in values {
+        let index = table.binary_search(value).expect("the value is in its own table") as u64;
+        bits = (bits << ref_bits) | index;
+        used += ref_bits;
+        while used >= 8 {
+            used -= 8;
+            out.push((bits >> used) as u8);
+            bits &= (1u64 << used) - 1;
+        }
+    }
+    if used > 0 {
+        out.push((bits << (8 - used)) as u8);
+    }
+    out
+}
+
+/// The inverse of [`encode_bytes`]: the references back as the values they name.
+pub fn decode_bytes(coded: &[u8]) -> Option<Vec<u8>> {
+    if coded.len() < 12 {
+        return None;
+    }
+    let mut four = [0u8; 4];
+    four.copy_from_slice(&coded[..4]);
+    let table_len = u32::from_le_bytes(four) as usize;
+    let mut eight = [0u8; 8];
+    eight.copy_from_slice(&coded[4..12]);
+    let count = u64::from_le_bytes(eight) as usize;
+    if table_len == 0 || coded.len() < 12 + table_len {
+        return None;
+    }
+    let table = &coded[12..12 + table_len];
+    let ref_bits = if table_len <= 1 { 0 } else { (table_len as f64).log2().ceil() as usize };
+    let body = &coded[12 + table_len..];
+    // One distinct value is a table and no references: every place is that value.
+    if ref_bits == 0 {
+        return Some(vec![table[0]; count]);
+    }
+    let mut out = Vec::with_capacity(count);
+    let mut bits = 0u64;
+    let mut used = 0usize;
+    for byte in body {
+        bits = (bits << 8) | *byte as u64;
+        used += 8;
+        while used >= ref_bits && ref_bits > 0 {
+            used -= ref_bits;
+            let index = (bits >> used) & ((1u64 << ref_bits) - 1);
+            out.push(*table.get(index as usize)?);
+        }
+    }
+    if out.len() != count {
+        return None;
+    }
+    Some(out)
+}

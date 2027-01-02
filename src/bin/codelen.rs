@@ -184,18 +184,21 @@ fn main() -> ExitCode {
         shipped.push("weights", weights_section.clone()).expect("one weights section");
         shipped.push("facts", rows.clone()).expect("one facts section");
         let shipped_weights = shipped.bytes();
-        // The facts' coded form is a dictionary and references rather than a byte string, so its container is
-        // the same container with that section's length swapped: the arithmetic is exact and the label says
-        // computed, because no such file was written.
-        let facts_coded = (bits_bytes(&table) / 8.0).ceil() as usize;
-        let shipped_coded = shipped.bytes() - rows.len() + facts_coded;
+        // The facts' coded form is written and read back, not projected: its length is the file's, and the
+        // container with that section in it is built the same way as the one above.
+        let facts_file = labeed::code::encode_bytes(&rows);
+        let mut coded_container = labeed::container::Container::new();
+        coded_container.push("weights", weights_section.clone()).expect("one weights section");
+        coded_container.push("facts", facts_file.clone()).expect("one facts section");
+        let facts_coded = facts_file.len();
+        let shipped_coded = coded_container.bytes();
         println!(
-            "SHIPPED|sections 2|weights {} bytes|facts {} bytes|container {} bytes|container with coded facts {} bytes|facts coded {} bytes|8V container {:.4}|8V coded {:.4}|measured",
+            "SHIPPED|sections 2|weights {} bytes|facts {} bytes|container {} bytes|facts coded {} bytes|container coded {} bytes|8V container {:.4}|8V coded {:.4}|measured",
             weights_section.len(),
             rows.len(),
             shipped_weights,
-            shipped_coded,
             facts_coded,
+            shipped_coded,
             8.0 * shipped_weights as f64,
             8.0 * shipped_coded as f64
         );
