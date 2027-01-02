@@ -22,6 +22,7 @@ use std::process::ExitCode;
 use std::str::FromStr;
 
 use labeed::latent::{self, Map};
+use labeed::objective;
 
 /// **The replay buffer**: a sample of what has already streamed, kept as bytes because bytes are what it
 /// costs. It is stored state and not a cache: a byte in it is eight bits of `V` from the moment it is kept,
@@ -144,7 +145,10 @@ fn main() -> ExitCode {
         }
         keep(&mut replay, piece, replay_cap);
         updates += 1;
-        let j = bits_seen + 8.0 * (v0 + replay.len()) as f64 + 8.0 * wrote as f64 + (steps + 1) as f64;
+        let j = bits_seen
+            + 8.0 * (v0 + replay.len()) as f64
+            + 8.0 * wrote as f64
+            + ((steps + 1) as f64).log2();
         if updates <= 3 || updates % 100 == 0 || updates == chunks {
             println!(
                 "ONLINE|update {updates}|bytes {}|N {positions_seen}|bits {bits_seen:.4}|8dV {:.4}|V {}|replay {} bytes|dJ {dj:.4}|{}|J {j:.4}|H {:.6}|measured",
@@ -160,7 +164,7 @@ fn main() -> ExitCode {
 
     // The static model: the same first store, predicting the whole stream.
     let (h_static, n_static) = latent::bits_per_position(&Map::new(seed, d), &text, steps, true);
-    let j_static = h_static * n_static as f64 + 8.0 * v0 as f64 + (steps + 1) as f64;
+    let j_static = objective(h_static, n_static, v0, steps + 1);
 
     // The offline model: the same text, the same number of position steps, the walk the tree already has.
     let mut off = Map::new(seed, d);
@@ -168,9 +172,12 @@ fn main() -> ExitCode {
     latent::train(&mut off, &text, offline_epochs, rate, steps, offline_cap, clip);
     off.quantize();
     let (h_off, n_off) = latent::bits_per_position(&off, &text, steps, true);
-    let j_off = h_off * n_off as f64 + 8.0 * off.bytes() as f64 + (steps + 1) as f64;
+    let j_off = objective(h_off, n_off, off.bytes(), steps + 1);
 
-    let j_online = bits_seen + 8.0 * (v0 + replay.len()) as f64 + 8.0 * wrote as f64 + (steps + 1) as f64;
+    let j_online = bits_seen
+        + 8.0 * (v0 + replay.len()) as f64
+        + 8.0 * wrote as f64
+        + ((steps + 1) as f64).log2();
     println!(
         "SUMMARY|text {path}|bytes {}|chunk {chunk}|updates {updates}|gate {}|accepted {accepted}|refused {refused}|wrote {wrote} bytes|replay cap {replay_cap}|replay {} bytes|budget {total_steps} positions|per chunk {per_chunk}|d {d}|depth {steps}|seed {seed}|rate {rate}|measured",
         text.len(),

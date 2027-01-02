@@ -55,7 +55,7 @@ fn main() -> ExitCode {
         println!(
             "SHARES|{}|H {h:.6}|N {n}|positions|J {:.4} bits|measured",
             shares.name(),
-            h * (n * BITS) as f64 + map.store_bits() + (steps + 1) as f64
+            h * (n * BITS) as f64 + map.store_bits() + ((steps + 1) as f64).log2()
         );
         prices.push((shares.name(), h, n));
     }
