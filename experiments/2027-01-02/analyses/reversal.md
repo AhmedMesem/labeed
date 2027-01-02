@@ -126,9 +126,11 @@ adjacency was the line ending: the corrected figure is 0.017903. The sign of the
 direction one expects and the opposite of what the contaminated pair said.
 
 **Does the bag-of-words conclusion survive?** Yes, in direction and not in size. Order - adjacency and direction
-together - is worth `0.021372` bits a bit against `H 0.381986`, which is 5.6 percent of the read and still small, so
-the model remains close to a bag of words at this capacity. The number to quote is the corrected one: adjacency
-`0.017903`, direction `0.003469`, both derived from the endings-kept corpora.
+together - is worth `0.021372` bits a bit against `H 0.381986`, which is **5.6 percent** of the read and still small,
+so the model remains close to a bag of words at this capacity. The two components with their own shares of the same
+`H`: adjacency `0.017903` is **4.7 percent**, direction `0.003469` is **0.9 percent** - direction alone is under one
+percent of the read, which is the sharper statement and the one that would have been lost by rounding the total. The
+numbers to quote are the corrected ones, both derived from the endings-kept corpora.
 
 ## The symmetry, restated on the artefact-free model
 
