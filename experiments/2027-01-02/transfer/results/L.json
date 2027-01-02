@@ -1,0 +1,852 @@
+{
+ "A_sim": {
+  "label": "A with seeds, prior sim-first",
+  "rows": [
+   {
+    "i": 1,
+    "task": "add8",
+    "note": "anchor",
+    "m": 3,
+    "cost": 25,
+    "f": 232,
+    "g": 150,
+    "s0": 0,
+    "cat": "seed",
+    "n_exact": 2,
+    "base_fixed": 22228,
+    "base_rand": 43690.666666666664
+   },
+   {
+    "i": 2,
+    "task": "add9",
+    "note": "same program as D1",
+    "m": 3,
+    "cost": 25,
+    "f": 232,
+    "g": 150,
+    "s0": 0,
+    "cat": "seed",
+    "n_exact": 2,
+    "base_fixed": 22228,
+    "base_rand": 43690.666666666664
+   },
+   {
+    "i": 3,
+    "task": "add10",
+    "note": "same program as D1",
+    "m": 3,
+    "cost": 25,
+    "f": 232,
+    "g": 150,
+    "s0": 0,
+    "cat": "seed",
+    "n_exact": 2,
+    "base_fixed": 22228,
+    "base_rand": 43690.666666666664
+   },
+   {
+    "i": 4,
+    "task": "xor8",
+    "note": "seed rule",
+    "m": 2,
+    "cost": 13,
+    "f": 0,
+    "g": 60,
+    "s0": 0,
+    "cat": "seed",
+    "n_exact": 992,
+    "base_fixed": 41,
+    "base_rand": 131.99597180261833
+   },
+   {
+    "i": 5,
+    "task": "and8",
+    "note": "seed rule",
+    "m": 1,
+    "cost": 10,
+    "f": 0,
+    "g": 192,
+    "s0": 0,
+    "cat": "seed",
+    "n_exact": 992,
+    "base_fixed": 129,
+    "base_rand": 131.99597180261833
+   },
+   {
+    "i": 6,
+    "task": "or8",
+    "note": "new, state-free shape",
+    "m": 104,
+    "cost": 16,
+    "f": 0,
+    "g": 252,
+    "s0": 0,
+    "cat": "shape",
+    "n_exact": 992,
+    "base_fixed": 169,
+    "base_rand": 131.99597180261833
+   },
+   {
+    "i": 7,
+    "task": "nand8",
+    "note": "new, state-free shape",
+    "m": 25,
+    "cost": 13,
+    "f": 0,
+    "g": 63,
+    "s0": 0,
+    "cat": "shape",
+    "n_exact": 992,
+    "base_fixed": 43,
+    "base_rand": 131.99597180261833
+   },
+   {
+    "i": 8,
+    "task": "sub8",
+    "note": "new, stateful shape",
+    "m": 1494,
+    "cost": 31,
+    "f": 142,
+    "g": 150,
+    "s0": 0,
+    "cat": "shape",
+    "n_exact": 2,
+    "base_fixed": 73005,
+    "base_rand": 43690.666666666664
+   },
+   {
+    "i": 9,
+    "task": "add11",
+    "note": "TAIL: same program as D1",
+    "m": 5,
+    "cost": 25,
+    "f": 232,
+    "g": 150,
+    "s0": 0,
+    "cat": "seed",
+    "n_exact": 2,
+    "base_fixed": 22228,
+    "base_rand": 43690.666666666664
+   },
+   {
+    "i": 10,
+    "task": "nor8",
+    "note": "TAIL: new, state-free",
+    "m": 154,
+    "cost": 19,
+    "f": 0,
+    "g": 3,
+    "s0": 0,
+    "cat": "shape",
+    "n_exact": 992,
+    "base_fixed": 3,
+    "base_rand": 131.99597180261833
+   },
+   {
+    "i": 11,
+    "task": "sub9",
+    "note": "TAIL: same program as D8",
+    "m": 6,
+    "cost": 31,
+    "f": 142,
+    "g": 150,
+    "s0": 0,
+    "cat": "repeat",
+    "n_exact": 2,
+    "base_fixed": 73005,
+    "base_rand": 43690.666666666664
+   },
+   {
+    "i": 12,
+    "task": "xnor8",
+    "note": "TAIL: new, state-free",
+    "m": 80,
+    "cost": 16,
+    "f": 0,
+    "g": 195,
+    "s0": 0,
+    "cat": "shape",
+    "n_exact": 992,
+    "base_fixed": 131,
+    "base_rand": 131.99597180261833
+   }
+  ],
+  "found": [
+   {
+    "f": 0,
+    "g": 60,
+    "s0": 0,
+    "cost": 13,
+    "name": "xor"
+   },
+   {
+    "f": 0,
+    "g": 192,
+    "s0": 0,
+    "cost": 10,
+    "name": "and"
+   },
+   {
+    "f": 232,
+    "g": 150,
+    "s0": 0,
+    "cost": 25,
+    "name": "add"
+   },
+   {
+    "f": 0,
+    "g": 252,
+    "s0": 0,
+    "cost": 16
+   },
+   {
+    "f": 0,
+    "g": 63,
+    "s0": 0,
+    "cost": 13
+   },
+   {
+    "f": 142,
+    "g": 150,
+    "s0": 0,
+    "cost": 31
+   }
+  ]
+ },
+ "B_sim": {
+  "label": "B no seeds, prior sim-first",
+  "rows": [
+   {
+    "i": 1,
+    "task": "add8",
+    "note": "anchor",
+    "m": 28301,
+    "cost": 25,
+    "f": 232,
+    "g": 150,
+    "s0": 0,
+    "cat": "novel",
+    "n_exact": 2,
+    "base_fixed": 22228,
+    "base_rand": 43690.666666666664
+   },
+   {
+    "i": 2,
+    "task": "add9",
+    "note": "same program as D1",
+    "m": 1,
+    "cost": 25,
+    "f": 232,
+    "g": 150,
+    "s0": 0,
+    "cat": "repeat",
+    "n_exact": 2,
+    "base_fixed": 22228,
+    "base_rand": 43690.666666666664
+   },
+   {
+    "i": 3,
+    "task": "add10",
+    "note": "same program as D1",
+    "m": 1,
+    "cost": 25,
+    "f": 232,
+    "g": 150,
+    "s0": 0,
+    "cat": "repeat",
+    "n_exact": 2,
+    "base_fixed": 22228,
+    "base_rand": 43690.666666666664
+   },
+   {
+    "i": 4,
+    "task": "xor8",
+    "note": "seed rule",
+    "m": 2,
+    "cost": 16,
+    "f": 0,
+    "g": 150,
+    "s0": 0,
+    "cat": "shape",
+    "n_exact": 992,
+    "base_fixed": 41,
+    "base_rand": 131.99597180261833
+   },
+   {
+    "i": 5,
+    "task": "and8",
+    "note": "seed rule",
+    "m": 8,
+    "cost": 10,
+    "f": 0,
+    "g": 192,
+    "s0": 0,
+    "cat": "shape",
+    "n_exact": 992,
+    "base_fixed": 129,
+    "base_rand": 131.99597180261833
+   },
+   {
+    "i": 6,
+    "task": "or8",
+    "note": "new, state-free shape",
+    "m": 104,
+    "cost": 16,
+    "f": 0,
+    "g": 252,
+    "s0": 0,
+    "cat": "shape",
+    "n_exact": 992,
+    "base_fixed": 169,
+    "base_rand": 131.99597180261833
+   },
+   {
+    "i": 7,
+    "task": "nand8",
+    "note": "new, state-free shape",
+    "m": 25,
+    "cost": 13,
+    "f": 0,
+    "g": 63,
+    "s0": 0,
+    "cat": "shape",
+    "n_exact": 992,
+    "base_fixed": 43,
+    "base_rand": 131.99597180261833
+   },
+   {
+    "i": 8,
+    "task": "sub8",
+    "note": "new, stateful shape",
+    "m": 1249,
+    "cost": 31,
+    "f": 142,
+    "g": 150,
+    "s0": 0,
+    "cat": "shape",
+    "n_exact": 2,
+    "base_fixed": 73005,
+    "base_rand": 43690.666666666664
+   },
+   {
+    "i": 9,
+    "task": "add11",
+    "note": "TAIL: same program as D1",
+    "m": 5,
+    "cost": 25,
+    "f": 232,
+    "g": 150,
+    "s0": 0,
+    "cat": "repeat",
+    "n_exact": 2,
+    "base_fixed": 22228,
+    "base_rand": 43690.666666666664
+   },
+   {
+    "i": 10,
+    "task": "nor8",
+    "note": "TAIL: new, state-free",
+    "m": 146,
+    "cost": 19,
+    "f": 0,
+    "g": 3,
+    "s0": 0,
+    "cat": "shape",
+    "n_exact": 992,
+    "base_fixed": 3,
+    "base_rand": 131.99597180261833
+   },
+   {
+    "i": 11,
+    "task": "sub9",
+    "note": "TAIL: same program as D8",
+    "m": 6,
+    "cost": 31,
+    "f": 142,
+    "g": 150,
+    "s0": 0,
+    "cat": "repeat",
+    "n_exact": 2,
+    "base_fixed": 73005,
+    "base_rand": 43690.666666666664
+   },
+   {
+    "i": 12,
+    "task": "xnor8",
+    "note": "TAIL: new, state-free",
+    "m": 80,
+    "cost": 16,
+    "f": 0,
+    "g": 195,
+    "s0": 0,
+    "cat": "shape",
+    "n_exact": 992,
+    "base_fixed": 131,
+    "base_rand": 131.99597180261833
+   }
+  ],
+  "found": [
+   {
+    "f": 232,
+    "g": 150,
+    "s0": 0,
+    "cost": 25
+   },
+   {
+    "f": 0,
+    "g": 150,
+    "s0": 0,
+    "cost": 16
+   },
+   {
+    "f": 0,
+    "g": 192,
+    "s0": 0,
+    "cost": 10
+   },
+   {
+    "f": 0,
+    "g": 252,
+    "s0": 0,
+    "cost": 16
+   },
+   {
+    "f": 0,
+    "g": 63,
+    "s0": 0,
+    "cost": 13
+   },
+   {
+    "f": 142,
+    "g": 150,
+    "s0": 0,
+    "cost": 31
+   }
+  ]
+ },
+ "A_cost": {
+  "label": "A with seeds, prior cost-first",
+  "rows": [
+   {
+    "i": 1,
+    "task": "add8",
+    "note": "anchor",
+    "m": 13771,
+    "cost": 25,
+    "f": 232,
+    "g": 150,
+    "s0": 0,
+    "cat": "seed",
+    "n_exact": 2,
+    "base_fixed": 22228,
+    "base_rand": 43690.666666666664
+   },
+   {
+    "i": 2,
+    "task": "add9",
+    "note": "same program as D1",
+    "m": 13771,
+    "cost": 25,
+    "f": 232,
+    "g": 150,
+    "s0": 0,
+    "cat": "seed",
+    "n_exact": 2,
+    "base_fixed": 22228,
+    "base_rand": 43690.666666666664
+   },
+   {
+    "i": 3,
+    "task": "add10",
+    "note": "same program as D1",
+    "m": 13771,
+    "cost": 25,
+    "f": 232,
+    "g": 150,
+    "s0": 0,
+    "cat": "seed",
+    "n_exact": 2,
+    "base_fixed": 22228,
+    "base_rand": 43690.666666666664
+   },
+   {
+    "i": 4,
+    "task": "xor8",
+    "note": "seed rule",
+    "m": 35,
+    "cost": 13,
+    "f": 0,
+    "g": 60,
+    "s0": 0,
+    "cat": "seed",
+    "n_exact": 992,
+    "base_fixed": 41,
+    "base_rand": 131.99597180261833
+   },
+   {
+    "i": 5,
+    "task": "and8",
+    "note": "seed rule",
+    "m": 3,
+    "cost": 10,
+    "f": 0,
+    "g": 192,
+    "s0": 0,
+    "cat": "seed",
+    "n_exact": 992,
+    "base_fixed": 129,
+    "base_rand": 131.99597180261833
+   },
+   {
+    "i": 6,
+    "task": "or8",
+    "note": "new, state-free shape",
+    "m": 330,
+    "cost": 16,
+    "f": 0,
+    "g": 252,
+    "s0": 0,
+    "cat": "shape",
+    "n_exact": 992,
+    "base_fixed": 169,
+    "base_rand": 131.99597180261833
+   },
+   {
+    "i": 7,
+    "task": "nand8",
+    "note": "new, state-free shape",
+    "m": 47,
+    "cost": 13,
+    "f": 0,
+    "g": 63,
+    "s0": 0,
+    "cat": "shape",
+    "n_exact": 992,
+    "base_fixed": 43,
+    "base_rand": 131.99597180261833
+   },
+   {
+    "i": 8,
+    "task": "sub8",
+    "note": "new, stateful shape",
+    "m": 52736,
+    "cost": 31,
+    "f": 142,
+    "g": 150,
+    "s0": 0,
+    "cat": "shape",
+    "n_exact": 2,
+    "base_fixed": 73005,
+    "base_rand": 43690.666666666664
+   },
+   {
+    "i": 9,
+    "task": "add11",
+    "note": "TAIL: same program as D1",
+    "m": 13771,
+    "cost": 25,
+    "f": 232,
+    "g": 150,
+    "s0": 0,
+    "cat": "seed",
+    "n_exact": 2,
+    "base_fixed": 22228,
+    "base_rand": 43690.666666666664
+   },
+   {
+    "i": 10,
+    "task": "nor8",
+    "note": "TAIL: new, state-free",
+    "m": 1396,
+    "cost": 19,
+    "f": 0,
+    "g": 3,
+    "s0": 0,
+    "cat": "shape",
+    "n_exact": 992,
+    "base_fixed": 3,
+    "base_rand": 131.99597180261833
+   },
+   {
+    "i": 11,
+    "task": "sub9",
+    "note": "TAIL: same program as D8",
+    "m": 52667,
+    "cost": 31,
+    "f": 142,
+    "g": 150,
+    "s0": 0,
+    "cat": "repeat",
+    "n_exact": 2,
+    "base_fixed": 73005,
+    "base_rand": 43690.666666666664
+   },
+   {
+    "i": 12,
+    "task": "xnor8",
+    "note": "TAIL: new, state-free",
+    "m": 304,
+    "cost": 16,
+    "f": 0,
+    "g": 195,
+    "s0": 0,
+    "cat": "shape",
+    "n_exact": 992,
+    "base_fixed": 131,
+    "base_rand": 131.99597180261833
+   }
+  ],
+  "found": [
+   {
+    "f": 0,
+    "g": 60,
+    "s0": 0,
+    "cost": 13,
+    "name": "xor"
+   },
+   {
+    "f": 0,
+    "g": 192,
+    "s0": 0,
+    "cost": 10,
+    "name": "and"
+   },
+   {
+    "f": 232,
+    "g": 150,
+    "s0": 0,
+    "cost": 25,
+    "name": "add"
+   },
+   {
+    "f": 0,
+    "g": 252,
+    "s0": 0,
+    "cost": 16
+   },
+   {
+    "f": 0,
+    "g": 63,
+    "s0": 0,
+    "cost": 13
+   },
+   {
+    "f": 142,
+    "g": 150,
+    "s0": 0,
+    "cost": 31
+   }
+  ]
+ },
+ "B_cost": {
+  "label": "B no seeds, prior cost-first",
+  "rows": [
+   {
+    "i": 1,
+    "task": "add8",
+    "note": "anchor",
+    "m": 28301,
+    "cost": 25,
+    "f": 232,
+    "g": 150,
+    "s0": 0,
+    "cat": "novel",
+    "n_exact": 2,
+    "base_fixed": 22228,
+    "base_rand": 43690.666666666664
+   },
+   {
+    "i": 2,
+    "task": "add9",
+    "note": "same program as D1",
+    "m": 13771,
+    "cost": 25,
+    "f": 232,
+    "g": 150,
+    "s0": 0,
+    "cat": "repeat",
+    "n_exact": 2,
+    "base_fixed": 22228,
+    "base_rand": 43690.666666666664
+   },
+   {
+    "i": 3,
+    "task": "add10",
+    "note": "same program as D1",
+    "m": 13771,
+    "cost": 25,
+    "f": 232,
+    "g": 150,
+    "s0": 0,
+    "cat": "repeat",
+    "n_exact": 2,
+    "base_fixed": 22228,
+    "base_rand": 43690.666666666664
+   },
+   {
+    "i": 4,
+    "task": "xor8",
+    "note": "seed rule",
+    "m": 45,
+    "cost": 13,
+    "f": 0,
+    "g": 60,
+    "s0": 0,
+    "cat": "novel",
+    "n_exact": 992,
+    "base_fixed": 41,
+    "base_rand": 131.99597180261833
+   },
+   {
+    "i": 5,
+    "task": "and8",
+    "note": "seed rule",
+    "m": 7,
+    "cost": 10,
+    "f": 0,
+    "g": 192,
+    "s0": 0,
+    "cat": "shape",
+    "n_exact": 992,
+    "base_fixed": 129,
+    "base_rand": 131.99597180261833
+   },
+   {
+    "i": 6,
+    "task": "or8",
+    "note": "new, state-free shape",
+    "m": 330,
+    "cost": 16,
+    "f": 0,
+    "g": 252,
+    "s0": 0,
+    "cat": "shape",
+    "n_exact": 992,
+    "base_fixed": 169,
+    "base_rand": 131.99597180261833
+   },
+   {
+    "i": 7,
+    "task": "nand8",
+    "note": "new, state-free shape",
+    "m": 47,
+    "cost": 13,
+    "f": 0,
+    "g": 63,
+    "s0": 0,
+    "cat": "shape",
+    "n_exact": 992,
+    "base_fixed": 43,
+    "base_rand": 131.99597180261833
+   },
+   {
+    "i": 8,
+    "task": "sub8",
+    "note": "new, stateful shape",
+    "m": 52736,
+    "cost": 31,
+    "f": 142,
+    "g": 150,
+    "s0": 0,
+    "cat": "shape",
+    "n_exact": 2,
+    "base_fixed": 73005,
+    "base_rand": 43690.666666666664
+   },
+   {
+    "i": 9,
+    "task": "add11",
+    "note": "TAIL: same program as D1",
+    "m": 13771,
+    "cost": 25,
+    "f": 232,
+    "g": 150,
+    "s0": 0,
+    "cat": "repeat",
+    "n_exact": 2,
+    "base_fixed": 22228,
+    "base_rand": 43690.666666666664
+   },
+   {
+    "i": 10,
+    "task": "nor8",
+    "note": "TAIL: new, state-free",
+    "m": 1396,
+    "cost": 19,
+    "f": 0,
+    "g": 3,
+    "s0": 0,
+    "cat": "shape",
+    "n_exact": 992,
+    "base_fixed": 3,
+    "base_rand": 131.99597180261833
+   },
+   {
+    "i": 11,
+    "task": "sub9",
+    "note": "TAIL: same program as D8",
+    "m": 52667,
+    "cost": 31,
+    "f": 142,
+    "g": 150,
+    "s0": 0,
+    "cat": "repeat",
+    "n_exact": 2,
+    "base_fixed": 73005,
+    "base_rand": 43690.666666666664
+   },
+   {
+    "i": 12,
+    "task": "xnor8",
+    "note": "TAIL: new, state-free",
+    "m": 304,
+    "cost": 16,
+    "f": 0,
+    "g": 195,
+    "s0": 0,
+    "cat": "shape",
+    "n_exact": 992,
+    "base_fixed": 131,
+    "base_rand": 131.99597180261833
+   }
+  ],
+  "found": [
+   {
+    "f": 232,
+    "g": 150,
+    "s0": 0,
+    "cost": 25
+   },
+   {
+    "f": 0,
+    "g": 60,
+    "s0": 0,
+    "cost": 13
+   },
+   {
+    "f": 0,
+    "g": 192,
+    "s0": 0,
+    "cost": 10
+   },
+   {
+    "f": 0,
+    "g": 252,
+    "s0": 0,
+    "cost": 16
+   },
+   {
+    "f": 0,
+    "g": 63,
+    "s0": 0,
+    "cost": 13
+   },
+   {
+    "f": 142,
+    "g": 150,
+    "s0": 0,
+    "cost": 31
+   }
+  ]
+ }
+}
