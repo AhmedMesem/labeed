@@ -135,139 +135,160 @@ Two of the eight are stated and not measured, and they are marked so rather than
 had produced them. A law whose number has no artifact is a claim; the difference matters more here than anywhere,
 because this section is what someone would check the tree against.
 
-## 2027-01-02: description length, domain transfer and encoding
+## 2027-01-02: description length, domain transfer and encoding (v2)
 
-Laws from one day of work on description length, domain transfer and encoding. English, for merging
-into LAWS.md.
+Supersedes the first version (`LAWS_2027-01-02.md`). Corrected after a prior-art check, under the
+organising principle the user endorsed:
 
-**Where the artifacts are.** Every entry names the file that produced its number. Those files are from the
-project this section came from and are **not in this repository** - `nodes.py`, `energy.py`, `factor.py`,
-`unrolled.py`, `rnn.py` and the rest are named so the number can be traced, not because a checkout of this tree
-can reproduce it. Nothing here was produced by a binary in `src/bin`; the figures in the sections above are.
+- A claim killed by a theorem or a definition is **deleted**. It is not a law, however true it is.
+- A claim killed only by a measurement is **kept**, restated with the regime it holds in, because our
+  measurement in a different setting can still be true.
+- An internal inconsistency is fixed in the **wording**, and the measurement is left alone.
 
-**Status legend.** MEASURED means an artifact produced the number and the artifact is named in the
-entry. STATED means the claim has no artifact from this work; it is recorded because it was asserted
-and may be useful, and it must not be read as a measurement. DERIVED means it follows from the stated
-cost model rather than from data.
+**Count.** v1 had 18 entries covering 19 numbered items. v2 has **10 laws** (L3, L6, L7-L8, L9, L10,
+L11, L14, L15, L16, L18), **2 prior-art records that keep their measurements** (L12, L13), and
+**6 deletions** (L1's inequality, L2, L4, L5, L17, L19). The original numbering is kept so the
+archive, the README and earlier discussion still resolve; a gap in the numbering means a deletion,
+listed in full at the end of the laws.
 
-**The law under all of them (L19).** Every number below travels with its encoding. Four separate
-encoding decisions changed an answer in one day: the distortion ratio, the gzip V proxy, the
-factor-count key, and the primitive set. Where a number depends on a convention, the convention is
-named in the same line.
+**Status legend.** MEASURED: an artifact produced the number and is named in the entry. DERIVED: it
+follows from the stated cost model rather than from data. STATED: asserted, no artifact from this
+work; never to be read as a result.
 
-**J, used throughout.** J = N·H + 8·V + log2(M), as LAWS.md line 1 states it, priced by a local
-implementation in every case below; no repo binary was used or available.
+**Reporting rule R1 (formerly L19).** Every number travels with its encoding. Four encoding decisions
+changed an answer in one day: the distortion ratio, the gzip V proxy, the factor-count key, and the
+primitive set. So every cost below is written with (a) the symbol set, (b) the cost per symbol,
+(c) which objects are free, and (d) which rewrite the cost prices. This is a rule about how numbers
+are reported, not a finding about the world, which is why it is a rule and not a law.
+
+### Definitions
+
+**D1. Two W (Zurek 1989; Shannon 1948).** Description entropy and value entropy are different
+quantities. A description is a string and its entropy is the number of bits in it. A value ranges over
+a set and its entropy is the log of the size of that set. Entropy and bits are one quantity up to
+k_B ln 2: bits = S / (k_B ln 2). The two-quantity claim is Zurek's physical entropy, S_phys = H + K
+("Algorithmic randomness and physical entropy", Phys. Rev. A 40, 4731, 1989). The coding half is
+Shannon's source coding theorem ("A Mathematical Theory of Communication", BSTJ 27, 1948), whose bound
+is on expected length, not on the length of each description (Grunwald, "A Tutorial Introduction to
+the Minimum Description Length Principle", §2.2.3).
+
+v1 added an inequality, `bits_description(expr) >= bits_value(expr)` for every expression, and a
+measured witness for it. That is dropped. It held only because the node cost base log2 11 = 3.459
+exceeded the energy base log2 7 = 2.807, so it compared two arbitrary bases rather than two kinds of
+entropy, and it is false for a different pair. The two-W distinction survives as a definition.
+
+**D2. J.** J = N·H + 8·V + log2(M), as LAWS.md line 1 states it, priced by a local implementation in
+every case below; no repo binary was used or available.
+
+**Cost-model constants used below (stated, not laws).** E = log2 7 = 2.807 bits per F_7 element;
+M = log2 10 = 3.322 bits per monomial token; F = log2 3 = 1.585 bits per factor marker;
+N = 1.585 bits per norm symbol; 3.459 bits per tree node over an 11-symbol alphabet. That an element
+of a set of size p costs log2 p bits is the definition of a fixed-length code, so it appears here as a
+constant and not as a finding (see the deletion of L17).
 
 ---
 
-### L1. Entropy and bits are one quantity up to k_B ln 2, and there are two distinct W
+### L3. The sum-of-powers identity is cheaper expanded, for two-term sums of powers, under all four cost languages tried
 
-- **Statement.** Description entropy and value entropy are different quantities. A description is a
-  string, and its entropy is the number of bits in it. A value is an element of a set, and its entropy
-  is the log of the size of that set. For any expression, bits_description >= bits_value. The energy
-  language measures the second, so an energy figure is a floor on the cost of an expression, never
-  the cost itself.
-- **Formula.** bits = S / (k_B ln 2). bits_description(expr) = nodes(expr) · log2(11).
-  bits_value(expr) = log2(energy(expr)), with energy(variable) = 7, energy(A·B) = energy(A)·energy(B),
-  energy(A+B) = energy(A)+energy(B).
-- **Artifact.** `nodes.py` counts tree nodes over the alphabet {x, y, +, ×, 0..6}; `energy.py` computes
-  energy and its log.
-- **Measured.** x³+y³: description 11 nodes × 3.459 = 38.05 bits; value log2(686) = 9.42 bits. The
-  inequality holds with a ratio of 4.04.
-- **Holds under.** Expressions over F_7 written with + and × only.
-- **Status.** The inequality is MEASURED on this witness. The k_B ln 2 identity is STATED: no
-  thermodynamic measurement was made.
-- **Overlaps.** The joules work above converts *energy* with `bits · k·T·ln2`; this entry converts *entropy*
-  in `J/K` with `S / (k_B·ln 2)`, which carries no temperature. The same constant applied to two different
-  quantities - neither corrects the other, and the STATED status here is not lifted by that section.
-
-### L2. Multiplication accumulates bits, addition costs at most one
-
-- **Statement.** Because a product multiplies energies, its bit cost is the sum of its factors' costs.
-  Because a sum adds energies, its bit cost is at most max + 1. So the cheapest form of an expression
-  is the one with the fewest multiplications, and any factoring adds multiplications.
-- **Formula.** bits(A·B) = bits(A) + bits(B); bits(A+B) = log2(2^bits(A) + 2^bits(B)) <= max + 1.
-- **Artifact.** `energy.py`.
-- **Measured.** x³ = 3 × 2.807 = 8.42 bits. x³+y³ = log2(686) = 9.42 bits, exactly +1.00 bit for the
-  sum (log2(686/343) = 1.000).
-- **Holds under.** The energy rule as stated in L1.
-- **Status.** MEASURED.
-
-### L3. The sum-of-powers identity is cheaper expanded under all four cost languages
-
-- **Statement.** x^k + y^k costs fewer bits expanded than factored, under every encoding tried:
-  monomial tokens, the norm primitive, tree node count, and energy.
-- **Formula.** The four costs are defined in `arith.py` (E = 2.807, M = 3.322, F = 1.585 bits),
-  `norm.py` (adds N = 1.585 bits for the norm symbol), `nodes.py` (3.459 bits per node), `energy.py`
-  (bits = log2 energy).
-- **Measured.** x³+y³: monomial-token 12.26 expanded against 41.53 factored, 21.04 with the norm
-  primitive; node-count 38.05 against 51.89; energy 9.42 against 11.42 (constants free) or 15.42
-  (constants at energy 7). Four of four languages, and the same verdict for all six k from 1 to 6.
-- **Holds under.** F_7, degree <= 3, the stated primitive sets.
-- **Status.** MEASURED. This is the strongest claim in the day's work because it does not depend on
-  which encoding was chosen.
-
-### L4. Factor count equals the number of MITM joins on the identity
-
-- **Statement.** The number of projective solutions of x^k + y^k = 0 over a field equals the number of
-  linear factors of x^k + y^k. The factorization is the solution set of the identity, so a
-  meet-in-the-middle search joined on the identity recovers it.
-- **Formula.** matches(k) = |{(x:y) in P^1(F_7) : x^k + y^k = 0}| = number of linear factors.
-- **Artifact.** `arith.py`: `join_count(k)` enumerates projective solutions; `factor_list` factors.
-- **Measured.** k = 1..6 gives matches 1, 0, 3, 0, 1, 0 and linear factors 1, 0, 3, 0, 1, 0. Equal for
-  every k, including the cases where nothing splits.
-- **Holds under.** F_7, where cube roots of unity exist (2 and 4, since 2³ = 4³ = 1).
-- **Status.** MEASURED for k = 1..6.
-
-### L5. Factor count is not a description length unless the factors are named
-
-- **Statement.** Counting irreducible factors without naming them does not identify a function, so it
-  cannot be a code. A count that is cheaper than log2(number of functions) is provably not injective.
-- **Formula.** cost = deg + r, where r is the irreducible factor count; compare with log2(256) = 8.
-- **Artifact.** `factor.py`; `results/func_cost.json`.
-- **Measured.** Only 8 distinct (degree, factor-count) descriptions exist for the 256 functions of
-  (a,b,s), and the largest class holds 96 functions sharing one description. The mean cost under this
-  key is 3.7 bits, below the 8 bits needed to distinguish 256 objects.
-- **Holds under.** Boolean functions of three variables, priced per L1 of this document.
-- **Status.** MEASURED. Charging the factor identity instead (3 bits per monomial of each factor) gives
-  a mean of 26.0 bits against 25.1 for the monomial form, so factoring is not cheaper once the
-  identity is paid for.
+- **Statement.** For x^k + y^k over F_7 with k = 1..6, the expanded form costs fewer bits than the
+  factored form under each of the four cost languages tried. The statement is restricted to two-term
+  sums of powers. It says nothing about factoring in general, and it is a fact about these encodings,
+  not an encoding-independent one: all four charge a factor marker plus a monomial token per term, so
+  a factorization that replaces two monomials with three factors is charged for the extra factor. v1
+  claimed encoding-independence; that clause is deleted, since R1 says the verdict belongs to the
+  encoding.
+- **Formula.** Four models, each defined at the head of its script: monomial tokens
+  (`arith.py`: E, M, F); the norm primitive (`norm.py`: adds N, and merges two linear factors into a
+  homogeneous quadratic norm when that is cheaper); tree node count (`nodes.py`: 3.459 bits per node
+  over {x, y, +, ×, 0..6}); energy (`energy.py`: bits = log2 energy, energy(x) = 7,
+  energy(A·B) = energy(A)·energy(B), energy(A+B) = energy(A)+energy(B)).
+- **Artifact.** `arith.py`, `arith_a7.py`, `results/A7.json`, `norm.py`, `nodes.py`, `energy.py`.
+- **Measured.** x³+y³: monomial-token 12.26 expanded against 41.53 factored; norm primitive 12.26
+  against 21.04; node count 38.05 against 51.89; energy 9.42 against 11.01, 11.42 or 15.42 depending
+  on which factored form and which constant convention is priced:
+  - 11.01 = log2(14·147), the identity as written, (x + y)(x² − xy + y²), constants free;
+  - 11.42 = log2(14³), the complete split over F_7, (x + y)(x + 2y)(x + 4y), constants free;
+  - 15.42 = the complete split with every F_7 coefficient charged energy 7.
+  v1 printed 11.42 without saying which form it priced. Both 11.01 and 11.42 are above the expanded
+  9.42, so the verdict is the same under either. Over k = 1..6 the verdict holds for every k under the
+  monomial-token language (`A7.json`) and the norm primitive, and for every k where a factored form
+  exists at all under node count and energy (k = 3 and k = 5; for the other k those two languages find
+  no split and record a tie rather than a factored price). Every number here is reproduced by
+  `arith_a7.py`, `norm.py`, `nodes.py` and `energy.py`.
+- **Prior art, and the resource that is being priced.** There is no established name for "expanded
+  beats factored in description length", and the established counterpart points the other way:
+  multiplicative complexity (Lovett, "Computing Polynomials with Few Multiplications", Theory of
+  Computing 7, 185-188, 2011) makes factoring the cheap move when multiplications are the resource.
+  The observation is true of four token-count encodings and false of the algebraic-complexity model,
+  which is why the primitive set is named in the same line as the verdict. The principle it
+  instantiates is MDL's: a rewrite is free only if the grammar contains it.
+- **Holds under.** F_7; k ≤ 6; the four stated primitive sets; the factored figures price the complete
+  split over F_7 unless marked.
+- **Status.** MEASURED (`A7.json`, and the printouts of `nodes.py`, `norm.py`, `energy.py`). The
+  identity x³ + y³ = (x + y)(x² − xy + y²) is DERIVED, not measured: it is algebra.
 
 ### L6. A boolean ANF is multilinear, so no power identity can appear in it
 
-- **Statement.** Every ANF is multilinear: no variable appears with exponent above 1. So x³ cannot
-  occur in any boolean description, and no search over boolean programs can find a cube identity.
-  Consequently the irreducible factor counts over F_2 and over F_4 are identical.
-- **Formula.** deg_v(ANF) <= 1 for every variable v.
-- **Artifact.** `factor.py` (Möbius transform to ANF, multivariate division, factor counting).
+- **Statement.** Every ANF is multilinear: no variable appears with exponent above 1, because the ANF
+  is the Zhegalkin polynomial (1927) and x² = x over F_2. So x³ cannot occur in any boolean
+  description, and no search can find a cube identity because x^3 = x over F_2 leaves no distinct cube monomial to factor. Consequently the
+  irreducible factor counts over F_2 and over F_4 are identical.
+- **Formula.** deg_v(ANF) ≤ 1 for every variable v.
+- **Artifact.** `factor.py` (Möbius transform to ANF, multivariate division by linear forms, factor
+  counting); `func_cost.py`; `results/func_cost.json`.
 - **Measured.** Over F_2: 2 functions with no factors, 198 with one, 48 with two, 8 with three. Over
-  F_4 identical, zero differences on all 256.
-- **Holds under.** Boolean functions of (a,b,s).
-- **Status.** Counts MEASURED. The reason is DERIVED: if a multilinear F_2 polynomial had an
-  F_4-linear factor not defined over F_2, its Frobenius conjugate would divide it too, and the product
-  would carry a squared variable, which a multilinear polynomial cannot have.
+  F_4 identical, zero differences on all 256. Mean costs over the 256 functions: monomial key 15.00
+  bits, F_2 factor key 3.70, F_4 factor key 7.38, factored with the factor identity charged 16.02.
+- **Proof step, completed.** v1 asserted the F_2/F_4 identity and gave only the argument for linear
+  factors. Three parts now:
+  1. *Completeness of the counts.* At degree ≤ 3 over a field, a polynomial with no linear factor is
+     irreducible, so division by linear forms is exhaustive and the counts above are complete
+     irreducible counts. The factorizer divides by linear forms only; that limitation matters at
+     degree ≥ 4 and is recorded under the deletions, and it does not touch the 256 functions here.
+  2. *The identity.* If a multilinear F_2 polynomial had an F_4-linear factor not defined over F_2,
+     its Frobenius conjugate would divide it too, and the product of the two conjugates would carry a
+     squared variable. A multilinear polynomial cannot have one. So every F_4 factor of a multilinear
+     F_2 polynomial is already defined over F_2, and the counts coincide.
+  3. *The general count.* An irreducible of degree n over F_q factors over F_{q^k} into factors of
+     degree n/gcd(n,k) (Lidl and Niederreiter, *Finite Fields*, Ch. 3, "Factorization of Polynomials"),
+     which is the standard form of the count for a two-term form x^n + y^n. The linear factors are
+     counted by |{t in F_p^* : t^k = −1}|, a count in the cyclic group of order p − 1. For p = 7 that
+     is 1, 0, 3, 0, 1, 0 for k = 1..6, exactly the linear-factor column measured in the arithmetic
+     space, so the two-term-form counts are group-theoretic predictions and not coincidences of the
+     factorizer. The prior-art check adds the matching finite check for part 2: a degree-2 factor of a
+     three-variable multilinear polynomial uses at most two variables and so cannot split over F_4,
+     with no counterexample among the 256 multilinear polynomials of degree ≤ 2 in three variables.
+- **Holds under.** Boolean functions of (a,b,s); any field of characteristic 2 for part 2.
+- **Status.** Counts MEASURED. Parts 2 and 3 DERIVED, part 3 with the citation.
 
-### L7–L8. Word factorization, and why the folded space cannot falsify the fewest-variables claim
+### L7-L8. Word factorization: a periodic program is a power of a primitive word, and that is a run-length code
 
-*(These two items are merged: they are properties of one space and the second is a consequence of the
-first's cost model.)*
+*(Merged in v1 as properties of one space; rewritten here. The v1 conclusion that the space "cannot
+falsify" the fewest-variables claim is not a result and has moved to the validity limits.)*
 
 - **Statement.** In a space of k-position programs over a fixed alphabet, a program whose word has
-  period p can be written once plus a repeat count instead of k times. The saving is exactly
-  3(k−p) − ceil(log2(k/p)) bits at 3 bits per transition. This is the free-monoid analogue of a
-  factored form: a power is cheaper written as a power. It is not the algebraic identity. In that same
-  space the folded cost is strictly increasing in p and the variable count equals p, so fewest
-  variables and fewest bits are the same objective by construction, and the space cannot falsify the
-  claim that the fewest-variable formulation wins.
-- **Formula.** folded(p) = 3p + ceil(log2(k/p)) + 1; expanded = 3k + 1; saving = 3(k−p) − ceil(log2(k/p)).
+  period p is a power of a primitive word: w = u^(k/p) with u the unique primitive root. Every
+  nonempty word is a power of a uniquely determined primitive word (Lischke, "Primitive words and
+  roots of words", Acta Univ. Sapientiae Informatica 3(1), 2011, §1; standard attribution
+  Lyndon–Schützenberger 1962). So it can be written as the root once plus a repeat count instead of k
+  times. That is a run-length code,
+  and at 3 bits per transition the saving is exactly 3(k − p) − ceil(log2(k/p)) bits. It is the
+  free-monoid analogue of a factored form: repetition is compressed, and no exponent above 1 appears,
+  so it is not the algebraic identity and does not contradict L6.
+- **Formula.** folded(p) = 3p + ceil(log2(k/p)) + 1; expanded = 3k + 1; saving = 3(k − p) −
+  ceil(log2(k/p)). No separate code is charged for p: with k fixed and n = k/p encoded, p is
+  recoverable from n, so omitting it is legitimate.
 - **Artifact.** `unrolled.py` (8-kind alphabet: carry, borrow, no-state, and, or, hold, flip,
-  constant-zero; MITM joined on the middle state s4), `mixed.py`; `results/U.json`, `U_synth.json`,
-  `M.json`.
-- **Measured.** k=8: p=1 gives 7 bits against 25 expanded, saving 18 bits, exact on 8,000 held-out
-  examples; p=2 saves 16; p=4 saves 11; p=8 saves 0. Every program verified exact on held-out data.
-- **Holds under.** The 8-kind alphabet; the stated costs. nand, nor and mult have no exact program in
-  that alphabet.
-- **Status.** Savings MEASURED. The "cannot falsify" conclusion is DERIVED from the cost model.
+  constant-zero; MITM joined on the middle state s4), `mixed.py`; `results/U.json`,
+  `results/U_synth.json`, `results/M.json`.
+- **Measured.** k = 8: p = 1 gives 7 bits against 25 expanded, saving 18, exact on 8,000 held-out
+  examples; p = 2 saves 16; p = 4 saves 11; p = 8 saves 0. Every program verified exact on held-out
+  data; 13 domains in the mixed space.
+- **Holds under.** The 8-kind alphabet and the stated costs. nand, nor and mult have no exact program
+  in that alphabet.
+- **Status.** Savings MEASURED. The observation that within this space the variable count equals p and
+  the cost is strictly increasing in p is DERIVED from the cost model, and its consequence is a limit
+  on the experiment, not a finding about programs.
 
 ### L9. Transfer: the same rule costs zero parameters, a new parameter is free, a new rule is graded
 
@@ -275,7 +296,13 @@ first's cost model.)*
   width costs no new parameters. A target that adds a parameter to the same structure is free as well.
   A target with a new rule costs new parameters, and the amount is graded by structural distance. The
   operational definition of "a new rule" is a target whose cheapest add-on costs at least as much as a
-  fresh law.
+  fresh law. The concept is not ours: transfer measured as conditional Kolmogorov complexity, "the
+  amount of information one task contains about another", with the argument that "sequential transfer
+  is always justified", is Mahmud and Ray, "Transfer Learning using Kolmogorov Complexity", NIPS 2007.
+  The data-versus-parameters crossover that J's N·H against 8V expresses is standard too, in different
+  units (Chinchilla, Hoffmann et al. 2022, arXiv:2203.15556; Llama 3, N*(C) = 0.299 C^0.537,
+  arXiv:2407.21783 §3.2.1). What is ours is the measured threshold at which an add-on stops being a
+  parameter and becomes a rule.
 - **Formula.** J = N·H + 8·V + log2(M); ΔJ = J(target | source) − J(target from scratch).
 - **Artifact.** `rnn.py` (recurrent bit-algorithm learner), `run.py`; `results/T.jsonl`, `A.jsonl`.
 - **Measured.** add mod 2^9 and 2^10: zero new parameters, J = 3.4 bits against 10,002.2 from scratch,
@@ -284,72 +311,70 @@ first's cost model.)*
   reaches exactness, and the best one costs 127,386.8 against 36,617.9 for a fresh law, ΔJ = +90,768.9.
   The line between "new parameter" and "new rule" sits between 4,096 and 16,384 bits of add-on, that is
   between one third and 1.3 times the base model's own 10,000 bits.
-- **Holds under.** N = 64,000 held-out output bits, V = 1,250 base model, 4 seeds per condition.
-- **Status.** MEASURED.
+- **Holds under.** N = 64,000 held-out output bits, V = 1,250 base model, 4 seeds per condition, the
+  stated cost model. The threshold is a measurement in one family of models, not a theorem.
+- **Status.** MEASURED. Prior art for the concept (Mahmud & Ray 2007); the threshold is this work's.
 
-### L10. Full fine-tuning buys almost nothing, because J charges every parameter again
+### L10. Transfer appears only as a small edit, in this regime
 
-- **Statement.** Transfer appears in J only when the second domain can be written as a small edit.
-  Full fine-tuning re-specifies the trunk, so it pays the full parameter cost a second time and cannot
-  beat training from scratch by more than a bit or so on an exactly-solved domain.
+- **Statement.** In a small model on synthetic domains, priced with a crude two-part code that charges
+  8 bits per parameter, transfer shows up in J only when the target can be written as a small edit of
+  the source. Full fine-tuning re-specifies the trunk, pays the parameter cost a second time, and on
+  an exactly-solved domain cannot beat training from scratch by more than about a bit. This is a
+  statement about this regime and this code. It is **not** the claim that fine-tuning does not help:
+  where both models are far from exact the data term dominates and fine-tuning helps a great deal.
+- **Prior art and the status of the 8V charge.** Yosinski, Clune, Bengio and Lipson, "How transferable
+  are features in deep neural networks?", NIPS 27 (2014), found that initialising with transferred
+  features from almost any number of layers gives a generalisation boost that lingers after
+  fine-tuning, and that transfer from distant tasks still beats random features; the direction of our
+  numbers agrees and their size is set by our code, not by the domain. The 8 bits per parameter is a
+  crude two-part code, and refined MDL supersedes it with a parametric-complexity charge of order
+  (d/2)log n (L12; Grunwald, "A Tutorial Introduction to the Minimum Description Length Principle",
+  §1.4, crude and refined MDL). At our sample size
+  the two nearly coincide: for V = 1,250 parameters and N = 64,000 samples, (V/2)log2 N = 9,978.6 bits
+  against 8V = 10,000, 21 bits apart. That coincidence is why the crude code gave a usable answer here,
+  and it is DERIVED arithmetic, not a measurement.
 - **Formula.** J = N·H + 8·V + log2(M) charges 8 bits per parameter on every description.
 - **Artifact.** `results/T.jsonl`.
 - **Measured.** Fine-tuning against scratch: add mod 2^9 gains 1.2 bits, add mod 2^10 gains 0.8, xor
-  gains 0.0, sub loses 10.0. **Correction to the figure of 11 bits:** mult mod 2^8, which is not solved
-  exactly, gains 575.3 bits from fine-tuning. The "never more than 11 bits" form of this law holds only
-  for the exactly-solved domains; where both models are far from exact the data term dominates and
-  fine-tuning helps a great deal.
-- **Holds under.** The conditions in L9.
-- **Status.** MEASURED, and the law as previously stated is corrected here.
+  gains 0.0, sub loses 10.0. mult mod 2^8, which is not solved exactly, gains 575.3 bits. The
+  "never more than 11 bits" form v1 carried is withdrawn; it held only for the exactly-solved domains.
+- **Holds under.** As in L9.
+- **Status.** MEASURED, and regime-limited by construction.
 
 ### L11. Rule level and network level are different measurements
 
 - **Statement.** A rule written as a program costs two to three orders of magnitude fewer bits than a
   network that computes the same function on the same data. J applied to networks therefore measures
   the network, not the rule, and a transfer number computed on networks is a statement about
-  parameters, not about bits of rule.
-- **Formula.** Program cost = 3 bits of length + 3 bits per monomial, plus 1 bit for the initial state.
+  parameters, not about bits of rule. Pricing a network by its description length, weights plus data,
+  is Hinton and van Camp, "Keeping neural networks simple by minimizing the description length of the
+  weights", COLT 1993, which states that "the number of bits in a weight is then log p"; the gap
+  between a short program and a parameter-heavy network for the same function is the standard
+  Occam/MDL point (Blumer, Ehrenfeucht, Haussler, Warmuth, "Occam's Razor", IPL 24, 377-380, 1987).
+  Neither is a finding of this work.
+- **Formula.** Program cost = 3 bits of length + 3 bits per monomial + 1 bit for the initial state.
 - **Artifact.** `grammar.py` (exhaustive search of 131,072 one-bit-state programs); `results/G.json`.
 - **Measured.** Programs recovered exactly: and 10 bits, xor 13, add 25, sub 31. The trained network on
   the same held-out data costs J = 10,003 bits.
 - **Holds under.** Closed domains with exactly statable rules; one-bit state machines over (a,b).
-- **Status.** MEASURED.
-
-### L12. J has no encoder term, so a re-encoding is scored as free transfer (open decision)
-
-- **Statement.** J = N·H + 8·V + log2(M) has no term for the encoder or the architecture, so a change
-  of representation with no new parameters scores the same as no change at all. This is an open
-  decision, not a law: either J gains an encoder term or the framework cannot distinguish "the same
-  rule" from "a different rule that happens to be a re-encoding".
-- **Formula.** subtraction's add-on is a re-encoding (negate the second operand, inject carry-in 1) and
-  costs V = 0.
-- **Artifact.** `classify.py`; `results/C.jsonl`.
-- **Measured.** sub mod 2^8 by re-encoding: 3.8 bits. Identity transfer on add mod 2^9: 3.4 bits. The
-  difference, 0.4 bits, is data code, not encoder code.
-- **Holds under.** As in L9.
-- **Status.** MEASURED as a fact about J; the resolution is an OPEN DECISION.
-- **Overlaps.** The state law at the head of this file is the same `J`, and it has no encoder term either, so
-  the open decision is about that law as well as about the one measured here. The line above is not edited.
-
-### L13. Prior break-even is prior cost divided by per-domain saving
-
-- **Statement.** A prior that reorders a search pays for itself after (cost of describing the prior) /
-  (bits saved per domain) domains. Below that count, a worse J than from-scratch is the expected
-  result, not a failure.
-- **Formula.** break-even = prior_bits / mean_saving_bits_per_domain.
-- **Artifact.** `loop.py`, `analyse.py`; `results/L.json`.
-- **Measured.** Similarity-first prior, 48 bits, saving 6.33 bits/domain: break-even 7.6 domains.
-  Generalisation only (excluding identical-program recurrence), 19.2 bits saved against a 48-bit prior:
-  break-even about 20 domains. With the three seed rules charged as well, 96 bits against 7.38
-  bits/domain: break-even 13.0 domains, just past the end of the 12-domain sequence.
-- **Holds under.** The 12-domain sequence and 3-seed prior of `loop.py`; the stated pricing.
-- **Status.** MEASURED.
+- **Status.** MEASURED. The objective is prior art (Hinton & van Camp 1993); the gap between the two
+  levels in bits is this work's.
 
 ### L14. Recognition dominates, near transfer is small, unrelated transfer is zero
 
 - **Statement.** In a stream of domains, most of the saving from a learned prior is identical-program
   recurrence, which is recognition and not generalisation. Near transfer contributes a small amount.
-  Unrelated domains save nothing and cost about what the whole space costs.
+  Unrelated domains save nothing and cost about what the whole space costs. The components are all
+  named in prior work: Levin's universal search ("Universal Sequential Search Problems", Problems of
+  Information Transmission 9(3), 1973) already orders programs by a prior; the recognition/generation
+  split and cross-task library reuse are DreamCoder's framing (Ellis et al. 2021); negative transfer
+  is Rosenstein, Marx, Kaelbling and Dietterich, "To Transfer or Not To Transfer", NIPS 2005 workshop,
+  which reports that "transfer learning may actually hinder performance if the tasks are too
+  dissimilar"; and no-free-lunch (Wolpert and Macready, IEEE Trans. Evol. Comp. 1(1), 1997) already
+  says no order is better on average. One tension is worth stating: Mahmud and Ray's "sequential
+  transfer is always justified" is asymptotic, while the split below is finite-sample. What is not
+  prior art is the size of each component in bits, in this space, on these mixes.
 - **Formula.** saving = log2(candidates under the fixed order) − log2(candidates under the prior).
 - **Artifact.** `stream.py`, `orders.py`; `results/S_stream.json`, `O.json`.
 - **Measured.** Of 75.9 bits saved over 12 domains: 56.8 from identical-program recurrence over 4
@@ -357,118 +382,224 @@ first's cost model.)*
   15.6 bits per domain (mean log2 of candidates, 14 domains, `S_stream.json`) against a 17-bit ceiling
   for the entire 131,072-program space; the replay in `O.json` gives 15.1 for the same class.
 - **Holds under.** Three stated mixes, 15 domains each, last 5 of each held out.
-- **Status.** MEASURED.
+- **Status.** MEASURED, and distribution-specific: no-free-lunch means the split says nothing about the
+  average over all distributions.
 
-### L15. Similarity-first is the usable search order; variable count is not
+### L15. Similarity-first is the usable search order here; variable count is not
 
 - **Statement.** Ordering candidates by agreement with rules already found beats ordering by variable
-  count and beats ordering by bit cost. Variable count is not a usable key because almost the whole
-  space shares one value of it.
+  count and beats ordering by bit cost, in this space. Variable count is not a usable key because
+  almost the whole space shares one value of it. This is a statement about the distributions tried, not
+  about orderings in general: Levin search already prescribes a universal order, no-free-lunch already
+  forbids an order that wins everywhere, and the analogy prior itself is established (Battleday and
+  Griffiths, "Analogy as Nonparametric Bayesian Inference over Relational Systems", arXiv:2006.04156,
+  where the bias scales with the number of times the structure has been seen).
 - **Formula.** candidates examined = rank of the first exact program under the ordering.
 - **Artifact.** `orders.py`; `results/O.json`.
 - **Measured.** Over 45 domains, sum of log2(candidates): similarity-first 385.8 bits, variable-first
   613.4, cost-first 599.0. The variable key puts 130,560 of 131,072 programs (99.6%) in a single
-  vars=3 block, so within it the bit-cost key runs again and the cheap prefix returns.
+  vars=3 block, so within it the bit-cost key runs again and the cheap prefix returns. The finding is
+  an entropy statement: a key that places 99.6% of the mass in one bucket carries about 0 bits, so it
+  cannot order anything.
 - **Holds under.** The 8-kind program space and the three stated mixes.
-- **Status.** MEASURED.
+- **Status.** MEASURED, and distribution-specific.
 
-### L16. Rotation costs bits in the exponent
+### L16. Rotation costs bits in the exponent, for angles named in the required form
 
-- **Statement.** An exact rotation by an angle that is a rational multiple of a full turn with a
-  power-of-two denominator costs one bit per quadratic extension. Archimedes' doubling costs one bit
-  per halving. A general angle costs infinitely many bits. The six units are free.
-- **Formula.** Not stated in a form that was run.
+- **Statement.** An exact rotation by a rational multiple of a full turn with a power-of-two
+  denominator costs one bit per quadratic extension. Archimedes' doubling costs one bit per halving.
+  The six units are free. v1 added "a general angle costs infinitely many bits", which is false as
+  stated: any angle anyone can name can be written down, and its description length is whatever its
+  name costs. The claim survives only for angles that are not computable in the required form, that is
+  for angles with no finite expression of the allowed kind. That is a statement about a class of names,
+  not about angles, and it is the only form in which the sentence is kept. The bit-cost framing itself
+  is standard and is not a result: specifying a computable real to precision 2^-b costs b bits,
+  computing the b-th bit of a fixed algebraic number is in C=NC1 (Datta and Pratap, "Computing Bits of
+  Algebraic Numbers", arXiv:1112.4295), and "one bit per halving" is the definition of a dyadic
+  rational.
+- **Formula.** None in a form that was run.
 - **Artifact.** None.
 - **Measured.** Nothing.
 - **Holds under.** Unknown; no artifact.
-- **Status.** STATED, NOT MEASURED. Recorded because it was asserted and may be needed later; it must
-  not be read as a result of this work.
+- **Status.** STATED, NOT MEASURED. It must not be read as a result of this work.
 
-### L17. An element of F_p costs log2 p bits
+### L18. A unit of Z[omega] is free; for a general algebraic integer the house, not the norm, governs bit growth
 
-- **Statement.** A field element over F_p costs log2 p bits. F_7 costs 2.807 bits, 0.193 bits more than
-  a clean 3-bit store. Z[omega]/(7) is isomorphic to F_7 × F_7 and has zero divisors, so F_7 should be
-  used directly rather than the quotient ring.
-- **Formula.** cost(element) = log2 p.
-- **Artifact.** The 2.807 figure is the E constant in `arith.py`, `norm.py` and `energy.py`, so it is
-  in every cost in this document. The zero-divisor claim is witnessed by the factorizer:
-  `factor_list(x²+x+1)` over F_7 returns (x+3)(x+5), so x²+x+1 splits and the ring is not a field.
-- **Measured.** 2.807 bits per element (used throughout); 3 − log2 7 = 0.193; x²+x+1 splits into two
-  linear factors over F_7.
-- **Holds under.** Any F_p with p prime.
-- **Status.** MEASURED for the two figures and the split; the "use F_7 directly" recommendation is
-  DERIVED.
-
-### L18. Multiplication by alpha in Z[omega] costs log2 N(alpha) bits, and units cost zero
-
-- **Statement.** An algebraic integer multiplier alpha costs the log of its norm in bits; units are
-  free because they do not change the lattice.
-- **Formula.** cost(alpha) = log2 N(alpha).
+- **Statement.** Multiplying by a unit of Z[omega] costs no bits, because a unit is a root of unity: it
+  permutes the lattice and changes no magnitude, and its norm is 1. For a general algebraic integer
+  alpha the norm is not the right measure of bit growth. The house and the Mahler measure govern how
+  fast the powers of alpha grow; the norm bounds the product of the conjugates and says nothing about
+  the largest of them. v1's "cost = log2 N(alpha)" is right for units and wrong in general.
+- **Formula.** M(alpha) = |a_n| · prod max(1, |alpha_i|) over the conjugates; house = max |alpha_i|;
+  logarithmic Mahler measure h(alpha) = log M(alpha)/d.
+- **The general measure, and the counterexample.** The height that governs bit growth is the house and
+  the Mahler measure, not the norm (Voutier, "An effective lower bound for the height of algebraic
+  numbers", Acta Arith. 74, 81-95, 1996). "Free" is exactly Kronecker's theorem: M(alpha) = 1 iff
+  alpha is a root of unity. In Z[sqrt 3] the fundamental unit 2 + sqrt 3 has norm 1 and house about
+  3.732, so multiplying by it costs about 1.9 bits per step, not zero. Z[omega] looks right only
+  because its six units are roots of unity. (The 1.9 bits is arithmetic from the house, DERIVED, not
+  a measurement.)
 - **Artifact.** None.
 - **Measured.** Nothing.
-- **Holds under.** Unknown; no artifact.
-- **Status.** STATED, NOT MEASURED. It is consistent with L17 (a unit has norm 1 and costs 0 bits), but
-  consistency is not a measurement.
-
-### L19. Every number travels with its encoding
-
-- **Statement.** A cost model is only as good as its primitives, and the primitives are a design
-  decision. Four separate encoding decisions changed an answer in this work: the distortion ratio, the
-  gzip V proxy, the factor-count key, and the primitive set. This is a rule about how numbers are
-  reported, not a finding about the world.
-- **Formula.** Report every cost with (a) the symbol set, (b) the cost per symbol, (c) which objects
-  are free, and (d) which rewrite the cost is meant to price.
-- **Artifact.** The primitive sets are stated at the head of the arithmetic sections of the project
-  README, and each cost file names its own constants at the top.
-- **Measured.** In this work the factor-count key changed the cheapest program in 37 of 57 domains, and
-  the four languages disagreed on the factored-versus-expanded verdict for 446 of the 451 sampled
-  polynomials that have a factored form.
-- **Holds under.** Always.
-- **Status.** A reporting rule, not a finding.
+- **Holds under.** The units of Z[omega] (the six of them, roots of unity); the general case is
+  governed by the Mahler measure.
+- **Status.** STATED, NOT MEASURED.
 
 ---
 
-### Corrections made during the day, which supersede numbers circulated earlier
+### Prior art, kept as records with their measurements (not laws of ours)
+
+#### L12. The arbitrary-code problem in J is solved in the literature
+
+- **Record.** v1 wrote "J has no encoder term, so a re-encoding is scored as free transfer" as an open
+  decision. It is not open. The problem is stated and closed in refined MDL: "since the description
+  length L(H) of any fixed point hypothesis H can be very large under one code, but quite short under
+  another, our procedure is in danger of becoming arbitrary" (Grunwald, "A Tutorial Introduction to
+  the Minimum Description Length Principle", §1.4, "Crude and Refined MDL"). The fix is the normalized
+  maximum likelihood code (§2.5.3, "NML as an Optimal Universal Model"), whose parametric complexity
+  is of order (d/2)log n for d parameters and n samples, not 8V; cite Rissanen, "Fisher information
+  and stochastic complexity", IEEE Trans. IT 42 (1996), with the crude-versus-refined distinction from
+  Rissanen 1984. Hinton and van Camp (COLT 1993) name the same gap for networks: "the number of bits in
+  a weight is then log p, provided we ignore the cost of defining the quantization". The gap is in J as
+  written, not in the field.
+- **Formula.** refined charge = (d/2)·log2 n, against the crude 8V.
+- **Artifact.** `classify.py`; `results/C.jsonl`.
+- **Measured (kept).** sub mod 2^8 by re-encoding costs 3.8 bits; identity transfer on add mod 2^9
+  costs 3.4 bits. The difference, 0.4 bits, is data code, not encoder code.
+- **Holds under.** As in L9.
+- **Status.** The measurement is MEASURED. The resolution is CITED, not ours.
+
+#### L13. Prior break-even is a mixture-code question
+
+- **Record.** The concept is inductive bias learning, Baxter, "A Model of Inductive Bias Learning",
+  JAIR 12 (2000): a hypothesis space learned from m tasks performs well on novel tasks in the same
+  environment, with bounds in m. The hierarchical-prior-over-programs version is Liang, Jordan and
+  Klein (2010) and DreamCoder (Ellis et al. 2021). The v1 accounting (prior bits divided by saving per
+  domain) is the right order of magnitude and the wrong object. The correct accounting is a single
+  mixture (prequential) code over the library, in which a domain is coded by its probability under the
+  mixture, so the library is paid once and shared, rather than two separate two-part codes added
+  together; the mixture code is never worse than the best two-part code by more than a constant
+  (Grunwald, §2.5.1-2.5.3), so the break-even computed this way overstates the prior's cost. The
+  correction is DERIVED, not computed; the numbers below are the two-part approximation.
+- **Formula.** break-even ≈ prior bits / mean saving per domain (two-part approximation to the mixture).
+- **Artifact.** `loop.py`, `analyse.py`; `results/L.json`.
+- **Measured (kept).** Similarity-first prior, 48 bits, saving 6.33 bits per domain: break-even 7.6
+  domains. Generalisation only (excluding identical-program recurrence), 19.2 bits saved against a
+  48-bit prior: about 20 domains. With the three seed rules charged as well, 96 bits against 7.38 bits
+  per domain: 13.0 domains, just past the end of the 12-domain sequence.
+- **Holds under.** The 12-domain sequence and 3-seed prior of `loop.py`; the stated pricing.
+- **Status.** Measurements MEASURED. Framing CITED (Baxter 2000). Mixture-code correction DERIVED.
+
+---
+
+### Deleted from the first version, with the theorem or definition that killed each
+
+**L1's inequality.** Deleted. `bits_description >= bits_value` held only because the node base (11)
+exceeded the energy base (7); it compares two arbitrary bases, not two kinds of entropy, and fails for
+another pair. The two-W distinction survives as definition D1, with the citations to Shannon 1948 and
+Zurek 1989. Its witness (38.05 against 9.42 bits, ratio 4.04) is withdrawn with it.
+
+**L2. Multiplication accumulates bits, addition costs at most one.** Deleted. `bits(A+B) =
+log2(2^a + 2^b)` is the log-sum-exp identity applied to the energy rule, that is the definition of the
+sum's energy, not a law about descriptions. The inference from it, "the cheapest form of an expression
+is the one with the fewest multiplications, and any factoring adds multiplications", is false:
+x² − y² needs two multiplications expanded and one factored, (x + y)(x − y). The measured line
+(9.42 bits, exactly +1.00 for the sum) was arithmetic on the energy rule and is withdrawn with the law.
+
+**L4. Factor count equals the number of MITM joins on the identity.** Deleted. It is the factor
+theorem: over a field, a linear factor of a two-term form corresponds to a projective zero, so the
+equality of the two counts is a theorem, not a measurement. The correction that matters more than the
+law: **no meet-in-the-middle search was run in the arithmetic space.** `join_count` enumerates the
+projective zeros of x^k + y^k directly and counts them; the identity was never used as a join
+condition, and no split search exists in `arith.py`. The only MITM run today is in `unrolled.py`,
+joined on the middle state s4 in the boolean program space. The counts themselves stand as arithmetic
+(1, 0, 3, 0, 1, 0 linear factors for k = 1..6 over F_7, reproduced by `arith_a7.py`), and their
+group-theoretic prediction is recorded in L6.
+
+**L5. Factor count is not a description length unless the factors are named.** Deleted. It is Kraft's
+inequality plus counting: a code that assigns fewer distinct codewords than there are objects cannot be
+injective, so a mean length below log2 256 = 8 bits for 256 objects is not a length. The measurement
+stays as the record of a correction (corrections, item 4): 8 distinct (degree, factor-count)
+descriptions for 256 functions, largest class 96, mean 3.7 bits. Charging the factor identity at
+program level gives 26.0 bits against 25.1 for the monomial form; per function in the 256-function
+table the same comparison is 16.02 against 15.00. `func_cost.py` reproduces the table and its means.
+
+**L17. An element of F_p costs log2 p bits.** Deleted. It is the definition of a fixed-length code
+over p symbols, and the comparison between F_7 and Z[omega]/(7) is the Chinese remainder theorem plus
+the definition of a field. The constant 2.807 bits stays where it belongs, in the cost-model constants
+above, since it prices every arithmetic number in this document. The computation that x² + x + 1
+splits over F_7, so the quotient ring is not a field, stands as a computation and needs no law.
+
+**L19. Every number travels with its encoding.** Deleted as a law, kept as reporting rule R1 at the
+head of this document. It is a rule about how numbers are written down, not a finding about the world,
+and calling it a law made an encoding-independence claim elsewhere in v1 (L3) look consistent when it
+was not.
+
+**One further correction found while completing L6's proof step.** The arithmetic factor counts in
+`A7.json` for k ≥ 4 are counts of factors found by linear division, not irreducible counts: over F_7,
+x⁶ + y⁶ = (x² + y²)(x⁴ − x²y² + y⁴) and neither factor has a linear factor, so the recorded count of 1
+for k = 6 understates the true count, which is at least 2. At degree ≤ 3, where L6's counts live,
+linear division is exhaustive and the counts are complete. No surviving entry depends on the
+arithmetic counts for k ≥ 4.
+
+---
+
+### What is new
+
+Three candidates, and nothing else.
+
+1. **The parameter-versus-rule threshold, as a measured number.** Transfer as conditional description
+   length is Mahmud and Ray (NIPS 2007); what they do not give is the point at which an add-on stops
+   paying for itself and a new law becomes cheaper. Measured here at 4,096 to 16,384 bits of add-on,
+   between one third and 1.3 times the base model's own 10,000 bits (L9). It is a measurement in one
+   family of models on synthetic domains, and it is offered as such.
+2. **The F_2/F_4 factor-count identity for multilinear boolean functions** (L6), now that the proof
+   step is complete. Standard finite-field theory makes the statement true; what is ours is the
+   measurement on all 256 functions of three variables and the consequence for boolean program spaces,
+   namely that no search over them can find a cube identity: over F_2, x³ = x, so there is no distinct
+   cube monomial to factor in the first place.
+3. **Using total description length to choose storage precision, rather than to validate a precision
+   chosen by hardware, at LLM scale.** Hinton and van Camp's 1993 objective applied where nobody
+   applies it: the width of a weight or of an accumulator becomes a parameter of the code, set by J,
+   instead of a constant fixed by the machine. The objective is not new as an objective: MDL pruning,
+   L0 regularisation and rate-distortion quantization all price bits against loss. What no lab report
+   does is choose the width that way. DeepSeek-V3 (arXiv:2412.19437, §3.3.2-3.3.3), Llama 3
+   (arXiv:2407.21783, §6.2), Qwen2.5/Qwen3 and Kimi K2 all fix FP8, INT8 or BF16 by hardware and
+   validate accuracy afterwards. This is an engineering gap, not a theoretical one. The theory already
+   covers it; the practice does not.
+
+---
+
+### Corrections that stand
 
 1. **Code-length sign error.** A sign error in the code-length term made H negative. Caught before any
    number was reported; H is verified against a manual −log2 p computation and against an untrained
    model (1.186 bits/bit, near the 1.0 uniform value).
-2. **Polynomial divisor dropped the constant term.** Factors like (a+1) were never found, so factor
-   counts came out too high. Corrected counts are in L6: 198 / 48 / 8, not 217 / 33 / 4. The
-   per-domain figures shift slightly (mean 6.95 bits, 606 bits saved) and no conclusion changed.
-3. **Fine-tuning figure.** The "never beats scratch by more than 11 bits" claim is wrong for the
-   non-exact domain mult, which gains 575.3 bits. Corrected in L10.
+2. **Polynomial divisor dropped the constant term.** Factors like (a + 1) were never found, so factor
+   counts came out too high. Corrected counts: 198 / 48 / 8, not 217 / 33 / 4. Per-domain mean 6.95
+   bits and 606 bits saved, not 6.89 and 607. No conclusion changed.
+3. **Fine-tuning figure.** "Never beats scratch by more than 11 bits" is wrong for the non-exact
+   domain mult, which gains 575.3 bits. See L10.
 4. **A non-code used as a cost.** The factor-count key produces descriptions that do not identify a
-   function (L5). Its 3.7-bit mean is below log2 256 and cannot be a description length.
+   function. Its 3.7-bit mean is below log2 256 and cannot be a description length. See the deletion of
+   L5.
+5. **No MITM in the arithmetic space.** `join_count` enumerates zeros; the identity was never used as
+   a join condition there. See the deletion of L4.
+6. **The energy figure for x³ + y³.** v1's 11.42 prices the complete split over F_7 (14³); the identity
+   as written prices at 11.01 (14·147). Both are above the expanded 9.42. See L3.
 
 ### What was not measured and is not claimed
 
-- No thermodynamic measurement was made (L1).
-- No run produced L16 or L18. They are stated.
-- The step-versus-variables trade-off could not be tested: every program in the boolean and unrolled
+- No thermodynamic measurement was made. D1 is a citation.
+- No run produced L16 or L18. They are stated, and their scope is restricted in the entries.
+- The step-versus-variables trade-off could not be tested. Every program in the boolean and unrolled
   spaces takes exactly one transition per bit or exactly k steps, so a formulation cannot trade depth
-  for variables there. A mixed space that could test it would need folded programs with p states and
-  k/p steps competing against unrolled programs with k transitions and k steps.
-- The witness for factoring in the arithmetic space exists only outside the family the identity
-  applies to: 231 of 20,000 random degree-3 polynomials under the monomial-token language, 446 under
-  node count, none of them a two-term sum of powers.
-
-### Disagreements with the sections above, corrected and recorded
-
-Two figures in the bounds framework above stood on older bases than the rest of the file. They are corrected in
-place, so nobody reads the old one as current, and the old value and the reason it moved are kept here as the
-record. The corrections are #668 and #670 applied to two lines that those changes left behind.
-
-- **Bounds item 1, corrected.** It quoted `H 0.382839` at `N 159744`, `J flat 699524.2974`: the slice basis,
-  before #670 put `codelen` and `compare` on one basis. Both now price the whole held file, and the same model
-  reads `N 799744`, `H 0.381986`, `J 943859.2012`. The two are one model on two bases, not two measurements of
-  one thing, and `N` and `H` have to be quoted from the same line. `V` (`79795`) did not move, so no conclusion
-  drawn from the crossover changes shape: only the length of the text it is drawn over.
-- **Bounds item 8, corrected.** It quoted `dV 120511 bytes`, `dH 0.477116`, `N pays 2020657`, measured before
-  the companded 6-bit store became the default (#668). On the current store the same run reports `dV 79506
-  bytes`, `dH 0.548582`, `N pays 1159440`. Both inputs to `N*` moved: the gap between the two stores' `V` fell
-  from 120511 bytes to 79506, and `dH` rose from 0.477116 to 0.548582. The law did not change; the store did.
-- **Not a disagreement: `k_B ln 2`.** The joules work above converts energy with `bits · k·T·ln2`, with
-  `REFERENCE_KELVIN = 300.0` and `BIT_JOULE = BOLTZMANN * REFERENCE_KELVIN * LN2` in `src/lib.rs`. L1 converts
-  entropy in `J/K` with `S / (k_B·ln 2)`, which carries no temperature. Same constant, two different
-  quantities; the STATED status on L1 is not lifted by that section.
+  for variables there. A space that could test it needs folded programs with p states and k/p steps
+  competing against unrolled programs with k transitions and k steps. In the unrolled space the
+  variable count equals the period and the cost rises with it by construction, so that space cannot
+  separate the two criteria: a validity limit of the experiment, not a result.
+- The witness for factoring in the arithmetic space exists only outside the family the identity applies
+  to: 231 of 20,000 random degree-3 polynomials under the monomial-token language, 446 under node
+  count, none of them a two-term sum of powers.
+- The threshold in L9 and the orderings in L15 are measurements in one space and one cost model. They
+  are not claims about transfer or search in general.
