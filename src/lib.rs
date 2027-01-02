@@ -25,6 +25,8 @@
 // gradient is written as the same sum the law is written as. An iterator that hid `i` and `j` behind a
 // `zip` would be a shorter program and a page a reader could not check against the law.
 
+/// The cache: the keys and values of every position, so a token costs its own row.
+pub mod cache;
 /// The baseline the transformer is measured against: one byte of context, counted.
 pub mod bigram;
 /// The model: a latent chain and the bit balance of every step it is made of.
