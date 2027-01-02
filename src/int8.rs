@@ -99,8 +99,14 @@ impl Int8Store {
         out
     }
 
-    /// **`V`: the store's length as a file**, header and all - which is `Config::bytes()`.
+    /// The store's length as its own file: the header and the payload. `V` is the container that ships this
+    /// section, which is `Config::bytes()`; the store's own file is one section inside it.
     pub fn bytes(&self) -> usize {
+        HEADER + self.payload()
+    }
+
+    /// **`V`: the length of the container this store ships in.**
+    pub fn shipped(&self) -> usize {
         self.cfg.bytes()
     }
 

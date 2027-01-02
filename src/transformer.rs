@@ -52,6 +52,10 @@ pub const SCALE: usize = 8;
 /// own header out of its price is a store that is cheaper on paper than on disk.
 pub const STORE_HEADER: usize = 70;
 
+/// **The bytes a container spends around one section**: its magic, its count, and the section's name length,
+/// name and length. `V` is the container's length, so these are part of the price of every model that ships.
+pub const CONTAINER_HEADER: usize = 15 + 8 + 8 + 7 + 8;
+
 /// The width of the draw a fresh weight is initialised from.
 pub const INIT_STD: f64 = 0.02;
 
@@ -112,12 +116,13 @@ impl Config {
         self.weights() + SCALE * self.tensors()
     }
 
-    /// **The store in bytes: the payload and the header the file has to carry.** A store is a file, and a file
-    /// that is read says what it is and what shape it holds; [`STORE_HEADER`] is those bytes. Pricing the
-    /// payload alone is the same error as pricing a parameter count, one order smaller: the number is right
-    /// about the weights and wrong about the store.
+    /// **`V`: the length of the container that ships this store.** The weights are a section of a shipped
+    /// file, and the shipped file is what is carried: its own header, the section's name and length, the
+    /// store's header, and the weights and their scales. Pricing the payload alone is the same error as
+    /// pricing a parameter count, one order smaller, and pricing the store without the container it ships in
+    /// is that error again.
     pub fn bytes(&self) -> usize {
-        STORE_HEADER + self.payload()
+        CONTAINER_HEADER + STORE_HEADER + self.payload()
     }
 }
 
@@ -314,7 +319,7 @@ impl Net {
     pub fn bytes_at(&self, levels: usize) -> usize {
         let bits = (levels as f64).log2().ceil() as usize;
         let values: usize = self.tensors().iter().map(|tensor| tensor.len()).sum();
-        STORE_HEADER + (values * bits).div_ceil(8) + SCALE * self.tensors().len()
+        CONTAINER_HEADER + STORE_HEADER + (values * bits).div_ceil(8) + SCALE * self.tensors().len()
     }
 
     pub fn quantize(&mut self) {

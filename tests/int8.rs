@@ -20,8 +20,13 @@ fn the_file_is_the_count_and_the_header_on_two_shapes() {
         let file = store.encode();
         assert_eq!(file.len(), store.bytes(), "the file and V are one number");
         assert_eq!(store.payload(), cfg.payload(), "the payload is what Config::payload counts");
-        assert_eq!(store.bytes(), cfg.bytes(), "V is the store's length as a file");
-        assert_eq!(cfg.bytes(), cfg.payload() + HEADER, "the store is its payload and its header");
+        assert_eq!(store.shipped(), cfg.bytes(), "V is the container the store ships in");
+        assert_eq!(store.bytes(), cfg.payload() + HEADER, "the store's own file is its payload and its header");
+        assert_eq!(
+            cfg.bytes(),
+            store.bytes() + labeed::transformer::CONTAINER_HEADER,
+            "V is the store's file and the container around it"
+        );
         assert_eq!(HEADER, labeed::int8::INT8_MAGIC.len() + 7 * 8, "the header is the bytes the format spends");
         assert_eq!(store.bits(), (file.len() * labeed::BITS) as f64, "8V, in bits");
     }
