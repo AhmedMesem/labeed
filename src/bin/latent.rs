@@ -97,9 +97,9 @@ fn main() -> ExitCode {
     );
     println!(
         "PRICE|H {after:.6}|N {n}|8V {:.4}|log2M {:.4}|J {j:.4} bits|J {:.6e} J|J per position {:.6}|one byte {byte:.10} bits a position|computed",
-        labeed::joules(j),
         map.store_bits(),
         (m as f64).log2(),
+        labeed::joules(j),
         j / n as f64,
     );
     ExitCode::SUCCESS

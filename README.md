@@ -59,6 +59,10 @@ that is not there is a run with no text and not a run on a default.
     # the online objective: the store written as the text streams, every byte priced
     TEXT=corpus/train.txt ./target/release/online
 
+    # forgetting: what a new task costs the old one, in bits
+    TEXT=corpus/train.txt ./target/release/forget
+    TEXT=corpus/train.txt RANDOM_B=7 ./target/release/forget
+
     # a rank-r adapter: does a growth on a second text earn its bytes?
     OLD_TEXT=corpus/train.txt OLD_HELD=corpus/held.txt NEW_TEXT=corpus/other.txt NEW_HELD=corpus/other-held.txt \
       RANK=4 ./target/release/grow
