@@ -54,3 +54,40 @@ fn the_cache_holds_the_memory_once() {
     assert_eq!(cache.layers.len(), cfg.layers);
     assert_eq!(cache.layers[0].k[..3].to_vec(), first, "the memory's keys were rewritten");
 }
+
+/// **A kept cache is a store, and its file is bit for bit.** The bytes the cache is written as are the bytes it
+/// is charged for, and a cache read back gives the same logits it gave before it was written - not close ones.
+#[test]
+fn a_kept_cache_round_trips_and_is_priced_by_its_bytes() {
+    let cfg = Config::new(16, 2, 4, 32, 8);
+    let net = Net::new(cfg, 5);
+    let mem = memory(cfg.d, 3);
+    let tokens: Vec<u16> = (0..4).map(|i| 30 + i as u16).collect();
+
+    let mut cache = Cache::new(&net, &mem);
+    for (t, token) in tokens.iter().enumerate() {
+        forward_cached(&net, &mut cache, *token, t);
+    }
+
+    let bytes = cache.encode();
+    assert_eq!(bytes.len(), cache.bytes(), "the file and the price are one number");
+    assert_eq!(cache.bits(), (bytes.len() * labeed::BITS) as f64, "a kept cache is charged at 8 a byte");
+
+    let mut read = Cache::decode(&bytes).expect("the file this build wrote is the file it reads");
+    assert_eq!(read.mem, cache.mem);
+    assert_eq!(read.len(), cache.len());
+    // The same token at the same position, from the cache that was kept and the cache that was read back.
+    let pos = cache.len();
+    let kept = forward_cached(&net, &mut cache, 50, pos);
+    let loaded = forward_cached(&net, &mut read, 50, pos);
+    for v in 0..cfg.vocab {
+        assert_eq!(loaded[v].to_bits(), kept[v].to_bits(), "token {v}: {} against {}", loaded[v], kept[v]);
+    }
+
+    // A file that is not this one, and a file that stops in the middle, are both refused.
+    assert_eq!(Cache::decode(b"labeed-store 1\n").err(), Some(labeed::cache::CacheFileError::NotACache));
+    assert_eq!(Cache::decode(&bytes[..bytes.len() - 8]).err(), Some(labeed::cache::CacheFileError::Truncated));
+    let mut longer = bytes.clone();
+    longer.push(0);
+    assert_eq!(Cache::decode(&longer).err(), Some(labeed::cache::CacheFileError::Trailing));
+}
