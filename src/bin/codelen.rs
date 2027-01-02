@@ -118,6 +118,22 @@ fn main() -> ExitCode {
     // same bytes. The smaller of the two is the store that is actually carried.
     let int8 = labeed::int8::Int8Store::from_net(&net);
     let packed = int8.compress();
+    // **The order-0 ceiling.** LZ77 finds repeats and weights have none; an entropy coder exploits a skewed
+    // value distribution, which heavy-tailed int8 weights do have. The entropy of the store's byte histogram is
+    // the ceiling on any order-0 coder, so it says whether a coder can beat the file before one is written.
+    let store_bytes = int8.encode();
+    let histogram = labeed::code::code_bytes(&store_bytes);
+    let entropy = histogram.entropy;
+    let ceiling = (entropy * store_bytes.len() as f64 / 8.0).ceil() as usize;
+    let huffman = labeed::int8::huffman_encode(&store_bytes);
+    println!(
+        "ENTROPY|bytes {}|distinct {}|entropy {entropy:.4} bits a byte|order-0 ceiling {ceiling} bytes|ceiling over store {:.4}|huffman {} bytes|huffman over store {:.4}|measured",
+        store_bytes.len(),
+        histogram.distinct,
+        ceiling as f64 / store_bytes.len() as f64,
+        huffman.len(),
+        huffman.len() as f64 / store_bytes.len() as f64
+    );
     println!(
         "V8|store {} bytes|header {}|payload {}|packed {} bytes|packed over store {:.4}|8V store {:.4}|8V packed {:.4}|measured",
         int8.bytes(),

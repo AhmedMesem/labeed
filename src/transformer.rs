@@ -52,6 +52,10 @@ pub const SCALE: usize = 8;
 /// own header out of its price is a store that is cheaper on paper than on disk.
 pub const STORE_HEADER: usize = 70;
 
+/// **The bytes a container spends around one section**: its magic, its count, and the section's name length,
+/// name and length. `V` is the container's length, so these are part of the price of every model that ships.
+pub const CONTAINER_HEADER: usize = 15 + 8 + 8 + 7 + 8;
+
 /// The width of the draw a fresh weight is initialised from.
 pub const INIT_STD: f64 = 0.02;
 
@@ -112,12 +116,17 @@ impl Config {
         self.weights() + SCALE * self.tensors()
     }
 
-    /// **The store in bytes: the payload and the header the file has to carry.** A store is a file, and a file
-    /// that is read says what it is and what shape it holds; [`STORE_HEADER`] is those bytes. Pricing the
-    /// payload alone is the same error as pricing a parameter count, one order smaller: the number is right
-    /// about the weights and wrong about the store.
+    /// **`V`: the length of what ships.** The weights are a section of a shipped file: the container's own
+    /// header, and then the smaller of the store's file and its order-0 Huffman form - a store that can be
+    /// written shorter is written shorter, so the shorter one is what is carried and what is priced. Pricing
+    /// the payload alone was the same error as pricing a parameter count, one order smaller; pricing the store
+    /// without the container it ships in was that error again.
+    ///
+    /// **The decoder is not in `V`.** The program that reads the code is the same program for every model in a
+    /// comparison, so it is a constant that cancels in every difference and is not part of any single model's
+    /// description. Its table is charged - it is in the file - and the code is not.
     pub fn bytes(&self) -> usize {
-        STORE_HEADER + self.payload()
+        CONTAINER_HEADER + STORE_HEADER + self.payload()
     }
 }
 
@@ -219,7 +228,10 @@ impl Net {
 
     /// The store in bytes: the weights the shape carries plus the scales.
     pub fn bytes(&self) -> usize {
-        self.cfg.bytes()
+        let store = crate::int8::Int8Store::from_net(self);
+        let file = store.encode();
+        let packed = crate::int8::huffman_encode(&file);
+        CONTAINER_HEADER + file.len().min(packed.len())
     }
 
     /// The payload in bytes: the weights and their scales, without the header the file carries.
@@ -314,7 +326,7 @@ impl Net {
     pub fn bytes_at(&self, levels: usize) -> usize {
         let bits = (levels as f64).log2().ceil() as usize;
         let values: usize = self.tensors().iter().map(|tensor| tensor.len()).sum();
-        STORE_HEADER + (values * bits).div_ceil(8) + SCALE * self.tensors().len()
+        CONTAINER_HEADER + STORE_HEADER + (values * bits).div_ceil(8) + SCALE * self.tensors().len()
     }
 
     pub fn quantize(&mut self) {
