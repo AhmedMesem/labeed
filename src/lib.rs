@@ -36,6 +36,8 @@ pub mod bigram;
 pub mod code;
 /// The facts the weights do not hold: rows of `(context -> next)` written at run time and priced in `V`.
 pub mod facts;
+/// The geometry: the update preconditioned by the Fisher, and what the metric buys in steps.
+pub mod geom;
 /// The model: a latent chain and the bit balance of every step it is made of.
 pub mod latent;
 /// The whole store in one file: the weights, the blocks, the optimiser and the fact table.
