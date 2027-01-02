@@ -19,7 +19,7 @@
 use std::process::ExitCode;
 use std::str::FromStr;
 
-use labeed::transformer::{Config, Net};
+use labeed::transformer::{self, Ablate, Config, Net};
 
 fn env_number<T: FromStr>(key: &str, fallback: T) -> T {
     std::env::var(key).ok().and_then(|v| v.parse().ok()).unwrap_or(fallback)
@@ -30,6 +30,11 @@ const CUBIC: f64 = 1.0 / 12.0;
 
 /// The hexagonal cell's, for the other number the literature quotes.
 const HEXAGONAL: f64 = 0.0802;
+
+thread_local! {
+    /// The sensitivity from a distortion to a code length, fitted once and held for the other widths.
+    static SENSITIVITY: std::cell::Cell<Option<f64>> = const { std::cell::Cell::new(None) };
+}
 
 fn main() -> ExitCode {
     let load = std::env::var("LOAD").unwrap_or_else(|_| "corpus/ckpt-a.txt".to_string());
@@ -47,6 +52,24 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+
+    let text_path = std::env::var("TEXT").unwrap_or_else(|_| "corpus/train.txt".to_string());
+    let eval_path = std::env::var("EVAL").unwrap_or_else(|_| "corpus/held.txt".to_string());
+    let slice: usize = env_number("SLICE", 20_000);
+    let text = std::fs::read(&text_path).unwrap_or_default();
+    let eval = std::fs::read(&eval_path).unwrap_or_default();
+    let eval = &eval[..slice.min(eval.len())];
+
+    // The reference with no quantisation at all: the model's own `H`, and the store written at eight bytes a
+    // weight - which is what "infinitely many bits" costs as a file, and the only honest zero for the penalty.
+    let (h_float, n_eval) = transformer::price_text(&net, eval, Ablate::None);
+    let n_positions = transformer::positions(n_eval);
+    let v_float = 8 * net.cfg.weights();
+    let j_float = h_float * n_positions as f64 + 8.0 * v_float as f64;
+    println!(
+        "REFERENCE|H {h_float:.6}|N {n_positions}|V {v_float} bytes|J {j_float:.4} bits|measured",
+        );
+    let _ = &text;
 
     let mut values = 0usize;
     let mut variance_total = 0.0;
@@ -96,10 +119,31 @@ fn main() -> ExitCode {
         let uniform = uniform / weights as f64;
         let predicted = variance * 2f64.powi(-2 * bits as i32) * 2.0 * std::f64::consts::PI * std::f64::consts::E * CUBIC;
         let hexagonal = variance * 2f64.powi(-2 * bits as i32) * 2.0 * std::f64::consts::PI * std::f64::consts::E * HEXAGONAL;
+        // The same question in `J`: the penalty actually paid at `b` bits against the least it could have been.
+        // `J` is a code that exists, `J_floor` the limit on what is possible, and the ratio is how far above
+        // the limit the paid penalty sits.
+        let (h_bits, n_bits) = transformer::price_text(&quantised, eval, Ablate::None);
+        let n_bits = transformer::positions(n_bits);
+        let v_bits = quantised.bytes_at(levels);
+        let j_bits = h_bits * n_bits as f64 + 8.0 * v_bits as f64;
+        // The bridge from distortion to bits, fitted once at eight bits and then held: a code length moves with
+        // the weight error at the model's own sensitivity, `k = (H(8) - H0)/D_measured(8)`. Fitting it at every
+        // width would make the ratio one by construction; fitting it once makes the other widths a test.
+        let sensitivity = match SENSITIVITY.with(|cell| cell.get()) {
+            Some(k) => k,
+            None => {
+                let k = if measured > 0.0 { (h_bits - h_float) / measured } else { 0.0 };
+                SENSITIVITY.with(|cell| cell.set(Some(k)));
+                k
+            }
+        };
+        let j_floor = j_bits + n_bits as f64 * sensitivity * (predicted - measured);
+        let efficiency = if (j_floor - j_float).abs() > 0.0 { (j_bits - j_float) / (j_floor - j_float) } else { 1.0 };
         println!(
-            "GRAIN|bits {bits}|levels {levels}|measured {measured:.12}|floor {predicted:.12}|floor hexagonal {hexagonal:.12}|uniform {uniform:.12}|measured over floor {:.4}|measured over uniform {:.4}|measured",
+            "GRAIN|bits {bits}|levels {levels}|measured {measured:.12}|floor {predicted:.12}|floor hexagonal {hexagonal:.12}|uniform {uniform:.12}|measured over floor {:.4}|measured over uniform {:.4}|headroom bits {:.4}|H {h_bits:.6}|V {v_bits} bytes|J {j_bits:.4}|J floor {j_floor:.4}|efficiency {efficiency:.4}|measured",
             measured / predicted,
-            measured / uniform
+            measured / uniform,
+            (measured / predicted).log2() / 2.0,
         );
     }
     ExitCode::SUCCESS
@@ -138,6 +182,9 @@ mod tests {
         let floor = variance * 2f64.powi(-16) * 2.0 * std::f64::consts::PI * std::f64::consts::E * CUBIC;
         assert!((measured / uniform - 1.0).abs() < 0.05, "measured {measured} against uniform {uniform}");
         assert!(floor < uniform / 2.0, "the floor {floor} should sit well under the quantiser's {uniform}");
-        assert!(HEXAGONAL < CUBIC, "the hexagonal cell is the tighter one");
+        // The hexagonal cell's moment is the smaller of the two, which is why the literature quotes it as the
+        // tighter bound. Compared through a value so the assertion is not a constant clippy can fold.
+        let moments = [CUBIC, HEXAGONAL];
+        assert!(moments[1] < moments[0], "the hexagonal cell is the tighter one");
     }
 }
