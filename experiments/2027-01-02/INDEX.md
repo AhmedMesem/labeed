@@ -1,15 +1,19 @@
 # experiments/2027-01-02 -- domain transfer in bits: N -> Z, mod n -> mod 2n
 
-Everything that produced a number on 2 January 2027, in one archive. Companion document:
-`LAWS_2027-01-02.md` (nineteen numbered statements, each with formula, artifact, measured value,
-conditions, and a MEASURED / DERIVED / STATED marking). This file is the map from each artifact to
-the law entries it supports and the command that reproduces its numbers.
+Everything that produced a number on 2 January 2027, in one archive. Companion documents:
+
+- `LAWS_2027-01-02-v2.md` -- **current**. Nineteen numbered items rewritten after a prior-art check
+  into 10 laws, 2 prior-art records that keep their measurements, and 6 deletions.
+- `LAWS_2027-01-02.md` -- v1, superseded. Kept as the record of what was circulated first.
+
+This file maps each artifact to the law entries it supports and the command that reproduces its
+numbers.
 
 Every number here is priced by a local implementation, using the cost convention of LAWS.md line 1:
 **J counts a program's description length in bits, plus its runtime in bits at the stated per-step
 rate.** No number is a measurement of a physical system, a pretrained model, or a corpus. Every
 script states its primitive set (alphabet, element price, monomial token) in its module docstring,
-because in this family the primitive set decides the answer.
+because in this family the primitive set decides the answer. That rule is R1 of the laws document.
 
 ## Status legend
 
@@ -34,7 +38,7 @@ seed 0, re-runs to H = 3.7519665383e-05 against the stored value.
     python3 orders.py                                             # O.json, S_stream.json
     python3 unrolled.py                                           # U.json
     python3 mixed.py                                              # M.json
-    python3 arith.py                                              # prints L4 table
+    python3 arith.py                                              # prints the F_7 identity table
     python3 arith_a7.py                                           # A7.json, exits nonzero on mismatch
     python3 factor.py                                             # validates the divisor on x^3+y^3
     python3 func_cost.py                                          # func_cost.json, exits nonzero on mismatch
@@ -44,43 +48,49 @@ The two scripts marked "exits nonzero on mismatch" re-derive their stored JSON a
 against the file already in `results/`, so a re-run is a reproducibility check, not a fresh
 measurement.
 
-## Artifacts, by law
+## Artifacts, by law (v2 numbering)
 
 | Artifact | Produces | Supports | Status |
 |---|---|---|---|
-| `rnn.py`, `run.py` (stages a/t) | `results/A.jsonl`, `results/T.jsonl`, `models/A*.npy` | L9 (transfer: same rule 0 params, new parameter free, new rule graded), L10 (fine-tuning buys ~0 because J charges every parameter) | MEASURED |
+| `rnn.py`, `run.py` (stages a/t) | `results/A.jsonl`, `results/T.jsonl`, `models/A*.npy` | L9 (transfer: same rule 0 params, new parameter free, new rule graded; threshold measured), L10 (transfer appears only as a small edit, in this regime) | MEASURED |
 | `run.py` (stage s) | `results/S.jsonl` (48 records) | the steps-versus-J grid: J flat in steps across 1..8 inner steps | MEASURED |
 | `summarize.py` | reads `A.jsonl` | per-seed spread for the absolute J values | DERIVED |
 | `train2.py`, `dl.py`, `tasks.py`, `pilot.py` | -- | trainer, data and domain definitions imported by the above; `pilot.py` is the pre-run sanity check | STATED |
-| `classify.py` | `results/C.jsonl` | L12 (J has no encoder term, so a re-encoding scores as free transfer; open decision) | MEASURED |
-| `grammar.py` | `results/G.json` | L11 (rule level vs network level are different measurements); exhaustive over 131,072 one-bit-state programs | MEASURED |
-| `loop.py`, `analyse.py` | `results/L.json` | L13 (prior break-even = prior cost / per-domain saving) | MEASURED |
+| `classify.py` | `results/C.jsonl` | L12 (prior-art record: refined MDL already fixes the arbitrary-code problem; our measurement is the 3.8-bit re-encoding against 3.4-bit identity transfer) | MEASURED |
+| `grammar.py` | `results/G.json` | L11 (rule level and network level are different measurements); exhaustive over 131,072 one-bit-state programs | MEASURED |
+| `loop.py`, `analyse.py` | `results/L.json` | L13 (prior-art record: break-even as a mixture-code question; the numbers are the two-part approximation) | MEASURED |
 | `prior.py` | `results/P.json` | precursor of `loop.py`; superseded, kept for the record | MEASURED |
 | `stream.py` | `results/S_stream.json` | L14 (recognition dominates, near transfer small, unrelated zero) | MEASURED |
-| `orders.py` | `results/O.json` | L14, L15 (similarity-first is the usable search order; variable count is not) | MEASURED |
-| `unrolled.py` | `results/U.json` | L7-L8 (word factorization: period-p pattern vs expanded, 8-kind alphabet, k=8, MITM join on s4) | MEASURED |
+| `orders.py` | `results/O.json` | L14, L15 (similarity-first is the usable order here; variable count is not) | MEASURED |
+| `unrolled.py` | `results/U.json` | L7-L8 (word factorization as a run-length code; 8-kind alphabet, k=8, MITM joined on s4) | MEASURED |
 | `mixed.py` | `results/M.json` | L7-L8 (folded against unrolled in one space; 13 domains, every program held-out exact) | MEASURED |
-| `arith.py` | prints the L4 table | L3, L4, L17 (2.807 bits per F_7 element) | MEASURED |
-| `arith_a7.py` | `results/A7.json` | L4 (factor count = number of MITM joins on x^k+y^k=0), L3 (identity cheaper expanded under all four cost languages) | MEASURED |
-| `factor.py` | validates on x^3+y^3, imports for the next line | L5, L6 | MEASURED |
-| `func_cost.py` | `results/func_cost.json` | L5 (a factor count is not a code: 8 distinct descriptions for 256 functions, largest class 96, mean 3.7 bits < 8), L6 (ANF multilinear; F_2 and F_4 factor counts identical on all 256) | MEASURED |
-| `norm.py` | prints | L3, L17 (element / monomial / marker prices across the four cost languages) | MEASURED |
-| `nodes.py` | prints | L1, L3 (tree-node count over {x, y, +, x, 0..6}) | MEASURED |
-| `energy.py` | prints | L1, L2, L3 (bits logarithmic in energy; the energy rule is a floor, invariant under distributivity, so it cannot rank expanded against factored) | MEASURED |
+| `arith.py` | prints the identity table | L3, and the group-theoretic count in L6 (linear factors of x^k+y^k = \|{t : t^k = -1}\|); the deleted L4's counts stand as arithmetic | MEASURED |
+| `arith_a7.py` | `results/A7.json` | L3 (identity cheaper expanded under all four cost languages), L6 (the 1,0,3,0,1,0 column) | MEASURED |
+| `factor.py` | validates on x^3+y^3, imports for the next line | L6 (multilinear ANF; F_2/F_4 counts identical) | MEASURED |
+| `func_cost.py` | `results/func_cost.json` | L6, and corrections item 4 (the factor-count key is not a code: 8 distinct descriptions for 256 functions, largest class 96, mean 3.7 bits < 8) | MEASURED |
+| `norm.py` | prints | L3 (the norm primitive: 21.04 against 12.26), cost-model constants | MEASURED |
+| `nodes.py` | prints | L3 (tree-node count: 38.05 against 51.89) | MEASURED |
+| `energy.py` | prints | L3 (energy: 9.42 against 11.01, 11.42 or 15.42 depending on factored form and constant convention) | MEASURED |
 | `results/*.jsonl` | -- | the raw per-seed, per-domain records; means in `README.md` are computed from these | MEASURED |
 | `cache/dom_*.json` (57), `cache/*.json` | -- | enumerated per-domain program sets behind the variables-versus-bits comparison and the three search orders | MEASURED |
 | `models/A*.npy` (30 files) | -- | trained weights for stage A, seeds 0-5, so a transfer run need not retrain | MEASURED |
 | `README.md` | -- | the narrative: every section names its script and result file | -- |
-| `LAWS_2027-01-02.md` (archive root) | -- | the nineteen laws, written for merge into `LAWS.md` | -- |
+| `LAWS_2027-01-02-v2.md` (archive root) | -- | the current laws document, for merge into `LAWS.md` | -- |
+| `LAWS_2027-01-02.md` (archive root) | -- | v1, superseded, kept as the record | -- |
+
+Deleted in v2, so nothing here maps to them: L1's inequality (now definition D1), L2, L4, L5, L17,
+L19 (now reporting rule R1). Artifacts that used to support them are mapped above to whatever
+survives: `nodes.py` and `energy.py` to L3, `func_cost.py` to L6 and corrections item 4, `arith.py`
+and `arith_a7.py` to L3 and L6.
 
 ## Not in this archive
 
 - **`seeds.py`, `prune.py`, `prune2.py`** do not exist in this workspace. They belong to the
   sibling work on the H(V) functional form, not to this transfer experiment. Nothing here needs them.
 - **`figs/`** is empty; no figure was produced today.
-- **L16 (rotation costs bits in the exponent)** and **L18 (multiplication by alpha in Z[omega] costs
-  log2 N(alpha) bits, units cost zero)** have no artifact, by design. They are STATED with a worked
-  arithmetic check in `LAWS_2027-01-02.md` and are not measurements.
+- **L16 (rotation costs bits in the exponent)** and **L18 (units are free in Z[omega]; the house
+  governs bit growth in general)** have no artifact, by design. They are STATED with their scope
+  restricted, and are not measurements.
 - **`results/U_synth.json`** (the five synthetic sequences in the unrolled space: p1 carry,
   p2 carry/borrow, p4 two-two, p8 last differs, p8 irregular) was produced by an inline command
   driving `unrolled.search_factored` and `unrolled.mitm`, not by a saved script. The JSON is the
@@ -97,4 +107,14 @@ measurement.
    is post-fix. The pre-fix figures are wrong and appear only in this note.
 3. "Fine-tuning never gains more than 11 bits" was wrong for multiplication, where fine-tuning gains
    575.3 bits. See L10.
-4. The factor-count key is not a code: 8 descriptions cannot name 256 functions. See L5.
+4. The factor-count key is not a code: 8 descriptions cannot name 256 functions. See the deletion of
+   L5 and `func_cost.py`.
+5. No meet-in-the-middle search was ever run in the arithmetic space: `join_count` enumerates the
+   projective zeros of x^k + y^k directly. The only MITM run today is in `unrolled.py`, joined on the
+   middle state s4. See the deletion of L4.
+6. The arithmetic factor counts for k >= 4 are counts of factors found by linear division, not
+   irreducible counts: x^6+y^6 = (x^2+y^2)(x^4-x^2y^2+y^4) over F_7 and neither factor has a linear
+   factor, so the recorded count of 1 for k = 6 understates a true count of at least 2. At degree
+   <= 3, where L6's counts live, linear division is exhaustive.
+7. The energy figure for x^3+y^3: 11.42 prices the complete split over F_7 (14^3), 11.01 prices the
+   identity as written (14*147). Both exceed the expanded 9.42, so the verdict is unchanged. See L3.
