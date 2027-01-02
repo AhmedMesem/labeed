@@ -10,7 +10,9 @@ they are functions; this file is where they are stated, with what each one price
     ΔJ = N·ΔH + 8·ΔV + Δlog2(M) < 0,  i.e.  N > 8·ΔV/|ΔH|
 
 `N` positions, `H` bits a position, `V` the store in bytes at eight bits each, `M` the states the read chose
-among. One byte is worth `8/N` of a position: at `N = 10872` that is `0.0007358352` bits a position, which
+among. The store's term is `8·V` by default and the code length of `src/code.rs` when a run asks for it
+(`STORE_PRICE=coded`): a store written in fewer bits is worth fewer, and one whose code is dearer than its
+bytes is still charged its bytes. One byte is worth `8/N` of a position: at `N = 10872` that is `0.0007358352` bits a position, which
 is the `one byte` field on the `PRICE` line. A row of the map has to buy that much to earn its place.
 
 It prices the whole tree: a weight, a row of a fact table, a rank-`r` adapter and a byte of a code are all
