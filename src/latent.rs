@@ -172,7 +172,37 @@ fn sigmoid(z: f64) -> f64 {
 
 /// **One forward pass.** `attention` false reads the last state alone, which is the ablation the
 /// attention declaration is measured against: same chain, same map, one thing removed.
+/// **How the read weighs the chain's own states.** `Softmax` is the learned attention, `Uniform` gives every
+/// state the same share `1/(T+1)` and so keeps the binding and drops the detection, and `Last` reads only the
+/// state the chain ended on. The three are the same model with one step ablated, which is what makes the
+/// difference between them a measurement of that step and not of a different model.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shares {
+    /// `A = softmax((W·h_T)·(W·h_s)/√d)`: the read learns which state to listen to.
+    Softmax,
+    /// `A_s = 1/(T+1)`: every state of the chain is listened to equally.
+    Uniform,
+    /// Only `h_T`: the chain is a fixed point and its history is not read.
+    Last,
+}
+
+impl Shares {
+    /// The name a line carries.
+    pub fn name(self) -> &'static str {
+        match self {
+            Shares::Softmax => "softmax",
+            Shares::Uniform => "uniform",
+            Shares::Last => "last",
+        }
+    }
+}
+
 pub fn forward(map: &Map, x: &[f64], steps: usize, attention: bool) -> Trace {
+    forward_shares(map, x, steps, if attention { Shares::Softmax } else { Shares::Last })
+}
+
+/// **One application of the chain and one read**, with the read's weights named.
+pub fn forward_shares(map: &Map, x: &[f64], steps: usize, shares: Shares) -> Trace {
     let d = map.d;
     let mut h: Vec<Vec<f64>> = vec![x.to_vec()];
     let mut a: Vec<Vec<f64>> = Vec::with_capacity(steps);
@@ -195,7 +225,18 @@ pub fn forward(map: &Map, x: &[f64], steps: usize, attention: bool) -> Trace {
     let count = k.len();
     let mut attn = vec![0.0; count];
     let mut c = k[steps].clone();
-    if attention {
+    if shares == Shares::Uniform {
+        // Every state the same share: `1/(T+1)` over `h_0..h_T`, and the read still sees all of them.
+        let share = 1.0 / count as f64;
+        for value in attn.iter_mut() {
+            *value = share;
+        }
+        for s in 0..count {
+            for i in 0..d {
+                c[i] += share * k[s][i];
+            }
+        }
+    } else if shares == Shares::Softmax {
         let scale = 1.0 / (d as f64).sqrt();
         let mut scores: Vec<f64> = k.iter().map(|ks| dot(&k[steps], ks) * scale).collect();
         let high = scores.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
@@ -354,13 +395,18 @@ pub fn first_state(text: &[u8], d: usize) -> Option<Vec<f64>> {
 
 /// The bits a position the map pays on a text, in bits.
 pub fn bits_per_position(map: &Map, text: &[u8], steps: usize, attention: bool) -> (f64, usize) {
+    bits_per_position_shares(map, text, steps, if attention { Shares::Softmax } else { Shares::Last })
+}
+
+/// The same price with the read's weights named.
+pub fn bits_per_position_shares(map: &Map, text: &[u8], steps: usize, shares: Shares) -> (f64, usize) {
     let rows = positions(text, map.d);
     if rows.is_empty() {
         return (1.0, 0);
     }
     let mut bits = 0.0;
     for (x, target) in rows.iter() {
-        let trace = forward(map, x, steps, attention);
+        let trace = forward_shares(map, x, steps, shares);
         let p = if *target == 1 { trace.p } else { 1.0 - trace.p };
         bits += -p.max(1e-12).log2();
     }
