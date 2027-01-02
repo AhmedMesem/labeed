@@ -16,6 +16,11 @@ Everything that produced a number on 2 January 2027, in one archive. Companion d
   a falsified mechanism: the norm is not a contraction, it is the source of the amplification. Artifact:
   `src/bin/gain.rs`.
 
+- `analyses/battery.md` and `battery.py` -- **the compressor battery, wired to this tree's coders.** Seven sources
+  with provable floors, four coders, 28 cells, eleven failing: every `store` cell is the null coder doing its job,
+  and the three real ones are a dictionary coder on i.i.d. bits and an order-0 coder on a 96-byte period. The CI step
+  is deliberately not added while the check is red. Artifacts: `src/bin/coder.rs` (the seam), `results/battery.json`.
+
 This file maps each artifact to the law entries it supports and the command that reproduces its
 numbers.
 
