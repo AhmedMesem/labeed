@@ -158,6 +158,31 @@ fn main() -> ExitCode {
             rows.push(*next);
         }
         let table = code_bytes(&rows);
+        // **The artifact with the facts in it.** One file, two sections, and `V` its length: the weights as
+        // they are carried (the packed form when that is shorter) and the fact rows as their own bytes. The
+        // section headers are counted, because a reader needs them.
+        let packed_weights = int8.compress();
+        let weights_bytes = int8.encode();
+        let weights_section = if packed_weights.len() < weights_bytes.len() { packed_weights } else { weights_bytes };
+        let mut shipped = labeed::container::Container::new();
+        shipped.push("weights", weights_section.clone()).expect("one weights section");
+        shipped.push("facts", rows.clone()).expect("one facts section");
+        let shipped_weights = shipped.bytes();
+        // The facts' coded form is a dictionary and references rather than a byte string, so its container is
+        // the same container with that section's length swapped: the arithmetic is exact and the label says
+        // computed, because no such file was written.
+        let facts_coded = (bits_bytes(&table) / 8.0).ceil() as usize;
+        let shipped_coded = shipped.bytes() - rows.len() + facts_coded;
+        println!(
+            "SHIPPED|sections 2|weights {} bytes|facts {} bytes|container {} bytes|container with coded facts {} bytes|facts coded {} bytes|8V container {:.4}|8V coded {:.4}|measured",
+            weights_section.len(),
+            rows.len(),
+            shipped_weights,
+            shipped_coded,
+            facts_coded,
+            8.0 * shipped_weights as f64,
+            8.0 * shipped_coded as f64
+        );
         println!(
             "STORE|fact table|rows {}|V flat {} bytes|values {}|distinct {}|ref {} bits|V coded {:.4} bytes|code {:.4} bits|8V flat {:.4}|measured",
             store.facts.rows.len(),
