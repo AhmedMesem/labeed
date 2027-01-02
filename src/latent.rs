@@ -304,19 +304,34 @@ pub struct Grad {
 /// chain then gives the recurrence's gradient, and every state collects what the read added to it before
 /// the chain walks back through it, which is why `dh` is filled for all `s` first.
 pub fn backward(map: &Map, x: &[f64], bit: u8, steps: usize, attention: bool) -> Grad {
-    let d = map.d;
     let trace = forward(map, x, steps, attention);
     let y = bit as f64;
     let loss = -(if bit == 1 { trace.p } else { 1.0 - trace.p }).log2();
 
+    // The readout: z = u·c, p = σ(z). The loss is in bits and not in nats, so `dz` carries `1/ln2`:
+    // `d(−log2 p)/dz` is `(p − y)/ln2`, and a backward pass without it is a gradient off by 1.4427.
+    let dz = (trace.p - y) / std::f64::consts::LN_2;
+    let (w, b, out) = backprop(map, &trace, dz, attention);
+    Grad { w, b, out, loss }
+}
+
+/// **The derivative of the read's logit with respect to the parameters**, `∂z/∂θ`, at the read the model
+/// trains with. It is the same backward pass with `dz = 1`: the loss's own gradient is this vector times
+/// `(p − y)/ln2`, so one pass over a position gives the gradient and the metric it is measured in.
+pub fn grad_z(map: &Map, trace: &Trace) -> Grad {
+    let (w, b, out) = backprop(map, trace, 1.0, true);
+    Grad { w, b, out, loss: 0.0 }
+}
+
+/// The backward pass itself, with the readout's own derivative named.
+fn backprop(map: &Map, trace: &Trace, dz: f64, attention: bool) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
+    let d = map.d;
+    let steps = trace.h.len() - 1;
     let mut dw = vec![0.0; d * d];
     let mut db = vec![0.0; d];
     let mut dout = vec![0.0; d];
     let mut dh = vec![vec![0.0; d]; steps + 1];
 
-    // The readout: z = u·c, p = σ(z). The loss is in bits and not in nats, so `dz` carries `1/ln2`:
-    // `d(−log2 p)/dz` is `(p − y)/ln2`, and a backward pass without it is a gradient off by 1.4427.
-    let dz = (trace.p - y) / std::f64::consts::LN_2;
     for i in 0..d {
         dout[i] += dz * trace.c[i];
     }
@@ -385,23 +400,31 @@ pub fn backward(map: &Map, x: &[f64], bit: u8, steps: usize, attention: bool) ->
         }
     }
 
-    Grad { w: dw, b: db, out: dout, loss }
+    (dw, db, dout)
 }
 
 /// **The text as positions.** A byte is eight bits and a position is one of them; the context is the `d`
 /// bits before it, as `±1`, so the state starts as the window and nothing is looked up in a table.
+/// The bit at `at`, as `±1`: one byte is eight bits, most significant first.
+pub fn bit_at(text: &[u8], at: usize) -> f64 {
+    let byte = text[at / BITS];
+    let shift = BITS - 1 - (at % BITS);
+    if (byte >> shift) & 1 == 1 { 1.0 } else { -1.0 }
+}
+
+/// **One position**: the `d` bits before `at`, as `±1`, and the bit that came. The state starts as the
+/// window and nothing is looked up in a table, so a position is a window and a bit and not a token.
+pub fn position(text: &[u8], d: usize, at: usize) -> (Vec<f64>, u8) {
+    let x: Vec<f64> = (at - d..at).map(|p| bit_at(text, p)).collect();
+    let target = if bit_at(text, at) > 0.0 { 1u8 } else { 0u8 };
+    (x, target)
+}
+
 pub fn positions(text: &[u8], d: usize) -> Vec<(Vec<f64>, u8)> {
     let total = text.len() * BITS;
-    let bit = |at: usize| -> f64 {
-        let byte = text[at / BITS];
-        let shift = BITS - 1 - (at % BITS);
-        if (byte >> shift) & 1 == 1 { 1.0 } else { -1.0 }
-    };
     let mut out = Vec::with_capacity(total.saturating_sub(d));
     for at in d..total {
-        let x: Vec<f64> = (at - d..at).map(bit).collect();
-        let target = if bit(at) > 0.0 { 1u8 } else { 0u8 };
-        out.push((x, target));
+        out.push(position(text, d, at));
     }
     out
 }
@@ -412,12 +435,7 @@ pub fn first_state(text: &[u8], d: usize) -> Option<Vec<f64>> {
     if total <= d {
         return None;
     }
-    let bit = |at: usize| -> f64 {
-        let byte = text[at / BITS];
-        let shift = BITS - 1 - (at % BITS);
-        if (byte >> shift) & 1 == 1 { 1.0 } else { -1.0 }
-    };
-    Some((0..d).map(bit).collect())
+    Some((0..d).map(|at| bit_at(text, at)).collect())
 }
 
 /// The bits a position the map pays on a text, in bits.
