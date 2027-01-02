@@ -1,0 +1,165 @@
+//! **What each store costs to write down, and whether the ranking changes when it is charged that way.**
+//!
+//! The run prices the map, the transformer, the bigram's table and the fact table twice: once at eight bits a
+//! byte, which is what `J` charges today, and once at the code length of [`crate::code`], which is the
+//! dictionary the store can actually be written in. `H` is measured on the same held-out slice for all of
+//! them, so the two `J` differ in `V` and in nothing else, and the line says which model is cheaper under
+//! each price and from how much text.
+
+use std::process::ExitCode;
+use std::str::FromStr;
+
+use labeed::bigram::Bigram;
+use labeed::code::{bits_bytes, code, code_bytes, Code};
+use labeed::latent::{self, Map};
+use labeed::store::Store;
+use labeed::token::VOCAB;
+use labeed::transformer::{self, Ablate, Net};
+use labeed::{objective, BITS};
+
+fn env_number<T: FromStr>(key: &str, fallback: T) -> T {
+    std::env::var(key).ok().and_then(|v| v.parse().ok()).unwrap_or(fallback)
+}
+
+fn read(path: &str) -> Vec<u8> {
+    std::fs::read(path).unwrap_or_else(|error| {
+        eprintln!("{path}: {error}");
+        std::process::exit(2);
+    })
+}
+
+/// A store's line: what it holds, what it costs flat, what it costs coded.
+fn line(name: &str, h: f64, n_bits: usize, m: usize, flat: usize, coded: &Code, table_bits: Option<f64>) -> f64 {
+    let coded_bits = table_bits.unwrap_or_else(|| coded.bits());
+    let coded_bytes = (coded_bits / 8.0).ceil() as usize;
+    // **A store is written the cheaper of the two ways**, so the price is the smaller of the flat size and
+    // the code length: a store whose code is dearer than its bytes is a store written as bytes.
+    let charged = flat.min(coded_bytes);
+    let j_flat = objective(h, n_bits, flat, m);
+    let j_coded = objective(h, n_bits, charged, m);
+    println!(
+        "STORE|{name}|H {h:.6}|N {n_bits}|values {}|distinct {}|ref {} bits|entropy {:.4} bits a value|V flat {flat} bytes|V coded {coded_bytes} bytes|V charged {charged} bytes|8V flat {:.4}|code {coded_bits:.4} bits|J flat {j_flat:.4}|J charged {j_coded:.4}|saved {:.4} bits|measured",
+        coded.values,
+        coded.distinct,
+        coded.ref_bits,
+        coded.entropy,
+        8.0 * flat as f64,
+        j_flat - j_coded,
+    );
+    j_coded
+}
+
+fn main() -> ExitCode {
+    let text_path = std::env::var("TEXT").unwrap_or_else(|_| "corpus/train.txt".to_string());
+    let held_path = std::env::var("EVAL").unwrap_or_else(|_| "corpus/held.txt".to_string());
+    let text = read(&text_path);
+    let held = read(&held_path);
+    let cap: usize = env_number("CAP", 20_000);
+    let eval = &held[..cap.min(held.len())];
+    let n_bits = eval.len() * BITS;
+
+    let mut bigram = Bigram::new(0.1);
+    bigram.train(&text);
+    let (h_bigram, _) = bigram.bits_per_bit(eval);
+
+    // The map: trained the way `compare.rs` trains it, on a prefix, and quantized to the grain it is written at.
+    let map_bytes: usize = env_number("MAP_BYTES", 60_000);
+    let epochs: usize = env_number("EPOCHS", 20);
+    let d = 16usize;
+    let mut map = Map::new(11, d);
+    map.quantize();
+    let steps = latent::depth(d);
+    let _stride = latent::train(&mut map, &text[..map_bytes.min(text.len())], epochs, 0.1, steps, 2048, 1.0);
+    map.quantize();
+    let (h_map, _n_map) = latent::bits_per_position(&map, eval, steps, true);
+    let mut map_values = Vec::new();
+    map_values.extend_from_slice(&map.w);
+    map_values.extend_from_slice(&map.b);
+    map_values.extend_from_slice(&map.out);
+    map_values.push(map.eta);
+    let map_code = code(&map_values);
+
+    // The transformer: whatever checkpoint the run names, at the width it is stored at.
+    let load = std::env::var("LOAD").unwrap_or_else(|_| "corpus/ckpt-a.txt".to_string());
+    let (net, step, _) = match Net::load(&load) {
+        Ok(loaded) => loaded,
+        Err(error) => {
+            eprintln!("{load}: {error}");
+            return ExitCode::from(2);
+        }
+    };
+    let (h_net, n_net) = transformer::price_text(&net, eval, Ablate::None);
+    let n_net = transformer::positions(n_net);
+    let mut net_values: Vec<f64> = Vec::new();
+    for tensor in net.tensors() {
+        net_values.extend_from_slice(tensor);
+    }
+    let net_code = code(&net_values);
+    // The same store quantized to the grid it would be written at, so the dictionary has something to name.
+    let mut stored = net.clone();
+    stored.quantize();
+    let mut stored_values: Vec<f64> = Vec::new();
+    for tensor in stored.tensors() {
+        stored_values.extend_from_slice(tensor);
+    }
+    let stored_code = code(&stored_values);
+    let (h_stored, n_stored) = transformer::price_text(&stored, eval, Ablate::None);
+    let n_stored = transformer::positions(n_stored);
+
+    println!(
+        "HELD|text {text_path}|bytes {}|eval {held_path}|slice {}|N {n_bits}|checkpoint {load}|step {step}|measured",
+        text.len(),
+        eval.len()
+    );
+
+    let j_bigram = line("bigram", h_bigram, n_bits, VOCAB, bigram.bytes(), &code(&bigram.counts), None);
+    let j_map = line("map", h_map, n_bits, steps + 1, map.bytes(), &map_code, None);
+    let j_net = line("transformer", h_net, n_net, net.cfg.vocab, net.bytes(), &net_code, None);
+    let j_stored = line("transformer quantized", h_stored, n_stored, net.cfg.vocab, stored.bytes(), &stored_code, None);
+
+    // **The fact table**: its rows are bytes, so its dictionary is a byte a entry and its references are over
+    // the byte's values. The store is the one `memory.bin` carries, if the run has it.
+    if let Ok(store) = Store::load("corpus/memory.bin") {
+        let mut rows: Vec<u8> = Vec::new();
+        for (context, next) in store.facts.rows.iter() {
+            rows.extend_from_slice(context);
+            rows.push(*next);
+        }
+        let table = code_bytes(&rows);
+        println!(
+            "STORE|fact table|rows {}|V flat {} bytes|values {}|distinct {}|ref {} bits|V coded {:.4} bytes|code {:.4} bits|8V flat {:.4}|measured",
+            store.facts.rows.len(),
+            store.facts.bytes(),
+            table.values,
+            table.distinct,
+            table.ref_bits,
+            bits_bytes(&table) / 8.0,
+            bits_bytes(&table),
+            8.0 * store.facts.bytes() as f64,
+        );
+    }
+
+    // **The ranking.** `J` for the map and for the transformer, at both prices, and the text at which the
+    // transformer's better `H` pays for its bigger store.
+    let map_flat = map.bytes();
+    let map_coded = ((map_code.bits() / 8.0).ceil() as usize).min(map_flat);
+    let net_flat = net.bytes();
+    let net_coded = ((net_code.bits() / 8.0).ceil() as usize).min(net_flat);
+    for (name, v_map, v_net) in [
+        ("flat", map_flat, net_flat),
+        ("charged", map_coded, net_coded),
+    ] {
+        let dh = h_map - h_net;
+        let dv = v_net as f64 - v_map as f64;
+        let pays = if dh > 0.0 { 8.0 * dv / (dh * BITS as f64) } else { f64::INFINITY };
+        println!(
+            "RANK|{name}|map V {v_map}|transformer V {v_net}|dH {dh:.6} bits a bit|dN pays {pays:.0} positions|dN pays in text {:.0} bytes|{}|computed",
+            pays / BITS as f64,
+            if j_net < j_map { "transformer cheaper at N" } else { "map cheaper at N" }
+        );
+    }
+    println!(
+        "GAIN|J bigram {j_bigram:.4}|J map {j_map:.4}|J transformer {j_net:.4}|J transformer quantized {j_stored:.4}|computed"
+    );
+    ExitCode::SUCCESS
+}
