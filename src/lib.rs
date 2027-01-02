@@ -41,6 +41,7 @@ pub mod facts;
 pub mod int8;
 pub mod latent;
 /// The whole store in one file: the weights, the blocks, the optimiser and the fact table.
+pub mod simd;
 pub mod store;
 /// The declarations, and the macro that turns one into code, a price line and a test.
 pub mod step;
