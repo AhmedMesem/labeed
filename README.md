@@ -53,6 +53,9 @@ that is not there is a run with no text and not a run on a default.
     # what each store costs to write down, and J both ways
     LOAD=corpus/ckpt.txt ./target/release/codelen
 
+    # the model that would actually run: H before and after the store, and the J of each
+    LOAD=corpus/ckpt.txt ./target/release/readpath
+
     # the whole store in one file, and the same J on both sides of it
     LOAD=corpus/ckpt.txt SAVE=corpus/memory.bin ./target/release/memory
 
