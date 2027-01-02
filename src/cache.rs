@@ -9,10 +9,18 @@
 //! other: they are run through the blocks when the cache is made, their keys and values are written, and the
 //! tokens that follow read them without recomputing them.
 //!
-//! **It changes no `J`.** The store the law prices is the weights, and a cache is a runtime of the same
-//! weights: `V`, `8V`, `M`, `H` and `J` are the numbers they were. What it changes is the clock, and the proof
-//! is two numbers: the logits bit for bit against `forward_seq` over the same sequence, and the time a token
-//! takes at a context the uncached model has to recompute.
+//! **While it is a runtime it changes no `J`.** The store the law prices is the weights, and a cache held for
+//! the length of a forward pass is a runtime of the same weights: `V`, `8V`, `M`, `H` and `J` are the numbers
+//! they were. What it changes is the clock, and the proof is two numbers: the logits bit for bit against
+//! `forward_seq` over the same sequence, and the time a token takes at a context the uncached model has to
+//! recompute.
+//!
+//! **A cache that is kept is a store, and it is priced like one.** The moment a cache outlives the pass that
+//! built it - kept so the next query does not rebuild it - it is bytes the answer depends on, and a comparison
+//! that carries context in it against the same context carried in weights is a comparison of two stores. So it
+//! has a file ([`Cache::encode`]), a size ([`Cache::bytes`]) and a price ([`Cache::bits`]) in the same unit the
+//! weights are priced in, and the round trip is bit for bit for the same reason `memory.bin`'s is: a decimal
+//! form would make the two arms of that comparison differ by a rounding error as well as by a method.
 
 use crate::transformer::{gelu, norm, Net};
 use crate::BITS;
@@ -129,6 +137,140 @@ impl Cache {
 /// **One token through the blocks, reading the cache and writing to it.** The logits come back; the position's
 /// keys and values stay. The order of every sum is the order `forward_seq` uses, which is why the two agree to
 /// the bit and not to a tolerance.
+/// The header a cache file starts with, so a reader that meets another file refuses it.
+pub const CACHE_MAGIC: &[u8] = b"labeed-cache 1\n";
+
+/// A cache file that is not a cache file, or is one this build cannot read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CacheFileError {
+    /// The file does not start with [`CACHE_MAGIC`].
+    NotACache,
+    /// The file ends before the numbers it says it holds.
+    Truncated,
+    /// The file holds numbers after the last one it says it holds.
+    Trailing,
+    /// The layers disagree about how many positions they hold, or about how wide a position is.
+    Shape(String),
+}
+
+impl std::fmt::Display for CacheFileError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CacheFileError::NotACache => write!(f, "not a labeed cache file"),
+            CacheFileError::Truncated => write!(f, "the cache file ends before its numbers do"),
+            CacheFileError::Trailing => write!(f, "the cache file has numbers after its last one"),
+            CacheFileError::Shape(what) => write!(f, "the cache file's shape does not hold: {what}"),
+        }
+    }
+}
+
+impl Cache {
+    /// **The bytes a kept cache costs.** The header, the shape, and every key and value as its own bits,
+    /// little endian - the same discipline `memory.bin` keeps for weights, so a round trip is bit for bit.
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(64 + self.bytes_of_numbers());
+        out.extend_from_slice(CACHE_MAGIC);
+        out.extend_from_slice(&(self.mem as u64).to_le_bytes());
+        out.extend_from_slice(&(self.layers.len() as u64).to_le_bytes());
+        for layer in &self.layers {
+            out.extend_from_slice(&(layer.k.len() as u64).to_le_bytes());
+            for row in layer.k.iter().chain(layer.v.iter()) {
+                out.extend_from_slice(&(row.len() as u64).to_le_bytes());
+                for value in row {
+                    out.extend_from_slice(&value.to_bits().to_le_bytes());
+                }
+            }
+        }
+        out
+    }
+
+    /// The numbers alone, without the header or the shape, which is what [`Cache::bytes`] adds up.
+    fn bytes_of_numbers(&self) -> usize {
+        self.layers
+            .iter()
+            .map(|l| (l.k.len() + l.v.len()) * (8 + 8 * l.k.first().map(|r| r.len()).unwrap_or(0)))
+            .sum()
+    }
+
+    /// **What a kept cache costs to carry**, in bytes: the file it is written as.
+    pub fn bytes(&self) -> usize {
+        self.encode().len()
+    }
+
+    /// **What a kept cache costs**, in bits: the same `8·bytes` the weights are charged at, so the two stores a
+    /// context can live in are added up in one unit.
+    pub fn bits(&self) -> f64 {
+        (self.bytes() * BITS) as f64
+    }
+
+    /// **Read a cache back.** The header first, then the shape, then the numbers; a file that is not this one,
+    /// or that does not hold exactly what it says, is refused rather than read as far as it goes.
+    pub fn decode(bytes: &[u8]) -> Result<Cache, CacheFileError> {
+        let mut reader = Reader { bytes, at: 0 };
+        if reader.take(CACHE_MAGIC.len())? != CACHE_MAGIC {
+            return Err(CacheFileError::NotACache);
+        }
+        let mem = reader.word()? as usize;
+        let layers = reader.word()? as usize;
+        let mut out = Vec::with_capacity(layers);
+        for _ in 0..layers {
+            let len = reader.word()? as usize;
+            let mut k = Vec::with_capacity(len);
+            let mut v = Vec::with_capacity(len);
+            let mut width: Option<usize> = None;
+            for row in 0..(2 * len) {
+                let n = reader.word()? as usize;
+                match width {
+                    None => width = Some(n),
+                    Some(w) if w != n => {
+                        return Err(CacheFileError::Shape(format!("a row of {n} beside a row of {w}")));
+                    }
+                    Some(_) => {}
+                }
+                let mut values = Vec::with_capacity(n);
+                for _ in 0..n {
+                    let mut eight = [0u8; 8];
+                    eight.copy_from_slice(reader.take(8)?);
+                    values.push(f64::from_bits(u64::from_le_bytes(eight)));
+                }
+                if row < len {
+                    k.push(values);
+                } else {
+                    v.push(values);
+                }
+            }
+            out.push(LayerCache { k, v });
+        }
+        if reader.at != bytes.len() {
+            return Err(CacheFileError::Trailing);
+        }
+        Ok(Cache { mem, layers: out })
+    }
+}
+
+/// A cursor over a cache file, so the shape is read in one place and the numbers in another.
+struct Reader<'a> {
+    bytes: &'a [u8],
+    at: usize,
+}
+
+impl<'a> Reader<'a> {
+    fn take(&mut self, n: usize) -> Result<&'a [u8], CacheFileError> {
+        if self.at + n > self.bytes.len() {
+            return Err(CacheFileError::Truncated);
+        }
+        let slice = &self.bytes[self.at..self.at + n];
+        self.at += n;
+        Ok(slice)
+    }
+
+    fn word(&mut self) -> Result<u64, CacheFileError> {
+        let mut eight = [0u8; 8];
+        eight.copy_from_slice(self.take(8)?);
+        Ok(u64::from_le_bytes(eight))
+    }
+}
+
 pub fn forward_cached(net: &Net, cache: &mut Cache, token: u16, pos: usize) -> Vec<f64> {
     let cfg = net.cfg;
     let d = cfg.d;
