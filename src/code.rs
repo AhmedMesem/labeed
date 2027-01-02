@@ -127,3 +127,58 @@ pub fn table_bits_bytes(code: &Code) -> f64 {
 pub fn bits_bytes(code: &Code) -> f64 {
     table_bits_bytes(code) + code.values as f64 * code.entropy
 }
+
+/// **How a store is charged**: eight bits a byte, or what it costs to write down.
+///
+/// The law's `V` is bits, and `8·V` is the same store at eight bits a byte. A store that can be written in
+/// fewer bits is worth fewer, and a store whose code is dearer than its bytes is still written as bytes, so
+/// `Coded` charges the smaller of the two. `Flat` is the default: every number already in this tree was
+/// measured with `8·V`, and a switch that changed the default would change them all at once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Price {
+    /// `8·V`: a byte a value, the price the tree has always charged.
+    Flat,
+    /// The store's code length, and never more than `8·V`.
+    Coded,
+}
+
+impl Price {
+    /// The switch, read once from `STORE_PRICE`: `flat` (the default) or `coded`.
+    pub fn from_env() -> Price {
+        match std::env::var("STORE_PRICE").unwrap_or_else(|_| "flat".to_string()).as_str() {
+            "coded" => Price::Coded,
+            _ => Price::Flat,
+        }
+    }
+
+    /// The store's bits under this price: `8·flat` bytes, or the code length capped at it.
+    ///
+    /// `flat` is the store's own size in bytes, the number the run prints as `V`: a code is only ever a
+    /// saving on a store that was already counted, so a store whose code is dearer keeps its own size.
+    pub fn bits(self, code: &Code, flat: usize) -> f64 {
+        match self {
+            Price::Flat => 8.0 * flat as f64,
+            Price::Coded => code.bits().min(8.0 * flat as f64),
+        }
+    }
+
+    /// The store's bytes under this price, rounded up: what a run prints beside `V`.
+    pub fn bytes(self, code: &Code, flat: usize) -> usize {
+        (self.bits(code, flat) / 8.0).ceil() as usize
+    }
+
+    /// The name the line carries.
+    pub fn name(self) -> &'static str {
+        match self {
+            Price::Flat => "flat",
+            Price::Coded => "coded",
+        }
+    }
+}
+
+/// **`J` under a declared store price**: `N·H + store + log2(M)`, with the store's term the price the run
+/// asked for. `crate::objective` is this function at `Price::Flat`, so a run that does not name a price gets
+/// the number it always got.
+pub fn objective(price: Price, h: f64, n: usize, code: &Code, flat: usize, m: usize) -> f64 {
+    h * n as f64 + price.bits(code, flat) + (m.max(1) as f64).log2()
+}

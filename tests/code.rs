@@ -2,7 +2,7 @@
 //! byte and a store of continuous numbers is not compressible by naming its values at all. Both directions are
 //! the claim, so both are here.
 
-use labeed::code::{bits_bytes, code, code_bytes};
+use labeed::code::{Price, bits_bytes, code, code_bytes, objective};
 
 /// **A store on a grid codes shorter than its bytes when the grid is used enough times**: ten distinct values
 /// over four hundred places is a table of ten at eight bytes each and references at under four bits, which is
@@ -61,4 +61,25 @@ fn a_byte_store_codes_by_its_bytes() {
     let one = code_bytes(&[7u8; 32]);
     assert_eq!(one.ref_bits, 0);
     assert!((bits_bytes(&one) - 8.0).abs() < 1e-12, "{}", bits_bytes(&one));
+}
+
+/// **The switch is the law at two prices, and the default is the price the tree already charged.** `Flat` is
+/// `N·H + 8·V + log2(M)` to the bit, `Coded` is the same with the store's code length, and a store whose code
+/// is dearer than its bytes is charged its bytes under both.
+#[test]
+fn the_switch_is_two_prices_of_one_law() {
+    let values: Vec<f64> = (0..400).map(|at| ((at % 10) as f64) * 0.125).collect();
+    let coded = code(&values);
+    let (h, n, m) = (0.5, 1600usize, 256usize);
+    let flat = objective(Price::Flat, h, n, &coded, coded.flat_bytes(), m);
+    let want = labeed::objective(h, n, coded.flat_bytes(), m);
+    assert!((flat - want).abs() < 1e-9, "{flat} against {want}");
+    let priced = objective(Price::Coded, h, n, &coded, coded.flat_bytes(), m);
+    assert!(priced < flat, "the code is shorter and the price is not: {priced} against {flat}");
+    assert!((flat - priced - (8.0 * 400.0 - coded.bits())).abs() < 1e-9);
+    // A store of numbers nobody quantised is charged its bytes under the coded price too.
+    let continuous: Vec<f64> = (0..256).map(|at| at as f64 * 0.001 + 0.0001).collect();
+    let dear = code(&continuous);
+    assert_eq!(Price::Coded.bits(&dear, 256), 8.0 * 256.0);
+    assert_eq!(Price::Coded.bytes(&dear, 256), 256);
 }

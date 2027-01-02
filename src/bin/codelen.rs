@@ -10,7 +10,7 @@ use std::process::ExitCode;
 use std::str::FromStr;
 
 use labeed::bigram::Bigram;
-use labeed::code::{bits_bytes, code, code_bytes, Code};
+use labeed::code::{self, bits_bytes, code, code_bytes, Code, Price};
 use labeed::latent::{self, Map};
 use labeed::store::Store;
 use labeed::token::VOCAB;
@@ -29,16 +29,17 @@ fn read(path: &str) -> Vec<u8> {
 }
 
 /// A store's line: what it holds, what it costs flat, what it costs coded.
-fn line(name: &str, h: f64, n_bits: usize, m: usize, flat: usize, coded: &Code, table_bits: Option<f64>) -> f64 {
-    let coded_bits = table_bits.unwrap_or_else(|| coded.bits());
+fn line(name: &str, store: Price, h: f64, n_bits: usize, m: usize, flat: usize, coded: &Code) -> f64 {
+    let coded_bits = coded.bits();
     let coded_bytes = (coded_bits / 8.0).ceil() as usize;
-    // **A store is written the cheaper of the two ways**, so the price is the smaller of the flat size and
-    // the code length: a store whose code is dearer than its bytes is a store written as bytes.
-    let charged = flat.min(coded_bytes);
+    // **A store is written the cheaper of the two ways**, so the coded price is the smaller of the flat size
+    // and the code length: a store whose code is dearer than its bytes is a store written as bytes.
+    let charged = store.bytes(coded, flat);
     let j_flat = objective(h, n_bits, flat, m);
-    let j_coded = objective(h, n_bits, charged, m);
+    let j_coded = code::objective(store, h, n_bits, coded, flat, m);
     println!(
-        "STORE|{name}|H {h:.6}|N {n_bits}|values {}|distinct {}|ref {} bits|entropy {:.4} bits a value|V flat {flat} bytes|V coded {coded_bytes} bytes|V charged {charged} bytes|8V flat {:.4}|code {coded_bits:.4} bits|J flat {j_flat:.4}|J charged {j_coded:.4}|saved {:.4} bits|measured",
+        "STORE|{name}|price {}|H {h:.6}|N {n_bits}|values {}|distinct {}|ref {} bits|entropy {:.4} bits a value|V flat {flat} bytes|V coded {coded_bytes} bytes|V charged {charged} bytes|8V flat {:.4}|code {coded_bits:.4} bits|J flat {j_flat:.4}|J charged {j_coded:.4}|saved {:.4} bits|measured",
+        store.name(),
         coded.values,
         coded.distinct,
         coded.ref_bits,
@@ -112,10 +113,11 @@ fn main() -> ExitCode {
         eval.len()
     );
 
-    let j_bigram = line("bigram", h_bigram, n_bits, VOCAB, bigram.bytes(), &code(&bigram.counts), None);
-    let j_map = line("map", h_map, n_bits, steps + 1, map.bytes(), &map_code, None);
-    let j_net = line("transformer", h_net, n_net, net.cfg.vocab, net.bytes(), &net_code, None);
-    let j_stored = line("transformer quantized", h_stored, n_stored, net.cfg.vocab, stored.bytes(), &stored_code, None);
+    let store = Price::from_env();
+    let j_bigram = line("bigram", store, h_bigram, n_bits, VOCAB, bigram.bytes(), &code(&bigram.counts));
+    let j_map = line("map", store, h_map, n_bits, steps + 1, map.bytes(), &map_code);
+    let j_net = line("transformer", store, h_net, n_net, net.cfg.vocab, net.bytes(), &net_code);
+    let j_stored = line("transformer quantized", store, h_stored, n_stored, net.cfg.vocab, stored.bytes(), &stored_code);
 
     // **The fact table**: its rows are bytes, so its dictionary is a byte a entry and its references are over
     // the byte's values. The store is the one `memory.bin` carries, if the run has it.
