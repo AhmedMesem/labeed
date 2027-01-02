@@ -137,32 +137,39 @@ fn expand(y: f64, sigma: f64) -> f64 {
     erfinv(y) * sigma * 6f64.sqrt()
 }
 
-/// A model quantised through the compander at `bits`, with the indices it stores and the error it takes.
-fn companded(net: &Net, bits: usize, sigma: f64) -> (Vec<i8>, Vec<f32>, f64) {
+/// A model quantised through the compander at `bits`, with the indices it stores, the error it takes, and the
+/// model it rebuilds - because the number that decides whether it is worth having is the code length of that
+/// rebuilt model, not its distortion.
+fn companded(net: &Net, bits: usize, sigma: f64) -> (Vec<i8>, Vec<f32>, f64, Net) {
     let levels = (1usize << bits) as f64;
     let mut values = Vec::new();
     let mut scales = Vec::new();
     let mut error = 0.0;
     let mut count = 0usize;
-    for tensor in net.tensors() {
-        // Each tensor gets its own spread: a compander built on one tensor's sigma applied to a tensor a hundred
-        // times narrower spends its levels on a range that tensor never visits.
-        let high = tensor.iter().fold(0.0f64, |m, v| m.max(v.abs()));
-        // The compander's sigma is tied to the tensor's range, not its variance: a Gaussian compander built on
-        // the variance maps everything past 2.4 sigma to the top level, and the norm gains are thirty sigma out.
-        let sigma = if high > 0.0 { high / 3.0 } else { sigma };
-        scales.push(high as f32);
-        for value in tensor {
-            // Uniform in the mapped space over [-1, 1], then back.
-            let y = compand(*value, sigma).clamp(-1.0, 1.0);
-            let index = ((y + 1.0) / 2.0 * (levels - 1.0)).round().clamp(0.0, levels - 1.0);
-            let back = expand(2.0 * index / (levels - 1.0) - 1.0, sigma);
-            error += (value - back) * (value - back);
-            values.push((index as i32 - 128) as i8);
-            count += 1;
+    let mut rebuilt = net.clone();
+    let shapes: Vec<usize> = net.tensors().iter().map(|tensor| tensor.len()).collect();
+    {
+        let mut out = rebuilt.tensors_mut();
+        for (at, tensor) in net.tensors().iter().enumerate() {
+            let high = tensor.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+            // The compander's sigma is tied to the tensor's range, not its variance: a Gaussian compander built
+            // on the variance maps everything past 2.4 sigma to the top level, and the norm gains are thirty
+            // sigma out.
+            let spread = if high > 0.0 { high / 3.0 } else { sigma };
+            scales.push(high as f32);
+            for (i, value) in tensor.iter().enumerate() {
+                let y = compand(*value, spread).clamp(-1.0, 1.0);
+                let index = ((y + 1.0) / 2.0 * (levels - 1.0)).round().clamp(0.0, levels - 1.0);
+                let back = expand(2.0 * index / (levels - 1.0) - 1.0, spread);
+                error += (value - back) * (value - back);
+                values.push((index as i32 - 128) as i8);
+                out[at][i] = back;
+                count += 1;
+            }
         }
     }
-    (values, scales, error / count as f64)
+    debug_assert_eq!(shapes.len(), rebuilt.tensors().len());
+    (values, scales, error / count as f64, rebuilt)
 }
 
 fn main() -> ExitCode {
@@ -208,7 +215,7 @@ fn main() -> ExitCode {
     );
 
     for bits in [8usize, 6] {
-        let (values, scales, distortion) = companded(&net, bits, variance.sqrt());
+        let (values, scales, distortion, rebuilt) = companded(&net, bits, variance.sqrt());
         for tensor in net.tensors() {
             let mean = tensor.iter().sum::<f64>() / tensor.len() as f64;
             let spread = (tensor.iter().map(|v| (v - mean) * (v - mean)).sum::<f64>() / tensor.len() as f64).sqrt();
@@ -220,8 +227,17 @@ fn main() -> ExitCode {
         let packed = huffman_encode(&encoded);
         let read = Grain::decode(&encoded).expect("the companded file this build wrote");
         assert_eq!(read.values, grain.values, "a companded store that does not decode to what it encoded");
+        // **The number that decides it.** The rebuilt model's code length on the same held-out slice, and `J`
+        // with the packed store as `V` - so the bytes the compander saves are set against the bits it costs.
+        let eval = std::fs::read("corpus/held.txt").unwrap_or_default();
+        let slice: usize = std::env::var("SLICE").ok().and_then(|v| v.parse().ok()).unwrap_or(8000);
+        let eval = &eval[..slice.min(eval.len())];
+        let (h, n) = labeed::transformer::price_text(&rebuilt, eval, labeed::transformer::Ablate::None);
+        let n = labeed::transformer::positions(n);
+        let v = 46 + packed.len();
+        let j = h * n as f64 + 8.0 * v as f64;
         println!(
-            "COMPAND|bits {bits}|scales {}|store {} bytes|packed {} bytes|distortion {distortion:.12}|over floor {:.4}|measured",
+            "COMPAND|bits {bits}|scales {}|store {} bytes|packed {} bytes|distortion {distortion:.12}|over floor {:.4}|H {h:.6}|N {n}|V {v} bytes|J {j:.4}|measured",
             grain.scales.len(),
             encoded.len(),
             packed.len(),
