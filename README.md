@@ -83,6 +83,19 @@ length. On the byte-a-weight store it sat 102% above it, so the companded six-bi
 close to a text this size. Both `codelen` and `compare` price the whole held file, so their `N` and `H` are the
 same numbers and a line from one can be checked against a line from the other.
 
+Two measurements about the store that a reader would otherwise guess at, and guess wrong.
+
+**A weight count is not a stored cost.** The position table is `ctx·d = 4096` weights of the 120576, which at six
+bits a weight would be 32768 bits. Written down, on a model trained for 400 steps at the published shape, it is
+**2798 packed bytes, 22384 bits** - measured by writing the same trained model twice, once with its table and once
+without, and subtracting. A barely trained model's table costs 108 bytes, because it has almost no entropy yet;
+the number moves with training, which is why it is measured rather than counted.
+
+**A vector speed-up is not the model getting faster.** `src/bin/simdbench` measures an `int8` by `int8` dot
+product at 2.8x on a row of 64 and 6.1x on the whole store, and the two paths return the same integer. Nothing in
+the model calls it: the model's arithmetic is `f64`, so the 6.1x is what a quantised read would buy, not what the
+tree spends today.
+
 ## The one rule a merge keeps
 
 Nothing merges before `build, suite, clippy` and `the identity the commits carry` are `success` on the same
