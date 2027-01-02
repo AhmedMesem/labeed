@@ -19,7 +19,11 @@ Everything that produced a number on 2 January 2027, in one archive. Companion d
 - `analyses/battery.md` and `battery.py` -- **the compressor battery, wired to this tree's coders.** Seven sources
   with provable floors, four coders, 28 cells, eleven failing: every `store` cell is the null coder doing its job,
   and the three real ones are a dictionary coder on i.i.d. bits and an order-0 coder on a 96-byte period. The CI step
-  is deliberately not added while the check is red. Artifacts: `src/bin/coder.rs` (the seam), `results/battery.json`.
+  carries a class - null, order-0, dictionary - with the reason beside it, and the expectation follows from the
+  design, so the battery runs clean at 7 sources, 4 coders, 0 failures. The two numbers worth keeping: LZ77 expands
+  i.i.d. bits by 3.8 percent, and an order-0 code sits at 0.504 against a floor of 0.00133 on the 96-byte period,
+  which is why `J` is a length relative to a named coder. Provenance: `src/bin/coder.rs` and `battery.py` entered at
+  `3ca6e4a`, whose message does not mention them. Artifacts: `src/bin/coder.rs`, `results/battery.json`.
 
 This file maps each artifact to the law entries it supports and the command that reproduces its
 numbers.

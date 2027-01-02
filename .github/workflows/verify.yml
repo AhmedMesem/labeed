@@ -200,6 +200,16 @@ jobs:
       - name: clippy, every warning an error
         run: cargo clippy --all-targets --locked -- -D warnings
 
+      # **The compressor battery: every coder against its source's provable floor, not against another coder.**
+      # Each coder declares its class and the reason for it inside the script, and the expectation follows from the
+      # design rather than from what the coder happened to pass: an order-0 code cannot represent a long-range
+      # period, a dictionary coder cannot help on i.i.d. bits, and the null coder must fail every compressible
+      # source. The script prints every diagnostic and continues; only the exit status refuses, at the end.
+      - name: the compressor battery
+        run: |
+          cargo build --release --locked --bin coder
+          python3 experiments/2027-01-02/battery.py
+
   # **The identity a commit carries, as its own job so its name is a name.** It ran as steps inside the build job until
   # 1 January: GitHub reports a check under its JOB's name, so a required check called "the identity the commits carry"
   # was a check no job ever sent, and every pull request waited for it forever. A required status check has to have a job

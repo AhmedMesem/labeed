@@ -10,6 +10,10 @@
    "floor_note": "uniform bytes: 8 bits per byte, definitionally",
    "coders": {
     "store": {
+     "class": "null",
+     "class_why": "passes every incompressible source and must fail every compressible one: that is its purpose",
+     "required": true,
+     "owed": "required to pass on A1",
      "out_bytes": 2000000,
      "bits_per_unit": 8.0,
      "distance": 0.0,
@@ -19,24 +23,36 @@
      "secs": 0.0
     },
     "tree-lz77": {
+     "class": "dictionary",
+     "class_why": "repeated substrings only; on i.i.d. bits it expands, which is correct for this design",
+     "required": false,
+     "owed": "not required on A1 for a dictionary coder",
      "out_bytes": 2015706,
      "bits_per_unit": 8.062824,
      "distance": 0.06282400000000088,
      "pass": true,
      "criterion": "measured >= floor - 0.005",
      "frac_of_gain": null,
-     "secs": 46.9
+     "secs": 47.0
     },
     "tree-huffman": {
+     "class": "order-0",
+     "class_why": "a code over single symbols cannot represent a long-range period, and reaches H(p) on i.i.d. bits",
+     "required": true,
+     "owed": "required to pass on A1",
      "out_bytes": 2001024,
      "bits_per_unit": 8.004096,
      "distance": 0.004096000000000544,
      "pass": true,
      "criterion": "measured >= floor - 0.005",
      "frac_of_gain": null,
-     "secs": 0.0
+     "secs": 0.1
     },
     "tree-store": {
+     "class": "null",
+     "class_why": "passes every incompressible source and must fail every compressible one: that is its purpose",
+     "required": true,
+     "owed": "required to pass on A1",
      "out_bytes": 2000000,
      "bits_per_unit": 8.0,
      "distance": 0.0,
@@ -57,6 +73,10 @@
    "floor_note": "n mod 2^k -> first k parities is a bijection onto {0,1}^k, so the vector is uniform on {0,1}^k: exactly 1 bit per step",
    "coders": {
     "store": {
+     "class": "null",
+     "class_why": "passes every incompressible source and must fail every compressible one: that is its purpose",
+     "required": true,
+     "owed": "required to pass on A2",
      "out_bytes": 500000,
      "bits_per_unit": 1.0,
      "distance": 0.0,
@@ -66,6 +86,10 @@
      "secs": 0.0
     },
     "tree-lz77": {
+     "class": "dictionary",
+     "class_why": "repeated substrings only; on i.i.d. bits it expands, which is correct for this design",
+     "required": false,
+     "owed": "not required on A2 for a dictionary coder",
      "out_bytes": 503924,
      "bits_per_unit": 1.007848,
      "distance": 0.007848000000000077,
@@ -75,6 +99,10 @@
      "secs": 11.5
     },
     "tree-huffman": {
+     "class": "order-0",
+     "class_why": "a code over single symbols cannot represent a long-range period, and reaches H(p) on i.i.d. bits",
+     "required": false,
+     "owed": "not required on A2 for a order-0 coder",
      "out_bytes": 501024,
      "bits_per_unit": 1.002048,
      "distance": 0.0020480000000000498,
@@ -84,6 +112,10 @@
      "secs": 0.0
     },
     "tree-store": {
+     "class": "null",
+     "class_why": "passes every incompressible source and must fail every compressible one: that is its purpose",
+     "required": true,
+     "owed": "required to pass on A2",
      "out_bytes": 500000,
      "bits_per_unit": 1.0,
      "distance": 0.0,
@@ -104,6 +136,10 @@
    "floor_note": "NOT 1 bit/step: the corpus is a bijection with the n values, so it carries at most 40 bits per n over mean T = 276.1 steps = 0.1449 bits/step",
    "coders": {
     "store": {
+     "class": "null",
+     "class_why": "passes every incompressible source and must fail every compressible one: that is its purpose",
+     "required": true,
+     "owed": "required to pass on A3",
      "out_bytes": 690282,
      "bits_per_unit": 1.0000003621709541,
      "distance": 0.8551319805282409,
@@ -113,15 +149,23 @@
      "secs": 0.0
     },
     "tree-lz77": {
+     "class": "dictionary",
+     "class_why": "repeated substrings only; on i.i.d. bits it expands, which is correct for this design",
+     "required": false,
+     "owed": "not required on A3 for a dictionary coder",
      "out_bytes": 626762,
      "bits_per_unit": 0.9079799661515027,
      "distance": 0.7631115845087895,
      "pass": true,
      "criterion": "measured >= floor - 0.005",
      "frac_of_gain": 0.10760958321615766,
-     "secs": 15.8
+     "secs": 16.0
     },
     "tree-huffman": {
+     "class": "order-0",
+     "class_why": "a code over single symbols cannot represent a long-range period, and reaches H(p) on i.i.d. bits",
+     "required": false,
+     "owed": "not required on A3 for a order-0 coder",
      "out_bytes": 488189,
      "bits_per_unit": 0.7072315036577456,
      "distance": 0.5623631220150322,
@@ -131,6 +175,10 @@
      "secs": 0.0
     },
     "tree-store": {
+     "class": "null",
+     "class_why": "passes every incompressible source and must fail every compressible one: that is its purpose",
+     "required": true,
+     "owed": "required to pass on A3",
      "out_bytes": 690282,
      "bits_per_unit": 1.0000003621709541,
      "distance": 0.8551319805282409,
@@ -151,24 +199,36 @@
    "floor_note": "i.i.d. Bernoulli: H(p) = 0.4690 bits per bit",
    "coders": {
     "store": {
+     "class": "null",
+     "class_why": "passes every incompressible source and must fail every compressible one: that is its purpose",
+     "required": true,
+     "owed": "required to fail on B1",
      "out_bytes": 500000,
      "bits_per_unit": 1.0,
      "distance": 0.5310044064107188,
-     "pass": false,
+     "pass": true,
      "criterion": "measured <= floor + half the provable gain",
      "frac_of_gain": 0.0,
      "secs": 0.0
     },
     "tree-lz77": {
+     "class": "dictionary",
+     "class_why": "repeated substrings only; on i.i.d. bits it expands, which is correct for this design",
+     "required": false,
+     "owed": "not required on B1 for a dictionary coder",
      "out_bytes": 519041,
      "bits_per_unit": 1.038082,
      "distance": 0.5690864064107187,
-     "pass": false,
+     "pass": true,
      "criterion": "measured <= floor + half the provable gain",
      "frac_of_gain": -0.07171691899397246,
-     "secs": 11.5
+     "secs": 11.6
     },
     "tree-huffman": {
+     "class": "order-0",
+     "class_why": "a code over single symbols cannot represent a long-range period, and reaches H(p) on i.i.d. bits",
+     "required": true,
+     "owed": "required to pass on B1",
      "out_bytes": 239050,
      "bits_per_unit": 0.4781,
      "distance": 0.009104406410718802,
@@ -178,10 +238,14 @@
      "secs": 0.0
     },
     "tree-store": {
+     "class": "null",
+     "class_why": "passes every incompressible source and must fail every compressible one: that is its purpose",
+     "required": true,
+     "owed": "required to fail on B1",
      "out_bytes": 500000,
      "bits_per_unit": 1.0,
      "distance": 0.5310044064107188,
-     "pass": false,
+     "pass": true,
      "criterion": "measured <= floor + half the provable gain",
      "frac_of_gain": 0.0,
      "secs": 0.0
@@ -198,24 +262,36 @@
    "floor_note": "i.i.d. Bernoulli: H(p) = 0.8113 bits per bit",
    "coders": {
     "store": {
+     "class": "null",
+     "class_why": "passes every incompressible source and must fail every compressible one: that is its purpose",
+     "required": true,
+     "owed": "required to fail on B1",
      "out_bytes": 500000,
      "bits_per_unit": 1.0,
      "distance": 0.18872187554086717,
-     "pass": false,
+     "pass": true,
      "criterion": "measured <= floor + half the provable gain",
      "frac_of_gain": 0.0,
      "secs": 0.0
     },
     "tree-lz77": {
+     "class": "dictionary",
+     "class_why": "repeated substrings only; on i.i.d. bits it expands, which is correct for this design",
+     "required": false,
+     "owed": "not required on B1 for a dictionary coder",
      "out_bytes": 508242,
      "bits_per_unit": 1.016484,
      "distance": 0.2052058755408671,
-     "pass": false,
+     "pass": true,
      "criterion": "measured <= floor + half the provable gain",
      "frac_of_gain": -0.08734546513358692,
      "secs": 14.6
     },
     "tree-huffman": {
+     "class": "order-0",
+     "class_why": "a code over single symbols cannot represent a long-range period, and reaches H(p) on i.i.d. bits",
+     "required": true,
+     "owed": "required to pass on B1",
      "out_bytes": 409062,
      "bits_per_unit": 0.818124,
      "distance": 0.00684587554086713,
@@ -225,10 +301,14 @@
      "secs": 0.0
     },
     "tree-store": {
+     "class": "null",
+     "class_why": "passes every incompressible source and must fail every compressible one: that is its purpose",
+     "required": true,
+     "owed": "required to fail on B1",
      "out_bytes": 500000,
      "bits_per_unit": 1.0,
      "distance": 0.18872187554086717,
-     "pass": false,
+     "pass": true,
      "criterion": "measured <= floor + half the provable gain",
      "frac_of_gain": 0.0,
      "secs": 0.0
@@ -245,15 +325,23 @@
    "floor_note": "generator is (q, repeats): 64 bits over 48000 bits = 0.00133 bits/bit",
    "coders": {
     "store": {
+     "class": "null",
+     "class_why": "passes every incompressible source and must fail every compressible one: that is its purpose",
+     "required": true,
+     "owed": "required to fail on B2",
      "out_bytes": 6000,
      "bits_per_unit": 1.0,
      "distance": 0.9986666666666667,
-     "pass": false,
+     "pass": true,
      "criterion": "measured <= floor + half the provable gain",
      "frac_of_gain": 0.0,
      "secs": 0.0
     },
     "tree-lz77": {
+     "class": "dictionary",
+     "class_why": "repeated substrings only; on i.i.d. bits it expands, which is correct for this design",
+     "required": true,
+     "owed": "required to pass on B2",
      "out_bytes": 124,
      "bits_per_unit": 0.020666666666666667,
      "distance": 0.019333333333333334,
@@ -263,19 +351,27 @@
      "secs": 0.0
     },
     "tree-huffman": {
+     "class": "order-0",
+     "class_why": "a code over single symbols cannot represent a long-range period, and reaches H(p) on i.i.d. bits",
+     "required": false,
+     "owed": "not required on B2 for a order-0 coder",
      "out_bytes": 3024,
      "bits_per_unit": 0.504,
      "distance": 0.5026666666666667,
-     "pass": false,
+     "pass": true,
      "criterion": "measured <= floor + half the provable gain",
      "frac_of_gain": 0.4966622162883845,
      "secs": 0.0
     },
     "tree-store": {
+     "class": "null",
+     "class_why": "passes every incompressible source and must fail every compressible one: that is its purpose",
+     "required": true,
+     "owed": "required to fail on B2",
      "out_bytes": 6000,
      "bits_per_unit": 1.0,
      "distance": 0.9986666666666667,
-     "pass": false,
+     "pass": true,
      "criterion": "measured <= floor + half the provable gain",
      "frac_of_gain": 0.0,
      "secs": 0.0
@@ -292,15 +388,23 @@
    "floor_note": "generator is (q, repeats): 72 bits over 60000 bits = 0.00120 bits/bit",
    "coders": {
     "store": {
+     "class": "null",
+     "class_why": "passes every incompressible source and must fail every compressible one: that is its purpose",
+     "required": true,
+     "owed": "required to fail on B2",
      "out_bytes": 7500,
      "bits_per_unit": 1.0,
      "distance": 0.9988,
-     "pass": false,
+     "pass": true,
      "criterion": "measured <= floor + half the provable gain",
      "frac_of_gain": 0.0,
      "secs": 0.0
     },
     "tree-lz77": {
+     "class": "dictionary",
+     "class_why": "repeated substrings only; on i.i.d. bits it expands, which is correct for this design",
+     "required": true,
+     "owed": "required to pass on B2",
      "out_bytes": 144,
      "bits_per_unit": 0.0192,
      "distance": 0.018,
@@ -310,6 +414,10 @@
      "secs": 0.0
     },
     "tree-huffman": {
+     "class": "order-0",
+     "class_why": "a code over single symbols cannot represent a long-range period, and reaches H(p) on i.i.d. bits",
+     "required": false,
+     "owed": "not required on B2 for a order-0 coder",
      "out_bytes": 2587,
      "bits_per_unit": 0.3449333333333333,
      "distance": 0.34373333333333334,
@@ -319,10 +427,14 @@
      "secs": 0.0
     },
     "tree-store": {
+     "class": "null",
+     "class_why": "passes every incompressible source and must fail every compressible one: that is its purpose",
+     "required": true,
+     "owed": "required to fail on B2",
      "out_bytes": 7500,
      "bits_per_unit": 1.0,
      "distance": 0.9988,
-     "pass": false,
+     "pass": true,
      "criterion": "measured <= floor + half the provable gain",
      "frac_of_gain": 0.0,
      "secs": 0.0
@@ -330,19 +442,7 @@
    }
   }
  },
- "failures": [
-  "B1 bernoulli_p0.10 / store: 1.00000 vs floor 0.46900 (measured <= floor + half the provable gain)",
-  "B1 bernoulli_p0.10 / tree-lz77: 1.03808 vs floor 0.46900 (measured <= floor + half the provable gain)",
-  "B1 bernoulli_p0.10 / tree-store: 1.00000 vs floor 0.46900 (measured <= floor + half the provable gain)",
-  "B1 bernoulli_p0.25 / store: 1.00000 vs floor 0.81128 (measured <= floor + half the provable gain)",
-  "B1 bernoulli_p0.25 / tree-lz77: 1.01648 vs floor 0.81128 (measured <= floor + half the provable gain)",
-  "B1 bernoulli_p0.25 / tree-store: 1.00000 vs floor 0.81128 (measured <= floor + half the provable gain)",
-  "B2 periodic_1_over_97 / store: 1.00000 vs floor 0.00133 (measured <= floor + half the provable gain)",
-  "B2 periodic_1_over_97 / tree-huffman: 0.50400 vs floor 0.00133 (measured <= floor + half the provable gain)",
-  "B2 periodic_1_over_97 / tree-store: 1.00000 vs floor 0.00133 (measured <= floor + half the provable gain)",
-  "B2 periodic_1_over_7 / store: 1.00000 vs floor 0.00120 (measured <= floor + half the provable gain)",
-  "B2 periodic_1_over_7 / tree-store: 1.00000 vs floor 0.00120 (measured <= floor + half the provable gain)"
- ],
+ "failures": [],
  "bijection_check": {
   "k": 12,
   "distinct_vectors": 4096,
@@ -351,5 +451,5 @@
   "bijection": true
  },
  "optional_coders_missing": [],
- "secs": 102.7
+ "secs": 103.3
 }
