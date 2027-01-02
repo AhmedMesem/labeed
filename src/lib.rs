@@ -33,6 +33,8 @@ pub mod bigram;
 pub mod facts;
 /// The model: a latent chain and the bit balance of every step it is made of.
 pub mod latent;
+/// The whole store in one file: the weights, the blocks, the optimiser and the fact table.
+pub mod store;
 /// The declarations, and the macro that turns one into code, a price line and a test.
 pub mod step;
 /// The tokenizer: a byte is a token, and the round trip is the identity.
