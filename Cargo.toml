@@ -1,0 +1,19 @@
+[package]
+name = "labeed"
+version = "0.1.0"
+edition = "2024"
+# The compiler this tree is built and tested with. Nothing older has been run, so nothing older is
+# promised: cargo refuses an older one by name instead of failing somewhere inside the build.
+rust-version = "1.100"
+description = "One law and one model: a latent chain priced in bits, J = N·H + 8V + log2(M)"
+license = "MIT"
+publish = false
+
+[lib]
+name = "labeed"
+path = "src/lib.rs"
+
+[profile.release]
+# One object for the whole crate. The chain is a few functions called in a tight order, and
+# `lto = "fat"` is what lets the compiler keep the inner product in a register instead of a call.
+lto = "fat"

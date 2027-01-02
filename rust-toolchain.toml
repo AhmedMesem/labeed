@@ -1,0 +1,15 @@
+# One channel, so the owner's machine, the agents and the CI build with the same
+# compiler instead of whichever one each of them installed last. It is `stable`
+# and not a version: a pinned number is a toolchain the owner's editor and the
+# agents have to install beside their own, and every one of them drifted. The
+# manifests still carry the floor by name (`rust-version = "1.100"`), so nothing
+# older than 1.100 builds whatever stable happens to be.
+#
+# The three components are the ones this tree actually uses: rustfmt and clippy
+# in the jobs that run them, and rust-analyzer because the owner works in an
+# editor and an analyzer that is not installed is an analyzer that does not run.
+# A target that cannot install one of them fails here rather than silently
+# building without it.
+[toolchain]
+channel = "stable"
+components = ["rustfmt", "clippy", "rust-analyzer"]

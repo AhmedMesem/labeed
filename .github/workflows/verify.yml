@@ -1,0 +1,284 @@
+name: verify
+#
+# The three things a change has to keep true: a fresh clone builds every target,
+# the suite passes, and clippy has nothing to say. They run on every pull request
+# and on main, and nothing here is advisory - a red run is a tree that does not
+# build or does not pass, and there is no fourth job that could pass around it.
+#
+# **Two steps left on 1 January, and they left with their subject.** The step that
+# held `specs/prices.md` to the numbers the binaries printed went with `specs/`
+# and with the binaries it ran; the step that ran the protocol checker went with
+# `src/bin/commits`, the binary that read it. The rule the checker enforced is
+# still the rule, and the commit that carried this change is the last one it was
+# run on.
+#
+# No cache step, deliberately: the tree is one crate with no dependencies, a cold
+# build is seconds, and a cache that goes stale is a way for a green run to be
+# about something other than the commit it names.
+#
+# Nothing here reads a corpus. `flip` does - it reads `CORPUS`, and a text is not in
+# this repository and not on a runner - so no step runs it. The suite reads one file
+# and sets the variables of one task: `tests/line.rs` spawns the built `net` with
+# `MODE=line` on `tests/line/text.txt`, which is in the tree, and hands it `SEED`,
+# `LINE`, `UNITS`, `EPOCHS` and `RATE`. Nothing else in the suite reads a file, an
+# environment variable or a socket, so `cargo test` is the whole suite and not a
+# subset chosen to fit.
+
+# **The protection on `main`, and the one setting that is not optional.** The branch is protected: a pull request is
+# required, `build, suite, clippy` and `the identity the commits carry` must pass, the branch must be up to date, and
+# force-push and deletion are refused. A required check is named after the JOB that reports it, which is why the identity
+# check below is a job of its own and not a step inside the build one: a required check no job sends is a pull request
+# that waits forever.
+#
+# `enforce_admins` is `true`, and it stays `true`. It was set on 1 January 2027 after a test rather than a reading of the
+# settings: with it `false`, a push straight at `main` went through, and GitHub said so in the same breath -
+#
+#   remote: Bypassed rule violations for refs/heads/main:
+#   remote: - 2 of 2 required status checks are expected.
+#
+# The account that owns the rules is the account that pushes here, so with that flag off the rules applied to nobody.
+# With it `true` the same push is refused with `protected branch hook declined`, and a pull request whose check is still
+# running cannot be merged either. Turning the flag back to `false` reads like relaxing a rule for yourself; it makes
+# everything above advisory for the only account that ever writes to this repository.
+#
+# The one exception is a history rewrite, which needs force-push: the protection is lifted for the length of the rewrite
+# and put back the moment it is pushed, after the tree is verified unchanged, the commit count is the same, and a tag is
+# pushed to the remote. The tags those rewrites left behind are the way back, and they are not deleted.
+
+on:
+  pull_request:
+  # **The queue's own commit.** A pull request's merge ref is built against the main of the moment the run starts, so a
+  # green run is a statement about a tree main may have moved away from: a merge that landed in between makes a new merge
+  # nobody ran. `merge_group` is the run over the commit the queue itself will push, and without this trigger a merge queue
+  # would push exactly the commit no job has seen. It stays silent until the queue is enabled on the branch.
+  merge_group:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: verify-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux:
+    name: build, suite, clippy
+    runs-on: ubuntu-latest
+    # A bound and not a budget: the whole job is a couple of minutes, and hitting
+    # twenty means something is wrong rather than that the job needs longer.
+    timeout-minutes: 20
+    env:
+      # Every checkout is fresh and the compiler's incremental state is keyed to
+      # the one before it, so the artifacts are never reused here.
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # The protocol step below walks a range of commits, so the history it names has to be here: the default
+          # checkout is one commit deep and has no base to compare against.
+          fetch-depth: 0
+
+      # The sha this job built, before anything is compiled, so a red can be
+      # attributed to a tree instead of to a discussion about which tree.
+      # **The sha the job built is `github.sha` and not the head.** A `pull_request` run checks out `refs/pull/N/merge`,
+      # so the tree on disk is GitHub's merge commit and `github.sha` is the sha that commit is; comparing it to the head
+      # sha compared two different commits and failed on every pull request.
+      - name: the sha this job built
+        env:
+          EVENT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          built=$(git rev-parse HEAD)
+          echo "built-sha: $built"
+          echo "event-sha: ${EVENT_SHA:-}"
+          if [ -z "${EVENT_SHA:-}" ]; then
+            echo "::error::no event sha to compare the built tree against"
+            exit 1
+          fi
+          if [ "$built" != "$EVENT_SHA" ]; then
+            echo "::error::the tree built is $built and the event names $EVENT_SHA"
+            exit 1
+          fi
+
+      # rust-toolchain.toml names the channel and the components, so this is the
+      # compiler the owner's machine and the agents use, installed rather than
+      # assumed. --locked below is what makes the lock file part of the check.
+      # **The channel the manifest names, compared and not printed.** `rust-toolchain.toml` pins the channel and the three
+      # components; a run on another channel is a run whose numbers belong to another compiler, and three `echo`s said
+      # nothing about it. The components are read out of the manifest and each one has to answer.
+      - name: the toolchain the tree names
+        run: |
+          set -euo pipefail
+          want=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)
+          # **The active toolchain, not the version string.** `rustc --version` prints a number and a date and never the
+          # channel it came from, so comparing it to `stable` failed on a run that was on stable: `rustup show
+          # active-toolchain` is the thing that names the channel, and it is what the manifest pins.
+          active=$(rustup show active-toolchain)
+          echo "channel wanted: $want"
+          echo "active toolchain: $active"
+          case "$active" in
+            "$want"-*|"$want "*) ;;
+            *) echo "::error::the active toolchain is '$active' and rust-toolchain.toml names '$want'"; exit 1 ;;
+          esac
+          rustc --version
+          for component in $(sed -n 's/^components = \[\(.*\)\]$/\1/p' rust-toolchain.toml | tr -d '"' | tr ',' ' '); do
+            # The list names a component with its target after it - `rustfmt-x86_64-unknown-linux-gnu` - so the match is
+            # the name and a dash, not the whole line.
+            rustup component list --installed | grep -qE "^${component}(-|$)" || {
+              echo "::error::the manifest names $component and it is not installed"
+              exit 1
+            }
+          done
+
+      # **The three lines a content commit carries**, checked as code and not remembered: `ORIGIN:` where the pattern
+      # came from, `REASON:` why it worked and whether the same reason holds here, `DROPPED:` what of the old example did
+      # not come with it. It ran as a Rust binary until 1 January and left with `src/`; it is a shell step now, because
+      # the rule is about the commit message and a commit message needs no compiler. `ORIGIN: standard - <reference>` is
+      # the form for a pattern documented outside this tree, and it carries the label like any other.
+      - name: the protocol a content commit carries
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
+          TIP: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          # **A range that cannot be read is a red, not a pass.** A `merge_group` run has no `pull_request` payload, so
+          # `BASE` came back empty and this step printed "no range" and exited zero: a required check that reported on
+          # nothing. The base is the merge group's own base sha now, and a base that is still empty, or a range with no
+          # content commit in it, fails.
+          if [ -z "${BASE:-}" ] || [ "$BASE" = "0000000000000000000000000000000000000000" ]; then
+            echo "::error::no base commit to compare against, so there is no range to check"
+            exit 1
+          fi
+          if [ -z "${TIP:-}" ]; then
+            echo "::error::no tip commit to compare against"
+            exit 1
+          fi
+          bad=0
+          commits=0
+          if ! listed=$(git rev-list --no-merges "$BASE..$TIP"); then
+            echo "::error::cannot walk $BASE..$TIP"
+            exit 1
+          fi
+          for sha in $listed; do
+            commits=$((commits + 1))
+            body=$(git log -1 --format=%B "$sha")
+            for label in ORIGIN: REASON: DROPPED:; do
+              if ! printf '%s\n' "$body" | grep -q "^$label"; then
+                echo "::error::$sha carries no $label line"
+                bad=1
+              fi
+            done
+          done
+          echo "protocol|range $BASE..$TIP|$commits commits|$bad missing a line"
+          if [ "$commits" -eq 0 ]; then
+            echo "::error::no content commit in $BASE..$TIP, so nothing was checked"
+            exit 1
+          fi
+          exit $bad
+
+      # **The three lines a content commit carries**, checked as code and not remembered. It runs before anything is
+      # compiled, so a commit message is the first thing a red run is about rather than a discussion after it.
+
+      - name: a fresh clone builds every target
+        run: cargo build --all-targets --locked
+
+      # **A suite that runs nothing is not a check.** The old tests left with `src/` and this step passed on zero tests for
+      # two commits; a run that reports `0 passed` is a green light over an empty set, so the count is read and refused.
+      - name: the suite
+        run: |
+          set -euo pipefail
+          cargo test --locked -- --nocapture 2>&1 | tee /tmp/suite.log
+          passed=$(grep -oE 'test result: ok\. [0-9]+ passed' /tmp/suite.log | awk '{sum += $4} END {print sum + 0}')
+          echo "tests passed: $passed"
+          if [ "$passed" -eq 0 ]; then
+            echo "::error::the suite ran no tests, so it checked nothing"
+            exit 1
+          fi
+
+      - name: clippy, every warning an error
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+  # **The identity a commit carries, as its own job so its name is a name.** It ran as steps inside the build job until
+  # 1 January: GitHub reports a check under its JOB's name, so a required check called "the identity the commits carry"
+  # was a check no job ever sent, and every pull request waited for it forever. A required status check has to have a job
+  # that reports it under exactly that name.
+  identity:
+    name: the identity the commits carry
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      # **The file this step exists because of.** `/etc/gitconfig` in this image is root-owned, dated 23 December, and
+      # declares `Instinct Agent <agent@instinct.com>` as the default user - so any clone whose owner has no
+      # `~/.gitconfig` commits under a name that is not the account. Four commits on this history were written that way
+      # before anyone looked, and the first of them was found by reading the log, not by a check. A sandbox has no root
+      # and cannot edit that file, so the two defences are the global config each agent sets in its own home and this
+      # step, which is the one that does not depend on anyone remembering. The `safe.directory` line beside it is the
+      # image's own, and the LFS block above it is not ours either.
+      #
+      # **The three addresses that are the account, and the rule for a fourth.** `ahmedabdulrasul777@gmail.com` is the
+      # verified mailbox; `54547158+AhmedMesem@users.noreply.github.com` and `ahmedmesem@users.noreply.github.com` are
+      # the two noreply forms GitHub gave this account, and both link to it. Any other address is red - not a warning
+      # and not a judgement call. Adding a fourth is a change to this line and nothing else, and the banned list below
+      # is what makes that change deliberate rather than a reading of the last commit that carried a wrong one.
+      #
+      # **Who wrote the commit, checked before it can merge.** Two rewrites of this history were spent on an author of
+      # `agent@instinct.local`, and a rewrite is the treatment of that, not the prevention: the next commit carries the
+      # same author unless something refuses it. The account has two addresses - the verified mailbox, and the noreply
+      # address GitHub gives a private one - and a merge commit GitHub writes carries `noreply@github.com` as its
+      # committer, so the rule names those three and refuses everything else. It sits beside the protocol and runs
+      # before anything is compiled, because both are facts about the commits and not about the code they carry.
+      - name: the identity the commits carry
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
+          TIP: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          # **A range that cannot be read is a red.** This step passed over nothing for as long as it has existed: an
+          # empty `BASE` printed "no range" and exited zero, and so did a range with no commit in it. A required check
+          # that reports success on nothing is worse than no check, because it reads like one.
+          if [ -z "$BASE" ] || [ "$BASE" = "0000000000000000000000000000000000000000" ]; then
+            echo "::error::no base commit to compare against, so there is no range to check"
+            exit 1
+          fi
+          if [ -z "$TIP" ]; then
+            echo "::error::no tip commit to compare against"
+            exit 1
+          fi
+          # **The addresses this repository has already been wrong about.** They are refused before the account list is
+          # read, so adding one to that list by mistake does not let it back in: `agent@instinct.local` was authored on
+          # four commits and `agent@instinct.com` is the image's own default, and `ahmed@mesem.dev` was invented by an
+          # agent on 31 December - eleven commits, no verification, no user behind it.
+          banned='^(agent@instinct\.(local|com)|ahmed@mesem\.dev|a@b)$'
+          account='^(ahmedabdulrasul777@gmail\.com|54547158\+AhmedMesem@users\.noreply\.github\.com|ahmedmesem@users\.noreply\.github\.com)$'
+          bad=0
+          commits=0
+          while IFS=$'\t' read -r sha author committer; do
+            [ -n "$sha" ] || continue
+            commits=$((commits + 1))
+            if printf '%s' "$author" | grep -Eq "$banned" || printf '%s' "$committer" | grep -Eq "$banned"; then
+              echo "::error::$sha carries a banned identity: $author / $committer"
+              bad=$((bad + 1))
+              continue
+            fi
+            if ! printf '%s' "$author" | grep -Eq "$account"; then
+              echo "::error::$sha is authored by $author, which is not the account"
+              bad=$((bad + 1))
+            fi
+            if ! printf '%s' "$committer" | grep -Eq "$account" && [ "$committer" != "noreply@github.com" ]; then
+              echo "::error::$sha is committed by $committer, which is not the account"
+              bad=$((bad + 1))
+            fi
+          done < <(git log --format='%H%x09%ae%x09%ce' "$BASE..$TIP")
+          echo "identity|$BASE..$TIP|$commits commits|$bad not the account"
+          if [ "$commits" -eq 0 ]; then
+            echo "::error::no commit in $BASE..$TIP, so no identity was checked"
+            exit 1
+          fi
+          [ "$bad" -eq 0 ]
+
