@@ -56,6 +56,13 @@ that is not there is a run with no text and not a run on a default.
     # the model that would actually run: H before and after the store, and the J of each
     LOAD=corpus/ckpt.txt ./target/release/readpath
 
+    # what the parts that cost no bits are carrying: five ablations, the linearity radius, the preimage test
+    LOAD=corpus/ckpt.txt ./target/release/nonlinear
+    LOAD=corpus/ckpt.txt ./target/release/linearity
+    LOAD=corpus/ckpt.txt ./target/release/gain
+    # the compressor battery: every coder against a provable floor, not against another coder
+    cargo build --release --locked && python3 experiments/2027-01-02/battery.py
+
     # the whole store in one file, and the same J on both sides of it
     LOAD=corpus/ckpt.txt SAVE=corpus/memory.bin ./target/release/memory
 

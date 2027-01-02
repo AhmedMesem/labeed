@@ -586,6 +586,36 @@ pub enum Ablate {
     Attention,
     Ffn,
     Norm,
+    /// **The activation replaced by the identity**, so the feed-forward is `W_2·W_1·LN2(m) + b` and the block
+    /// is linear. The nonlinearity costs no bits to describe - it is a function, not a store - so `H` and `J`
+    /// price the linear part, and this arm is what says how much of the read the nonlinearity was carrying.
+    ActIdentity,
+    /// **The attention's shares held at the first layer's.** `A = softmax(QK^T/scale)` is computed once, from
+    /// the input the first layer reads, and every later layer reuses it, so each layer is exactly linear in `V`
+    /// and the input-dependence of the mixing is separated from the mixing itself.
+    FrozenAttention,
+    /// **Both of the above in one model**: the activation is the identity and the shares are held. It removes
+    /// two nonlinearities and not all of them - the normalisation is still there - so it is not a linear model.
+    Both,
+    /// **Everything that bends removed**: the normalisation, the activation and the input-dependence of the
+    /// shares, so the forward pass is linear in its input and `J·dx` is exactly `f(x+dx)-f(x)` for any `dx`.
+    Linear,
+}
+
+/// **Which arm replaces the activation with the identity.**
+fn act_identity(ablate: Ablate) -> bool {
+    matches!(ablate, Ablate::ActIdentity | Ablate::Both | Ablate::Linear)
+}
+
+/// **Which arm holds the attention's shares at the first layer's.**
+fn frozen_shares(ablate: Ablate) -> bool {
+    matches!(ablate, Ablate::FrozenAttention | Ablate::Both | Ablate::Linear)
+}
+
+/// **Which arm takes the normalisation out.** A norm is a division by the row's own scale, so it is the one
+/// nonlinearity left when the other two are removed, and `Linear` is the only arm that removes it.
+fn no_norm(ablate: Ablate) -> bool {
+    matches!(ablate, Ablate::Norm | Ablate::Linear)
 }
 
 /// One block's forward state, everything the backward pass reads back.
@@ -642,15 +672,20 @@ pub fn forward_blend(net: &Net, tokens: &[u16], ablate: Ablate, alpha: f64) -> T
 }
 
 pub fn forward_seq_alpha(net: &Net, mem: &[Vec<f64>], tokens: &[u16], ablate: Ablate, alpha: f64) -> Trace {
-    let cfg = net.cfg;
-    let d = cfg.d;
-    let m = mem.len();
-    let t_len = m + tokens.len();
-    assert!(!tokens.is_empty() && tokens.len() <= cfg.ctx, "a sequence of {} tokens does not fit a context of {}", tokens.len(), cfg.ctx);
-    let heads = cfg.heads;
-    let dk = cfg.dk();
-    let scale = 1.0 / (dk as f64).sqrt();
+    assert!(
+        !tokens.is_empty() && tokens.len() <= net.cfg.ctx,
+        "a sequence of {} tokens does not fit a context of {}",
+        tokens.len(),
+        net.cfg.ctx
+    );
+    let x = inputs(net, mem, tokens, ablate);
+    forward_x(net, x, ablate, alpha)
+}
 
+/// **The input the stack reads**: the memory rows, then the tokens' embeddings and their positions.
+pub fn inputs(net: &Net, mem: &[Vec<f64>], tokens: &[u16], ablate: Ablate) -> Vec<Vec<f64>> {
+    let d = net.cfg.d;
+    let t_len = mem.len() + tokens.len();
     let mut x: Vec<Vec<f64>> = Vec::with_capacity(t_len);
     for row in mem.iter() {
         assert_eq!(row.len(), d, "a memory row of {} values is not a state of {d}", row.len());
@@ -668,14 +703,25 @@ pub fn forward_seq_alpha(net: &Net, mem: &[Vec<f64>], tokens: &[u16], ablate: Ab
         x.push(row);
     }
 
-    let mut layers = Vec::with_capacity(cfg.layers);
+    x
+}
+
+/// **A forward pass from an input already built**, so a caller can perturb it.
+pub fn forward_x(net: &Net, mut x: Vec<Vec<f64>>, ablate: Ablate, alpha: f64) -> Trace {
+    let cfg = net.cfg;
+    let d = cfg.d;
+    let heads = cfg.heads;
+    let dk = cfg.dk();
+    let scale = 1.0 / (dk as f64).sqrt();
+    let t_len = x.len();
+    let mut layers: Vec<LayerTrace> = Vec::with_capacity(cfg.layers);
     for l in 0..cfg.layers {
         let blk = &net.blocks[l];
         let mut ln1 = vec![vec![0.0; d]; t_len];
         let mut hat1 = vec![vec![0.0; d]; t_len];
         let mut inv1 = vec![0.0; t_len];
         for t in 0..t_len {
-            if ablate == Ablate::Norm {
+            if no_norm(ablate) {
                 ln1[t] = x[t].clone();
                 hat1[t] = x[t].clone();
                 inv1[t] = 1.0;
@@ -692,7 +738,22 @@ pub fn forward_seq_alpha(net: &Net, mem: &[Vec<f64>], tokens: &[u16], ablate: Ab
         }
         let mut attn = vec![vec![vec![0.0; t_len]; heads]; t_len];
         let mut o = vec![vec![0.0; d]; t_len];
-        if ablate != Ablate::Attention {
+        if frozen_shares(ablate) && !layers.is_empty() {
+            // **The shares of the first layer, held.** The values are the current layer's, so the layer is a
+            // fixed linear mix of them and not a mix that depends on the input it is reading.
+            attn = layers[0].attn.clone();
+            for t in 0..t_len {
+                for h in 0..heads {
+                    let off = h * dk;
+                    for s in 0..=t {
+                        let share = attn[t][h][s];
+                        for i in 0..dk {
+                            o[t][off + i] += share * qkv[s][2 * d + off + i];
+                        }
+                    }
+                }
+            }
+        } else if ablate != Ablate::Attention {
             for t in 0..t_len {
                 for h in 0..heads {
                     let off = h * dk;
@@ -747,7 +808,7 @@ pub fn forward_seq_alpha(net: &Net, mem: &[Vec<f64>], tokens: &[u16], ablate: Ab
         let mut hat2 = vec![vec![0.0; d]; t_len];
         let mut inv2 = vec![0.0; t_len];
         for t in 0..t_len {
-            if ablate == Ablate::Norm {
+            if no_norm(ablate) {
                 ln2[t] = mid[t].clone();
                 hat2[t] = mid[t].clone();
                 inv2[t] = 1.0;
@@ -764,7 +825,7 @@ pub fn forward_seq_alpha(net: &Net, mem: &[Vec<f64>], tokens: &[u16], ablate: Ab
             for t in 0..t_len {
                 row_into(&blk.w1, cfg.ff, d, &ln2[t], &blk.b1, &mut pre[t]);
                 for f in 0..cfg.ff {
-                    act[t][f] = gelu(pre[t][f]);
+                    act[t][f] = if act_identity(ablate) { pre[t][f] } else { gelu(pre[t][f]) };
                 }
             }
         }
@@ -791,7 +852,7 @@ pub fn forward_seq_alpha(net: &Net, mem: &[Vec<f64>], tokens: &[u16], ablate: Ab
     let mut hatf = vec![vec![0.0; d]; t_len];
     let mut invf = vec![0.0; t_len];
     for t in 0..t_len {
-        if ablate == Ablate::Norm {
+        if no_norm(ablate) {
             xf[t] = x[t].clone();
             hatf[t] = x[t].clone();
             invf[t] = 1.0;

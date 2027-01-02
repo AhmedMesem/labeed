@@ -6,6 +6,29 @@ Everything that produced a number on 2 January 2027, in one archive. Companion d
   into 10 laws, 2 prior-art records that keep their measurements, and 6 deletions.
 - `LAWS_2027-01-02.md` -- v1, superseded. Kept as the record of what was circulated first.
 
+- `analyses/nonlinearity.md` -- **added after v2, and not a law.** What the parts of the model that cost no bits
+  are carrying: five ablation arms, the linearity radius, and the preimage table. One checkpoint, `ckpt-a.txt` at
+  step 1350, one corpus; the ranking is a property of that model. Artifacts: `src/bin/nonlinear.rs`,
+  `src/bin/linearity.rs`.
+
+- `analyses/gain.md` -- **added after v2, and not a law.** How far a perturbation grows through the stack, per
+  block and end to end, for the baseline, the norm-off arm and the two arms that do not touch the norm. It records
+  a falsified mechanism: the norm is not a contraction, it is the source of the amplification. Artifact:
+  `src/bin/gain.rs`.
+
+- `analyses/battery.md` and `battery.py` -- **the compressor battery, wired to this tree's coders.** Seven sources
+  with provable floors, four coders, 28 cells. Each coder carries a class - null, order-0, dictionary - with the
+  reason beside it, and the expectation follows from the design rather than from what it passed, so the battery runs
+  clean at 7 sources, 4 coders, 0 failures and its step is in CI. The two numbers worth keeping: LZ77 expands i.i.d.
+  bits by 3.8 percent, and an order-0 code sits at 0.504 against a floor of 0.00133 on the 96-byte period, which is
+  why `J` is a length relative to a named coder. Provenance: `src/bin/coder.rs` and `battery.py` entered at
+  `3ca6e4a`, whose message does not mention them. Artifacts: `src/bin/coder.rs`, `results/battery.json`.
+
+- `analyses/reversal.md` -- **added after v2, and not a law.** Reading the input backwards, within lines. Character
+  reversal costs +0.342697 bits a bit and word-order reversal +0.060023, so the decomposition is direction 0.060023
+  and lexicon and spelling 0.282674 (derived). The model's knowledge is mostly direction-neutral. Arm 1, retraining
+  on reversed text, is not run.
+
 This file maps each artifact to the law entries it supports and the command that reproduces its
 numbers.
 
