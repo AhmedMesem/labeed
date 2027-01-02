@@ -77,6 +77,12 @@ first 600,000 bytes and held out on the next 100,000:
     PRICE|model transformer|H 0.381986|N 799744|8V 638360.0000|log2M 8.0000|J 943859.2012 bits|J per position 1.180202|computed
     THRESHOLD|dV 79506 bytes|dH 0.548582 bits a bit|N pays 1159440|positions|N pays in text 144930 bytes|computed
 
+The crossover is where the transformer's better `H` pays for its bytes, and it is one corpus-size step away
+rather than out of reach: at a million positions the map is still cheaper, and the crossover sits 16% above that
+length. On the byte-a-weight store it sat 102% above it, so the companded six-bit store moved the crossover
+close to a text this size. Both `codelen` and `compare` price the whole held file, so their `N` and `H` are the
+same numbers and a line from one can be checked against a line from the other.
+
 ## The one rule a merge keeps
 
 Nothing merges before `build, suite, clippy` and `the identity the commits carry` are `success` on the same
