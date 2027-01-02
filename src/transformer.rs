@@ -267,6 +267,38 @@ impl Net {
     /// **The store the file holds.** One byte a weight at the tensor's own scale, `max|w|/127`, and the
     /// scale is what the price counts. The weights are written back as the numbers that byte decodes to,
     /// so `H after` is the model the file would run and not the model training last touched.
+    /// **The grain, as a number of levels.** `levels = 256` is the byte this tree has always written: a
+    /// weight at `max|w|/127`. `levels = 4` is two bits a weight, four values spread over the tensor's own
+    /// range at `2·max/(levels-1)`, so the extremes are kept and the middle is coarse. The store is
+    /// `ceil(values·log2(levels)/8)` bytes and `store_bits_at` prices it, so the question "does the saving
+    /// beat the accuracy" is `J`'s and not an opinion.
+    pub fn quantize_levels(&mut self, levels: usize) {
+        assert!(levels >= 2, "a grain of {levels} levels has no grain");
+        if levels >= 256 {
+            self.quantize();
+            return;
+        }
+        let half = (levels - 1) as f64 / 2.0;
+        for tensor in self.tensors_mut() {
+            let high = tensor.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+            if high == 0.0 {
+                continue;
+            }
+            let step = 2.0 * high / (levels - 1) as f64;
+            for value in tensor.iter_mut() {
+                let index = (*value / step + half).round().clamp(0.0, (levels - 1) as f64);
+                *value = (index - half) * step;
+            }
+        }
+    }
+
+    /// The store in bytes at a grain of `levels`: `ceil(values·log2(levels)/8)` and the scales.
+    pub fn bytes_at(&self, levels: usize) -> usize {
+        let bits = (levels as f64).log2().ceil() as usize;
+        let values: usize = self.tensors().iter().map(|tensor| tensor.len()).sum();
+        (values * bits).div_ceil(8) + SCALE * self.tensors().len()
+    }
+
     pub fn quantize(&mut self) {
         for tensor in self.tensors_mut() {
             let high = tensor.iter().fold(0.0f64, |m, v| m.max(v.abs()));

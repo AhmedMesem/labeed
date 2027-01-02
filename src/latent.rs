@@ -131,6 +131,33 @@ impl Map {
         }
         self.eta = (self.eta * GRAIN).round() / GRAIN;
     }
+
+    /// **The grain, as a number of levels.** The map's own grain is `1/8` - a weight at a byte over a range
+    /// of sixteen - and `levels = 4` is two bits a weight: four values over the tensor's own range, the
+    /// extremes kept and the middle coarse. The readout row and the rate are written at the same grain as
+    /// the weights, because they are weights.
+    pub fn quantize_levels(&mut self, levels: usize) {
+        assert!(levels >= 2, "a grain of {levels} levels has no grain");
+        let half = (levels - 1) as f64 / 2.0;
+        for part in [&mut self.w, &mut self.b, &mut self.out] {
+            let high = part.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+            if high == 0.0 {
+                continue;
+            }
+            let step = 2.0 * high / (levels - 1) as f64;
+            for value in part.iter_mut() {
+                let index = (*value / step + half).round().clamp(0.0, (levels - 1) as f64);
+                *value = (index - half) * step;
+            }
+        }
+    }
+
+    /// The store in bytes at a grain of `levels`: the weights and the rate at `log2(levels)` bits each.
+    pub fn bytes_at(&self, levels: usize) -> usize {
+        let bits = (levels as f64).log2().ceil() as usize;
+        let values = self.w.len() + self.b.len() + self.out.len() + 1;
+        (values * bits).div_ceil(8)
+    }
 }
 
 /// The chain's trajectory and everything the backward pass reads off it.

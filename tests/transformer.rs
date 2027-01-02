@@ -439,3 +439,37 @@ fn the_draw_follows_the_weights() {
     let flat = (0..400).filter(|at| transformer::draw(&p, 4.0, 5, *at) == 0).count();
     assert!(sharp > flat, "sharp {sharp} flat {flat}");
 }
+
+/// **Two bits a weight is four values, the extremes are kept, and the store is a quarter.** The grain is a
+/// declared number of levels, so the check is that the levels are what the number says and that the byte
+/// price follows the bits.
+#[test]
+fn four_levels_are_two_bits_and_the_store_follows() {
+    let cfg = Config::new(16, 2, 4, 32, 8);
+    let net = Net::new(cfg, 5);
+    let mut two_bit = net.clone();
+    two_bit.quantize_levels(4);
+    for (id, (before, after)) in net.tensors().iter().zip(two_bit.tensors().iter()).enumerate() {
+        let mut values: Vec<u64> = after.iter().map(|value| value.to_bits()).collect();
+        values.sort_unstable();
+        values.dedup();
+        assert!(values.len() <= 4, "tensor {id} holds {} values at two bits", values.len());
+        let high = before.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+        let kept = after.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+        assert!((high - kept).abs() < 1e-9, "tensor {id}: the extreme went from {high} to {kept}");
+    }
+    let values: usize = net.tensors().iter().map(|tensor| tensor.len()).sum();
+    assert_eq!(two_bit.bytes_at(4), (values * 2).div_ceil(8) + transformer::SCALE * net.tensors().len());
+    // The byte grain is the one this tree always wrote, to the byte.
+    let mut eight = net.clone();
+    eight.quantize_levels(256);
+    assert_eq!(eight.bytes_at(256), eight.bytes());
+    // And the map's own grain, as a number of levels: four values over its own range.
+    let mut map = labeed::latent::Map::new(3, 8);
+    map.quantize_levels(4);
+    let mut seen: Vec<u64> = map.w.iter().map(|value| value.to_bits()).collect();
+    seen.sort_unstable();
+    seen.dedup();
+    assert!(seen.len() <= 4, "the map holds {} values at two bits", seen.len());
+    assert_eq!(map.bytes_at(4), ((map.w.len() + map.b.len() + map.out.len() + 1) * 2).div_ceil(8));
+}
