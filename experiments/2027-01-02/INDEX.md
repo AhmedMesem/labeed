@@ -26,8 +26,11 @@ Everything that produced a number on 2 January 2027, in one archive. Companion d
 
 - `analyses/reversal.md` -- **added after v2, and not a law.** Reading the input backwards, within lines. Character
   reversal costs +0.342697 bits a bit and word-order reversal +0.060023, so the decomposition is direction 0.060023
-  and lexicon and spelling 0.282674 (derived). The model's knowledge is mostly direction-neutral. Arm 1, retraining
-  on reversed text, is not run.
+  and lexicon and spelling 0.282674 (derived). A third arm shuffles the words within each line and destroys
+  adjacency: shuffled +0.066044, reversed +0.060023, so adjacency is worth 0.066044 and direction -0.006021, both
+  derived. The model is close to a bag of words at D=64, 2 layers, ctx=64. Arm 1 is run: a model trained on reversed
+  text at the same budget reaches H 0.381913 on reversed held text against 0.381986 forward on forward, so the corpus
+  is symmetric in difficulty at this capacity.
 
 This file maps each artifact to the law entries it supports and the command that reproduces its
 numbers.
