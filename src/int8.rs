@@ -292,3 +292,172 @@ impl<'a> Reader<'a> {
         Ok(u64::from_le_bytes(eight))
     }
 }
+
+/// **The order-0 Huffman code of the store's bytes.** LZ77 finds repeated substrings and a store of trained
+/// weights has none; an entropy coder exploits the value distribution instead, and the store's histogram is far
+/// from flat - 252 distinct values and 6.7996 bits a byte on the checkpoint this tree publishes. The table is
+/// the file's own header: a `u32` count for each of the 256 bytes, then the code's bits. The counts are written
+/// rather than the code lengths so a reader rebuilds exactly the tree the writer built, and both sides break
+/// ties by symbol, which is what makes the file deterministic.
+pub fn huffman_encode(bytes: &[u8]) -> Vec<u8> {
+    let mut counts = [0u32; 256];
+    for byte in bytes {
+        counts[*byte as usize] += 1;
+    }
+    let lengths = huffman_lengths(&counts);
+    let codes = canonical_codes(&lengths);
+    let mut out = Vec::with_capacity(1024 + bytes.len());
+    for count in counts {
+        out.extend_from_slice(&count.to_le_bytes());
+    }
+    let mut bits = BitWriter::new();
+    for byte in bytes {
+        let (code, len) = codes[*byte as usize];
+        bits.push(code, len);
+    }
+    out.extend_from_slice(&bits.finish());
+    out
+}
+
+/// **Read an order-0 Huffman file back**, refusing one whose bits do not decode to whole symbols.
+pub fn huffman_decode(packed: &[u8]) -> Result<Vec<u8>, Int8Error> {
+    if packed.len() < 1024 {
+        return Err(Int8Error::Truncated);
+    }
+    let mut counts = [0u32; 256];
+    for (at, count) in counts.iter_mut().enumerate() {
+        let mut four = [0u8; 4];
+        four.copy_from_slice(&packed[at * 4..at * 4 + 4]);
+        *count = u32::from_le_bytes(four);
+    }
+    let total: u64 = counts.iter().map(|c| *c as u64).sum();
+    let lengths = huffman_lengths(&counts);
+    let codes = canonical_codes(&lengths);
+    // A decoding table keyed by (length, code): the alphabet is 256 symbols, so a linear walk per bit is enough.
+    let mut out = Vec::with_capacity(total as usize);
+    let body = &packed[1024..];
+    let mut bit = 0usize;
+    let mut code = 0u32;
+    let mut len = 0usize;
+    while (out.len() as u64) < total {
+        if bit >= body.len() * 8 {
+            return Err(Int8Error::Truncated);
+        }
+        let one = (body[bit / 8] >> (7 - (bit % 8))) & 1;
+        bit += 1;
+        code = (code << 1) | one as u32;
+        len += 1;
+        if len > 32 {
+            return Err(Int8Error::Truncated);
+        }
+        if let Some(symbol) = codes.iter().position(|(have, width)| *width == len && *have == code) {
+            out.push(symbol as u8);
+            code = 0;
+            len = 0;
+        }
+    }
+    Ok(out)
+}
+
+/// The code length of every symbol, from its count. Ties are broken by symbol, so the tree is a function of the
+/// histogram and not of the order the symbols were met in.
+fn huffman_lengths(counts: &[u32; 256]) -> [u8; 256] {
+    let mut lengths = [0u8; 256];
+    let mut heap: Vec<(u64, usize)> = counts
+        .iter()
+        .enumerate()
+        .filter(|(_, count)| **count > 0)
+        .map(|(symbol, count)| (*count as u64, symbol))
+        .collect();
+    if heap.len() <= 1 {
+        if let Some((_, symbol)) = heap.first() {
+            lengths[*symbol] = 1;
+        }
+        return lengths;
+    }
+    // A tree of nodes, each with its children; the leaves are the symbols.
+    let mut children: Vec<(usize, usize)> = Vec::new();
+    heap.sort_unstable();
+    let mut nodes: Vec<(u64, Vec<usize>)> = heap.iter().map(|(count, _)| (*count, vec![])).collect();
+    let mut order: Vec<usize> = (0..heap.len()).collect();
+    while order.len() > 1 {
+        order.sort_unstable_by_key(|index| (nodes[*index].0, *index));
+        let a = order.remove(0);
+        let b = order.remove(0);
+        let weight = nodes[a].0 + nodes[b].0;
+        children.push((a, b));
+        nodes.push((weight, vec![a, b]));
+        order.push(nodes.len() - 1);
+    }
+    let root = order[0];
+    // Depth of every leaf, by walking the tree.
+    let mut stack = vec![(root, 0u8)];
+    while let Some((node, depth)) = stack.pop() {
+        if node < heap.len() {
+            lengths[heap[node].1] = depth.max(1);
+        } else {
+            let (a, b) = children[node - heap.len()];
+            stack.push((a, depth + 1));
+            stack.push((b, depth + 1));
+        }
+    }
+    lengths
+}
+
+/// Canonical codes: the longest code's symbols first, in symbol order, which is the one assignment both sides
+/// can agree on without being told.
+fn canonical_codes(lengths: &[u8; 256]) -> [(u32, usize); 256] {
+    let mut codes = [(0u32, 0usize); 256];
+    let mut by_length: Vec<(usize, usize)> = lengths
+        .iter()
+        .enumerate()
+        .filter(|(_, len)| **len > 0)
+        .map(|(symbol, len)| (*len as usize, symbol))
+        .collect();
+    by_length.sort_unstable();
+    let mut code = 0u32;
+    let mut last_len = 0usize;
+    for (len, symbol) in by_length {
+        if len > last_len {
+            code <<= len - last_len;
+            last_len = len;
+        }
+        codes[symbol] = (code, len);
+        code += 1;
+    }
+    codes
+}
+
+/// A bit writer, most significant bit first, so a file's bits read in the order they were written.
+struct BitWriter {
+    bytes: Vec<u8>,
+    bits: u8,
+    used: u8,
+}
+
+impl BitWriter {
+    fn new() -> BitWriter {
+        BitWriter { bytes: Vec::new(), bits: 0, used: 0 }
+    }
+
+    fn push(&mut self, code: u32, len: usize) {
+        for at in (0..len).rev() {
+            let one = (code >> at) & 1;
+            self.bits = (self.bits << 1) | one as u8;
+            self.used += 1;
+            if self.used == 8 {
+                self.bytes.push(self.bits);
+                self.bits = 0;
+                self.used = 0;
+            }
+        }
+    }
+
+    fn finish(mut self) -> Vec<u8> {
+        if self.used > 0 {
+            self.bits <<= 8 - self.used;
+            self.bytes.push(self.bits);
+        }
+        self.bytes
+    }
+}
