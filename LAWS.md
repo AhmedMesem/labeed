@@ -72,7 +72,9 @@ Two measurements, so nobody derives them again.
   compression; it is a statement that this is the wrong coder for this store.
 - **Weights do compress under an entropy coder.** The same store's byte histogram has 252 distinct values and
   6.7996 bits a byte, an order-0 ceiling of 102734 bytes (0.85 of the file), and an order-0 Huffman code of
-  104064 bytes, which is 16806 bytes and 134448 bits off `8V`. Heavy-tailed weights are skewed, not random.
+  104064 bytes, which is 16806 bytes and 134448 bits off `8V`. That was the byte-a-weight store; the companded
+  six-bit store that replaced it (#668) reads 5.1700 bits a byte over 166 distinct values and 79749 packed.
+  Heavy-tailed weights are skewed, not random, and a compander makes them more so.
 - **Facts compress under a dictionary.** The fact table's flat store is 10490 bytes and its coded form 6214: a
   fact base is a different kind of store from a weight store, with a different price per byte, and `V` should
   be read with that in mind.
@@ -89,7 +91,8 @@ number exists yet.
 
 1. **The upper bound.** `J = N·H + 8·V + log2(M)` is a code that exists and is paid for: a model written down,
    and a text read against it. `LAWS.md:8`, `src/lib.rs:95` (`objective`). Measured on every `PRICE` line, e.g.
-   `codelen` on `corpus/ckpt-a.txt`: `J flat 1028492.2974` for the transformer at N 159744.
+   `codelen` on `corpus/ckpt-a.txt` after the companded store became the default (#668):
+   `STORE|transformer|H 0.382839|N 159744|V flat 79795 bytes|8V flat 638360.0000|J flat 699524.2974`.
 
 2. **The lower bound.** `J_floor(b) = N·(H0 + dH_floor(b)) + 8·V(b)`, with
    `dH_floor(b) = sigma^2·2^(-2b)·2·pi·e·G` and `G = 1/12` for the cubic cell a per-tensor uniform scale is.
@@ -102,15 +105,16 @@ number exists yet.
    floor models only the distortion penalty on `H`, so the distortion ratio is the informative one.
 
 4. **The quantiser and the entropy coder compete for the same redundancy, and it cannot be collected twice.**
-   `src/bin/perchannel.rs`, the `BLOCK` lines. Measured (#665): per-channel scaling moved the store from `104064`
-   to `118706` packed bytes *while halving distortion* - `5.2873` to `2.1552` - because a per-tensor scale leaves
-   the byte histogram skewed (6.7996 bits a byte) and a finer scale flattens it, so Huffman hands back what the
-   quantiser saved. This is the law that closes the grain question: a saving that shows up in distortion and not
+   `src/bin/perchannel.rs`, the `BLOCK` lines. Measured (#665) on the byte-a-weight store: per-channel scaling
+   moved it from `104064` to `118706` packed bytes *while halving distortion* - `5.2873` to `2.1552` - because a
+   per-tensor scale leaves the byte histogram skewed and a finer scale flattens it, so Huffman hands back what
+   the quantiser saved. This is the law that closes the grain question: a saving that shows up in distortion and not
    in the packed length is not a saving.
 
 5. **The compander costs no bytes; a codebook costs `2^b` floats a tensor.** `src/bin/perchannel.rs:132`
    (`compand`), whose map is analytic and known to both ends. Measured for the compander (zero bytes, and the
-   six-bit store lands at `79589` packed against `104110`); **stated-not-measured** for the Lloyd-Max codebook -
+   six-bit store lands at `79795` of `V` against the byte store's `104110`); **stated-not-measured** for the
+   Lloyd-Max codebook -
    no codebook path is written in this tree, so its price is arithmetic and not a file.
 
 6. **The symmetry law.** `L(G-invariant description) = L(free description) - log2|G|`; the hexagonal case gives
