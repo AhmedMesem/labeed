@@ -91,8 +91,9 @@ number exists yet.
 
 1. **The upper bound.** `J = N·H + 8·V + log2(M)` is a code that exists and is paid for: a model written down,
    and a text read against it. `LAWS.md:8`, `src/lib.rs:95` (`objective`). Measured on every `PRICE` line, e.g.
-   `codelen` on `corpus/ckpt-a.txt` after the companded store became the default (#668):
-   `STORE|transformer|H 0.382839|N 159744|V flat 79795 bytes|8V flat 638360.0000|J flat 699524.2974`.
+   `codelen` on `corpus/ckpt-a.txt`, on the companded store that became the default in #668 and on the one basis
+   of #670: `STORE|transformer|price flat|H 0.381986|N 799744|V flat 79795 bytes|8V flat 638360.0000|J flat
+   943859.2012`.
 
 2. **The lower bound.** `J_floor(b) = N·(H0 + dH_floor(b)) + 8·V(b)`, with
    `dH_floor(b) = sigma^2·2^(-2b)·2·pi·e·G` and `G = 1/12` for the cubic cell a per-tensor uniform scale is.
@@ -126,8 +127,9 @@ number exists yet.
    every `J` moved `14.7521` bits, which is `19 - log2(19)` at depth 18.
 
 8. **The crossover.** `N* = 8·dV/dH`: the text length at which a bigger store's better `H` pays for its bytes.
-   `src/lib.rs:103` (`threshold`), printed by `compare`'s `THRESHOLD` line. Measured on `corpus/held.txt`:
-   `THRESHOLD|dV 120511 bytes|dH 0.477116 bits a bit|N pays 2020657|positions`.
+   `src/lib.rs:103` (`threshold`), printed by `compare`'s `THRESHOLD` line. Measured on `corpus/held.txt`
+   (`LOAD=corpus/ckpt-a.txt`):
+   `THRESHOLD|dV 79506 bytes|dH 0.548582 bits a bit|N pays 1159440|positions`.
 
 Two of the eight are stated and not measured, and they are marked so rather than sitting in the list as if a run
 had produced them. A law whose number has no artifact is a claim; the difference matters more here than anywhere,
@@ -451,21 +453,21 @@ first's cost model.)*
   applies to: 231 of 20,000 random degree-3 polynomials under the monomial-token language, 446 under
   node count, none of them a two-term sum of powers.
 
-### Disagreements with the sections above, recorded and not reconciled
+### Disagreements with the sections above, corrected and recorded
 
-Landing this section as written left two figures in the bounds framework above on an older basis. Both are
-recorded here rather than edited there, because the instruction for this landing was to change no number and
-to record a disagreement instead of resolving it. Which of the two is right is a decision, not a measurement.
+Two figures in the bounds framework above stood on older bases than the rest of the file. They are corrected in
+place, so nobody reads the old one as current, and the old value and the reason it moved are kept here as the
+record. The corrections are #668 and #670 applied to two lines that those changes left behind.
 
-- **Bounds item 1 against the current basis.** Item 1 quotes `J flat 699524.2974` at `N 159744`. That is the
-  slice basis, before #670 put `codelen` and `compare` on one basis: both now price the whole held file, and
-  the same model reports `N 799744`, `H 0.381986`, `J 943859.2012`. The two figures are the same model on two
-  bases, not two measurements of one thing; `N` and `H` have to be quoted from the same line. The `V` figure
-  (`79795`) is unchanged between them, and so is the shape of every conclusion drawn from the crossover.
-- **Bounds item 8 against the current store.** Item 8 quotes `N pays 2020657`. That was measured before the
-  companded 6-bit store became the default (#668). On the current store the same `compare` run reports
-  `THRESHOLD|dV 79506 bytes|dH 0.548582 bits a bit|N pays 1159440|positions`. The crossover moved because
-  `dV` and `dH` moved, not because the law changed.
+- **Bounds item 1, corrected.** It quoted `H 0.382839` at `N 159744`, `J flat 699524.2974`: the slice basis,
+  before #670 put `codelen` and `compare` on one basis. Both now price the whole held file, and the same model
+  reads `N 799744`, `H 0.381986`, `J 943859.2012`. The two are one model on two bases, not two measurements of
+  one thing, and `N` and `H` have to be quoted from the same line. `V` (`79795`) did not move, so no conclusion
+  drawn from the crossover changes shape: only the length of the text it is drawn over.
+- **Bounds item 8, corrected.** It quoted `dV 120511 bytes`, `dH 0.477116`, `N pays 2020657`, measured before
+  the companded 6-bit store became the default (#668). On the current store the same run reports `dV 79506
+  bytes`, `dH 0.548582`, `N pays 1159440`. Both inputs to `N*` moved: the gap between the two stores' `V` fell
+  from 120511 bytes to 79506, and `dH` rose from 0.477116 to 0.548582. The law did not change; the store did.
 - **Not a disagreement: `k_B ln 2`.** The joules work above converts energy with `bits · k·T·ln2`, with
   `REFERENCE_KELVIN = 300.0` and `BIT_JOULE = BOLTZMANN * REFERENCE_KELVIN * LN2` in `src/lib.rs`. L1 converts
   entropy in `J/K` with `S / (k_B·ln 2)`, which carries no temperature. Same constant, two different
