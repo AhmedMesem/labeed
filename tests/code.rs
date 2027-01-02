@@ -83,3 +83,18 @@ fn the_switch_is_two_prices_of_one_law() {
     assert_eq!(Price::Coded.bits(&dear, 256), 8.0 * 256.0);
     assert_eq!(Price::Coded.bytes(&dear, 256), 256);
 }
+
+/// **The dictionary form is a file, and it comes back.** What `code_bytes` prices, `encode_bytes` writes: the
+/// table and the references as bytes, decodable to the values they name, and no longer than the flat store.
+#[test]
+fn the_dictionary_form_round_trips() {
+    let values: Vec<u8> = (0..5000u32).map(|i| ((i * 37) % 7) as u8).collect();
+    let coded = labeed::code::encode_bytes(&values);
+    assert_eq!(labeed::code::decode_bytes(&coded).expect("the file this build wrote"), values);
+    assert!(coded.len() < values.len(), "coded {} against flat {}", coded.len(), values.len());
+    // One distinct value is a table and no references at all.
+    let same = vec![9u8; 100];
+    let coded = labeed::code::encode_bytes(&same);
+    assert_eq!(labeed::code::decode_bytes(&coded).expect("one value"), same);
+    assert_eq!(coded.len(), 13, "a header, a table of one value and no bits");
+}
