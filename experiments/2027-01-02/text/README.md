@@ -15,6 +15,15 @@ candidates' worst positions, down-weighted in the next candidate's training), in
 correction trained on the chunk instead of a retrain), and the cheap classifier (a threshold on `H`
 over a 512-byte probe, which decides which candidates are never priced).
 
+## The finding, in one sentence
+
+**There is no best stored object in general: the ranking inverts between the two spaces, and what
+transfers is narrower and mechanical - an object that does not touch the answer cannot lose, and the
+bad filter is the evidence.** Everything below is the support for that sentence: the penalty object is
+first in one space and last in the other, the pattern object loses in both for different reasons, the
+delta and the composite lose in both, and the one object that never loses is the one that only decides
+what an evaluation costs.
+
 ## The grain, which is a result and not a workaround
 
 **One pass over a chunk moves a weight by about 1e-4 and the map's byte quantum is 1/8 = 0.125, so a
@@ -58,6 +67,14 @@ alone with the arm's whole budget, 327,620 position steps.
 old control" is the 245,760-step one (J 419,084.7637), kept because the first runs used it. The
 difference between the two columns is how much of the advantage was the arm's extra steps.
 
+**A limitation on the comparison, not a note about the tool.** The gate's resolution is not one number:
+the first byte a candidate writes appears at 8 passes on A and at 16 on B, and at its own minimum the
+candidate's `H` on its own chunk moves the wrong way on B (+0.0061) and only just the right way on A
+(-0.0021). The arms therefore do not face the same gate across the two domains: a fixed
+`CHUNK_EPOCHS=40` is above both minima, but a candidate that moves a weight is a different size of move
+on a text the map was trained on than on one it was not, and the two domains' `J` are comparable only
+within that caveat.
+
 ### What each arm did
 
 - **Penalty wins on text and lost in program space.** Coverage 0.019: 1.9% of a chunk's positions
@@ -92,13 +109,21 @@ difference between the two columns is how much of the advantage was the arm's ex
   afford to drop even one candidate worth 1,095 bits. The good classifier dropped none that paid;
   that is why it pays, and the bad one is the evidence.
 
-## The tropical bound: not computable in this space, and not valid
+## The tropical bound: the reasoning, because the idea will come back
 
-A min-plus relaxation would have to be a lower bound on `J = N·H + 8V`. `H` is a sum of log-sigmoid
-losses over positions and `V` is a byte count; neither is a minimum over an assignment. The only
-matrix in the candidate is `W` (16x16), and its tropical determinant bounds a min-cost perfect
-matching in `W`, which appears nowhere in `J`. A number computed from it would be a statement about
-`W` and not a bound on `J`, so it would be neither tight nor admissible, and the two-stage filter it
-was meant to head would be built on a bound that does not exist. Over GF(2) the determinant is
-identically 1, which is the same failure in a different costume. This is a complete answer and it
-saves the build.
+**The argument, in the order it has to be checked.** (1) A lower bound on `J` is only useful if it is
+admissible, and it is only admissible if it bounds `J` itself. (2) `J = N·H + 8V + log2 M`: `H` is a sum
+of log-sigmoid losses over positions, `V` is a byte count, `M` is a small integer. (3) A min-plus
+relaxation bounds a *minimum over an assignment*; there is no assignment in (2). (4) The only matrix in
+the candidate is `W` (16x16), and its tropical determinant is the min-cost perfect matching in `W`, which
+is a quantity about `W` and not a term in `J`. (5) Over GF(2) the determinant is identically 1, so even
+the matrix-level object is constant there. The failure is at step (3), not at step (4): one can compute
+a number, and it will be tight, and it will be about the wrong object.
+
+## What was not done
+
+- The accepted set at the coarser grain: one run at `CHUNK_EPOCHS=16` and one at 40 with the accept
+  list printed would measure what the sweep only implies (that the accepts are bought with the 40
+  passes). Derived, not measured, in this file.
+- The tropical bound. Not built, for the reason above: it is not admissible here, so there is no
+  first stage for the two-stage filter to stand on.
