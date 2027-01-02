@@ -1,20 +1,21 @@
 //! **The laws, as functions, and every number in them a bit.**
 //!
-//! Three laws decide everything in this tree, and they are here as arithmetic a test can call.
+//! Three laws decide everything in this tree, and they are here as arithmetic a test can call. `LAWS.md`
+//! states them and says what each one prices; this file is the functions.
 //!
-//! **The state law** (قانون الحالة): `J = N·H + 8·V + log2(M)` in bits, and a change pays exactly when
+//! **The state law**: `J = N·H + 8·V + log2(M)` in bits, and a change pays exactly when
 //! `N > 8·ΔV/|ΔH|`. It is the definition of the value, so no model of its class can be against it.
 //!
-//! **The destiny law** (قانون المصير): the orbit of a deterministic map has a tail `μ` and a cycle `c`,
+//! **The destiny law**: the orbit of a deterministic map has a tail `μ` and a cycle `c`,
 //! the orbit written out costs `(μ + c)·n` bits for an `n`-bit state, and the map costs `8V + log2(M)`.
 //! The map is the cheaper description exactly when the orbit is dearer, which is the one falsifiable
 //! claim the tree carries: a smaller map with the same orbit, or a program that prints it, would break it.
 //!
-//! **The fewest-variables law** (أقل متغيرات): a variable is a row of the map and a row is bits in the
+//! **The fewest-variables law**: a variable is a row of the map and a row is bits in the
 //! store, so at equal `H` the model with fewer rows wins at every `N`, and a row has to earn its bits
 //! back through the data.
 //!
-//! **The fourth name is not here.** قانون الأبعاد was withdrawn from this tree: `ρ ≥ λ₁/2` holds by
+//! **The fourth name is not here.** The dimensions law was withdrawn from this tree: `ρ ≥ λ₁/2` holds by
 //! definition, so `k = λ₁²/ρ² ≤ 4` for every lattice and no member of the class can be against it, and
 //! the spectral reading that seemed to confirm it was `13.06` times under the bound, which is a
 //! contradiction and not a measurement. A law no member can be against is a definition, and this file
