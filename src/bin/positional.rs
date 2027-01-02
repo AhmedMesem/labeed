@@ -54,6 +54,27 @@ fn arm(pos: Pos, text: &[u8], eval: &[u8], steps: usize, seed: u64) -> (f64, f64
     let v = net.bytes();
     let j = h * n as f64 + 8.0 * v as f64 + (cfg.vocab as f64).log2();
     let table = if pos == Pos::Learned { cfg.ctx * cfg.d } else { 0 };
+    // **What the table costs, isolated.** The same trained model, written twice: once with its table and once
+    // with the table left out, which is what the generated arm's store is. The difference is the table's own
+    // stored bytes - measured on this model rather than counted from its weights.
+    let table_bytes = if pos == Pos::Learned {
+        let mut bare = net.clone();
+        bare.cfg.pos = Pos::SixthRoot;
+        let without = labeed::int8::Int8Store::from_net(&bare);
+        let with = labeed::int8::Int8Store::from_net(&net);
+        let packed_with = labeed::int8::huffman_encode(&with.encode()).len();
+        let packed_without = labeed::int8::huffman_encode(&without.encode()).len();
+        Some((with.encode().len(), packed_with, without.encode().len(), packed_without))
+    } else {
+        None
+    };
+    if let Some((file_with, packed_with, file_without, packed_without)) = table_bytes {
+        println!(
+            "TABLE|file with {file_with} bytes|file without {file_without} bytes|packed with {packed_with}|packed without {packed_without}|stored {} bytes|packed {} bytes|measured",
+            file_with - file_without,
+            packed_with as i64 - packed_without as i64
+        );
+    }
     println!(
         "ARM|pos {}|steps {steps}|seed {seed}|V {v} bytes|table weights {table}|table bits {}|H {h:.6}|N {n}|J {j:.4}|measured",
         pos.name(),
@@ -84,6 +105,17 @@ fn main() -> ExitCode {
         eval.len()
     );
 
+    // One arm at a time when `POS` names it, so a budget too long for one command runs in two and the two lines
+    // are compared afterwards. Both arms read the same text, seed, budget and schedule.
+    let only = std::env::var("POS").ok();
+    if only.as_deref() == Some("learned") {
+        arm(Pos::Learned, text, eval, steps, seed);
+        return ExitCode::SUCCESS;
+    }
+    if only.as_deref() == Some("sixth") {
+        arm(Pos::SixthRoot, text, eval, steps, seed);
+        return ExitCode::SUCCESS;
+    }
     let (h_learned, j_learned, v_learned, n_learned, bits_learned) = arm(Pos::Learned, text, eval, steps, seed);
     let (h_generated, j_generated, v_generated, n_generated, bits_generated) = arm(Pos::SixthRoot, text, eval, steps, seed);
     println!(
