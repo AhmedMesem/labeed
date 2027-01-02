@@ -129,6 +129,20 @@ fn main() -> ExitCode {
         (packed.len() * labeed::BITS) as f64
     );
 
+    // **The shipped container.** One file with the sections a store ships, and its length is what `V` becomes
+    // when the artifact is one file. The working checkpoint is not in it: it is scratch, eight bytes a weight,
+    // and pricing it would be pricing the walk rather than the description.
+    let mut container = labeed::container::Container::new();
+    container.push("weights", int8.encode()).expect("one weights section");
+    println!(
+        "CONTAINER|sections {}|payload {} bytes|container {} bytes|header {}|8V container {:.4}|measured",
+        container.names().len(),
+        container.payload(),
+        container.bytes(),
+        container.bytes() - container.payload(),
+        container.bits()
+    );
+
     let store = Price::from_env();
     let j_bigram = line("bigram", store, h_bigram, n_bits, VOCAB, bigram.bytes(), &code(&bigram.counts));
     let j_map = line("map", store, h_map, n_bits, steps + 1, map.bytes(), &map_code);
