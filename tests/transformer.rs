@@ -205,7 +205,9 @@ fn the_pays_are_the_model_term() {
     let file = store.encode();
     let packed = labeed::int8::huffman_encode(&file);
     assert_eq!(net.bytes(), transformer::CONTAINER_HEADER + file.len().min(packed.len()), "V is what ships");
-    assert_eq!(cfg.bytes(), net.bytes());
+    // The shape's own count is the uncompressed container; what ships is that or its packed form, whichever is
+    // smaller, so `V` is at most the shape's count and never above it.
+    assert!(net.bytes() <= cfg.bytes(), "V {} against the uncompressed container {}", net.bytes(), cfg.bytes());
     assert_eq!(net.tensors().len(), cfg.tensors());
     for (name, tensor) in transformer::tensor_names(cfg.layers).iter().zip(net.tensors().iter()) {
         assert!(!name.is_empty() && !tensor.is_empty(), "{name}");
@@ -478,10 +480,16 @@ fn four_levels_are_two_bits_and_the_store_follows() {
             + transformer::SCALE * net.tensors().len(),
         "a store at two bits is its header, its two bits a weight, and its scales"
     );
-    // The byte grain is the one this tree always wrote, to the byte.
+    // The byte grain is the one this tree wrote before the compander, and its own count is the uncompressed
+    // store; what ships is that or its packed form, so it is never larger.
     let mut eight = net.clone();
     eight.quantize_levels(256);
-    assert_eq!(eight.bytes_at(256), eight.bytes());
+    assert!(
+        eight.bytes() <= eight.bytes_at(256),
+        "the shipped store {} against the eight-bit count {}",
+        eight.bytes(),
+        eight.bytes_at(256)
+    );
     // And the map's own grain, as a number of levels: four values over its own range.
     let mut map = labeed::latent::Map::new(3, 8);
     map.quantize_levels(4);
