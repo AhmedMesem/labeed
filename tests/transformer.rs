@@ -413,3 +413,29 @@ fn the_memory_path_is_the_difference() {
     }
     assert!(worst < 2e-6, "the largest disagreement on the memory path is {worst}");
 }
+
+/// **A draw is a draw**: at temperature zero it is the argmax, the same seed is the same sample, and the
+/// frequencies it makes over many draws are the weights it was given. A sampler that quietly ignored the
+/// temperature would pass the first two and fail the third.
+#[test]
+fn the_draw_follows_the_weights() {
+    let p = [0.5, 0.25, 0.15, 0.10];
+    for at in 0..8 {
+        assert_eq!(transformer::draw(&p, 0.0, 11, at), 0, "the argmax at {at}");
+    }
+    for at in 0..8 {
+        assert_eq!(transformer::draw(&p, 0.8, 11, at), transformer::draw(&p, 0.8, 11, at));
+    }
+    let mut counts = [0usize; 4];
+    for at in 0..4000 {
+        counts[transformer::draw(&p, 1.0, 3, at)] += 1;
+    }
+    for (id, chance) in p.iter().enumerate() {
+        let share = counts[id] as f64 / 4000.0;
+        assert!((share - chance).abs() < 0.03, "value {id}: {share} against {chance}");
+    }
+    // A sharpened distribution draws the likely value more often than a flattened one.
+    let sharp = (0..400).filter(|at| transformer::draw(&p, 0.2, 5, *at) == 0).count();
+    let flat = (0..400).filter(|at| transformer::draw(&p, 4.0, 5, *at) == 0).count();
+    assert!(sharp > flat, "sharp {sharp} flat {flat}");
+}

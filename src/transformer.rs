@@ -1052,6 +1052,33 @@ pub fn bits_per_bit(net: &Net, tokens: &[u16], ablate: Ablate) -> (f64, usize) {
     (bits / (count as f64 * BITS as f64), count)
 }
 
+/// **One draw from a distribution at a temperature**, which is what generation is: `temperature` below one
+/// sharpens the distribution and above one flattens it, the weights are `p^(1/T)`, and the draw walks their
+/// cumulative sum with a uniform from the seed. `temperature = 0` is the argmax, which is the limit of that
+/// walk and not a second rule: the same seed is the same sample, at every temperature.
+pub fn draw(p: &[f64], temperature: f64, seed: u64, at: u64) -> usize {
+    let uniform = |at: u64| (crate::latent::splitmix64(seed, at) >> 11) as f64 / (1u64 << 53) as f64;
+    if temperature <= 0.0 {
+        let mut best = 0usize;
+        for (id, chance) in p.iter().enumerate() {
+            if *chance > p[best] {
+                best = id;
+            }
+        }
+        return best;
+    }
+    let weights: Vec<f64> = p.iter().map(|chance| chance.max(1e-12).powf(1.0 / temperature)).collect();
+    let total: f64 = weights.iter().sum();
+    let mut point = uniform(at) * total;
+    for (id, weight) in weights.iter().enumerate() {
+        point -= weight;
+        if point <= 0.0 {
+            return id;
+        }
+    }
+    weights.len() - 1
+}
+
 /// `H` on a text, in bits a bit, with the tokenizer the model is read out over.
 pub fn price_text(net: &Net, text: &[u8], ablate: Ablate) -> (f64, usize) {
     let tokens = Tokenizer.encode(text);

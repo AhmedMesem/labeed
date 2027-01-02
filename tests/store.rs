@@ -18,7 +18,8 @@ fn text() -> Vec<u8> {
 fn store() -> Store {
     let cfg = Config::new(16, 2, 4, 32, 8);
     let net = Net::new(cfg, 7);
-    let adam = Adam::new(&net.tensors());
+    let mut adam = Adam::new(&net.tensors());
+    adam.t = 1_350;
     let mut facts = Facts::new(4, 0.25);
     facts.insert(b"labe", b'e');
     facts.insert(b"abee", b'd');
@@ -104,4 +105,17 @@ fn the_file_is_the_store() {
     assert_eq!(after.facts.rows, before.facts.rows);
     assert_eq!(after.net.tensors().len(), before.net.tensors().len());
     let _ = std::fs::remove_file(path);
+}
+
+/// **The optimiser's count and the walk's count are one count.** A store whose two numbers differ is refused
+/// by name, because a resume would carry the wrong bias correction into every update.
+#[test]
+fn a_store_with_two_step_counts_is_refused() {
+    let mut before = store();
+    before.adam.t = 1_349;
+    let bytes = before.encode();
+    let error = Store::decode(&bytes).expect_err("a store written by two walks is not a store");
+    let message = error.to_string();
+    assert!(message.contains("step 1350"), "{message}");
+    assert!(message.contains("adam.t 1349"), "{message}");
 }
