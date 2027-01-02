@@ -54,6 +54,39 @@ pub mod transformer;
 /// A weight, a store byte, and the unit of every price in this tree.
 pub const BITS: usize = 8;
 
+/// **The Boltzmann constant**, in joules a kelvin. The softmax is the Boltzmann distribution, so every
+/// temperature in this tree is an energy once it is multiplied by this.
+pub const BOLTZMANN: f64 = 1.380_649e-23;
+
+/// **The natural logarithm of two**, because a bit is a factor of two and a nat is a factor of e.
+pub const LN2: f64 = std::f64::consts::LN_2;
+
+/// **The reference temperature**, in kelvin. Three hundred is room temperature and it is a named constant
+/// rather than a number in a formula: a joule line is only a comparison if the temperature it was taken at is
+/// the same for every line.
+pub const REFERENCE_KELVIN: f64 = 300.0;
+
+/// The energy of one bit at the reference temperature: `k·T·ln2` joules, which is Landauer's floor for erasing
+/// a bit and the smallest energy any store in this tree can cost.
+pub const BIT_JOULE: f64 = BOLTZMANN * REFERENCE_KELVIN * LN2;
+
+/// **Bits as joules** at the reference temperature: `bits · k·T·ln2`.
+///
+/// `8V` is a bit count and a bit count is an energy once the temperature is named: erasing a bit at 300 K costs
+/// `k·T·ln2` and nothing costs less. The column is the same number in the other unit, so it never disagrees with
+/// the bits - and it says out loud that a store has a physical floor and not only an arithmetic one.
+pub fn joules(bits: f64) -> f64 {
+    bits * BIT_JOULE
+}
+
+/// **A softmax temperature as a kelvin**, under one declared unit: one logit is one bit of energy at the
+/// reference temperature. The softmax `p ∝ exp(z/T)` is the Boltzmann distribution `p ∝ exp(-E/kT)` with
+/// `kT = T`, so a temperature of `T` bits is an energy of `T·k·T_ref·ln2` joules, and the kelvin that energy
+/// corresponds to is `T · T_ref · ln2`.
+pub fn kelvin(bits: f64) -> f64 {
+    bits * REFERENCE_KELVIN * LN2
+}
+
 /// `J = N·H + 8·V + log2(M)`, in bits.
 ///
 /// `N` positions, `H` bits a position, `V` the store in bytes at eight bits each, and `M` the

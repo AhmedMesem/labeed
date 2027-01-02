@@ -62,11 +62,13 @@ macro_rules! step {
             pub fn line(model: &$model, text: &[u8], steps: usize) -> String {
                 let b = balance(model, text, steps);
                 format!(
-                    "STEP|{}|pays {:.4}|earns {:.4}|balance {:.4}|{}|law {}|reads {}|formula {}|measured",
+                    "STEP|{}|pays {:.4}|earns {:.4}|balance {:.4}|pays {:.6e} J|balance {:.6e} J|{}|law {}|reads {}|formula {}|measured",
                     stringify!($name),
                     b.pays,
                     b.earns,
                     b.net(),
+                    $crate::joules(b.pays),
+                    $crate::joules(b.net()),
                     if b.holds() { "holds" } else { "loses" },
                     LAW,
                     READS.join(","),
