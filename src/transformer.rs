@@ -47,6 +47,11 @@ pub const EPS: f64 = 1e-5;
 /// The bytes a tensor's scale takes: one `f64`, and it is store the price counts.
 pub const SCALE: usize = 8;
 
+/// **The bytes a store file spends before its first weight.** The magic, the six words of shape, and the word
+/// that counts the tensors - the header `src/int8.rs` writes, counted in `V` because a store that leaves its
+/// own header out of its price is a store that is cheaper on paper than on disk.
+pub const STORE_HEADER: usize = 70;
+
 /// The width of the draw a fresh weight is initialised from.
 pub const INIT_STD: f64 = 0.02;
 
@@ -102,9 +107,17 @@ impl Config {
         4 + 12 * self.layers
     }
 
-    /// The store in bytes: every weight, and eight bytes of scale for every tensor.
-    pub fn bytes(&self) -> usize {
+    /// The payload in bytes: every weight, and eight bytes of scale for every tensor.
+    pub fn payload(&self) -> usize {
         self.weights() + SCALE * self.tensors()
+    }
+
+    /// **The store in bytes: the payload and the header the file has to carry.** A store is a file, and a file
+    /// that is read says what it is and what shape it holds; [`STORE_HEADER`] is those bytes. Pricing the
+    /// payload alone is the same error as pricing a parameter count, one order smaller: the number is right
+    /// about the weights and wrong about the store.
+    pub fn bytes(&self) -> usize {
+        STORE_HEADER + self.payload()
     }
 }
 
@@ -209,6 +222,11 @@ impl Net {
         self.cfg.bytes()
     }
 
+    /// The payload in bytes: the weights and their scales, without the header the file carries.
+    pub fn payload(&self) -> usize {
+        self.cfg.payload()
+    }
+
     /// The store in bits: `8V`.
     pub fn store_bits(&self) -> f64 {
         8.0 * self.bytes() as f64
@@ -292,11 +310,11 @@ impl Net {
         }
     }
 
-    /// The store in bytes at a grain of `levels`: `ceil(values·log2(levels)/8)` and the scales.
+    /// The store in bytes at a grain of `levels`: `ceil(values·log2(levels)/8)`, the scales, and the header.
     pub fn bytes_at(&self, levels: usize) -> usize {
         let bits = (levels as f64).log2().ceil() as usize;
         let values: usize = self.tensors().iter().map(|tensor| tensor.len()).sum();
-        (values * bits).div_ceil(8) + SCALE * self.tensors().len()
+        STORE_HEADER + (values * bits).div_ceil(8) + SCALE * self.tensors().len()
     }
 
     pub fn quantize(&mut self) {

@@ -10,6 +10,7 @@
 #![allow(clippy::needless_range_loop)]
 
 use labeed::token::Tokenizer;
+use labeed::BITS;
 use labeed::transformer::{
     self, Ablate, Adam, Config, Net, SCALE, Schedule, backward, bits_at, forward, gelu, gelu_grad, norm,
     norm_back, positions,
@@ -189,11 +190,15 @@ fn the_pays_are_the_model_term() {
         + transformer::pays_ffn(&net, cfg.ctx)
         + transformer::pays_norm(&net, cfg.ctx)
         + transformer::pays_readout(&net, cfg.ctx);
-    let expected = net.store_bits() + (cfg.vocab as f64).log2();
+    // The declarations pay the tensors and their scales; the store also carries the header its file spends, so
+    // the model term is the payload plus that header, and the two are added here rather than inside a tensor.
+    let expected = (net.payload() * BITS) as f64 + (cfg.vocab as f64).log2();
     assert!((total - expected).abs() < 1e-9, "the declarations pay {total} and the model term is {expected}");
+    assert_eq!(net.store_bits(), expected - (cfg.vocab as f64).log2() + (transformer::STORE_HEADER * BITS) as f64, "the header is counted in the store");
     // The store is the tensors and their scales, and the shape's own count is the same number.
     let counted: usize = net.tensors().iter().map(|t| t.len() + SCALE).sum();
-    assert_eq!(counted, net.bytes());
+    assert_eq!(counted, net.payload());
+    assert_eq!(net.bytes(), counted + transformer::STORE_HEADER, "V is the payload and the header");
     assert_eq!(cfg.bytes(), net.bytes());
     assert_eq!(net.tensors().len(), cfg.tensors());
     for (name, tensor) in transformer::tensor_names(cfg.layers).iter().zip(net.tensors().iter()) {
@@ -459,7 +464,11 @@ fn four_levels_are_two_bits_and_the_store_follows() {
         assert!((high - kept).abs() < 1e-9, "tensor {id}: the extreme went from {high} to {kept}");
     }
     let values: usize = net.tensors().iter().map(|tensor| tensor.len()).sum();
-    assert_eq!(two_bit.bytes_at(4), (values * 2).div_ceil(8) + transformer::SCALE * net.tensors().len());
+    assert_eq!(
+        two_bit.bytes_at(4),
+        transformer::STORE_HEADER + (values * 2).div_ceil(8) + transformer::SCALE * net.tensors().len(),
+        "a store at two bits is its header, its two bits a weight, and its scales"
+    );
     // The byte grain is the one this tree always wrote, to the byte.
     let mut eight = net.clone();
     eight.quantize_levels(256);
