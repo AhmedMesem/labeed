@@ -550,6 +550,19 @@ pub fn forward_with(net: &Net, tokens: &[u16], ablate: Ablate) -> Trace {
 /// their positions, the attention is causal over the whole sequence, so a token reads the memory and every
 /// token before it, and the memory reads only itself.
 pub fn forward_seq(net: &Net, mem: &[Vec<f64>], tokens: &[u16], ablate: Ablate) -> Trace {
+    forward_seq_alpha(net, mem, tokens, ablate, 1.0)
+}
+
+/// **The blend: `A = (1 - alpha)·uniform + alpha·softmax`.** `alpha = 1` is the model this tree has always
+/// had and `alpha = 0` is a read that gives every state it attends the same share, which is what the dimension
+/// law's scale drives the softmax to and what the map's own ablation measured as better than the learned
+/// shares. The blend is one number between the two, and the run that sweeps it is the one that says where the
+/// middle is.
+pub fn forward_blend(net: &Net, tokens: &[u16], ablate: Ablate, alpha: f64) -> Trace {
+    forward_seq_alpha(net, &[], tokens, ablate, alpha)
+}
+
+pub fn forward_seq_alpha(net: &Net, mem: &[Vec<f64>], tokens: &[u16], ablate: Ablate, alpha: f64) -> Trace {
     let cfg = net.cfg;
     let d = cfg.d;
     let m = mem.len();
@@ -622,8 +635,11 @@ pub fn forward_seq(net: &Net, mem: &[Vec<f64>], tokens: &[u16], ablate: Ablate) 
                         scores[s] = (scores[s] - high).exp();
                         total += scores[s];
                     }
+                    // The blend: the softmax's share against the share every attended state gets when the read
+                    // does not choose. `alpha = 1` is the softmax alone and the line above is the same number.
+                    let uniform = 1.0 / (t + 1) as f64;
                     for s in 0..=t {
-                        attn[t][h][s] = scores[s] / total;
+                        attn[t][h][s] = alpha * (scores[s] / total) + (1.0 - alpha) * uniform;
                     }
                     for s in 0..=t {
                         let share = attn[t][h][s];
